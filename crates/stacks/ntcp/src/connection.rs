@@ -22768,8 +22768,13 @@ impl Connection {
             self.abort();
             return false;
         };
-        if self.receive.next() != Seq(enter_rcv_nxt)
-            || self.receive.reset_start(hot_rcv_nxt).is_err()
+        // Unread data that reaches the fast `rcv_nxt` already stays as it is.
+        let reached = self.receive.readable() != 0
+            && self.receive.can_append()
+            && self.receive.next() == hot_rcv_nxt;
+        if !reached
+            && (self.receive.next() != Seq(enter_rcv_nxt)
+                || self.receive.reset_start(hot_rcv_nxt).is_err())
         {
             #[cfg(test)]
             {
@@ -22905,21 +22910,10 @@ impl Connection {
             self.application_progress_at = self.application_progress_at.max(active_now);
         }
 
-        self.received_read = self.received_read.saturating_add(rx_bytes_delta);
-        self.received_total = self.received_total.saturating_add(rx_bytes_delta);
         let local_shift = if self.scaling { self.local_scale } else { 0 };
         let remaining_wnd =
             (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(rcv_wnd_deficit);
-        let adv_edge = hot_rcv_nxt.wrapping_add(remaining_wnd);
-        if rx_bytes_delta >= (1u64 << 30) || adv_edge.after(self.advertised_edge) {
-            self.advertised_edge = adv_edge;
-        }
-        if rx_bytes_delta > 0
-            && self.rcv_rtt_time.is_some()
-            && self.rcv_rtt_seq.distance_from(hot_rcv_nxt) >= (1u32 << 30)
-        {
-            self.rcv_rtt_time = None;
-        }
+        self.fast_path_sync_receive(hot_rcv_nxt, rx_bytes_delta, remaining_wnd, last_rx_instant);
         if self.has_syn_data
             && (self.cold.syn_data_acked
                 || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0
@@ -22950,14 +22944,8 @@ impl Connection {
                 self.set_timestamp_bytes(ts_bytes);
             }
         }
-        if rx_bytes_delta > 0 || tx_acked_delta > 0 {
+        if tx_acked_delta > 0 {
             self.last_received = self.last_received.max(active_now);
-        }
-        if rx_bytes_delta > 0 {
-            self.last_data_received = self.last_data_received.max(last_rx_instant);
-            if self.config.adaptive_ack {
-                self.ack_receive = Some((last_rx_instant, true));
-            }
         }
         if last_tx_updated {
             self.last_sent = last_tx_instant;
@@ -23197,57 +23185,123 @@ impl Connection {
         }
     }
 
+    /// The receive side of a sync: the fast path took `octets` up to `rcv_nxt`, the last of them at
+    /// `last_rx`, and offers `window` more.
+    fn fast_path_sync_receive(&mut self, rcv_nxt: Seq, octets: u64, window: u32, last_rx: Instant) {
+        let edge = rcv_nxt.wrapping_add(window);
+        if octets >= (1u64 << 30) || edge.after(self.advertised_edge) {
+            self.advertised_edge = edge;
+        }
+        if octets == 0 {
+            return;
+        }
+        self.received_read = self.received_read.saturating_add(octets);
+        self.received_total = self.received_total.saturating_add(octets);
+        if self.rcv_rtt_time.is_some()
+            && self.rcv_rtt_seq.distance_from(rcv_nxt) >= (1u32 << 30)
+        {
+            self.rcv_rtt_time = None;
+        }
+        self.last_received = self.last_received.max(self.now).max(last_rx);
+        self.last_data_received = self.last_data_received.max(last_rx);
+        if self.config.adaptive_ack {
+            self.ack_receive = Some((last_rx, true));
+        }
+    }
+
+    /// Whether unread data is queued here and the adapter holds what came after it, up to the fast
+    /// `rcv_nxt`. Such a connection cannot leave the fast path before the adapter has appended that.
+    pub(crate) fn fast_path_unread_apart(&self, rcv_nxt: Seq) -> bool {
+        self.receive.readable() != 0 && self.receive.next() != rcv_nxt
+    }
+
+    pub(crate) fn fast_path_unread(&self) -> usize { self.receive.readable() }
+
+    pub(crate) fn read_closed(&self) -> bool { self.read_closed }
+
+    /// Drops what is unread, for an abort: nobody appends the rest any more.
+    pub(crate) fn fast_path_discard_unread(&mut self) {
+        let next = self.receive.next();
+        self.receive.clear();
+        let _ = self.receive.reset_start(next);
+        self.receive_used = 0;
+    }
+
+    /// Appends `frames`, which the adapter holds unread, to what is unread here. `live` is what a
+    /// connection on the fast path, or parked, received there; without it, the frames end at the
+    /// `rcv_nxt` of this connection. A refusal changes nothing.
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_inject_unread_rx_batch(
         &mut self,
         frames: &mut [Option<crate::RxFrame>],
-    ) -> Result<(usize, Option<(usize, usize)>), ()> {
-        let count = frames.len();
-        if count == 0
-            || self.state == State::Closed
-            || self.read_closed
-            || self.receive_used != 0
-            || !self.receive.can_append()
-            || self.receive.has_data()
-            || self.receive.has_held_frames()
-            || self.receive.eof()
-            || self.cold.deferred_syn.is_some()
-        {
-            return Err(());
-        }
-        let mut total_len = 0usize;
-        for slot in frames.iter() {
-            let f = slot.as_ref().filter(|f| !f.is_empty()).ok_or(())?;
-            total_len = total_len.checked_add(f.len()).ok_or(())?;
-        }
-        if total_len == 0 || total_len > u32::MAX as usize || self.received_read < total_len as u64 {
-            return Err(());
-        }
-        let orig_rcv_nxt = self.receive.next();
-        self.receive
-            .reset_start(Seq(orig_rcv_nxt.0.wrapping_sub(total_len as u32)))?;
-        let Some(outcome) = self
-            .receive
-            .append_owned_frames(frames, false)
-            .filter(|o| !o.refused)
-        else {
-            let _ = self.receive.reset_start(orig_rcv_nxt);
-            return Err(());
+        live: Option<crate::fast_path::FastPathReceived>,
+    ) -> Result<Option<(usize, usize)>, crate::fast_path::FastPathAppendError> {
+        use crate::fast_path::FastPathAppendError::{Contradiction, NoMemory};
+        let next = self.receive.next();
+        let (rcv_nxt, octets) = match &live {
+            Some(l) if l.enter_rcv_nxt == next => (l.rcv_nxt, l.octets.ok_or(Contradiction)?),
+            Some(_) => return Err(Contradiction),
+            None => (next, 0),
         };
-        debug_assert_eq!((self.receive.next(), outcome.new_bytes), (orig_rcv_nxt, total_len));
-        self.receive_used = outcome.new_bytes;
-        self.received_read -= outcome.new_bytes as u64;
+        let mut total = 0usize;
+        for frame in frames.iter() {
+            total += frame.as_ref().map(|f| f.len()).filter(|&len| len != 0).ok_or(Contradiction)?;
+        }
+        let behind = self.receive.readable() != 0;
+        if !self.receive.can_append()
+            || self.cold.deferred_syn.is_some()
+            || total >= 1 << 31
+            || total as u64 > self.received_read.saturating_add(octets)
+            || behind && next.wrapping_add(total as u32) != rcv_nxt
+            || !behind && self.receive.reset_start(Seq(rcv_nxt.0.wrapping_sub(total as u32))).is_err()
+        {
+            return Err(Contradiction);
+        }
+        let first = self.receive.inorder_len();
+        if self.receive.append_owned_frames(frames, false).is_none_or(|o| o.refused) {
+            if !behind {
+                let _ = self.receive.reset_start(next);
+            }
+            return Err(NoMemory);
+        }
+        debug_assert_eq!(self.receive.next(), rcv_nxt);
+        if let Some(l) = live {
+            self.fast_path_sync_receive(rcv_nxt, octets, l.window, l.last_rx);
+        }
+        self.receive_used += total;
+        self.received_read -= total as u64;
         self.cold.rcvq_seq = self.cold.rcvq_seq.min(self.received_read);
         let offer = self.receive_mss();
-        for i in 0..count {
+        for i in first..first + frames.len() {
             if let Some((len, truesize)) = self.receive.inorder_meta(i) {
                 self.measure_receive_scaling(len, len, truesize);
                 self.received_mss.observe(len, true, offer);
             }
         }
         self.events.set(Signal::Readable, true);
-        Ok((count, self.settle_receive_charge()))
+        Ok(self.settle_receive_charge())
+    }
+
+    /// Reads what is unread here of a connection that is on the fast path or parked. The window and
+    /// the ACK such a read may call for are the fast path's, or the next sync's.
+    pub(crate) fn fast_path_read_unread(&mut self, out: &mut [u8]) -> (usize, Option<(usize, usize)>) {
+        let (count, storage) = self.receive.read_with_storage(out);
+        (count, self.fast_path_finish_read(count, storage))
+    }
+
+    pub(crate) fn fast_path_read_unread_frames(
+        &mut self,
+        out: &mut [Option<crate::RxFrame>],
+    ) -> (usize, usize, Option<(usize, usize)>) {
+        let (frames, count, storage) = self.receive.read_frames_with_storage(out);
+        (frames, count, self.fast_path_finish_read(count, storage))
+    }
+
+    fn fast_path_finish_read(&mut self, count: usize, storage: usize) -> Option<(usize, usize)> {
+        self.receive_used -= count;
+        self.received_read = self.received_read.saturating_add(count as u64);
+        self.settle_receive_storage(storage)
     }
 
     fn fast_path_anchor_tlp_to(&mut self, sent_at: Instant, rto: Instant) {

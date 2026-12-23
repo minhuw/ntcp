@@ -2284,10 +2284,9 @@ impl<P: PacketIo> Network<P> {
             let c = self.connections[id.slot].value.as_mut().unwrap();
             debug_assert!(!self.stopped && !c.close_requested && !c.abort_requested && !c.released);
             debug_assert!(
-                self.endpoint
-                    .fast_path_slot_hot(c.core.index() as u32)
-                    .is_some_and(|h| h.fast_ok())
-                    || self.endpoint.fast_path_slot_sync_pending(c.core.index() as u32)
+                (self.endpoint.fast_path_slot_hot(c.core.index() as u32).is_some_and(|h| h.fast_ok())
+                    || self.endpoint.fast_path_slot_sync_pending(c.core.index() as u32))
+                    && self.endpoint.fast_path_unread(c.core.index() as u32) == 0
                     || self
                         .endpoint
                         .stream_io(c.core)
@@ -2851,6 +2850,10 @@ impl<P: PacketIo> Network<P> {
     }
     fn request_teardown(&mut self, id: ConnId, abort: bool) -> Result<()> {
         self.running()?;
+        self.conn(id)?;
+        // Unread data is lost with a close, which a reset tells the peer (RFC 9293, SHLD-3): the
+        // stack does so for the data it holds.
+        let abort = abort || self.has_pending_fast_rx_slot(id.slot);
         let c = self.conn_mut(id)?;
         let core = c.core;
         if abort {

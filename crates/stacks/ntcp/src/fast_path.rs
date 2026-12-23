@@ -347,19 +347,19 @@ impl FastPathFlightSlice<'_> {
     }
 }
 
-/// What became of a handover of flights (`Endpoint::fast_path_inject_flights`).
+/// What became of a handover to the general path: of flights (`Endpoint::fast_path_inject_flights`)
+/// or of unread data (`Endpoint::fast_path_inject_unread_rx_batch`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
 pub enum FastPathInjectOutcome {
-    /// The general path has all of the connection's state, or the connection was over already:
-    /// the caller drops its flights.
+    /// The general path has all of it, or the connection was over already: the caller drops its
+    /// records.
     Done,
-    /// No memory for the flights. The connection waits, parked: the caller keeps its flights and
-    /// offers them again.
+    /// No memory. The connection waits, parked: the caller keeps its records and offers them again.
     NoMemory,
-    /// The flights, or the receive edge, contradict the connection's sequence state, which no
-    /// retry mends: the connection was aborted and counted
-    /// (`DropReason::{FastPathFlightMismatch, FastPathRxRewind}`), and the caller drops its flights.
+    /// The flights, the unread data or the receive edge contradict the connection's sequence state,
+    /// which no retry mends: the connection was aborted and counted
+    /// (`DropReason::{FastPathFlightMismatch, FastPathRxRewind}`), and the caller drops its records.
     Contradiction,
 }
 
@@ -560,6 +560,21 @@ pub struct FastPathSlowSync {
     pub ack_pending: bool,
     pub tx_slot: u16,
 }
+
+/// What a connection on the fast path, or parked, received there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastPathReceived {
+    pub(crate) enter_rcv_nxt: crate::seq::Seq,
+    pub(crate) rcv_nxt: crate::seq::Seq,
+    /// None if `rcv_nxt` lies before `enter_rcv_nxt`.
+    pub(crate) octets: Option<u64>,
+    pub(crate) window: u32,
+    pub(crate) last_rx: Instant,
+}
+
+/// Why `Connection::fast_path_inject_unread_rx_batch` took no frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FastPathAppendError { NoMemory, Contradiction }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FastPathSyncResult { NotFast, Synced(FastPathSlowSync), Aborted }
@@ -836,6 +851,13 @@ impl Endpoint {
     #[inline(always)]
     pub fn fast_path_demux_lookup_sw(&self, key: FastPathDemuxKey) -> Option<u32> {
         self.fast_path_demux.lookup(0, key)
+    }
+
+    /// The octets a peer may still send into the window `hot` has offered.
+    #[inline]
+    fn fast_path_remaining_window(&self, idx: usize, hot: &HotFastPathConn) -> u32 {
+        let local_shift = (hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
+        (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(self.fast_path_deficit(idx, hot))
     }
 
     #[inline(always)]
@@ -2469,8 +2491,7 @@ impl Endpoint {
         let Some(hot) = self.hot_fast_path.get(idx).copied() else { return false };
         if !hot.fast_ok() || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0 { return false; }
         if (hot.hot_flags & FAST_PATH_FLAG_ADAPTIVE_ACK) != 0 {
-            let local_shift = (hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
-            let remaining_wnd = (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(self.fast_path_deficit(idx, &hot));
+            let remaining_wnd = self.fast_path_remaining_window(idx, &hot);
             if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
                 s.connection.fast_path_expire_delayed_ack(remaining_wnd);
             }
@@ -2483,7 +2504,9 @@ impl Endpoint {
     pub fn fast_path_promote_timeout(&mut self, slot: u32, now: Instant) -> bool {
         let idx = slot as usize;
         if self.slots.get(idx).and_then(Option::as_ref).is_none() || self.hot_fast_path[idx].has_flight() { return false; }
-        if (self.hot_fast_path[idx].fast_ok() || self.fast_path_cold_meta[idx].sync_pending)
+        let live = self.hot_fast_path[idx].fast_ok() || self.fast_path_cold_meta[idx].sync_pending;
+        if live && self.fast_path_unread_apart(idx) { return false; }
+        if live
             && matches!(self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::PtoPromotion), FastPathSyncResult::Aborted)
         {
             self.refresh(idx);
@@ -2502,7 +2525,7 @@ impl Endpoint {
         if self.slots.get(idx).and_then(Option::as_ref).is_none() { return false; }
         let hot = self.hot_fast_path[idx];
         if !hot.has_flight() {
-            if hot.fast_ok() || self.fast_path_cold_meta[idx].sync_pending {
+            if (hot.fast_ok() || self.fast_path_cold_meta[idx].sync_pending) && !self.fast_path_unread_apart(idx) {
                 self.fast_path_finish_sync(idx, FastPathExitReason::RetxRingEviction);
             }
             return false;
@@ -2600,6 +2623,9 @@ impl Endpoint {
         FastPathInjectOutcome::Contradiction
     }
 
+    /// Appends `frames`, which the adapter holds unread, to the unread data of `slot`. It comes before
+    /// the flights and the sync, which need the queue to reach the fast `rcv_nxt`; the connection
+    /// itself stays where it is, or is parked if there is no memory.
     #[cold]
     #[inline(never)]
     pub fn fast_path_inject_unread_rx_batch(
@@ -2607,26 +2633,100 @@ impl Endpoint {
         slot: u32,
         frames: &mut [Option<crate::RxFrame>],
         now: Instant,
-    ) -> usize {
+    ) -> FastPathInjectOutcome {
         let idx = slot as usize;
-        if self.slots.get(idx).and_then(Option::as_ref).is_none_or(|s| s.released)
-            || frames.is_empty() || self.hot_fast_path[idx].has_flight()
-        {
-            return 0;
-        }
+        if frames.is_empty() || self.fast_path_slot_is_closed(slot) { return FastPathInjectOutcome::Done; }
         let _ = self.clock(now.max(self.now));
-        if (self.hot_fast_path[idx].fast_ok() || self.fast_path_cold_meta[idx].sync_pending)
-            && matches!(self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::ApiControl), FastPathSyncResult::Aborted)
-        {
-            self.refresh(idx);
-            return 0;
+        let hot = self.hot_fast_path[idx];
+        let live = (hot.fast_ok() || self.fast_path_cold_meta[idx].sync_pending).then(|| {
+            let meta = &self.fast_path_cold_meta[idx];
+            FastPathReceived {
+                enter_rcv_nxt: crate::seq::Seq(meta.enter_rcv_nxt),
+                rcv_nxt: crate::seq::Seq(hot.rcv_nxt),
+                octets: meta.rx_bytes_delta_checked(hot.rcv_nxt),
+                window: self.fast_path_remaining_window(idx, &hot),
+                last_rx: meta.instant_from_us32(meta.resolve_last_rx_us(&hot), self.config.connection.timebase),
+            }
+        });
+        let connection = &mut self.slots[idx].as_mut().unwrap().connection;
+        if connection.read_closed() {
+            // As on the general path (RFC 9293, SHLD-3).
+            self.fast_path_abort_unread(idx, crate::DropReason::TcpAbortOnData);
+            return FastPathInjectOutcome::Done;
         }
-        let Ok((count, charge)) = self.slots[idx].as_mut().unwrap().connection.fast_path_inject_unread_rx_batch(frames) else {
-            return 0;
-        };
-        if let Some((old, new)) = charge { self.recharge(old, new); }
+        match connection.fast_path_inject_unread_rx_batch(frames, live) {
+            Ok(charge) => {
+                // All of the state first: the charge may take every connection off the fast path.
+                if live.is_some() {
+                    let meta = &mut self.fast_path_cold_meta[idx];
+                    (meta.enter_rcv_nxt, meta.rx_wrap_hi) = (hot.rcv_nxt, 0);
+                    self.events.push(idx);
+                }
+                if let Some((old, new)) = charge { self.recharge(old, new); }
+                if live.is_none() { self.refresh(idx); }
+                FastPathInjectOutcome::Done
+            }
+            Err(FastPathAppendError::NoMemory) => {
+                if live.is_some() { self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure); }
+                FastPathInjectOutcome::NoMemory
+            }
+            Err(FastPathAppendError::Contradiction) => {
+                self.fast_path_abort_unread(idx, crate::DropReason::FastPathRxRewind);
+                FastPathInjectOutcome::Contradiction
+            }
+        }
+    }
+
+    /// Ends a connection whose unread data cannot be delivered, now or later.
+    #[cold]
+    #[inline(never)]
+    fn fast_path_abort_unread(&mut self, idx: usize, reason: crate::DropReason) {
+        self.fast_path_sync_for_abort(idx);
+        let connection = &mut self.slots[idx].as_mut().unwrap().connection;
+        // The sync may have found the contradiction itself, and counted it.
+        if connection.state() != crate::State::Closed {
+            let (tuple, now) = (connection.scoped_tuple(), self.now);
+            connection.abort();
+            self.drops_mut().record(reason, now, 0, || crate::DropSubject::Transport {
+                protocol: 6, source: tuple.tuple.remote, destination: tuple.tuple.local,
+            });
+        }
         self.refresh(idx);
+    }
+
+    /// Octets the stack itself holds unread of a connection on the fast path, or parked. They come
+    /// before everything the adapter holds.
+    #[inline]
+    pub fn fast_path_unread(&self, slot: u32) -> usize {
+        let idx = slot as usize;
+        if !self.hot_fast_path.get(idx).is_some_and(HotFastPathConn::fast_ok) && !self.fast_path_slot_sync_pending(slot) { return 0; }
+        self.slots[idx].as_ref().map_or(0, |s| s.connection.fast_path_unread())
+    }
+
+    /// Reads from [`Self::fast_path_unread`]; the connection stays where it is.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_read_unread(&mut self, slot: u32, out: &mut [u8]) -> usize {
+        if self.fast_path_unread(slot) == 0 { return 0; }
+        let (count, charge) = self.slots[slot as usize].as_mut().unwrap().connection.fast_path_read_unread(out);
+        if let Some((old, new)) = charge { self.recharge(old, new); }
         count
+    }
+
+    /// [`Self::fast_path_read_unread`] without a copy: the number of frames and of octets.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_read_unread_frames(&mut self, slot: u32, out: &mut [Option<crate::RxFrame>]) -> (usize, usize) {
+        if self.fast_path_unread(slot) == 0 { return (0, 0); }
+        let (frames, count, charge) = self.slots[slot as usize].as_mut().unwrap().connection.fast_path_read_unread_frames(out);
+        if let Some((old, new)) = charge { self.recharge(old, new); }
+        (frames, count)
+    }
+
+    /// See `Connection::fast_path_unread_apart`.
+    fn fast_path_unread_apart(&self, idx: usize) -> bool {
+        self.slots.get(idx).and_then(Option::as_ref)
+            .is_some_and(|s| s.connection.fast_path_unread_apart(crate::seq::Seq(self.hot_fast_path[idx].rcv_nxt)))
     }
 
     // Cold helpers for pipelined fast path (never hit on 1-in-flight RPC)
@@ -3457,7 +3557,7 @@ impl Endpoint {
     pub(crate) fn fast_path_sync_to_cold_slot_with_reason(&mut self, index: usize, reason: FastPathExitReason) -> Option<FastPathSlowSync> {
         let hot = *self.hot_fast_path.get(index)?;
         if !hot.fast_ok() { return None; }
-        if hot.has_flight() {
+        if hot.has_flight() || self.fast_path_unread_apart(index) {
             self.fast_path_park_slot_sync_pending(index, reason);
             return None;
         }
@@ -3648,6 +3748,9 @@ impl Endpoint {
             .tx_acked_delta(hot.snd_una)
             .saturating_add(u64::from(hot.flight_bytes()));
         if hot.fast_ok() || sync_pending {
+            if self.fast_path_unread_apart(index) {
+                self.slots[index].as_mut().unwrap().connection.fast_path_discard_unread();
+            }
             let _ = self.fast_path_sync_to_cold_slot_inner(index, FastPathExitReason::ConnectionClosed);
         }
         if hot.has_flight() && let Some(s) = self.slots.get_mut(index).and_then(Option::as_mut) {
@@ -3891,6 +3994,25 @@ mod tests {
             assert!(h.fast_ok());
             (self.c_seq, self.c_ack, self.peer_wnd) = (h.rcv_nxt, h.snd_nxt, h.peer_wnd_wire);
             if self.ts { self.c_ts = h.ts_recent.wrapping_add(1); }
+        }
+
+        /// Leaves `unread` in the stack's receive queue and puts the connection back on the fast path
+        /// over it.
+        fn arm_over_unread(&mut self, unread: &[u8]) {
+            let idx = self.sid.index();
+            assert!(self.srv.fast_path_sync_to_cold_slot(idx).is_some());
+            self.srv.fast_path_drop_slot_egress(idx);
+            let ts = self.ts_opt();
+            self.srv.input(self.t, c2s_ip(), &build_cli_seg(self.c_seq, self.c_ack, ACK | PSH, self.peer_wnd, ts, unread)).unwrap();
+            let _ = drain_tx(&mut self.srv, self.t);
+            self.c_seq = self.c_seq.wrapping_add(unread.len() as u32);
+            self.srv.fast_path_set_meta_egress(idx, 1, 1480);
+            let hot = &mut self.srv.hot_fast_path[idx];
+            (hot.rcv_nxt, hot.neigh_id) = (self.c_seq, 1);
+            if let Some((v, _)) = ts { hot.ts_recent = v; }
+            hot.hot_flags |= FAST_PATH_OK;
+            self.srv.fast_path_cold_meta[idx].enter_rcv_nxt = self.c_seq;
+            self.srv.record_fast_path_graduation(idx);
         }
 
         fn hot(&self) -> HotFastPathConn { *self.srv.fast_path_slot_hot(self.slot).unwrap() }
@@ -4290,8 +4412,9 @@ mod tests {
         assert!(srv.memory_pressure() && !hp.fast_ok() && hp.has_flight() && srv.fast_path_cold_meta[slot_a as usize].sync_pending);
         assert_eq!((srv.fast_path_sync_pending, srv.acknowledged(sid_a).unwrap()), (1, 32));
         assert!(!srv.fast_path_promote_timeout(slot_a, now + 50_000));
-        let mut unread = vec![Some(crate::RxFrame::copy_from_slice(b"pipe"))];
-        assert!(srv.fast_path_inject_unread_rx_batch(slot_a, &mut unread, now) == 0 && unread[0].is_some());
+        let mut unread: Vec<_> = (0..2).map(|_| Some(crate::RxFrame::copy_from_slice(b"pipe"))).collect();
+        assert!(srv.fast_path_inject_unread_rx_batch(slot_a, &mut unread, now) == FastPathInjectOutcome::Done && unread[0].is_none());
+        assert_eq!(srv.fast_path_unread(slot_a), 8);
         assert_eq!((srv.fast_path_invalidate_slot(slot_a), srv.fast_path_egress_armed, srv.fast_path_sync_pending, srv.acknowledged(sid_a).unwrap()), (None, 0, 1, 32));
         now += 50_000;
         srv.on_timeout(now, 16).unwrap();
@@ -4436,7 +4559,7 @@ mod tests {
         let tx_insts: Vec<Instant> = fx.meta().pipe_flights.iter().map(|m| m.tx_instant).collect();
         let slices: Vec<_> = (0..32).map(|k| flight(ends[992 + k].wrapping_sub(64), ends[992 + k], tx_insts[k], &payloads[k], 0)).collect();
         assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done && !fx.hot().fast_ok() && !fx.hot().has_flight());
-        assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t), 4);
+        assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t), Done);
         assert!(unread.iter().all(Option::is_none));
         assert_eq!((fx.conn().fast_path_test_pipe_state().2, fx.conn().fast_path_test_pipe_state().3), (32 * 64, 32));
         let mut got = [0u8; 256];
@@ -4521,9 +4644,6 @@ mod tests {
         assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == NoMemory);
         assert!(!fx.hot().fast_ok() && fx.hot().has_flight() && fx.hot().flight_bytes() == 1024 * 64);
         assert_eq!((fx.srv.buffer_bytes(), fx.conn().fast_path_test_pipe_state().2, fx.conn().fast_path_test_pipe_state().3), (base, 0, 0));
-        let mut pending_rx = [Some(crate::RxFrame::from_vec(vec![0x99u8; 32]))];
-        assert!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut pending_rx, first_tx + 4_000) == 0 && pending_rx[0].is_some());
-
         fx.srv.leave_buffer_memory();
         fx.srv.fast_path_note_next_exit_reason(fx.slot, FastPathExitReason::TxFallback);
         let mut inject = || assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done);
@@ -5338,7 +5458,10 @@ mod tests {
         (corrupt.rcv_nxt, corrupt.hot_flags) = (rcv_b2.0.wrapping_add(16), corrupt.hot_flags | FAST_PATH_OK);
         fx2.srv.hot_fast_path[fx2.sid.index()] = corrupt;
         fx2.srv.record_fast_path_graduation(fx2.sid.index());
+        // It waits for the 16 octets behind the queue; a handover without them ends it.
         assert!(fx2.srv.fast_path_sync_to_cold_slot_with_reason(fx2.sid.index(), FastPathExitReason::ApiControl).is_none());
+        assert!(fx2.srv.fast_path_slot_sync_pending(fx2.slot) && !fx2.srv.fast_path_slot_is_closed(fx2.slot));
+        assert_eq!(fx2.srv.fast_path_inject_flights(fx2.slot, &[]), Contradiction);
         assert_aborted(&fx2, rcv_b2);
 
         let mut fx3 = Fx::armed(true, false);
@@ -5513,6 +5636,146 @@ mod tests {
         assert!(!fx.srv.connection_exists(fx.sid) && fx.srv.fast_path_live == 0);
     }
 
+    #[test]
+    fn an_exit_with_unread_data_in_the_queue_resets_nothing() {
+        // The queue reaches the fast `rcv_nxt`: the connection leaves at once.
+        let mut fx = Fx::armed(true, false);
+        fx.t += 100;
+        fx.arm_over_unread(b"read later");
+        let left = fx.srv.fast_path_sync_to_cold_slot_with_reason(fx.sid.index(), FastPathExitReason::MemoryPressure);
+        assert!(!fx.srv.fast_path_slot_is_closed(fx.slot), "an exit reset a connection that has unread data");
+        assert!(left.is_some() && fx.conn().fast_path_test_receive_next() == Seq(fx.c_seq));
+        let mut got = [0u8; 64];
+        assert_eq!(fx.srv.read(fx.sid, &mut got).unwrap(), 10);
+        assert_eq!((&got[..10], fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind]), (&b"read later"[..], 0));
+
+        // The adapter holds what came after: the connection waits for it, parked, with a flight or
+        // without one.
+        for flight_len in [0u16, 64] {
+            let mut fx = Fx::armed(true, false);
+            fx.t += 100;
+            fx.arm_over_unread(b"read later");
+            fx.t += 100;
+            assert!(matches!(fx.rx_data(b"and this"), FastPathPipeRxOutcome::FastData { .. }));
+            if flight_len != 0 { fx.tx(flight_len); }
+            assert!(fx.srv.fast_path_sync_to_cold_slot_with_reason(fx.sid.index(), FastPathExitReason::MemoryPressure).is_none());
+            assert!(!fx.srv.fast_path_slot_is_closed(fx.slot), "an exit reset a connection whose data is in both places");
+            assert!(fx.srv.fast_path_slot_sync_pending(fx.slot) && fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind] == 0);
+
+            // Its timers are the adapter's until then.
+            fx.srv.on_timeout(fx.t + 60_000_000, 16).unwrap();
+            assert!(fx.srv.fast_path_slot_sync_pending(fx.slot) && drain_tx(&mut fx.srv, fx.t + 60_000_000).is_empty());
+        }
+    }
+
+    fn frames(parts: &[&[u8]]) -> Vec<Option<crate::RxFrame>> { parts.iter().map(|p| Some(crate::RxFrame::copy_from_slice(p))).collect() }
+
+    #[test]
+    fn unread_data_from_both_places_leaves_in_order() {
+        for parked in [false, true] {
+            for flight_len in [0u16, 64] {
+                let mut fx = Fx::armed(true, false);
+                fx.t += 100;
+                fx.arm_over_unread(b"first ");
+                let total0 = fx.conn().fast_path_test_received_counts().1;
+                fx.t += 100;
+                for part in [b"second ", b"third, "] { assert!(matches!(fx.rx_data(part), FastPathPipeRxOutcome::FastData { .. })); }
+                let sent = (flight_len != 0).then(|| fx.tx(flight_len));
+                let hot = fx.hot();
+                let offered = hot.rcv_nxt.wrapping_add(fx.srv.fast_path_remaining_window(fx.slot as usize, &hot));
+                if parked { assert!(fx.srv.fast_path_sync_to_cold_slot(fx.sid.index()).is_none()); }
+
+                // The append alone moves nobody, and what is unread can be read at once.
+                let charged = fx.srv.buffer_bytes();
+                assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(&[b"second ", b"third, "]), fx.t), Done);
+                assert_eq!((fx.hot().fast_ok(), fx.srv.fast_path_slot_sync_pending(fx.slot)), (!parked, parked));
+                assert!(fx.srv.buffer_bytes() > charged && fx.srv.fast_path_unread(fx.slot) == 20);
+                let mut got = [0u8; 64];
+                assert_eq!((fx.srv.fast_path_read_unread(fx.slot, &mut got[..8]), &got[..8]), (8, &b"first se"[..]));
+
+                let payload = [0x5au8; 64];
+                let flights: Vec<_> = sent.iter().map(|&(s, e, _)| flight(s, e, fx.t, &payload, 0)).collect();
+                assert!(fx.srv.fast_path_inject_flights(fx.slot, &flights) == Done && !fx.hot().fast_ok() && !fx.srv.fast_path_slot_sync_pending(fx.slot));
+                assert_eq!((fx.srv.read(fx.sid, &mut got).unwrap(), &got[..12]), (12, &b"cond third, "[..]));
+                let (read, total) = fx.conn().fast_path_test_received_counts();
+                assert_eq!((read, total), (total, total0 + 14));
+                assert_eq!(fx.conn().fast_path_test_receive_next(), Seq(hot.rcv_nxt));
+                assert!(!Seq(offered).after(fx.conn().fast_path_test_window_state().1), "the right edge of the window moved back");
+                assert_eq!(fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind], 0);
+
+                // The connection goes on in both directions.
+                fx.t += 1_000;
+                let ack = sent.map_or(fx.c_ack, |(_, e, _)| e);
+                let ts = fx.ts_opt();
+                fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(fx.c_seq, ack, ACK | PSH, fx.peer_wnd, ts, b"more")).unwrap();
+                assert_eq!((fx.srv.read(fx.sid, &mut got).unwrap(), &got[..4]), (4, &b"more"[..]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_append_changes_nothing_and_a_contradiction_ends_the_connection() {
+        // No memory: the same append succeeds later.
+        for over_unread in [false, true] {
+            let mut fx = Fx::armed(true, false);
+            fx.t += 100;
+            if over_unread { fx.arm_over_unread(b"first "); }
+            fx.t += 100;
+            assert!(matches!(fx.rx_data(b"second"), FastPathPipeRxOutcome::FastData { .. }));
+            // More frames than the queue has room for without an allocation.
+            let mut unread = frames(&[b"s", b"e", b"c", b"o", b"n", b"d"]);
+            let state = |fx: &Fx| (
+                fx.conn().fast_path_test_receive_next(), fx.conn().fast_path_test_received_counts(),
+                fx.conn().fast_path_test_window_state().1, fx.srv.buffer_bytes(), fx.meta().enter_rcv_nxt,
+            );
+            let before = state(&fx);
+            let refused = crate::allocation_tests::fail_after(0, || fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t));
+            assert_eq!(refused, NoMemory, "over unread data: {over_unread}");
+            assert!(fx.srv.fast_path_slot_sync_pending(fx.slot) && unread.iter().all(Option::is_some));
+            assert_eq!(state(&fx), before);
+            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t), Done);
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done && !fx.srv.fast_path_slot_sync_pending(fx.slot));
+            let mut got = [0u8; 16];
+            let n = fx.srv.read(fx.sid, &mut got).unwrap();
+            assert_eq!(&got[..n], if over_unread { &b"first second"[..] } else { &b"second"[..] });
+        }
+
+        // Too much, too little, or not there at all.
+        for (over_unread, parts) in [(true, &[&b"second!"[..]][..]), (true, &[b"secon"]), (true, &[b"second", b""]), (false, &[&[0x5a; 4_096]])] {
+            let mut fx = Fx::armed(true, false);
+            fx.t += 100;
+            if over_unread { fx.arm_over_unread(b"first "); }
+            fx.t += 100;
+            assert!(matches!(fx.rx_data(b"second"), FastPathPipeRxOutcome::FastData { .. }));
+            let (_, end, _) = fx.tx(64);
+            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(parts), fx.t), Contradiction);
+            assert!(fx.srv.fast_path_slot_is_closed(fx.slot) && !fx.hot().fast_ok() && !fx.hot().has_flight() && fx.srv.fast_path_live == 0);
+            assert_eq!(fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind], 1);
+            let rst = drain_tx(&mut fx.srv, fx.t + 10).into_iter().find_map(|(ip, b)| {
+                wire::parse_unchecked(ip, &b).ok().filter(|p| p.header.flags & wire::RST != 0).map(|p| p.header.sequence)
+            });
+            assert_eq!(rst, Some(end));
+            // It is over, so whatever comes now is dropped.
+            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(parts), fx.t), Done);
+        }
+    }
+
+    #[test]
+    fn an_abort_with_unread_data_in_both_places_is_no_contradiction() {
+        for parked in [false, true] {
+            let mut fx = Fx::armed(true, false);
+            fx.t += 100;
+            fx.arm_over_unread(b"first ");
+            fx.t += 100;
+            assert!(matches!(fx.rx_data(b"second"), FastPathPipeRxOutcome::FastData { .. }));
+            if parked { assert!(fx.srv.fast_path_sync_to_cold_slot(fx.sid.index()).is_none()); }
+            fx.srv.advance_clock(fx.t).unwrap();
+            fx.srv.abort(fx.sid).unwrap();
+            assert!(drain_tx(&mut fx.srv, fx.t + 10).iter().any(|(ip, s)| wire::parse_unchecked(*ip, s).is_ok_and(|p| p.header.flags & wire::RST != 0)));
+            assert_eq!((fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind], fx.srv.fast_path_live), (0, 0));
+        }
+    }
+
     fn assert_route3_reset_start_refused(
         label: &str,
         server: &mut Endpoint,
@@ -5558,10 +5821,10 @@ mod tests {
 
     #[test]
     fn fast_path_sync_route3_reset_start_refused_and_graduation_gating() {
-        // Route 3a/3b/3c (unread in-order, OOO bytes, OOO FIN, in-order FIN).
+        // Route 3b/3c (OOO bytes, OOO FIN, in-order FIN). Unread in-order data, once 3a, is in
+        // `an_exit_with_unread_data_in_the_queue_resets_nothing`.
         for (label, seq_off, flags, payload, exp_state, exp_pred) in [
-            ("3a_unread", 0u32, ACK | PSH, &[0x3Au8; 32][..], State::Established, (32, 0, false, false, true)),
-            ("3b_ooo", 100, ACK | PSH, &[0x3Bu8; 32][..], State::Established, (0, 32, false, false, true)),
+            ("3b_ooo", 100u32, ACK | PSH, &[0x3Bu8; 32][..], State::Established, (0, 32, false, false, true)),
             ("3c_ooo_fin", 100, ACK | FIN, &[][..], State::Established, (0, 0, true, false, false)),
             ("3c_in_fin", 0, ACK | FIN, &[][..], State::CloseWait, (0, 0, true, false, false)),
         ] {

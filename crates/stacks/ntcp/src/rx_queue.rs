@@ -203,6 +203,8 @@ impl RxQueue {
 
     pub(crate) fn has_held_frames(&self) -> bool { self.entries != 0 }
 
+    pub(crate) fn inorder_len(&self) -> usize { self.inorder.len() }
+
     pub(crate) fn inorder_meta(&self, idx: usize) -> Option<(usize, usize)> {
         let frame = match &self.inorder.first {
             Some(first) if idx == 0 => first,

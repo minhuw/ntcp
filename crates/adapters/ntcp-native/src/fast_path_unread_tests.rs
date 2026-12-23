@@ -269,3 +269,104 @@ fn a_delayed_ack_pushed_out_of_the_ring_is_sent_and_the_connection_stays() {
     assert!(h.server_fast_ok(), "a full ring of delayed ACKs took the connection off the fast path");
     assert_eq!(exits(&h), exits0);
 }
+
+/// (ACK number, flags) of the frames the server sent and the client has not taken.
+fn flags_sent_by_server(h: &FastPathHarness) -> Vec<(u32, u8)> {
+    h.to_client.borrow().iter().map(|f| (u32::from_be_bytes(f[42..46].try_into().unwrap()), f[47])).collect()
+}
+
+const FIN: u8 = 1;
+const RST: u8 = 4;
+
+/// The client sends `data`, which the server's application leaves unread.
+fn unread_request(h: &mut FastPathHarness, data: &[u8]) {
+    let at = h.tick(1_000);
+    h.client.write_turn(h.c, data, true, || at).unwrap();
+    h.server.drive_step(at, BUDGET);
+}
+
+#[test]
+fn a_due_delayed_ack_of_a_parked_connection_is_sent() {
+    let mut h = pair(false, true, 7330);
+    let slot = h.server_core_slot();
+    {
+        let fast_path = h.server.fast_path.as_deref_mut().unwrap();
+        (fast_path.min_pto_us, fast_path.pto_deferred_until) = (200_000, 0);
+    }
+    let now = h.tick(1_000);
+    h.server.write_turn(h.s, b"in flight", true, || now).unwrap();
+    h.to_client.borrow_mut().clear();
+    let due = delayed_ack_due(&mut h);
+    let rcv_nxt = h.server.endpoint.fast_path_slot_hot(slot).unwrap().rcv_nxt;
+
+    // The stack takes the connection off the fast path by itself; the adapter holds its flight.
+    assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
+    assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+    h.server.drive_step(due, BUDGET);
+    h.server.drive_step(due, BUDGET);
+    assert!(sent_by_server(&h).iter().any(|&(ack, _)| ack == rcv_nxt), "the due ACK of a parked connection is lost");
+}
+
+#[test]
+fn closing_with_unread_data_resets() {
+    // RFC 9293, SHLD-3, as on the general path.
+    for (i, len) in [100usize, 1_000].into_iter().enumerate() {
+        let mut h = pair(false, true, 7331 + i as u16);
+        unread_request(&mut h, &make_pattern(len, 3, 1));
+        assert!(h.server_fast_ok());
+        h.server.close(h.s).unwrap();
+        let now = h.tick(100);
+        h.server.drive_step(now, BUDGET);
+        let flags: Vec<u8> = flags_sent_by_server(&h).iter().map(|&(_, f)| f & (FIN | RST)).collect();
+        assert_eq!(flags, [RST], "{len} octets unread at close");
+        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0);
+    }
+}
+
+#[test]
+fn unread_data_nobody_received_ends_the_connection() {
+    // A retry would find the same, so waiting for one holds the connection for ever.
+    let mut h = pair(false, true, 7333);
+    let (slot, core) = (h.server_core_slot(), h.server_core());
+    let fast_path = h.server.fast_path.as_deref_mut().unwrap();
+    fast_path.push_pending_fast_rx_frame(h.s.slot(), ntcp_io::RxFrame::from_vec(vec![0; 1 << 20]));
+    let synced = h.server.sync_fast_path_conn_to_cold(core);
+    assert!(synced && !h.server.is_fast_path_handoff_pending(slot), "a handoff that cannot succeed is retried");
+    assert!(h.server.endpoint.fast_path_slot_is_closed(slot));
+    assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 1);
+}
+
+#[test]
+fn unread_data_stays_readable_while_memory_blocks_the_handoff() {
+    for (i, frames) in [false, true].into_iter().enumerate() {
+        let mut h = pair(false, true, 7334 + i as u16);
+        let (slot, core) = (h.server_core_slot(), h.server_core());
+        let now = h.tick(1_000);
+        h.server.write_turn(h.s, b"in flight", true, || now).unwrap();
+        h.to_client.borrow_mut().clear();
+        let data = make_pattern(3_000, 7, 5);
+        for part in data.chunks(1_000) {
+            unread_request(&mut h, part);
+        }
+        assert!(h.server_fast_ok());
+        let limit = h.server.config.tcp.max_buffer_bytes;
+        h.server.endpoint.set_embedding_charge(limit);
+        assert!(!h.server.sync_fast_path_conn_to_cold(core));
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot) && h.server.is_fast_path_handoff_pending(slot));
+        assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, data.len());
+
+        // Reads go on across the blocked handoff and past its end.
+        let mut got = vec![0; 1_500];
+        assert_eq!(h.server.try_read_len(h.s, &mut got).unwrap(), 1_500);
+        assert!(h.server.readiness(h.s).unwrap().readable);
+        h.server.endpoint.set_embedding_charge(0);
+        let now = h.tick(1_000);
+        h.server.drive_step(now, BUDGET);
+        assert!(!h.server.is_fast_path_handoff_pending(slot));
+        let mut rest = if frames { read_all_frames(&mut h.server, h.s) } else { h.read_server_str() };
+        got.append(&mut rest);
+        assert!(got == data, "frames {frames}: {} of {}", got.len(), data.len());
+        assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, 0);
+        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0);
+    }
+}

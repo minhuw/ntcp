@@ -1879,7 +1879,7 @@ pub struct Endpoint {
     tuples: TupleTable,
     syn_received_slots: usize,
     pub(crate) output: ReadyQueue,
-    events: ReadyQueue,
+    pub(crate) events: ReadyQueue,
     advice: ReadyQueue,
     cleanup: ReadyQueue,
     progress: ReadyQueue,
@@ -9642,7 +9642,8 @@ impl Endpoint {
                     self.deadlines.set(index, None);
                     continue;
                 }
-                if self.hot_fast_path[index].has_flight() {
+                // The timers of a parked connection are the adapter's, too.
+                if self.hot_fast_path[index].has_flight() || self.fast_path_slot_sync_pending(index as u32) {
                     self.deadlines.set(index, None);
                     continue;
                 }

@@ -1972,8 +1972,8 @@ impl FastPathState {
     }
 
     /// Sends the next read of `conn_slot` the long way: its window was offered with data unread, so
-    /// reading may call for an update. The connection counts in `pending_fast_rx_count`, whose test
-    /// the ordinary read does anyway.
+    /// reading may call for an update, or the stack holds unread data, which comes first. The
+    /// connection counts in `pending_fast_rx_count`, whose test the ordinary read does anyway.
     fn mark_long_read(&mut self, conn_slot: usize) {
         let queue = &mut self.pending_fast_rx[conn_slot];
         if !queue.long_read {
@@ -2551,6 +2551,17 @@ impl<P: PacketIo> Network<P> {
         r.conn_has_pending_rx(conn_slot)
             || (r.fast_rx_slots[conn_slot].is_active()
                 && r.fast_rx_slots[conn_slot].generation == self.connections[conn_slot].generation)
+            || self.stack_unread(conn_slot) != 0
+    }
+
+    /// Octets the stack holds unread of `conn_slot` while it is on the fast path or parked.
+    #[inline]
+    fn stack_unread(&self, conn_slot: usize) -> usize {
+        let fast_path = self.fast_path.as_ref().unwrap();
+        if !fast_path.pending_fast_rx[conn_slot].long_read {
+            return 0;
+        }
+        self.endpoint.fast_path_unread(fast_path.native_to_core[conn_slot].core_slot)
     }
 
     /// Internal: total unread fast-RX byte count for `conn_slot` (active burst
@@ -3442,8 +3453,8 @@ impl<P: PacketIo> Network<P> {
         };
 
         // 2-5. Shared audited atomic handoff (`sync_core_slot_to_cold_with_chunks`):
-        //      injects live TX flights in sequence order, whichever store holds them,
-        //      unread fast-RX frames, clears delack, syncs `HotFastPathConn` to cold,
+        //      appends unread fast-RX frames to the stack's, injects live TX flights in sequence
+        //      order, whichever store holds them, clears delack, syncs `HotFastPathConn` to cold,
         //      and fires any latched PTO/delack promotion. On `Blocked`, BOTH
         //      `conn_chunk_retx` and chunk-backed `conn_unsent_tx` stay 100% intact.
         let outcome = {
@@ -3469,8 +3480,20 @@ impl<P: PacketIo> Network<P> {
             )
         };
 
+        if let Some(conn_slot) = rx_conn_slot {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            if !fast_path.conn_has_pending_rx(conn_slot) {
+                fast_path.pending_fast_rx_count -= 1;
+            }
+        }
+
         let promoted_in_sync = match outcome {
             HandoffOutcome::Blocked => {
+                if let Some(conn_slot) = conn_slot_opt
+                    && self.endpoint.fast_path_unread(core_slot) != 0
+                {
+                    self.fast_path.as_deref_mut().unwrap().mark_long_read(conn_slot);
+                }
                 if had_live_pending_rx && let Some(conn_slot) = rx_conn_slot {
                     if let Some(conn) = self.connections[conn_slot].value.as_mut() {
                         conn.pending_events |= READABLE;
@@ -3500,12 +3523,6 @@ impl<P: PacketIo> Network<P> {
                     {
                         fast_path.chunk_pool.release_idle_tail();
                     }
-                }
-                if had_live_pending_rx
-                    && let Some(conn_slot) = rx_conn_slot
-                    && !fast_path.conn_has_pending_rx(conn_slot)
-                {
-                    fast_path.pending_fast_rx_count -= 1;
                 }
                 if let Some(conn_slot) = conn_slot_opt {
                     fast_path.clear_long_read(conn_slot);
@@ -4678,6 +4695,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Queues the ACKs whose delay has run out in `pending_imm_acks`; their connections stay fast.
+    /// One that the stack has parked goes along: the drain hands it over, which sends its ACK.
     #[cold]
     #[inline(never)]
     fn queue_due_fast_path_delacks(&mut self, now: Instant) {
@@ -4694,8 +4712,9 @@ impl<P: PacketIo> Network<P> {
             {
                 *entry = FAST_PATH_NONE_U16;
             }
-            if self.endpoint.fast_path_expire_delayed_ack(core_slot) {
-                fast_path.stats.delack_promotions += 1;
+            let expired = self.endpoint.fast_path_expire_delayed_ack(core_slot);
+            fast_path.stats.delack_promotions += u64::from(expired);
+            if expired || self.endpoint.fast_path_slot_sync_pending(core_slot) {
                 queue_fast_ack(&mut fast_path.pending_imm_acks, core_slot);
             }
         }
@@ -4982,8 +5001,15 @@ impl<P: PacketIo> Network<P> {
         conn_slot: usize,
         generation: u64,
     ) -> Result<Option<RxFrame>> {
-        self.fast_path.as_deref_mut().unwrap().clear_long_read(conn_slot);
-        let frame = self.take_fast_path_rx_frame(conn_slot, generation)?;
+        let mut frame = [None];
+        self.read_stack_unread(conn_slot, |endpoint, core_slot| {
+            endpoint.fast_path_read_unread_frames(core_slot, &mut frame).1
+        });
+        let [mut frame] = frame;
+        if frame.is_none() {
+            self.fast_path.as_deref_mut().unwrap().clear_long_read(conn_slot);
+            frame = self.take_fast_path_rx_frame(conn_slot, generation)?;
+        }
         self.finish_long_read(conn_slot, generation);
         Ok(frame)
     }
@@ -4996,15 +5022,38 @@ impl<P: PacketIo> Network<P> {
         generation: u64,
         out: &mut [u8],
     ) -> Option<usize> {
-        self.fast_path.as_deref_mut().unwrap().clear_long_read(conn_slot);
-        let copied = self.try_read_fast_rx_slot(conn_slot, generation, out);
+        let mut copied = self.read_stack_unread(conn_slot, |endpoint, core_slot| {
+            endpoint.fast_path_read_unread(core_slot, out)
+        });
+        if copied < out.len() {
+            self.fast_path.as_deref_mut().unwrap().clear_long_read(conn_slot);
+            copied += self.try_read_fast_rx_slot(conn_slot, generation, &mut out[copied..]).unwrap_or(0);
+        }
         self.finish_long_read(conn_slot, generation);
+        (copied != 0).then_some(copied)
+    }
+
+    /// Takes what `read` reads of the stack's unread data; gives its octets.
+    fn read_stack_unread(
+        &mut self,
+        conn_slot: usize,
+        read: impl FnOnce(&mut ntcp::Endpoint, u32) -> usize,
+    ) -> usize {
+        let meta = &mut self.fast_path.as_deref_mut().unwrap().native_to_core[conn_slot];
+        let copied = read(&mut self.endpoint, meta.core_slot);
+        meta.read_cursor_delta += copied as u64;
+        self.clear_empty_reader_slot(conn_slot);
         copied
     }
 
     /// Queues the window update this read calls for. What is still unread marks the connection again.
     fn finish_long_read(&mut self, conn_slot: usize, generation: u64) {
-        let core_slot = self.fast_path.as_ref().unwrap().native_to_core[conn_slot].core_slot;
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        let core_slot = fast_path.native_to_core[conn_slot].core_slot;
+        fast_path.clear_long_read(conn_slot);
+        if self.endpoint.fast_path_unread(core_slot) != 0 {
+            fast_path.mark_long_read(conn_slot);
+        }
         if self.fast_path_window_update_due(conn_slot, core_slot, generation) {
             queue_fast_ack(&mut self.fast_path.as_deref_mut().unwrap().pending_imm_acks, core_slot);
         }
@@ -7229,8 +7278,9 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Drain up to `max_tx` deferred fast-path immediate pure ACKs from
-    /// `pending_imm_acks`. Entries whose ACK and window a reply has carried since, or no longer
-    /// `FAST_PATH_OK`, are dropped without consuming budget.
+    /// `pending_imm_acks`. Entries whose ACK and window a reply has carried since are dropped without
+    /// consuming budget. A connection that has left meanwhile, or is parked, is handed over, and the
+    /// stack sends what is due.
     #[cold]
     #[inline(never)]
     fn drain_pending_imm_acks_budgeted(&mut self, max_tx: usize) -> Result<usize> {
@@ -7255,6 +7305,7 @@ impl<P: PacketIo> Network<P> {
                 continue;
             }
             let Some(hot) = self.endpoint.fast_path_slot_hot_if_ok(core_slot) else {
+                let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now)?;
                 continue;
             };
             if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0
@@ -7406,7 +7457,7 @@ impl<P: PacketIo> Network<P> {
                     }
                     if core_to_native[core_slot as usize].active
                         && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
-                        && hot.fast_ok()
+                        && (hot.fast_ok() || self.endpoint.fast_path_slot_sync_pending(core_slot))
                     {
                         let prev_dslot = conn_delack_slot[core_slot as usize];
                         if prev_dslot != FAST_PATH_NONE_U16 {
@@ -7440,7 +7491,7 @@ impl<P: PacketIo> Network<P> {
                     }
                     if core_to_native[core_slot as usize].active
                         && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
-                        && hot.fast_ok()
+                        && (hot.fast_ok() || self.endpoint.fast_path_slot_sync_pending(core_slot))
                     {
                         queue_fast_ack(pending_imm_acks, core_slot);
                     }
@@ -13588,7 +13639,8 @@ mod tests {
             let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
             assert!(!h.server.sync_conn_fast_state_to_cold(cs).unwrap() && h.server.is_fast_path_handoff_pending(cs));
-            assert!(!h.server.fast_path.as_ref().unwrap().small_rx[h.s.slot()].is_active() && h.server.fast_path.as_ref().unwrap().pending_fast_rx[h.s.slot()].bytes == 378);
+            // The unread data is with the stack already; only the flights wait.
+            assert!(!h.server.fast_path.as_ref().unwrap().conn_has_pending_rx(h.s.slot()) && h.server.endpoint.fast_path_unread(cs) == 378);
             let mut h70 = [0u8; 70];
             assert_eq!((h.server.try_read_len(h.s, &mut h70).unwrap(), &h70[..]), (70, &exp_c[..70]));
             h.server.endpoint.leave_buffer_memory();

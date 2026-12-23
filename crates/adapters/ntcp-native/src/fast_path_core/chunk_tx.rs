@@ -1254,6 +1254,22 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
     let (mut rx_injected, mut pto_promoted, mut delack_promoted) = (false, false, false);
     let _ = endpoint.advance_clock(now);
 
+    // The unread data goes first: the sync, which the flights bring along, needs all of it.
+    if let Some(pending) = pending_rx && !pending.is_empty() {
+        let mut frames = pending.drain_to_options();
+        match endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames, now) {
+            FastPathInjectOutcome::NoMemory => {
+                pending.restore_from_options(frames);
+                handoff.mark_pending(core_slot, false, false);
+                return HandoffOutcome::Blocked;
+            }
+            // Of a connection that is over, nobody reads the frames.
+            FastPathInjectOutcome::Done | FastPathInjectOutcome::Contradiction => {
+                rx_injected = !endpoint.fast_path_slot_is_closed(core_slot);
+            }
+        }
+    }
+
     // The stack's word counts as well: a flight without its record has to come out here.
     let has_tx = (retx_ring.is_some() && fifo.as_deref().is_some_and(|f| !f.is_empty()))
         || chunk_retx.conn_has_flights(core_slot)
@@ -1269,9 +1285,6 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
         }
         clear_delack();
         if endpoint.fast_path_slot_is_closed(core_slot) {
-            if let Some(pending) = pending_rx {
-                let _ = pending.clear();
-            }
             let _ = handoff.take_pto_flags(core_slot);
             return HandoffOutcome::Synced { rx_injected: false, pto_promoted: false, delack_promoted: false };
         }
@@ -1279,22 +1292,6 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
             if is_delack { delack_promoted = true; } else { pto_promoted = true; }
             endpoint.fast_path_promote_timeout(core_slot, now);
         }
-    }
-
-    if let Some(pending) = pending_rx && !pending.is_empty() {
-        let mut frames = pending.drain_to_options();
-        if endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames, now) != frames.len() {
-            pending.restore_from_options(frames);
-            if endpoint.fast_path_slot_is_closed(core_slot) {
-                let _ = pending.clear();
-                clear_delack();
-                let _ = handoff.take_pto_flags(core_slot);
-                return HandoffOutcome::Synced { rx_injected: false, pto_promoted, delack_promoted };
-            }
-            handoff.mark_pending(core_slot, false, false);
-            return HandoffOutcome::Blocked;
-        }
-        rx_injected = true;
     }
 
     clear_delack();
