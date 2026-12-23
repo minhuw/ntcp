@@ -156,12 +156,14 @@ pub struct ConnectOptions {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "a write may take only a part: the bytes past `accepted` are still the caller's"]
 pub struct WriteReceipt {
     pub accepted: usize,
     pub range: TxStreamRange,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "tells how many bytes were taken from the stream, or that it ended"]
 pub enum ReadOutcome {
     Data {
         len: usize,
@@ -175,6 +177,7 @@ pub enum ReadOutcome {
 
 /// Result of a zero-copy frame read (`Network::try_read_frames`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "tells how many frames were taken from the stream, or that it ended"]
 pub enum ReadFramesOutcome {
     /// `frames` owned [`ntcp_io::RxFrame`]s totaling `bytes` payload octets over `range`.
     Data {
@@ -242,6 +245,7 @@ pub struct TimestampEvent {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[must_use = "tells how many entries were taken, and whether more wait"]
 pub struct DrainReport {
     pub written: usize,
     pub more: bool,
@@ -273,6 +277,7 @@ pub const PUSH_FRAMES: usize = 64;
 
 /// Summary of one `Network::push` call.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[must_use = "with `more_work`, output waits for a drive"]
 pub struct PushReport {
     /// Wire segments accepted by the backend (each GSO aggregate segment counted once).
     pub transmitted: usize,
@@ -285,6 +290,7 @@ pub struct PushReport {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[must_use = "with `more_work`, the network needs another drive before the caller sleeps"]
 pub struct DriveReport {
     pub received: usize,
     pub transmitted: usize,

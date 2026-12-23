@@ -90,7 +90,8 @@ fn run_exchange<P: PacketIo>(
 
     loop {
         let now = now_ns();
-        network.drive(now, budget).map_err(|e| format!("drive: {e}"))?;
+        // This loop never sleeps: what a drive leaves is for the next one.
+        let _ = network.drive(now, budget).map_err(|e| format!("drive: {e}"))?;
 
         loop {
             let batch = network.drain_events(&mut events);

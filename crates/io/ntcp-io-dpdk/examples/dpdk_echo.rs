@@ -114,7 +114,8 @@ fn run_exchange<P: PacketIo>(
             let (caller, ticks) = bracketed_reading(CALIBRATION_READS, now_ns, || read_clock(backend)).map_err(|e| format!("read_clock: {e}"))?;
             if cal.push(caller, ticks).is_err() { report.calibration_rejected += 1; }
         }
-        network.drive(now, budget).map_err(|e| format!("drive: {e}"))?;
+        // This loop never sleeps: what a drive leaves is for the next one.
+        let _ = network.drive(now, budget).map_err(|e| format!("drive: {e}"))?;
 
         loop {
             let batch = network.drain_events(&mut events);

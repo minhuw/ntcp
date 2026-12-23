@@ -137,7 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut sent, mut received, mut shut) = (0, Vec::new(), false);
     while started.elapsed() < Duration::from_secs(20) {
         pass(&mut network)?;
-        network.drain_events(&mut events);
+        // This client asks its one connection itself; the events only have to go.
+        while network.drain_events(&mut events).more {}
         if sent < payload.len() {
             match network.try_write(connection, &payload[sent..], WriteOptions::default()) {
                 Ok(receipt) => sent += receipt.accepted,
