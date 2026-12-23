@@ -2360,7 +2360,7 @@ impl<P: PacketIo> Network<P> {
 
     /// Internal: whether `write_turn` / `push` need fast-path dispatch or cold-to-fast
     /// write-graduation hooks. Drops to `false` once all high-BDP bulk TX flows have
-    /// demoted to cold TCP so bulk TX executes pure `push_turn::<false, _>`.
+    /// demoted to cold TCP so bulk TX executes pure `push_turn::<false, _, _>`.
     #[inline(always)]
     pub(crate) fn has_fast_path_write_work(&self) -> bool {
         self.fast_path.is_some()
@@ -3798,9 +3798,11 @@ impl<P: PacketIo> Network<P> {
         if let Ok(core) = self.open_core(id)
             && !self.sync_fast_path_conn_to_cold(core)
         {
-            if let Some(c) = self.connections[id.slot].value.as_mut() {
-                c.write_waiting = Some(crate::TxTimestampRequest::default());
+            let c = self.conn_mut(id)?;
+            if c.shutdown_requested {
+                return Err(crate::write_closed());
             }
+            c.write_waiting = Some(crate::TxTimestampRequest::default());
             return Err(Error::WouldBlock(crate::BlockReason::SendBuffer));
         }
         Ok(())
@@ -3961,12 +3963,15 @@ impl<P: PacketIo> Network<P> {
         if (fast_path.conn_fast_path_flags[idx] & FAST_PATH_CONN_HIGH_BDP) != 0 {
             return;
         }
-        if self
+        let connection = self
             .connections
             .get(cmeta.conn_slot as usize)
-            .and_then(|s| s.value.as_ref())
-            .is_some_and(|c| c.write_waiting.is_some())
-        {
+            .and_then(|s| s.value.as_ref());
+        // The fast path would take more writes.
+        if connection.is_some_and(|c| c.shutdown_requested) {
+            return;
+        }
+        if connection.is_some_and(|c| c.write_waiting.is_some()) {
             self.endpoint
                 .fast_path_record_graduate_reject(core, FastPathGraduateRejectReason::WriteWaiting);
             return;

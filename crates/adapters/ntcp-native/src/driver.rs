@@ -872,9 +872,9 @@ impl<P: PacketIo> Network<P> {
         }
         self.with_stream_turn(move |net| {
             let (_, report) = if net.has_fast_path_write_work() {
-                net.push_turn::<true, _>(id, || Error::InvalidHandle, |_, _, _| Ok(((), Some(now))))?
+                net.push_turn::<true, false, _>(id, |_, _, _| Ok(((), Some(now))))?
             } else {
-                net.push_turn::<false, _>(id, || Error::InvalidHandle, |_, _, _| Ok(((), Some(now))))?
+                net.push_turn::<false, false, _>(id, |_, _, _| Ok(((), Some(now))))?
             };
             report.expect("standalone push supplies a time").1
         })
@@ -882,10 +882,9 @@ impl<P: PacketIo> Network<P> {
 
     // `prepare` may queue a write and choose whether to push it; write result survives later errors.
     #[inline(always)]
-    pub(super) fn push_turn<const FAST_PATH: bool, R>(
+    pub(super) fn push_turn<const FAST_PATH: bool, const WRITE: bool, R>(
         &mut self,
         id: ConnId,
-        closing: impl FnOnce() -> Error,
         prepare: impl FnOnce(&mut ConnectionTurn<'_>, &mut Endpoint, usize) -> Result<(R, Option<Instant>)>,
     ) -> Result<(R, Option<TimedPush>)> {
         self.running()?;
@@ -893,7 +892,7 @@ impl<P: PacketIo> Network<P> {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
-        let mut owner = id.turn(self.instance, &mut self.connections, closing)?;
+        let mut owner = id.turn::<WRITE>(self.instance, &mut self.connections)?;
         let (written, time) = prepare(&mut owner, &mut self.endpoint, self.config.tx_timestamp_phases)?;
         let Some(now) = time else {
             return Ok((written, None));
@@ -5316,8 +5315,11 @@ impl<P: PacketIo> Network<P> {
             };
             let (core, abort, close) = (c.core, c.abort_requested, c.close_requested);
             if c.shutdown_requested && !(c.released || abort || close) {
+                // The drive itself tries a blocked handoff again.
                 if self.endpoint.is_output_reserved(core)
-                    || (self.fast_path_burst_active() && !self.sync_fast_path_conn_to_cold(core))
+                    || (self.fast_path_burst_active()
+                        && (self.is_fast_path_handoff_pending(core.index() as u32)
+                            || !self.sync_fast_path_conn_to_cold(core)))
                 {
                     self.maintain.push(index);
                     continue;

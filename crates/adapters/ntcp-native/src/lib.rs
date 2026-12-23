@@ -248,15 +248,15 @@ impl ConnId {
             .ok_or(Error::InvalidHandle)
     }
 
-    fn turn(
+    // `WRITE`: to queue bytes, which a requested shutdown ends as well.
+    fn turn<const WRITE: bool>(
         self,
         instance: u64,
         slots: &mut [Slot<Connection>],
-        closing: impl FnOnce() -> Error,
     ) -> Result<ConnectionTurn<'_>> {
         let connection = self.connection_mut(instance, slots)?;
-        if connection.close_requested || connection.abort_requested || connection.released {
-            return Err(closing());
+        if connection.is_closed_or_released() || (WRITE && connection.shutdown_requested) {
+            return Err(if WRITE { write_closed() } else { Error::InvalidHandle });
         }
         Ok(ConnectionTurn {
             id: self,
@@ -265,7 +265,7 @@ impl ConnId {
     }
 
     fn writer(self, instance: u64, slots: &mut [Slot<Connection>]) -> Result<&mut Connection> {
-        Ok(self.turn(instance, slots, write_closed)?.connection)
+        Ok(self.turn::<true>(instance, slots)?.connection)
     }
 }
 
@@ -1858,7 +1858,8 @@ impl<P: PacketIo> Network<P> {
     /// Level-triggered readiness for `id` (`poll(2)`/`tcp_poll` semantics), arming false edges.
     pub fn readiness(&mut self, id: ConnId) -> Result<Readiness> {
         self.running()?;
-        let core = self.conn_open_mut(id)?.core;
+        let c = self.conn_open_mut(id)?;
+        let (core, shut) = (c.core, c.shutdown_requested);
         if self.has_active_fast_path_flows()
             && let Some(r) = self.readiness_fast_path(id)
         {
@@ -1870,7 +1871,7 @@ impl<P: PacketIo> Network<P> {
         let closed = matches!(state, State::Closing | State::LastAck | State::TimeWait | State::Closed);
         let core_readable = read_closed || stream.readable_bytes() != 0;
         let open = matches!(state, State::Established | State::CloseWait);
-        let writable = open && stream.writable(None, TxTimestampRequest::default());
+        let writable = open && !shut && stream.writable(None, TxTimestampRequest::default());
         let readable = core_readable || (self.fast_path_active_flag && self.has_fast_path_rx_slot(id.slot));
         let c = self.connections[id.slot].value.as_mut().unwrap();
         if !readable {
@@ -1953,7 +1954,7 @@ impl<P: PacketIo> Network<P> {
             core::hint::cold_path();
             self.sync_fast_path_conn_for_write(id)?;
         }
-        let mut turn = id.turn(self.instance, &mut self.connections, write_closed)?;
+        let mut turn = id.turn::<true>(self.instance, &mut self.connections)?;
         let (start, accepted) = if options.timestamps == TxTimestampRequest::default() {
             turn.write_plain(&mut self.endpoint, data, true)?
         } else {
@@ -1993,7 +1994,7 @@ impl<P: PacketIo> Network<P> {
         self.with_stream_turn(
             #[inline(always)]
             move |net| {
-                net.push_turn::<false, _>(id, write_closed, move |owner, endpoint, _| {
+                net.push_turn::<false, true, _>(id, move |owner, endpoint, _| {
                     let (_, accepted) = owner.write_plain(endpoint, data, false)?;
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
@@ -2037,7 +2038,7 @@ impl<P: PacketIo> Network<P> {
         self.with_stream_turn(
             #[inline(always)]
             move |net| {
-                net.push_turn::<true, _>(id, write_closed, move |owner, endpoint, _| {
+                net.push_turn::<true, true, _>(id, move |owner, endpoint, _| {
                     let (_, accepted) = owner.write_plain(endpoint, data, false)?;
                     let push = accepted != 0 && (accepted == data.len() || push_short);
                     Ok((accepted, push.then(now)))
@@ -2808,22 +2809,26 @@ impl<P: PacketIo> Network<P> {
     pub fn listener_buffer_capacities(&self, listener: ListenerId) -> Result<(usize, usize)> {
         Ok(self.endpoint.listener_buffer_capacities(self.open_listener_core(listener)?)?)
     }
-    /// Queue a FIN after pending writes on `id` (`SHUT_WR`).
+    /// Queue a FIN after pending writes on `id` (`SHUT_WR`). Later writes are refused; repeating
+    /// it does nothing.
     pub fn shutdown_write(&mut self, id: ConnId) -> Result<()> {
         self.running()?;
-        let core = self.open_core(id)?;
+        let c = self.conn_open_mut(id)?;
+        if c.shutdown_requested {
+            return Ok(());
+        }
+        let core = c.core;
         self.clear_empty_reader(id);
-        if !self.sync_fast_path_conn_to_cold(core) {
-            return Err(Error::NoMemory);
-        }
-        match self.endpoint.shutdown(core) {
-            Ok(()) => {}
-            Err(EndpointError::OutputReserved) => {
-                self.conn_mut(id)?.shutdown_requested = true;
-                self.request_maintenance(id.slot);
+        if self.sync_fast_path_conn_to_cold(core) {
+            match self.endpoint.shutdown(core) {
+                Ok(()) => return Ok(()),
+                Err(EndpointError::OutputReserved) => {}
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
         }
+        // Until the output is out or memory allows the handoff.
+        self.conn_mut(id)?.shutdown_requested = true;
+        self.request_maintenance(id.slot);
         Ok(())
     }
     pub fn close(&mut self, id: ConnId) -> Result<()> {
@@ -2967,6 +2972,7 @@ impl<P: PacketIo> Network<P> {
         };
         let phases = usize::from(request.scheduled) + usize::from(request.acknowledged);
         if stopped
+            || c.shutdown_requested
             || (phases != 0
                 && phases > self.config.tx_timestamp_phases.saturating_sub(c.trace_count))
         {
