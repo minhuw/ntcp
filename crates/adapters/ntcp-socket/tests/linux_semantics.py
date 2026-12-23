@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Blocking and readiness semantics: the same C cases on the kernel's TCP and on ntcp."""
-import argparse, re, socket, subprocess, sys, tempfile, threading, time
+import argparse, re, resource, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from harness import build_adapter, clean_env, compile_c, preload_env, setup_tun, tcp_listener, unshare_run
 
 PEER, LOCAL, PORT = '10.73.0.1', '10.73.0.2', 16410
 SOURCE = Path(__file__).with_suffix('.c')
 CASES = re.findall(r'^    \{"(\w+)", ', SOURCE.read_text().split(' CASES[] = {')[1], re.M)
+# What a case needs beside the default configuration of ntcp.
+SETTINGS = {'many_waiters': {'tcp_max_connections': 1300}}
 
 
 class Peer:
@@ -68,10 +70,12 @@ def run_case(executable, case, env, kernel):
 
 def isolated(executable, cases):
     setup_tun()
-    legs = (('kernel', clean_env(), True), ('kernel, preloaded', preload_env(None, preload=True), True),
-            ('ntcp', preload_env(Path(executable).parent, virtual=True), False))
+    files = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (files, files))
     failed = []
     for case in cases:
+        ntcp = preload_env(Path(executable).parent, virtual=True, **SETTINGS.get(case, {}))
+        legs = (('kernel', clean_env(), True), ('kernel, preloaded', preload_env(None, preload=True), True), ('ntcp', ntcp, False))
         for leg, env, kernel in legs:
             start = time.monotonic()
             try: run_case(executable, case, env, kernel); result = 'PASS'

@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 
 enum { PEER_PORT = 16410, LISTEN_PORT = 16411 };
@@ -26,7 +27,8 @@ static void *aside_main(void *p) {
 }
 static void aside_start(struct aside *a, const char *what, long (*call)(void *), void *arg) {
     a->what = what; a->call = call; a->arg = arg; atomic_store(&a->done, 0);
-    CHECK(!pthread_create(&a->thread, NULL, aside_main, a));
+    pthread_attr_t attr; CHECK(!pthread_attr_init(&attr) && !pthread_attr_setstacksize(&attr, 128 << 10));
+    CHECK(!pthread_create(&a->thread, &attr, aside_main, a) && !pthread_attr_destroy(&attr));
 }
 static long aside_join(struct aside *a, int ms) {
     struct timespec until; CHECK(!clock_gettime(CLOCK_REALTIME, &until));
@@ -189,12 +191,43 @@ static void listen_again(void) {
     fd = connect4(peer_ip, PEER_PORT, 0); CHECK_ERRNO(listen(fd, 1), EINVAL); CHECK(!close(fd));
 }
 
+static long accept_one(void *fd) { return accept(*(int *)fd, NULL, NULL); }
+// Any number of threads may wait. They keep nobody else out, and each wakes for its own event.
+static void many_waiters(void) {
+    enum { READERS = 900, ACCEPTORS = 300 };
+    static struct aside readers[READERS], acceptors[ACCEPTORS]; static int fds[READERS];
+    struct rlimit files; CHECK(!getrlimit(RLIMIT_NOFILE, &files)); files.rlim_cur = files.rlim_max; CHECK(!setrlimit(RLIMIT_NOFILE, &files));
+    int listener = listen4(local_ip, LISTEN_PORT, 128, 1);
+    for (int i = 0; i < READERS; ++i) { fds[i] = connect4(peer_ip, PEER_PORT, 0); aside_start(&readers[i], "a reader", recv_one, &fds[i]); }
+    for (int i = 0; i < ACCEPTORS; ++i) aside_start(&acceptors[i], "an acceptor", accept_one, &listener);
+    usleep(1000000);
+    for (int i = 0; i < READERS; ++i) if (atomic_load(&readers[i].done)) { fprintf(stderr, "reader %d got %ld, errno %d\n", i, readers[i].result, readers[i].error); abort(); }
+    for (int i = 0; i < ACCEPTORS; ++i) if (atomic_load(&acceptors[i].done)) { fprintf(stderr, "acceptor %d got %ld, errno %d\n", i, acceptors[i].result, acceptors[i].error); abort(); }
+
+    int fd = connect4(peer_ip, PEER_PORT, 0); char byte; CHECK_ERRNO(recv(fd, &byte, 1, MSG_DONTWAIT), EAGAIN);
+    tell("send %d 1 20", READERS); CHECK(recv(fd, &byte, 1, 0) == 1 && !close(fd));
+    double slowest = 0;
+    for (int i = 0; i < 40; ++i) {
+        int reader = (i * 577 + 331) % READERS; double start = now_sec();
+        tell("send %d 1 0", reader); CHECK(aside_join(&readers[reader], 2000) == 1);
+        if (now_sec() - start > slowest) slowest = now_sec() - start;
+        CHECK(!close(fds[reader])); fds[reader] = -1;
+    }
+    fprintf(stderr, "slowest of 40 single wake-ups: %.1f ms\n", slowest * 1e3);
+    for (int i = 0; i < ACCEPTORS; ++i) tell("dial %d %d", LISTEN_PORT, i);
+    for (int i = 0; i < ACCEPTORS; ++i) { long child = aside_join(&acceptors[i], 10000); CHECK(child >= 0 && !close((int)child)); }
+    for (int i = 0; i < READERS; ++i) if (fds[i] >= 0) tell("send %d 1 0", i);
+    for (int i = 0; i < READERS; ++i) if (fds[i] >= 0) CHECK(aside_join(&readers[i], 10000) == 1 && !close(fds[i]));
+    CHECK(!close(listener));
+}
+
 static const struct { const char *name; void (*run)(void); } CASES[] = {
     {"errqueue_beside_reader", errqueue_beside_reader},
     {"event_bits", event_bits},
     {"waits_with_masks", waits_with_masks},
     {"signal_ends_waits", signal_ends_waits},
     {"listen_again", listen_again},
+    {"many_waiters", many_waiters},
 };
 
 int main(int argc, char **argv) {
