@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use ntcp_io::{
-    ClockDomain, PacketIo, TimestampPoint, TimestampSource, TimestampUnit, TxOutcome,
-    TxTimestampRequest,
+    ClockDomain, PacketIo, RxBurstSlot, TimestampPoint, TimestampSource, TimestampUnit,
+    TransmitRequest, TxOutcome, TxPacket, TxTimestampRequest,
 };
 use ntcp_io_af_packet::{AfPacket, TimestampConfig};
 use ntcp_io_tun::Tun;
@@ -307,4 +307,81 @@ fn isolated_software_timestamps() {
     assert!(b.receive_with_metadata(&mut out).unwrap().is_none());
     drop((a, b));
     ip(&["link", "del", "nio-ts-a"]);
+}
+
+fn raw_error<T: std::fmt::Debug>(result: io::Result<T>) -> Option<i32> { result.unwrap_err().raw_os_error() }
+
+#[test]
+#[ignore = "run via tests/namespace.py in an isolated user+net namespace"]
+fn isolated_link_down_is_waited_out_and_a_removed_interface_is_not() {
+    assert_isolated_netns();
+    let (frame, mut out) = (test_frame(), [0; 2048]);
+    let mut slots = [RxBurstSlot::default(); 8];
+    let packet = TxPacket { header: &frame, payload: &[] };
+    // `a` meets the failures in single calls, `burst` in its staged sends and burst receives.
+    let pair = || {
+        ip(&["link", "add", "nio-dn-a", "type", "veth", "peer", "name", "nio-dn-b"]);
+        for name in ["nio-dn-a", "nio-dn-b"] { ip(&["link", "set", name, "up"]); }
+        [(); 2].map(|()| AfPacket::bind(index("nio-dn-a"), 0x88b5).unwrap())
+    };
+    let [mut a, mut burst] = pair();
+    let mut b = AfPacket::bind(index("nio-dn-b"), 0x88b5).unwrap();
+    let stage = |io: &mut AfPacket| io.transmit_fast_path_copy_staged(&frame, &[], Default::default()).unwrap();
+    while b.receive(&mut out).unwrap().is_some() {}
+
+    // A full queue discipline refuses the frame, and keeps none of it.
+    assert!(Command::new("tc").args(["qdisc", "add", "dev", "nio-dn-a", "root", "pfifo", "limit", "0"]).status().unwrap().success());
+    assert_eq!(a.transmit(&frame).unwrap(), TxOutcome::WouldBlock);
+    assert_eq!(a.transmit_packet(&packet, TransmitRequest::default()).unwrap(), TxOutcome::WouldBlock);
+    assert_eq!(stage(&mut burst), TxOutcome::Submitted);
+    assert_eq!(burst.flush_fast_path_staged().unwrap(), 1);
+    assert!(Command::new("tc").args(["qdisc", "del", "dev", "nio-dn-a", "root"]).status().unwrap().success());
+    assert_eq!(burst.flush_fast_path_staged().unwrap(), 0);
+    ready(b.as_raw_fd());
+    assert_eq!((b.receive(&mut out).unwrap(), b.receive(&mut out).unwrap()), (Some(frame.len()), None));
+
+    ip(&["link", "set", "nio-dn-a", "down"]);
+    assert_eq!(stage(&mut burst), TxOutcome::Submitted);
+    for _ in 0..3 {
+        assert_eq!(a.receive(&mut out).unwrap(), None);
+        assert_eq!(a.transmit(&frame).unwrap(), TxOutcome::WouldBlock);
+        assert_eq!(a.transmit_packet(&packet, TransmitRequest::default()).unwrap(), TxOutcome::WouldBlock);
+        assert_eq!(burst.receive_rx_burst(&mut slots).unwrap(), 0);
+        assert_eq!(burst.flush_fast_path_staged().unwrap(), 1);
+    }
+    ip(&["link", "set", "nio-dn-a", "up"]);
+    assert_eq!(burst.flush_fast_path_staged().unwrap(), 0);
+    assert_eq!(a.transmit(&frame).unwrap(), TxOutcome::Submitted);
+    for _ in 0..2 { ready(b.as_raw_fd()); assert_eq!(b.receive(&mut out).unwrap(), Some(frame.len())); }
+    b.transmit(&frame).unwrap();
+    ready(a.as_raw_fd());
+    assert_eq!((a.receive(&mut out).unwrap(), burst.receive_rx_burst(&mut slots).unwrap()), (Some(frame.len()), 1));
+    burst.release_rx_burst(1);
+
+    // An owner that only receives learns of the removal too, also when it came after the link down.
+    ip(&["link", "set", "nio-dn-a", "down"]);
+    assert_eq!((a.receive(&mut out).unwrap(), burst.receive_rx_burst(&mut slots).unwrap()), (None, 0));
+    ip(&["link", "del", "nio-dn-a"]);
+    assert_eq!(raw_error(a.receive(&mut out)), Some(libc::ENXIO));
+    assert_eq!(raw_error(burst.receive_rx_burst(&mut slots)), Some(libc::ENXIO));
+    assert_eq!(raw_error(a.transmit(&frame)), Some(libc::ENXIO));
+    let [mut a, mut burst] = pair();
+    ip(&["link", "del", "nio-dn-a"]);
+    assert_eq!(raw_error(a.receive(&mut out)), Some(libc::ENXIO));
+    assert_eq!(raw_error(burst.receive_rx_burst(&mut slots)), Some(libc::ENXIO));
+
+    ip(&["tuntap", "add", "dev", "nio-dn-t", "mode", "tun"]);
+    let mut tun = Tun::open("nio-dn-t").unwrap();
+    let mut datagram = [0u8; 20];
+    datagram[0] = 0x45;
+    let packet = TxPacket { header: &datagram, payload: &[] };
+    for up in [false, true, false] {
+        ip(&["link", "set", "nio-dn-t", if up { "up" } else { "down" }]);
+        let wanted = if up { TxOutcome::Submitted } else { TxOutcome::WouldBlock };
+        assert_eq!(tun.transmit(&datagram).unwrap(), wanted);
+        assert_eq!(tun.transmit_packet(&packet, TransmitRequest::default()).unwrap(), wanted);
+        while tun.receive(&mut out).unwrap().is_some() {}
+    }
+    ip(&["link", "del", "nio-dn-t"]);
+    assert_eq!((raw_error(tun.transmit(&datagram)), raw_error(tun.receive(&mut out))), (Some(libc::EBADFD), Some(libc::EBADFD)));
 }
