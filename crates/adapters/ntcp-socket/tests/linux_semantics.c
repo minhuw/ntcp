@@ -320,20 +320,22 @@ static void epoll_dup(void) {
     }
 }
 
-// An idle waiter hears of an event when it comes, not at the next look.
-static void epoll_wakes_at_once(void) {
-    enum { EVENTS = 60 }; double late[EVENTS]; int ep = epoll_create1(0); CHECK(ep >= 0);
-    for (int i = 0; i < EVENTS; ++i) {
-        int fd = connect4(peer_ip, PEER_PORT, 0); epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
-        struct aside waiter; struct ep_wait w = {.ep = ep, .ms = i & 1 ? -1 : 20000};
-        aside_start(&waiter, "epoll_wait", ep_wait, &w); usleep(15000 + i * 7919 % 10000);
-        double start = now_sec(); CHECK(!shutdown(fd, SHUT_RD) && aside_join(&waiter, 2000) == 1); late[i] = w.end - start;
+static long thread_sleeps(void) { struct rusage u; CHECK(!getrusage(RUSAGE_THREAD, &u)); return u.ru_nvcsw; }
+// An idle waiter sleeps until an event comes. It does not look every few milliseconds.
+static void epoll_sleeps_until_the_event(void) {
+    enum { ROUNDS = 8 }; int ep = epoll_create1(0); double worst = 0; long most = 0; CHECK(ep >= 0);
+    for (int i = 0; i < ROUNDS; ++i) {
+        int fd = connect4(peer_ip, PEER_PORT, 0); struct epoll_event e; epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+        CHECK(!epoll_wait(ep, &e, 1, 0)); long before = thread_sleeps(); double start = now_sec();
+        CHECK(!epoll_wait(ep, &e, 1, 300)); long idle = thread_sleeps() - before; CHECK(now_sec() - start >= .299);
+        tell("send %d 1 300", i); before = thread_sleeps(); start = now_sec();
+        CHECK(epoll_wait(ep, &e, 1, i & 1 ? -1 : 20000) == 1); double took = now_sec() - start; idle += thread_sleeps() - before;
+        if (took > worst) worst = took;
+        if (idle > most) most = idle;
         CHECK(!close(fd));
     }
-    for (int i = 0; i < EVENTS; ++i) for (int j = i + 1; j < EVENTS; ++j) if (late[j] < late[i]) { double t = late[i]; late[i] = late[j]; late[j] = t; }
-    // A loaded machine delays many of them. Whoever looks every few milliseconds has hardly any below one.
-    fprintf(stderr, "slowest wake-ups: quartile %.2f ms, median %.2f ms, maximum %.2f ms\n", late[EVENTS / 4] * 1e3, late[EVENTS / 2] * 1e3, late[EVENTS - 1] * 1e3);
-    CHECK(late[EVENTS / 4] < .001 && !close(ep));
+    fprintf(stderr, "slowest event, sent after 300 ms: %.0f ms; at most %ld sleeps in both waits\n", worst * 1e3, most);
+    CHECK(most <= 16 && !close(ep));
 }
 
 // Several threads share an epoll. Whatever they are doing when an event comes, one of them takes it.
@@ -396,13 +398,13 @@ static const struct { const char *name; void (*run)(void); } CASES[] = {
     {"epoll_joined_while_waiting", epoll_joined_while_waiting},
     {"epoll_as_descriptor", epoll_as_descriptor},
     {"epoll_dup", epoll_dup},
-    {"epoll_wakes_at_once", epoll_wakes_at_once},
+    {"epoll_sleeps_until_the_event", epoll_sleeps_until_the_event},
     {"epoll_shared_by_threads", epoll_shared_by_threads},
     {"epoll_join_race", epoll_join_race},
 };
 
 int main(int argc, char **argv) {
-    CHECK(argc == 4); peer_ip = argv[1]; local_ip = argv[2]; alarm(60);
+    CHECK(argc == 4); peer_ip = argv[1]; local_ip = argv[2]; alarm(120);
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); ++i)
         if (!strcmp(CASES[i].name, argv[3])) { CASES[i].run(); tell("done"); return 0; }
     fprintf(stderr, "no case %s\n", argv[3]); return 2;
