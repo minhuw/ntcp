@@ -1280,3 +1280,48 @@ fn a_marked_read_does_the_same_the_ordinary_way_and_the_long_way() {
     }
     assert!(ordinary > 500 && empty > 20 && updates > 20, "{ordinary} {empty} {updates}");
 }
+
+/// Only a lack of memory may leave a handover pending, as input is dropped until it is through. With
+/// unread data in both places and a flight, a record that is missing with the adapter ends the
+/// connection at the first handover: once counted, nothing pending, the application told.
+#[test]
+fn a_contradiction_ends_a_connection_with_unread_data_instead_of_waiting() {
+    use ntcp::DropReason::{FastPathFlightMismatch, FastPathRxRewind};
+    for (i, (missing, parked)) in [("flight", false), ("flight", true), ("unread", false), ("unread", true)].into_iter().enumerate() {
+        let case = format!("{missing}, parked {parked}");
+        let (mut h, data) = pair_with_data_in_both_places(true, 7_480 + i as u16);
+        reply(&mut h, b"in flight");
+        h.to_client.borrow_mut().clear();
+        let (slot, core, conn_slot) = (h.server_core_slot(), h.server_core(), h.s.slot());
+        if parked {
+            assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
+            assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+        }
+        let fast_path = h.server.fast_path.as_deref_mut().unwrap();
+        if missing == "flight" {
+            fast_path.retx_ring.as_mut().unwrap().commit_detach_conn_fifo(&mut fast_path.conn_tx_fifo[slot as usize]);
+        } else {
+            assert!(fast_path.pending_fast_rx[conn_slot].pop_front().is_some() && fast_path.conn_has_pending_rx(conn_slot));
+        }
+        drain_all_events(&mut h.server);
+
+        assert!(h.server.sync_fast_path_conn_to_cold(core), "{case}: refused with memory free");
+        assert!(!h.server.is_fast_path_handoff_pending(slot) && !h.server.endpoint.fast_path_slot_sync_pending(slot), "{case}");
+        assert!(h.server.endpoint.fast_path_slot_is_closed(slot), "{case}");
+        let fast_path = h.server.fast_path.as_ref().unwrap();
+        assert!(fast_path.conn_tx_fifo[slot as usize].is_empty() && !fast_path.conn_has_pending_rx(conn_slot), "{case}");
+        let now = h.tick(10);
+        h.server.drive_step(now, BUDGET);
+        let drops = h.server.stack_counters().drops;
+        let expected = if missing == "flight" { (1, 0) } else { (0, 1) };
+        assert_eq!((drops[FastPathFlightMismatch], drops[FastPathRxRewind]), expected, "{case}");
+        assert_eq!(flags_sent_by_server(&h).iter().filter(|&&(_, f)| f & RST != 0).count(), 1, "{case}");
+        assert!(drain_all_events(&mut h.server).iter().any(|e| matches!(e, Event::Closed { .. })), "{case}");
+        // What is read before the error is the start of the stream, never something past a gap.
+        let (mut got, mut buf) = (Vec::new(), [0; 700]);
+        while let Ok(n @ 1..) = h.server.try_read_len(h.s, &mut buf) {
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(data.starts_with(&got), "{case}");
+    }
+}
