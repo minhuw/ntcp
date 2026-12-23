@@ -1313,3 +1313,62 @@ fn newer_input_is_dropped_and_counted_while_the_handoff_of_unread_data_waits() {
     assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
     assert_eq!(h.read_server_str(), [one, two].concat());
 }
+
+/// The stack charges short segments on their way more than the fast path does, so a send queue
+/// filled there doesn't fit as a whole, and the handoff waits for room. The ACK that makes the
+/// room may be among the packets retained while a frame waited for the device: it has to reach
+/// the stack before the handoff is through.
+#[test]
+fn a_retained_ack_makes_the_room_that_the_handoff_waits_for() {
+    let mut h = FastPathHarness::graduated(
+        |_| {},
+        |cfg| {
+            cfg.tcp.connection.send_capacity_max = 0;
+            cfg.retained_receive_packets = Some(1);
+        },
+        false,
+        7053,
+    );
+    let (core, core_slot) = (h.server_core(), h.server_core_slot());
+    let data = make_pattern(300_000, 7, 3);
+    let mut sent = 0;
+    let now = h.tick(1_000);
+    for _ in 0..4 {
+        sent += h.server.write_turn(h.s, &data[sent..sent + 100], true, || now).unwrap().0;
+    }
+    assert_eq!((sent, h.to_client.borrow().len()), (400, 4));
+    while let Ok(receipt) = h.server.try_write(h.s, &data[sent..], WriteOptions::default()) {
+        sent += receipt.accepted;
+    }
+
+    // The device is full. The connection leaves the fast path, and its next frame waits.
+    h.server_stats.tx_blocked.set(true);
+    assert!(!h.server.sync_fast_path_conn_to_cold(core));
+    assert!(h.server.is_fast_path_handoff_pending(core_slot));
+    assert!(!h.server.fast_path_state_unsynced(core_slot));
+    let now = h.tick(10);
+    h.server.drive_step(now, BUDGET);
+    assert!(h.server.endpoint.is_output_reserved(core));
+
+    // The ACK of the short segments takes the only place, and a request has to wait behind it.
+    for _ in 0..2 {
+        let now = h.tick(20_000);
+        h.client.drive_step(now, BUDGET);
+    }
+    let now = h.now;
+    h.client.write_turn(h.c, b"next", true, || now).unwrap();
+    assert_eq!(h.to_server.borrow().len(), 2);
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((h.server.retained.len(), h.to_server.borrow().len()), (1, 1));
+
+    h.server_stats.tx_blocked.set(false);
+    let (mut got, mut request) = (Vec::new(), Vec::new());
+    for _ in 0..400 {
+        h.step(1_000);
+        got.extend(h.read_client_str());
+        request.extend(h.read_server_str());
+    }
+    assert_eq!((got.len(), &request[..]), (sent, &b"next"[..]));
+    assert!(got == data[..sent]);
+    assert!(!h.server.is_fast_path_handoff_pending(core_slot));
+}
