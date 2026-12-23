@@ -57,10 +57,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Err(e) => return Err(e.into()),
                     }
                 },
-                Event::Closed { connection, .. } => {
-                    echoes.remove(&connection);
-                    network.close(connection)?;
-                }
+                // Closed asks for nothing here: what is left to read ends in Eof or an error,
+                // which closes the connection below.
                 Event::NetworkStopped => return Err("network stopped".into()),
                 _ => {}
             }
@@ -74,10 +72,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         state.queued.drain(..receipt.accepted);
                     }
                     Err(e) if e.is_would_block() => {}
-                    Err(_) => {
-                        finished.push(id);
-                        continue;
-                    }
+                    // No way back to the peer. What it sent before is still read.
+                    Err(_) => state.queued.clear(),
                 }
             }
             // Stop reading at the application queue limit and let TCP's
@@ -105,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // This portable demonstration polls a TUN. Performance-oriented
         // embeddings choose their own readiness source or busy-poll policy.
-        if report.received == 0 && report.transmitted == 0 && !batch.more {
+        if !report.more_work && report.received == 0 && report.transmitted == 0 && !batch.more {
             let wait = network
                 .next_deadline()
                 .map(|d| d.saturating_sub(now))
