@@ -1079,3 +1079,39 @@ fn waiting_segments_under_memory_pressure_leave_and_are_kept() {
     assert!(got == data, "{} of {}", got.len(), data.len());
     assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0);
 }
+
+/// Off the fast path a segment arrives whose ACK the stack delays, and the read that takes it
+/// brings the connection back with a reply in flight. The stack's timer is the only one that knows
+/// of the ACK, so the flight must not silence it.
+#[test]
+fn an_ack_owed_at_a_return_with_data_in_flight_is_sent_in_time() {
+    for (i, (nextpoll, read)) in [(false, 4_000), (false, 300), (true, 4_000), (true, 300)].into_iter().enumerate() {
+        let mut h = FastPathHarness::graduated(|_| {}, |_| {}, nextpoll, 7_360 + i as u16);
+        for _ in 0..20 {
+            h.exchange_transparent_rpc(b"ping", b"pong");
+        }
+        let now = h.tick(10);
+        h.server.write_turn(h.s, b"in flight", true, || now).unwrap();
+        let core = h.server_core();
+        assert!(h.server.sync_fast_path_conn_to_cold(core));
+        h.to_client.borrow_mut().clear();
+        let start = h.tick(1_000);
+        h.client.write_turn(h.c, &[7; 1_000], true, || start).unwrap();
+        h.server.drive_step(start, BUDGET);
+        assert!(h.to_client.borrow().is_empty(), "the ACK is delayed");
+        let mut buf = vec![0; read];
+        assert_eq!(h.server.try_read_len(h.s, &mut buf).unwrap(), read.min(1_000));
+        let hot = h.server.endpoint.fast_path_slot_hot(h.server_core_slot()).unwrap();
+        assert!(hot.fast_ok() && hot.has_flight(), "nextpoll {nextpoll} read {read}: it is back");
+        let rcv_nxt = hot.rcv_nxt;
+        while h.to_client.borrow().is_empty() && h.now < start + 500_000 {
+            h.now = h.server.next_deadline().expect("an ACK is owed").max(h.now + 1);
+            let now = h.now;
+            h.server.drive_step(now, BUDGET);
+        }
+        let waited = h.now - start;
+        assert!(waited <= 40_000, "nextpoll {nextpoll} read {read}: the ACK took {waited} us");
+        let ack = h.to_client.borrow()[0][42..46].try_into().map(u32::from_be_bytes).unwrap();
+        assert_eq!(ack, rcv_nxt);
+    }
+}

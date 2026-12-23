@@ -2468,6 +2468,14 @@ impl Endpoint {
         self.fast_path_delayed_ack_ticks_slow(slot)
     }
 
+    /// When the ACK is due that a connection already owed as it came to the fast path. None if it
+    /// owes none.
+    pub fn fast_path_owed_ack_deadline(&self, slot: u32) -> Option<Instant> {
+        let owes = self.hot_fast_path[slot as usize].hot_flags & FAST_PATH_FLAG_ACK_PENDING != 0;
+        let connection = &self.slots[slot as usize].as_ref()?.connection;
+        owes.then(|| connection.fast_path_ack_deadline().unwrap_or(self.now))
+    }
+
     #[inline]
     pub fn fast_path_delayed_ack_us(&self, slot: u32) -> u32 {
         let Some(s) = self.slots.get(slot as usize).and_then(Option::as_ref) else {

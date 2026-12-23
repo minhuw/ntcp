@@ -1936,6 +1936,24 @@ impl FastPathState {
         }
     }
 
+    /// Sends a connection's ACK at `due_at` unless a reply takes it along. Without a ring, or for
+    /// the oldest entry of a full one, that is now.
+    #[cold]
+    #[inline(never)]
+    fn arm_delack(&mut self, core_slot: u32, due_at: Instant) {
+        self.clear_delack_slot(core_slot);
+        let Self { delack_ring, conn_delack_slot, pending_imm_acks, .. } = self;
+        let Ok(ring) = delack_ring.get_or_init() else {
+            queue_fast_ack(pending_imm_acks, core_slot);
+            return;
+        };
+        let dslot = ring.arm(core_slot, due_at, |evicted| {
+            conn_delack_slot[evicted as usize] = FAST_PATH_NONE_U16;
+            queue_fast_ack(pending_imm_acks, evicted);
+        });
+        conn_delack_slot[core_slot as usize] = dslot;
+    }
+
     #[inline(always)]
     pub(crate) fn mark_burst_conn_done(&mut self, conn_slot: usize) {
         if let Some(meta) = self.native_to_core.get_mut(conn_slot) {
@@ -4425,6 +4443,13 @@ impl<P: PacketIo> Network<P> {
         if graduated {
             self.set_fast_path_active(true);
             self.maybe_install_fast_path_flow_mark(core, core_slot);
+            // The stack leaves the timers of a connection with a flight to us, so an ACK that it
+            // delayed is ours, too, and still due when it was.
+            if count_opt.is_some_and(|flights| flights != 0)
+                && let Some(due_at) = self.endpoint.fast_path_owed_ack_deadline(core_slot)
+            {
+                self.fast_path.as_deref_mut().unwrap().arm_delack(core_slot, due_at);
+            }
             if self.endpoint.fast_path_unread(core_slot) != 0 {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
                 let conn_slot = fast_path.core_to_native[idx].conn_slot as usize;

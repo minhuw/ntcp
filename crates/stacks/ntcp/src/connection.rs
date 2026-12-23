@@ -23404,6 +23404,10 @@ impl Connection {
         true
     }
 
+    pub(crate) fn fast_path_ack_deadline(&self) -> Option<Instant> {
+        self.ack_deadline
+    }
+
     pub(crate) fn fast_path_clear_satisfied_ack_deadline(&mut self) {
         self.ack_deadline = None;
         self.ack_pending = false;
