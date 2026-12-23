@@ -16140,7 +16140,11 @@ impl Connection {
     }
 
     fn adaptive_quick_budget(&self) -> u8 {
-        let budget = self.receive_window() / (2 * u32::from(self.receive_mss()));
+        Self::quick_ack_budget(self.receive_window(), self.receive_mss())
+    }
+
+    fn quick_ack_budget(window: u32, mss: u16) -> u8 {
+        let budget = window / (2 * u32::from(mss));
         if budget == 0 { 2 } else { budget.min(16) as u8 }
     }
 
@@ -22536,18 +22540,14 @@ impl Connection {
     ) -> (bool, bool) {
         let min = u64::from(self.ack_floor);
         let max = u64::from(self.ack_max);
-        let quick = |w: u32, mss: u16| {
-            let b = w / (2 * u32::from(mss));
-            if b == 0 { 2 } else { b.min(16) as u8 }
-        };
         if !self.ack_engine_initialized {
             self.ack_ato = min.clamp(min, max);
-            self.ack_quick = quick(remaining_wnd, self.receive_mss());
+            self.ack_quick = Self::quick_ack_budget(remaining_wnd, self.receive_mss());
         } else {
             let last = self.ack_receive.map_or(prev_rx, |(t, _)| t.max(prev_rx));
             let gap = at.saturating_sub(last);
             if gap > rto_ticks {
-                self.ack_quick = quick(remaining_wnd, self.receive_mss());
+                self.ack_quick = Self::quick_ack_budget(remaining_wnd, self.receive_mss());
                 self.ack_interactive = false;
             } else if gap <= min / 2 {
                 if self.ack_ato != min {
@@ -23311,6 +23311,13 @@ impl Connection {
             self.ack_quick = self.adaptive_quick_budget();
         }
         self.immediate_ack();
+    }
+
+    /// [`Self::expire_delayed_ack`] for a fast connection, which sends the ACK itself and offers
+    /// `remaining_wnd`: only the adaptive state is kept here.
+    pub(crate) fn fast_path_expire_delayed_ack(&mut self, remaining_wnd: u32) {
+        self.ack_interactive = false;
+        self.ack_quick = Self::quick_ack_budget(remaining_wnd, self.receive_mss());
     }
 
     pub(crate) fn fast_path_defer_pending_ack_to_fast(&mut self, now: Instant) -> bool {

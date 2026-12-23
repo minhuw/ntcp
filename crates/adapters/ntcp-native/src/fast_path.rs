@@ -57,6 +57,9 @@ pub const FAST_PATH_TX_AUTO_FLUSH_THRESHOLD: usize = 8;
 /// Maximum lingering in-flight RPC connections promoted per burst timeout check.
 const MAX_TIMEOUT_PROMOTIONS_PER_BURST: usize = 32;
 
+/// Delayed ACKs that may come due in one drive; the rest keep their deadline, which has passed.
+const MAX_DUE_DELACKS_PER_DRIVE: usize = 32;
+
 /// Queues a pure ACK for `core_slot`, once. It is sent with the next transmit budget.
 #[cold]
 #[inline(never)]
@@ -605,9 +608,9 @@ pub struct FastPathStats {
     pub retx_ring_evictions: u64,
     /// In-flight replies promoted from `FastPathRetxRing` to cold loss timers at `min_pto_us`.
     pub pto_promotions: u64,
-    /// Unreplied fast-RX requests promoted from `FastPathDelayedAckRing` to cold delayed-ACK timers.
+    /// Delayed ACKs that came due on a fast connection, which sends them itself and stays fast.
     pub delack_promotions: u64,
-    /// Fast-path pure ACKs emitted immediately on RFC 5681 §4.2 (`need_immediate_ack`).
+    /// Fast-path pure ACKs emitted: immediately on RFC 5681 §4.2 (`need_immediate_ack`), or as due delayed ones.
     pub fast_immediate_acks: u64,
     /// Hardware `rte_flow` MARK rules installed on fast-path graduation.
     pub flow_marks_installed: u64,
@@ -3257,31 +3260,22 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         core_slot: u32,
         now: Instant,
-        is_delack: bool,
     ) -> Result<bool> {
-        let reason = if is_delack {
-            FastPathExitReason::DelackPromotion
-        } else {
-            FastPathExitReason::PtoPromotion
-        };
-        self.endpoint.fast_path_note_next_exit_reason(core_slot, reason);
+        self.endpoint
+            .fast_path_note_next_exit_reason(core_slot, FastPathExitReason::PtoPromotion);
         let (synced, promoted_in_sync) =
             self.sync_conn_fast_state_to_cold_inner(core_slot, now)?;
         if synced {
             if !promoted_in_sync {
                 self.endpoint.fast_path_promote_timeout(core_slot, now);
                 if let Some(fast_path) = self.fast_path.as_deref_mut() {
-                    if is_delack {
-                        fast_path.stats.delack_promotions += 1;
-                    } else {
-                        fast_path.stats.pto_promotions += 1;
-                    }
+                    fast_path.stats.pto_promotions += 1;
                 }
             }
             return Ok(true);
         }
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
-            fast_path.mark_handoff_pending(core_slot, true, is_delack);
+            fast_path.mark_handoff_pending(core_slot, true, false);
         }
         self.record_handoff_blocked(now);
         Ok(false)
@@ -4661,7 +4655,7 @@ impl<P: PacketIo> Network<P> {
         let mut promoted = 0usize;
         let mut blocked = false;
         for &core_slot in &due_conns[..due_len] {
-            if self.sync_conn_fast_state_and_promote_timeout(core_slot, now, false)? {
+            if self.sync_conn_fast_state_and_promote_timeout(core_slot, now)? {
                 promoted += 1;
             } else {
                 blocked = true;
@@ -4683,40 +4677,28 @@ impl<P: PacketIo> Network<P> {
         Ok((promoted, blocked))
     }
 
+    /// Queues the ACKs whose delay has run out in `pending_imm_acks`; their connections stay fast.
     #[cold]
     #[inline(never)]
-    fn promote_due_fast_path_delack_entries(&mut self, now: Instant) -> Result<(usize, bool)> {
-        let mut promoted = 0usize;
-        let mut blocked = false;
-        while promoted < MAX_TIMEOUT_PROMOTIONS_PER_BURST {
-            let core_slot = {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                let Some(ring) = fast_path.delack_ring.as_mut() else {
-                    break;
-                };
-                let Some((cs, dslot)) = ring.pop_due(now) else {
-                    break;
-                };
-                if let Some(entry) = fast_path.conn_delack_slot.get_mut(cs as usize)
-                    && *entry == dslot
-                {
-                    *entry = FAST_PATH_NONE_U16;
-                }
-                cs
+    fn queue_due_fast_path_delacks(&mut self, now: Instant) {
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        let Some(ring) = fast_path.delack_ring.as_mut() else {
+            return;
+        };
+        for _ in 0..MAX_DUE_DELACKS_PER_DRIVE {
+            let Some((core_slot, dslot)) = ring.pop_due(now) else {
+                break;
             };
-            if self
-                .endpoint
-                .fast_path_slot_hot(core_slot)
-                .is_some_and(|h| h.fast_ok())
+            if let Some(entry) = fast_path.conn_delack_slot.get_mut(core_slot as usize)
+                && *entry == dslot
             {
-                if self.sync_conn_fast_state_and_promote_timeout(core_slot, now, true)? {
-                    promoted += 1;
-                } else {
-                    blocked = true;
-                }
+                *entry = FAST_PATH_NONE_U16;
+            }
+            if self.endpoint.fast_path_expire_delayed_ack(core_slot) {
+                fast_path.stats.delack_promotions += 1;
+                queue_fast_ack(&mut fast_path.pending_imm_acks, core_slot);
             }
         }
-        Ok((promoted, blocked))
     }
 
     #[inline]
@@ -4753,35 +4735,54 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Inline 1-byte guard for `Network::drive_inner`: retries memory-blocked
-    /// handoffs and promotes any due fast-path delayed ACKs only when active.
+    /// handoffs and sends due delayed ACKs within `max_tx`. Returns `(segments, submissions)`.
     #[inline(always)]
-    pub(crate) fn drive_promote_due_fast_path_delacks(&mut self, now: Instant) {
-        if self.fast_path_active_flag {
-            self.drive_promote_due_fast_path_delacks_active(now);
+    pub(crate) fn drive_due_fast_path_delacks(
+        &mut self,
+        now: Instant,
+        max_tx: usize,
+    ) -> Result<(usize, usize)> {
+        if !self.fast_path_active_flag {
+            return Ok((0, 0));
         }
+        self.drive_due_fast_path_delacks_active(now, max_tx)
     }
 
     #[inline(never)]
-    fn drive_promote_due_fast_path_delacks_active(&mut self, now: Instant) {
+    fn drive_due_fast_path_delacks_active(
+        &mut self,
+        now: Instant,
+        max_tx: usize,
+    ) -> Result<(usize, usize)> {
         let needs_work = self
             .fast_path
             .as_ref()
             .is_some_and(|r| !r.handoff.is_empty() || r.delack_ring.has_due(now));
-        if needs_work {
-            core::hint::cold_path();
-            self.promote_due_fast_path_delacks_cold(now);
+        if !needs_work {
+            return Ok((0, 0));
         }
+        core::hint::cold_path();
+        self.drive_due_fast_path_delacks_cold(now, max_tx)
     }
 
     #[cold]
     #[inline(never)]
-    fn promote_due_fast_path_delacks_cold(&mut self, now: Instant) {
+    fn drive_due_fast_path_delacks_cold(
+        &mut self,
+        now: Instant,
+        max_tx: usize,
+    ) -> Result<(usize, usize)> {
         if self.fast_path_has_handoff_pending() {
             let _ = self.retry_pending_fast_path_handoffs(now);
         }
-        if self.fast_path.as_ref().is_some_and(|r| r.delack_ring.has_due(now)) {
-            let _ = self.promote_due_fast_path_delack_entries(now);
+        if !self.fast_path.as_ref().is_some_and(|r| r.delack_ring.has_due(now)) {
+            return Ok((0, 0));
         }
+        self.queue_due_fast_path_delacks(now);
+        let before = self.counters.transmitted;
+        let subs = self.drain_pending_imm_acks_budgeted(max_tx)?;
+        self.fast_path.as_deref_mut().unwrap().egress_valid = false;
+        Ok(((self.counters.transmitted - before) as usize, subs))
     }
 
     /// Inline 1-byte guard for `Network::drive_inner`: runs AFTER `drive_receive`
@@ -7385,83 +7386,65 @@ impl<P: PacketIo> Network<P> {
 
     #[inline(never)]
     fn arm_unreplied_burst_delacks(&mut self, mut unreplied: u64) {
-        let mut evicted_slots = [const { core::mem::MaybeUninit::<u32>::uninit() }; RX_BURST_MAX];
-        let mut evicted_len = 0usize;
-        {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            let rx_instant = fast_path.burst_now_instant;
-            let active_fast_rx = &fast_path.active_fast_rx;
-            let native_to_core = &mut fast_path.native_to_core;
-            let core_to_native = &fast_path.core_to_native;
-            let conn_delack_slot = &mut fast_path.conn_delack_slot;
-            match fast_path.delack_ring.get_or_init() {
-                Ok(ring) => {
-                    while unreplied != 0 {
-                        let idx = unreplied.trailing_zeros() as usize;
-                        unreplied &= unreplied - 1;
-                        let active = active_fast_rx[idx];
-                        let conn_slot = active.conn_slot as usize;
-                        let core_slot = active.core_slot;
-                        if native_to_core[conn_slot].burst_idx == idx as u8 {
-                            native_to_core[conn_slot].burst_idx = u8::MAX;
-                        }
-                        if core_to_native[core_slot as usize].active
-                            && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
-                            && hot.fast_ok()
-                        {
-                            let prev_dslot = conn_delack_slot[core_slot as usize];
-                            if prev_dslot != FAST_PATH_NONE_U16 {
-                                conn_delack_slot[core_slot as usize] = FAST_PATH_NONE_U16;
-                                ring.retire(prev_dslot);
-                            }
-                            let delay_ticks = self
-                                .endpoint
-                                .fast_path_delayed_ack_ticks_for_hot(core_slot, hot.hot_flags);
-                            let due_at = rx_instant.saturating_add(delay_ticks);
-                            let dslot = ring.arm(core_slot, due_at, |evicted_slot| {
-                                if let Some(e) = conn_delack_slot.get_mut(evicted_slot as usize) {
-                                    *e = FAST_PATH_NONE_U16;
-                                }
-                                if evicted_len < evicted_slots.len() {
-                                    evicted_slots[evicted_len].write(evicted_slot);
-                                    evicted_len += 1;
-                                }
-                            });
-                            conn_delack_slot[core_slot as usize] = dslot;
-                        }
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        let rx_instant = fast_path.burst_now_instant;
+        let active_fast_rx = &fast_path.active_fast_rx;
+        let native_to_core = &mut fast_path.native_to_core;
+        let core_to_native = &fast_path.core_to_native;
+        let conn_delack_slot = &mut fast_path.conn_delack_slot;
+        let pending_imm_acks = &mut fast_path.pending_imm_acks;
+        match fast_path.delack_ring.get_or_init() {
+            Ok(ring) => {
+                while unreplied != 0 {
+                    let idx = unreplied.trailing_zeros() as usize;
+                    unreplied &= unreplied - 1;
+                    let active = active_fast_rx[idx];
+                    let conn_slot = active.conn_slot as usize;
+                    let core_slot = active.core_slot;
+                    if native_to_core[conn_slot].burst_idx == idx as u8 {
+                        native_to_core[conn_slot].burst_idx = u8::MAX;
                     }
-                }
-                Err(_) => {
-                    core::hint::cold_path();
-                    while unreplied != 0 {
-                        let idx = unreplied.trailing_zeros() as usize;
-                        unreplied &= unreplied - 1;
-                        let active = active_fast_rx[idx];
-                        let conn_slot = active.conn_slot as usize;
-                        let core_slot = active.core_slot;
-                        if native_to_core[conn_slot].burst_idx == idx as u8 {
-                            native_to_core[conn_slot].burst_idx = u8::MAX;
+                    if core_to_native[core_slot as usize].active
+                        && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
+                        && hot.fast_ok()
+                    {
+                        let prev_dslot = conn_delack_slot[core_slot as usize];
+                        if prev_dslot != FAST_PATH_NONE_U16 {
+                            conn_delack_slot[core_slot as usize] = FAST_PATH_NONE_U16;
+                            ring.retire(prev_dslot);
                         }
-                        if core_to_native[core_slot as usize].active
-                            && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
-                            && hot.fast_ok()
-                            && evicted_len < evicted_slots.len()
-                        {
-                            evicted_slots[evicted_len].write(core_slot);
-                            evicted_len += 1;
-                        }
+                        let delay_ticks = self
+                            .endpoint
+                            .fast_path_delayed_ack_ticks_for_hot(core_slot, hot.hot_flags);
+                        let due_at = rx_instant.saturating_add(delay_ticks);
+                        let dslot = ring.arm(core_slot, due_at, |evicted_slot| {
+                            if let Some(e) = conn_delack_slot.get_mut(evicted_slot as usize) {
+                                *e = FAST_PATH_NONE_U16;
+                            }
+                            queue_fast_ack(pending_imm_acks, evicted_slot);
+                        });
+                        conn_delack_slot[core_slot as usize] = dslot;
                     }
                 }
             }
-        }
-        if evicted_len != 0 {
-            core::hint::cold_path();
-            for slot in &evicted_slots[..evicted_len] {
-                #[allow(unsafe_code)]
-                // SAFETY: `evicted_slots[..evicted_len]` were initialized sequentially via `.write(...)`.
-                let evicted_slot = unsafe { slot.assume_init() };
-                let _ =
-                    self.sync_conn_fast_state_and_promote_timeout(evicted_slot, self.now, true);
+            Err(_) => {
+                core::hint::cold_path();
+                while unreplied != 0 {
+                    let idx = unreplied.trailing_zeros() as usize;
+                    unreplied &= unreplied - 1;
+                    let active = active_fast_rx[idx];
+                    let conn_slot = active.conn_slot as usize;
+                    let core_slot = active.core_slot;
+                    if native_to_core[conn_slot].burst_idx == idx as u8 {
+                        native_to_core[conn_slot].burst_idx = u8::MAX;
+                    }
+                    if core_to_native[core_slot as usize].active
+                        && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
+                        && hot.fast_ok()
+                    {
+                        queue_fast_ack(pending_imm_acks, core_slot);
+                    }
+                }
             }
         }
     }
@@ -14799,16 +14782,16 @@ mod tests {
             assert_eq!(fp.delack_ring.earliest_deadline(), active_subus_due);
             assert_eq!(h.server.next_deadline(), active_subus_due);
 
-            // Confirm `delack_ring` promotes strictly at truncated `rx_subus + 45,000,000 ns`, and
-            // cold `Endpoint` then fires the exact sub-µs `45,000,500 ns` ATO deadline cleanly.
+            // The ACK leaves at the truncated `rx_subus + 45,000,000 ns`, from the fast path, and no
+            // timer of the stack is left for the exact `45,000,500 ns`.
             let prom0 = h.server.fast_path_stats().delack_promotions;
             h.server.drive_step(rx_subus + 45_000_000 - 1, BUDGET);
             assert_eq!(h.server.fast_path_stats().delack_promotions, prom0);
             h.server.drive_step(rx_subus + 45_000_000, BUDGET);
             assert_eq!(h.server.fast_path_stats().delack_promotions, prom0 + 1);
-            assert_eq!(h.server.next_deadline(), Some(rx_subus + 45_000_500));
-            h.server.drive_step(rx_subus + 45_000_500, BUDGET);
-            h.client.drive_step(rx_subus + 45_000_500, BUDGET);
+            assert_eq!(h.server.next_deadline(), None);
+            assert!(h.server_fast_ok());
+            h.client.drive_step(rx_subus + 45_000_000, BUDGET);
             assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
         }
     }

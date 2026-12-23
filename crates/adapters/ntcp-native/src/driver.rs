@@ -1457,7 +1457,11 @@ impl<P: PacketIo> Network<P> {
         self.maintain_connections()?;
         debug_assert!(self.inlet.is_none() || !self.endpoint.has_listener_cookie_updates());
         if FAST_PATH {
-            self.drive_promote_due_fast_path_delacks(now);
+            let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
+            let (segs, subs) = self.drive_due_fast_path_delacks(now, rem_tx)?;
+            report.transmitted += segs;
+            *fast_tx_segs += segs;
+            *fast_tx_subs += subs;
         }
         report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         if let Some(error) = self.host.service_changes(&mut self.endpoint, now)?.first_error {

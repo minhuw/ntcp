@@ -831,10 +831,10 @@ fn send_buffer_growth_in_a_write_wakes_the_waiting_writer() {
     assert_eq!(drain_all_events(&mut h.server), [Event::Writable(h.s)]);
 }
 
-/// A burst is out, in TSO groups or in jumbo segments, when a delayed ACK takes its connection off
-/// the fast path, and the next reply, one small segment, brings it back together with the burst. The
-/// reply is then the newer flight, and when the burst is lost both must still reach the cold path,
-/// oldest first, for repair.
+/// A burst is out, in TSO groups or in jumbo segments, when a delayed ACK the device refuses takes
+/// its connection off the fast path, and the next reply, one small segment, brings it back together
+/// with the burst. The reply is then the newer flight, and when the burst is lost both must still
+/// reach the cold path, oldest first, for repair.
 #[test]
 fn small_reply_that_regraduates_a_burst_leaves_it_repairable() {
     for (mtu, tso, write_turn) in [
@@ -865,6 +865,7 @@ fn small_reply_that_regraduates_a_burst_leaves_it_repairable() {
         h.client.write_turn(h.c, b"request", true, || now).unwrap();
         h.server.drive_step(now, BUDGET);
         assert_eq!(h.read_server_str(), b"request");
+        h.server_stats.fast_path_tx_block_remaining.set(1);
         for _ in 0..1_000 {
             if !h.server_fast_ok() { break; }
             let now = h.tick(100);

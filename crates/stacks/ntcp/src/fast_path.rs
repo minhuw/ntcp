@@ -2459,6 +2459,26 @@ impl Endpoint {
         self.slots.get(idx).and_then(Option::as_ref).is_some_and(|s| s.connection.fast_path_window_credit_due(old, credit))
     }
 
+    /// The delayed ACK of `slot` came due. Returns whether the connection is fast and still owes it;
+    /// the caller then sends it with `fast_path_tx_pure_ack_*`. As at the connection's own timer, an
+    /// adaptive receiver goes back to quick ACKs: the application was not going to reply in time.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_expire_delayed_ack(&mut self, slot: u32) -> bool {
+        let idx = slot as usize;
+        let Some(hot) = self.hot_fast_path.get(idx).copied() else { return false };
+        if !hot.fast_ok() || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0 { return false; }
+        if (hot.hot_flags & FAST_PATH_FLAG_ADAPTIVE_ACK) != 0 {
+            let local_shift = (hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
+            let remaining_wnd = (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(self.fast_path_deficit(idx, &hot));
+            if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                s.connection.fast_path_expire_delayed_ack(remaining_wnd);
+            }
+            self.hot_fast_path[idx].hot_flags &= !FAST_PATH_FLAG_ATO_AT_FLOOR;
+        }
+        true
+    }
+
     #[inline]
     pub fn fast_path_promote_timeout(&mut self, slot: u32, now: Instant) -> bool {
         let idx = slot as usize;
@@ -4173,6 +4193,49 @@ mod tests {
         fx.srv.on_timeout(fx.t, 16).unwrap();
         fx.srv.fast_path_invalidate_slot(fx.slot).unwrap();
         assert_eq!(fx.srv.transport_info(fx.sid).unwrap().min_rtt_us, Some(500));
+    }
+
+    #[test]
+    fn a_due_delayed_ack_sent_in_place_leaves_the_state_the_timer_leaves() {
+        for (ts, at_floor) in [(false, false), (false, true), (true, false), (true, true)] {
+            let run = |in_place: bool| {
+                let mut cfg = fp_cfg(ts, false);
+                (cfg.connection.adaptive_ack, cfg.connection.delayed_ack_us) = (true, 200_000);
+                let mut fx = Fx::new(fp_cfg(ts, false), cfg);
+                fx.t += 1_000;
+                fx.arm(1, 1480);
+                let gap = if at_floor { 100 } else { 25_000 };
+                while fx.conn().fast_path_test_ack_quick() != 0 || !fx.conn().fast_path_test_ack_state().4 {
+                    fx.t += gap;
+                    assert!(matches!(fx.rx_data(b"ping"), FastPathPipeRxOutcome::FastData { .. }));
+                    fx.tx_ack_round(4, 80);
+                }
+                fx.t += gap;
+                assert!(matches!(fx.rx_data(b"wait"), FastPathPipeRxOutcome::FastData { need_immediate_ack: false, .. }));
+                assert_eq!((fx.hot().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR) != 0, at_floor);
+                fx.t += fx.conn().fast_path_delayed_ack_delay_ticks();
+                if in_place {
+                    assert!(fx.srv.fast_path_expire_delayed_ack(fx.slot));
+                    assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR, 0);
+                    assert!(matches!(
+                        fx.srv.fast_path_tx_pure_ack_pipelined(fx.slot, fx.t as u32, (fx.t / 1000) as u32, 0, 0, &mut [0; 32]),
+                        FastPathPipeTxOutcome::Fast { .. }
+                    ));
+                    assert!(!fx.srv.fast_path_expire_delayed_ack(fx.slot), "the ACK is owed once");
+                    fx.srv.fast_path_sync_to_cold_slot(fx.slot as usize).unwrap();
+                } else {
+                    fx.srv.fast_path_sync_to_cold_slot(fx.slot as usize).unwrap();
+                    assert!(fx.srv.fast_path_promote_timeout(fx.slot, fx.t));
+                    assert_eq!(drain_tx(&mut fx.srv, fx.t).len(), 1);
+                }
+                assert!(!fx.srv.fast_path_expire_delayed_ack(fx.slot), "a slow connection has its own timer");
+                let c = fx.conn();
+                (c.fast_path_test_ack_state(), c.fast_path_test_window_state(), c.fast_path_test_ts_state().3)
+            };
+            let (timer, in_place) = (run(false), run(true));
+            assert!(!timer.0.0 && timer.0.1.is_none() && timer.0.3 != 0 && !timer.0.4, "{timer:?}");
+            assert_eq!(in_place, timer, "timestamps {ts}, at the floor {at_floor}");
+        }
     }
 
     #[test]

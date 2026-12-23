@@ -1,7 +1,31 @@
 // Connections that stay on the fast path while the application is behind: window updates after
-// reads.
+// reads, and delayed ACKs that come due.
 use super::*;
-use crate::test_support::{BUDGET, FastPathHarness, Stepped, make_pattern, read_all_frames};
+use crate::test_support::{BUDGET, FastPathHarness, Stepped, make_pattern, read_all_frames, read_all_len, us_to_ticks};
+
+const DELACK_US: u64 = 10_000;
+
+/// A warmed-up pair whose server delays ACKs by `DELACK_US`, or by the adaptive 40 ms.
+fn pair(adaptive: bool, timestamps: bool, port: u16) -> FastPathHarness {
+    let mut h = FastPathHarness::graduated(
+        |cfg| cfg.tcp.connection.timestamps = timestamps,
+        |cfg| {
+            cfg.tcp.connection.timestamps = timestamps;
+            if adaptive {
+                cfg.tcp.connection.adaptive_ack = true;
+                cfg.tcp.connection.delayed_ack_us = 200_000;
+            }
+        },
+        false,
+        port,
+    );
+    // Replies use up the quick ACKs, so that the next request without a reply is delayed.
+    for _ in 0..20 {
+        h.exchange_transparent_rpc(b"ping", b"pong");
+    }
+    assert!(h.server_fast_ok());
+    h
+}
 
 /// (ACK number, payload length) of the frames the server sent and the client has not taken.
 fn sent_by_server(h: &FastPathHarness) -> Vec<(u32, usize)> {
@@ -16,7 +40,22 @@ fn sent_by_server(h: &FastPathHarness) -> Vec<(u32, usize)> {
         .collect()
 }
 
-fn exits(h: &FastPathHarness) -> u64 { h.server.fast_path_stats().total_exits() }
+/// The client sends `data` and the server's application reads it without replying.
+fn request_without_reply(h: &mut FastPathHarness, data: &[u8]) {
+    let at = h.tick(1_000);
+    h.client.write_turn(h.c, data, true, || at).unwrap();
+    h.server.drive_step(at, BUDGET);
+    assert_eq!(h.read_server_str(), data);
+}
+
+/// Such a request, whose ACK the server delays. Returns when it is due.
+fn delayed_ack_due(h: &mut FastPathHarness) -> u64 {
+    request_without_reply(h, b"no reply");
+    assert_eq!(sent_by_server(h), []);
+    let due = h.server.next_deadline().unwrap();
+    assert!(due >= h.now + us_to_ticks(&h.server, DELACK_US));
+    due
+}
 
 /// The windows, in octets, of the frames the server sent and the client has not taken.
 fn windows_sent_by_server(h: &FastPathHarness) -> Vec<u32> {
@@ -109,4 +148,124 @@ fn a_reply_that_opens_the_window_makes_the_update_unnecessary() {
     assert_eq!(windows_sent_by_server(&h), [16_384]);
     assert_eq!(sent_by_server(&h)[0].1, 5);
     assert!(h.server_fast_ok());
+}
+
+fn exits(h: &FastPathHarness) -> u64 { h.server.fast_path_stats().total_exits() }
+
+#[test]
+fn a_due_delayed_ack_leaves_from_the_fast_path() {
+    for (i, (adaptive, timestamps)) in [(false, false), (false, true), (true, false), (true, true)].into_iter().enumerate() {
+        let mut h = pair(adaptive, timestamps, 7300 + i as u16);
+        let exits0 = exits(&h);
+        let due = delayed_ack_due(&mut h);
+        h.server.drive_step(due - 1, BUDGET);
+        assert_eq!(sent_by_server(&h), []);
+
+        // One pure ACK in the drive in which it is due, and the connection stays.
+        let rcv_nxt = h.server.endpoint.fast_path_slot_hot(h.server_core_slot()).unwrap().rcv_nxt;
+        h.server.drive_step(due, BUDGET);
+        assert_eq!(sent_by_server(&h), [(rcv_nxt, 0)], "adaptive {adaptive}, timestamps {timestamps}");
+        assert!(h.server_fast_ok(), "a due delayed ACK took the connection off the fast path");
+        assert_eq!(exits(&h), exits0);
+        assert_eq!(h.server.next_deadline(), None);
+        h.client.drive_step(due, BUDGET);
+        assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+
+        // The reply that comes after all is a fast one.
+        h.now = due;
+        let (now, writes) = (h.tick(1_000), h.server.fast_path_stats().tx_fast_writes);
+        h.server.write_turn(h.s, b"late", true, || now).unwrap();
+        h.client.drive_step(now, BUDGET);
+        assert_eq!((h.read_client_str().as_slice(), h.server.fast_path_stats().tx_fast_writes), (&b"late"[..], writes + 1));
+        assert_eq!(exits(&h), exits0);
+    }
+}
+
+#[test]
+fn after_a_due_delayed_ack_the_next_segments_are_acked_at_once() {
+    // As the stack's own timer does: the application stopped replying, so back to quick ACKs.
+    let mut h = pair(true, true, 7310);
+    let exits0 = exits(&h);
+    let due = delayed_ack_due(&mut h);
+    h.server.drive_step(due, BUDGET);
+    h.client.drive_step(due, BUDGET);
+    h.now = due;
+    for _ in 0..4 {
+        request_without_reply(&mut h, b"next");
+        assert_eq!(sent_by_server(&h).len(), 1, "the ACK after an expired delay must not be delayed");
+        let now = h.now;
+        h.client.drive_step(now, BUDGET);
+        assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+    }
+    assert!(h.server_fast_ok() && exits(&h) == exits0);
+}
+
+#[test]
+fn a_due_delayed_ack_waits_for_transmit_budget() {
+    let mut h = pair(false, true, 7311);
+    let due = delayed_ack_due(&mut h);
+    let report = h.server.drive(due, WorkBudget::new(64, 0, 64, 64)).unwrap();
+    assert!(report.more_work && sent_by_server(&h).is_empty());
+    assert_eq!(h.server.next_deadline(), Some(due));
+    h.server.drive_step(due, BUDGET);
+    assert_eq!(sent_by_server(&h).len(), 1);
+    assert!(h.server_fast_ok());
+}
+
+#[test]
+fn a_due_delayed_ack_the_device_refuses_leaves_the_fast_path_and_is_sent() {
+    let mut h = pair(false, true, 7312);
+    let (exits0, slot) = (exits(&h), h.server_core());
+    let due = delayed_ack_due(&mut h);
+    h.server_stats.fast_path_tx_block_remaining.set(1);
+    h.server.drive_step(due, BUDGET);
+    assert!(!h.server_fast_ok() && exits(&h) == exits0 + 1);
+    assert_eq!(
+        h.server.endpoint.fast_path_conn_state(slot).unwrap().last_exit_reason,
+        Some(FastPathExitReason::TxFallback)
+    );
+    h.server.drive_step(due, BUDGET);
+    assert_eq!(sent_by_server(&h).len(), 1);
+    h.client.drive_step(due, BUDGET);
+    assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+}
+
+#[test]
+fn a_delayed_ack_pushed_out_of_the_ring_is_sent_and_the_connection_stays() {
+    use crate::fast_path_core::rings::{FAST_PATH_DELACK_MIN_SLOTS, FastPathDelayedAckRing};
+    let mut h = FastPathHarness::graduated(|_| {}, |cfg| cfg.tcp.connection.delayed_ack_us = 200_000, false, 7313);
+    let (c2, s2) = h.connect_extra();
+    let first = (h.c, h.s);
+    for (c, s) in [(c2, s2), first] {
+        (h.c, h.s) = (c, s);
+        for _ in 0..3 {
+            h.exchange_transparent_rpc(b"ping", b"pong");
+        }
+        assert!(h.server_fast_ok());
+    }
+    *h.server.fast_path.as_deref_mut().unwrap().delack_ring.get_or_init().unwrap() =
+        FastPathDelayedAckRing::try_new_with_capacity(FAST_PATH_DELACK_MIN_SLOTS).unwrap();
+    let exits0 = exits(&h);
+    request_without_reply(&mut h, b"waits");
+    let now = h.tick(10);
+    h.server.drive_step(now, BUDGET);
+    assert_eq!(h.server.fast_path.as_ref().unwrap().delack_ring.live_count(), 1);
+    // The other connection's requests and replies move the ring's tail once around.
+    for _ in 0..FAST_PATH_DELACK_MIN_SLOTS {
+        let now = h.tick(10);
+        h.client.write_turn(c2, b"ping", true, || now).unwrap();
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(read_all_len(&mut h.server, s2), b"ping");
+        let now = h.tick(10);
+        h.server.drive_step(now, BUDGET);
+        h.server.write_turn(s2, b"pong", true, || now).unwrap();
+        h.client.drive_step(now, BUDGET);
+        assert_eq!(read_all_len(&mut h.client, c2), b"pong");
+    }
+    let now = h.now;
+    h.server.drive_step(now, BUDGET);
+    h.client.drive_step(now, BUDGET);
+    assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0, "the ACK pushed out is not lost");
+    assert!(h.server_fast_ok(), "a full ring of delayed ACKs took the connection off the fast path");
+    assert_eq!(exits(&h), exits0);
 }
