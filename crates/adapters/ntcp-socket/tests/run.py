@@ -38,6 +38,7 @@ def build_plan(*, skip_netem=False):
         ('descriptors.py', 'linux-tun', [], None),
         ('socket_features.py', 'linux-tun', [], None),
         ('stream_controls.py', 'linux-tun', [], None),
+        ('linux_semantics.py', 'linux-tun', [], None),
         ('large_write.py', 'linux-tun', [], None),
         ('file_transfer.py', 'linux-tun', [], None),
         ('linux_boundary.py', 'linux-tun', [], None),
