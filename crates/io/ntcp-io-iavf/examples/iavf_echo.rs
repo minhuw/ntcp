@@ -73,7 +73,8 @@ fn flush_pending<P: PacketIo>(net: &mut Network<P>, id: ConnId, state: &mut Echo
             Ok((0, _)) => break,
             Err(err) if err.is_would_block() => break,
             Ok((written, _)) => { state.pending.drain(..written); report.bytes_echoed += written as u64; }
-            Err(_) => { close_conn(net, id, state, false); return; }
+            // No way back to the peer. What it sent before is still read.
+            Err(_) => state.pending.clear(),
         }
     }
     if state.eof_received && state.pending.is_empty() && !state.closing {
@@ -93,7 +94,7 @@ fn echo_connection<P: PacketIo>(net: &mut Network<P>, id: ConnId, state: &mut Ec
                             if written < len { state.pending.extend(&read_buf[written..len]); break; }
                         }
                         Err(err) if err.is_would_block() => { state.pending.extend(&read_buf[..len]); break; }
-                        Err(_) => { close_conn(net, id, state, false); return; }
+                        Err(_) => {}
                     }
                 } else {
                     state.pending.extend(&read_buf[..len]);
@@ -157,9 +158,15 @@ fn run_worker<P: PacketIo, S: Default>(
                             report.accepted += 1;
                         }
                     }
-                    Event::Readable(id) => if let Some(s) = conns.get_mut(&id) { echo_connection(&mut net, id, s, &mut read_buf, &mut report); }
-                    Event::Writable(id) => if let Some(s) = conns.get_mut(&id) { flush_pending(&mut net, id, s, &mut report); }
-                    Event::Closed { connection, .. } => { conns.remove(&connection); }
+                    // What is left to read of an ended connection ends in Eof or an error, which closes it.
+                    Event::Readable(id) | Event::Closed { connection: id, .. } => if let Some(s) = conns.get_mut(&id) {
+                        echo_connection(&mut net, id, s, &mut read_buf, &mut report);
+                        if s.closing { conns.remove(&id); }
+                    }
+                    Event::Writable(id) => if let Some(s) = conns.get_mut(&id) {
+                        flush_pending(&mut net, id, s, &mut report);
+                        if s.closing { conns.remove(&id); }
+                    }
                     Event::NetworkStopped => { report.error = Some(format!("queue {queue_id} network stopped")); break; }
                     _ => {}
                 }
