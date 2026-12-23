@@ -1812,6 +1812,45 @@ fn checksum_errors_listen_drops_syn_burst_and_accept_queue_overflow() {
 }
 
 #[test]
+fn listener_backlog_changes_keep_queued_children() {
+    let ((local, remote), cfg) = (addresses(), cfg_with(|c| c.max_connections = 16));
+    let (mut a, mut b) = (ep(cfg.clone(), 1), ep(cfg, 2)); let l = b.listen(remote, 3).unwrap();
+    let open = |a: &mut Endpoint, p| a.connect(0, port_addr(local, p), remote).unwrap();
+
+    // Four established children, and a half-open one whose ACK is still under way.
+    let clients: Vec<_> = (40001..40005).map(|p| open(&mut a, p)).collect(); pump(&mut a, &mut b, 0);
+    let served = b.accept(l).unwrap(); let late = open(&mut a, 40005);
+    let syn = packets(&mut a, 0); deliver(&mut b, 0, syn); let reply = packets(&mut b, 0); deliver(&mut a, 0, reply); let ack = packets(&mut a, 0);
+    assert_eq!(b.listener_queue_info(l), Ok((3, 3)));
+
+    // Smaller: nothing queued goes, and nothing new comes in before the queue is below the limit.
+    b.set_listener_backlog(l, 0).unwrap();
+    assert!(b.listener_queue_info(l) == Ok((3, 0)) && packets(&mut b, 0).is_empty());
+    assert!(clients.iter().chain([&late]).all(|&id| a.state(id) == Ok(State::Established)));
+    for (ip, bs) in ack { in_drop(&mut b, 0, ip, &bs); }
+    let refused = open(&mut a, 40006); for (ip, bs) in packets(&mut a, 0) { in_drop(&mut b, 0, ip, &bs); }
+    assert_eq!((b.listener_queue_info(l), b.listen_overflows(), b.listen_drops()), (Ok((3, 0)), 1, 2));
+    let queued: Vec<_> = core::iter::from_fn(|| b.accept(l).ok()).collect();
+    assert!(queued.len() == 3 && queued.iter().chain([&served]).all(|&id| b.state(id) == Ok(State::Established)));
+
+    // The half-open child and the refused SYN get in one after the other: the limit is one now.
+    let (mut accepted, mut now) = (Vec::new(), 0);
+    while accepted.len() < 2 && now < 64_000_000 {
+        now += 100_000; tick(&mut a, &mut b, now);
+        assert!(b.listener_queue_info(l).unwrap().0 <= 1); accepted.extend(b.accept(l).ok());
+    }
+    assert!(accepted.len() == 2 && [late, refused].iter().all(|&id| a.state(id) == Ok(State::Established)));
+
+    // Larger: the queue holds more at once. A refused change leaves the backlog as it was.
+    b.set_listener_backlog(l, 5).unwrap();
+    for p in 40010..40018 { a.connect(now, port_addr(local, p), remote).unwrap(); }
+    pump(&mut a, &mut b, now); assert_eq!(b.listener_queue_info(l), Ok((6, 5)));
+    assert_eq!((b.set_listener_backlog(l, 17), b.listener_queue_info(l)), (Err(Error::InvalidArgument.into()), Ok((6, 5))));
+    b.set_listener_backlog(l, 16).unwrap(); b.close_listener(l).unwrap();
+    assert_eq!(b.set_listener_backlog(l, 1), Err(EndpointError::InvalidHandle));
+}
+
+#[test]
 //= https://www.rfc-editor.org/rfc/rfc7323#section-5.2
 //= type=test
 //= reason=Deliberate SHOULD exception: a reactive RST carries no TSopt, like Linux tcp_v4_send_reset. Contrary to this section, Linux tcp_timewait_state_process applies PAWS (tcp_paws_reject) to RSTs for 60 s, so a peer in TIME-WAIT drops an RST whose TSval 0 is older than its TS.Recent, keeps the old connection and refuses every SYN retry from the reused port.

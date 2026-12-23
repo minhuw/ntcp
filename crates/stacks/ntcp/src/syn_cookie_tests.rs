@@ -70,6 +70,25 @@ fn read_all(ep: &mut Endpoint, id: ConnectionId) -> Vec<u8> {
 }
 
 #[test]
+fn a_changed_backlog_reports_the_syn_queue_state_it_changes() {
+    let server_addr = addr4(2, 8080);
+    let mut srv = make_endpoint(cookie_cfg(SynCookies::Overflow, true, true, true), 11, 0);
+    let mut cli = make_endpoint(client_cfg(true, true, false, true), 22, 0);
+    let listener = srv.listen(server_addr, 4).unwrap();
+    for port in [40001, 40002] { cli.connect(0, addr4(1, port), server_addr).unwrap(); }
+    for (tx, bytes) in &drain_endpoint(&mut cli, 0) {
+        assert_eq!(srv.input(10, tx.ip, bytes).unwrap(), InputDisposition::Processed);
+    }
+    while srv.next_listener_cookie_update().is_some() {}
+    // Two half-open children: more than a backlog of one takes, two still take them.
+    for (backlog, update) in [(3, None), (1, Some(true)), (0, None), (2, Some(false)), (2, None)] {
+        srv.set_listener_backlog(listener, backlog).unwrap();
+        assert_eq!(srv.next_listener_cookie_update(), update.map(|full| (listener, 8080, full)), "backlog {backlog}");
+        assert_eq!(srv.listener_syn_queue_full(listener), Ok(backlog < 2));
+    }
+}
+
+#[test]
 fn overflow_triggers_only_on_syn_queue_and_never_on_accept_queue_full() {
     let server_addr = addr4(2, 8080);
     let mut srv = make_endpoint(cookie_cfg(SynCookies::Overflow, true, true, true), 11, 0);

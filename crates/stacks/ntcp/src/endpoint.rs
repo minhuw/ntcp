@@ -4531,6 +4531,23 @@ impl Endpoint {
         self.config.connection.timebase.ticks_from_us(crate::fast_open::LIFETIME_US)
     }
 
+    /// What Linux `listen` does on a listening socket: only the backlog changes. Queued
+    /// children stay, also those beyond a smaller backlog; it holds for new ones.
+    pub fn set_listener_backlog(&mut self, id: ListenerId, backlog: usize) -> Result<(), EndpointError> {
+        let max = self.config.max_connections;
+        let listener = self.listener_mut(id)?;
+        if backlog > max {
+            return Err(Error::InvalidArgument.into());
+        }
+        let children = (2 * (backlog + 1)).min(max).saturating_sub(listener.children.len());
+        let pending = (backlog + 1).saturating_sub(listener.pending.len());
+        listener.children.try_reserve_exact(children).map_err(|_| Error::NoMemory)?;
+        listener.pending.try_reserve_exact(pending).map_err(|_| Error::NoMemory)?;
+        listener.backlog = backlog;
+        self.note_listener_syn_queue_change(id.slot);
+        Ok(())
+    }
+
     pub fn set_listener_fast_open(
         &mut self,
         id: ListenerId,
