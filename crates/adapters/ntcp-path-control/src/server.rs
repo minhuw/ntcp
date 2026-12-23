@@ -128,7 +128,7 @@ fn status_of(error: ntcp_host::Error) -> Status {
         E::Path(P::NoRoute | P::ForeignContext) => Status::NotFound,
         E::Path(P::Ambiguous) => Status::Ambiguous,
         E::Path(P::InvalidArgument) | E::Endpoint(ntcp::EndpointError::Connection(ntcp::Error::InvalidArgument)) => Status::Invalid,
-        E::Endpoint(ntcp::EndpointError::OutputReserved) => Status::Busy,
+        E::Endpoint(ntcp::EndpointError::OutputReserved | ntcp::EndpointError::FastPathPending) => Status::Busy,
         E::Path(P::Capacity | P::Allocation | P::Exhausted) | E::Capacity | E::Allocation => Status::Capacity,
         _ => Status::Failed,
     }

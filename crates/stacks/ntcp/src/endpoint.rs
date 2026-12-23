@@ -167,7 +167,7 @@ pub struct BatchInputSummary {
     pub acks_compressed: usize,
 }
 
-/// Exclusive access to a live stream.
+/// Exclusive access to a live stream, off the fast path.
 pub struct StreamIo<'a> {
     endpoint: &'a mut Endpoint,
     id: ConnectionId,
@@ -203,7 +203,7 @@ impl StreamIo<'_> {
         timestamps: Option<&mut Option<RxReadTimestamps>>,
     ) -> Result<StreamRead, EndpointError> {
         let index = self.id.slot;
-        self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
+        self.endpoint.with_owner_turn_cold(self.id, |endpoint, finish| {
             let mut update = None;
             let read = endpoint.slots[index].as_mut().unwrap().read_with_state(
                 endpoint.now, self.reserved, out, timestamps, &mut update,
@@ -227,7 +227,7 @@ impl StreamIo<'_> {
         timestamps: Option<&mut Option<RxReadTimestamps>>,
     ) -> Result<StreamReadFrames, EndpointError> {
         let index = self.id.slot;
-        self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
+        self.endpoint.with_owner_turn_cold(self.id, |endpoint, finish| {
             let mut update = None;
             let read = endpoint.slots[index].as_mut().unwrap().read_frames_with_state(
                 endpoint.now, self.reserved, out, timestamps, &mut update,
@@ -250,7 +250,7 @@ impl StreamIo<'_> {
 
     pub fn read_with_wait(self, out: &mut [u8]) -> Result<(usize, bool), EndpointError> {
         let index = self.id.slot;
-        self.endpoint.with_owner_turn(self.id, |endpoint, finish| {
+        self.endpoint.with_owner_turn_cold(self.id, |endpoint, finish| {
             let slot = endpoint.slots[index].as_mut().unwrap();
             let state = slot.connection.state();
             let (read, update) = match slot.read_open(endpoint.now, self.reserved, out, state, 0, false) {
@@ -277,7 +277,7 @@ impl StreamIo<'_> {
 
     pub fn read_terminal(self, out: &mut [u8]) -> Result<usize, EndpointError> {
         let index = self.id.slot;
-        self.endpoint.with_owner_turn(self.id, |endpoint, _| {
+        self.endpoint.with_owner_turn_cold(self.id, |endpoint, _| {
             endpoint.slots[index].as_mut().unwrap().read_terminal(endpoint.now, self.reserved, out)
         })
     }
@@ -946,6 +946,10 @@ pub enum EndpointError {
     InvalidAddress,
     Ipv4Options(Ipv4OptionsError),
     Registration(crate::Ipv4RegistrationError),
+    /// The connection has left the fast path, but the fast path's owner has not handed back all it
+    /// holds of it (`Endpoint::fast_path_inject_flights`). The call had no effect on the
+    /// connection and can be made again once the handover is through.
+    FastPathPending,
 }
 impl From<Ipv4OptionsError> for EndpointError {
     fn from(error: Ipv4OptionsError) -> Self { Self::Ipv4Options(error) }
@@ -3159,8 +3163,37 @@ impl Endpoint {
     }
     fn slot_mut(&mut self, id: ConnectionId) -> Result<&mut Slot, EndpointError> { self.access_slot(id, false) }
 
+    /// For what depends on no state the fast path may hold a newer copy of: serves parked slots too.
+    fn slot_mut_even_parked(&mut self, id: ConnectionId) -> Result<&mut Slot, EndpointError> {
+        match self.ensure_cold(id) {
+            Ok(()) => self.access_cold_slot(id, false),
+            Err(EndpointError::FastPathPending) => self.retained_slot_mut(id),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Takes the connection off the fast path, or refuses the call while it is parked.
+    #[inline(always)]
+    fn ensure_cold(&mut self, id: ConnectionId) -> Result<(), EndpointError> {
+        if self.fast_path_ensure_cold_slot_with_reason(id.slot, crate::FastPathExitReason::EndpointColdControl) {
+            return Ok(());
+        }
+        Err(self.parked_error(id))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parked_error(&self, id: ConnectionId) -> EndpointError {
+        self.slot(id).err().unwrap_or(EndpointError::FastPathPending)
+    }
+
     fn access_slot(&mut self, id: ConnectionId, invalidate_undo: bool) -> Result<&mut Slot, EndpointError> {
-        self.fast_path_ensure_cold_slot_with_reason(id.slot, crate::FastPathExitReason::EndpointColdControl);
+        self.ensure_cold(id)?;
+        self.access_cold_slot(id, invalidate_undo)
+    }
+
+    /// `access_slot` for a slot known to be off the fast path and not parked.
+    fn access_cold_slot(&mut self, id: ConnectionId, invalidate_undo: bool) -> Result<&mut Slot, EndpointError> {
         let reserved = self.is_output_reserved(id);
         let now = self.now;
         let slot = id.retained_slot_mut(&mut self.slots)?;
@@ -7858,7 +7891,7 @@ impl Endpoint {
                 SendWriteKind::Shared { new_entries },
             )?;
             let result = endpoint
-                .slot_mut(id)?
+                .access_cold_slot(id, false)?
                 .connection
                 .write_shared_prepared(payload, more, end_of_record, room);
             endpoint.refresh_in_turn(id.slot, finish);
@@ -8257,7 +8290,7 @@ impl Endpoint {
         token: TxTimestampToken,
         source: TxTimestampSource,
     ) -> Result<(), EndpointError> {
-        self.slot_mut(token.connection())?
+        self.slot_mut_even_parked(token.connection())?
             .connection
             .cold.tx_timestamps
             .cancel_transmit(token.stream_range(), source);
@@ -8269,7 +8302,7 @@ impl Endpoint {
         &mut self,
         id: ConnectionId,
     ) -> Result<Option<TxTimestampEvent>, EndpointError> {
-        Ok(self.slot_mut(id)?.connection.cold.tx_timestamps.next())
+        Ok(self.slot_mut_even_parked(id)?.connection.cold.tx_timestamps.next())
     }
 
     // Caller-owned unique cookie: forget a superseded tentative target, including
@@ -8279,7 +8312,7 @@ impl Endpoint {
         id: ConnectionId,
         cookie: u64,
     ) -> Result<(), EndpointError> {
-        self.slot_mut(id)?
+        self.slot_mut_even_parked(id)?
             .connection
             .cold.tx_timestamps
             .discard_request(cookie);
@@ -8318,7 +8351,7 @@ impl Endpoint {
         force: bool,
     ) -> Result<(), EndpointError> {
         self.with_owner_turn(id, |endpoint, finish| {
-            endpoint.access_slot(id, true)?;
+            endpoint.access_cold_slot(id, true)?;
             let entries_delta = {
                 let connection = &mut endpoint.slots[id.slot].as_mut().unwrap().connection;
                 connection.finish_send_in(&mut endpoint.tx_pool, end, more, end_of_record, force);
@@ -8336,7 +8369,7 @@ impl Endpoint {
         // Observation cancellation changes neither selected bytes nor their
         // departure accounting. It must remain available while a reservation
         // is quarantined after an uncertain backend submission.
-        self.slot_mut(id)?.connection.cold.tx_timestamps.cancel_from(0);
+        self.slot_mut_even_parked(id)?.connection.cold.tx_timestamps.cancel_from(0);
         self.refresh(id.slot);
         Ok(())
     }
@@ -8362,7 +8395,7 @@ impl Endpoint {
 
     pub fn flush(&mut self, id: ConnectionId) -> Result<usize, EndpointError> {
         self.with_owner_turn(id, |endpoint, finish| {
-            endpoint.access_slot(id, true)?;
+            endpoint.access_cold_slot(id, true)?;
             let count = endpoint.slots[id.slot]
                 .as_mut()
                 .unwrap()
@@ -8476,10 +8509,7 @@ impl Endpoint {
     #[inline]
     pub fn stream_io(&mut self, id: ConnectionId) -> Result<StreamIo<'_>, EndpointError> {
         self.slot(id)?;
-        self.fast_path_ensure_cold_slot_with_reason(
-            id.slot,
-            crate::FastPathExitReason::EndpointColdControl,
-        );
+        self.ensure_cold(id)?;
         let reserved = self.has_output_reservations() && self.reservation_owners[id.slot].is_some();
         debug_assert_eq!(reserved, self.is_output_reserved(id));
         Ok(StreamIo {
@@ -8551,7 +8581,7 @@ impl Endpoint {
         self.reject_if_output_reserved(id)?;
         let _ = self.retained_slot(id)?;
         self.fast_path_sync_for_abort(id.slot);
-        self.slot_mut(id)?.connection.abort();
+        self.access_cold_slot(id, false)?.connection.abort();
         self.refresh(id.slot);
         Ok(())
     }
@@ -8683,10 +8713,6 @@ impl Endpoint {
             .validate_pmtud_policy(now, policy)?;
         self.aging_in_reach(policy.search_aging)?;
         self.clock(now)?;
-        self.fast_path_ensure_cold_slot_with_reason(
-            id.slot,
-            crate::FastPathExitReason::EndpointColdControl,
-        );
         self.slot_mut(id)?
             .connection
             .set_pmtud_policy(now, policy)?;
@@ -9020,7 +9046,7 @@ impl Endpoint {
             return Err(Error::InvalidArgument.into());
         }
         self.fast_path_drop_slot_egress(id.slot);
-        self.slot_mut(id)?.hop_limit = hop_limit;
+        self.slot_mut_even_parked(id)?.hop_limit = hop_limit;
         Ok(())
     }
     pub fn hop_limit(&self, id: ConnectionId) -> Result<u8, EndpointError> {
@@ -9100,7 +9126,7 @@ impl Endpoint {
         //# application SHOULD be able to change the Differentiated Services
         //# field during the connection lifetime (SHLD-21).
         self.fast_path_drop_slot_egress(id.slot);
-        self.slot_mut(id)?.dscp = dscp;
+        self.slot_mut_even_parked(id)?.dscp = dscp;
         Ok(())
     }
     // The mark the connection's packets carry from now on (Linux's
@@ -9108,7 +9134,7 @@ impl Endpoint {
     // socket keeps tw_mark. A packet already reserved keeps the mark it
     // was built with, so a reservation does not refuse the change.
     pub fn set_mark(&mut self, id: ConnectionId, mark: u32) -> Result<(), EndpointError> {
-        self.slot_mut(id)?.mark = mark;
+        self.slot_mut_even_parked(id)?.mark = mark;
         Ok(())
     }
     pub fn mark(&self, id: ConnectionId) -> Result<u32, EndpointError> {
@@ -9123,7 +9149,7 @@ impl Endpoint {
         id: ConnectionId,
         reuse: bool,
     ) -> Result<(), EndpointError> {
-        self.slot_mut(id)?.reuse_address = reuse;
+        self.slot_mut_even_parked(id)?.reuse_address = reuse;
         Ok(())
     }
     // Also of a released connection, until it is reclaimed or a record.
@@ -9220,7 +9246,7 @@ impl Endpoint {
         if !matches!(state, State::Closed | State::TimeWait) {
             return Err(Error::InvalidState.into());
         }
-        let slot = self.slot_mut(id)?;
+        let slot = self.slot_mut_even_parked(id)?;
         let charge = slot.connection.cold.tx_timestamps.storage_bytes()
             + slot.connection.cold.rx_timestamps.storage_bytes();
         slot.connection.cold.tx_timestamps = Default::default();
@@ -9604,11 +9630,15 @@ impl Endpoint {
                     continue;
                 }
             }
-            self.fast_path_ensure_cold_slot_with_reason(
+            if !self.fast_path_ensure_cold_slot_with_reason(
                 index,
                 crate::FastPathExitReason::EndpointColdTimer,
-            );
-            self.with_owner_turn(self.id(index), |endpoint, finish| -> Result<(), EndpointError> {
+            ) {
+                // The handover sets the timers of a parked slot again.
+                self.deadlines.set(index, None);
+                continue;
+            }
+            self.with_owner_turn_cold(self.id(index), |endpoint, finish| -> Result<(), EndpointError> {
                 let slot = endpoint.slots[index].as_mut().unwrap();
                 let retry = slot.memory_retry.is_some_and(|deadline| deadline <= now);
                 if !retry
@@ -10425,7 +10455,10 @@ impl Endpoint {
         finish_owner: bool,
         submit: impl FnOnce(&mut FreshTransmit<'_>) -> Option<crate::PhysicalReceipt>,
     ) -> Result<FreshPoll, EndpointError> {
-        self.with_owner_turn(
+        if !self.fast_path_ensure_cold_slot_with_reason(id.slot, crate::FastPathExitReason::EndpointColdControl) {
+            return Ok(FreshPoll::Empty { more_work: self.retire_parked_output(id)? });
+        }
+        self.with_owner_turn_cold(
             id,
             #[inline(always)]
             |endpoint, _| {
@@ -10445,7 +10478,10 @@ impl Endpoint {
         finish_owner: bool,
         submit: impl FnOnce(&mut FreshTransmitGroup<'_>) -> Option<crate::PhysicalReceipt>,
     ) -> Result<FreshGroupPoll, EndpointError> {
-        self.with_owner_turn(
+        if !self.fast_path_ensure_cold_slot_with_reason(id.slot, crate::FastPathExitReason::EndpointColdControl) {
+            return Ok(FreshGroupPoll::Empty { more_work: self.retire_parked_output(id)? });
+        }
+        self.with_owner_turn_cold(
             id,
             #[inline(always)]
             |endpoint, _| {
@@ -10831,11 +10867,14 @@ impl Endpoint {
         mut shared: Option<&mut Vec<crate::Payload>>,
         reply: ReplyHeader<'_>,
     ) -> Result<Polled, EndpointError> {
-        if let Some(id) = selected {
-            self.fast_path_ensure_cold_slot_with_reason(
+        if let Some(id) = selected
+            && !self.fast_path_ensure_cold_slot_with_reason(
                 id.slot,
                 crate::FastPathExitReason::EndpointColdOutput,
-            );
+            )
+        {
+            self.clock(now)?;
+            return Ok(Polled { more_work: self.retire_parked_output(id)?, attempt: None });
         }
         if self.reservations.is_empty() {
             return Err(Error::InvalidArgument.into());
@@ -11721,8 +11760,9 @@ impl Endpoint {
     }
 
     // Select data or control from one ready socket. The caller has checked
-    // its generation and the endpoint clock. An empty selection retires the
-    // readiness hint, including a closed socket's last poll.
+    // its generation and the endpoint clock, and taken it off the fast path.
+    // An empty selection retires the readiness hint, including a closed
+    // socket's last poll.
     #[allow(clippy::too_many_arguments)]
     fn poll_connection(
         &mut self,
@@ -11736,10 +11776,6 @@ impl Endpoint {
         shared: Option<&mut Vec<crate::Payload>>,
     ) -> Result<Option<(Transmit, SelectedOutput)>, EndpointError> {
         let index = id.slot;
-        self.fast_path_ensure_cold_slot_with_reason(
-            index,
-            crate::FastPathExitReason::EndpointColdOutput,
-        );
         let slot = self.slots[index].as_mut().unwrap();
         let output = if let Some(parts) = shared {
             slot.connection.transmit_shared_selected_in(
@@ -11791,6 +11827,16 @@ impl Endpoint {
                 Err(error.into())
             }
         }
+    }
+
+    // What the general path would send for a parked slot is stale. The handover queues the slot's
+    // output again. Gives whether other output is pending.
+    #[cold]
+    #[inline(never)]
+    fn retire_parked_output(&mut self, id: ConnectionId) -> Result<bool, EndpointError> {
+        self.retained_slot_mut(id)?.output_checked = false;
+        self.output.remove(id.slot);
+        Ok(self.has_pending_output())
     }
 
     fn retire_empty_output(&mut self, index: usize) {
@@ -11971,6 +12017,13 @@ impl Endpoint {
                 continue;
             };
             let id = self.id(index);
+            // A selected connection was taken off the fast path by the caller.
+            if selected.is_none()
+                && !self.fast_path_ensure_cold_slot_with_reason(index, crate::FastPathExitReason::EndpointColdOutput)
+            {
+                self.retire_parked_output(id)?;
+                continue;
+            }
             if let Some((packet, sel)) = self.poll_connection(
                 now,
                 out,
@@ -13669,7 +13722,7 @@ mod memory_wait_tests {
         a.stop_memory_wait(waiter.slot);
         assert!(a.memory_waiters.is_empty());
         assert!(a.write(waiter, &[7; 9]) == Err(Error::WouldBlock.into()) && a.memory_waiters.contains(waiter.slot) && a.next_deadline() == retry_at(&a, waiter));
-        a.with_owner_turn(other, |ep, _| {
+        a.with_owner_turn_cold(other, |ep, _| {
             ep.set_rx_timestamp_capacity(other, 0).unwrap();
             assert_eq!(ep.next_deadline(), None);
         });
@@ -14203,10 +14256,10 @@ mod deferred_timer_model_tests {
         a.advance_clock(now).unwrap();
         let ka = |idle_us| Some(crate::KeepaliveConfig { idle_us, ..Default::default() });
         Endpoint::with_stream_turn(&mut a, |ep| ep, |ep| {
-            ep.with_owner_turn(one, |ep, _| {
+            ep.with_owner_turn_cold(one, |ep, _| {
                 ep.set_keepalive(one, ka(500)).unwrap();
                 assert_eq!((ep.deadlines.first(), ep.next_deadline()), (None, Some(now + 500)));
-                ep.with_owner_turn(two, |ep, _| {
+                ep.with_owner_turn_cold(two, |ep, _| {
                     ep.set_keepalive(two, ka(100)).unwrap();
                     assert_eq!(ep.next_deadline(), Some(now + 100));
                 });
@@ -14244,8 +14297,8 @@ mod deferred_timer_model_tests {
             assert!(next > ack && Some(next) == slot_deadline(ep.slot(s1).unwrap()));
         });
         assert_timer_oracle(&b, "after write/ack");
-        let expected = a.with_owner_turn(c1, |ep, _| {
-            let new = ep.with_owner_turn(c2, |ep, _| {
+        let expected = a.with_owner_turn_cold(c1, |ep, _| {
+            let new = ep.with_owner_turn_cold(c2, |ep, _| {
                 ep.abort(c1).unwrap();
                 drain_tx(ep, now);
                 ep.release(c1).unwrap();

@@ -1,4 +1,4 @@
-use super::{ConnectionId, Endpoint, Instant, Slot, SocketWheel};
+use super::{ConnectionId, Endpoint, EndpointError, Instant, Slot, SocketWheel};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TimerTurn {
@@ -61,18 +61,16 @@ impl Endpoint {
     }
 
     #[inline(always)]
-    pub(super) fn with_owner_turn<R>(
+    pub(super) fn with_owner_turn<R, E: From<EndpointError>>(
         &mut self,
         id: ConnectionId,
-        operation: impl FnOnce(&mut Self, bool) -> R,
-    ) -> R {
-        self.fast_path_ensure_cold_slot_with_reason(
-            id.slot,
-            crate::FastPathExitReason::EndpointColdControl,
-        );
+        operation: impl FnOnce(&mut Self, bool) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.ensure_cold(id)?;
         self.with_owner_turn_cold(id, operation)
     }
 
+    /// `with_owner_turn` for a slot known to be off the fast path and not parked.
     #[inline(always)]
     pub(super) fn with_owner_turn_cold<R>(
         &mut self,

@@ -3637,9 +3637,10 @@ impl<P: PacketIo> Network<P> {
                 }
                 (
                     _,
-                    Err(Error::Tcp(ntcp::EndpointError::Connection(
-                        ntcp::Error::WouldBlock | ntcp::Error::NoMemory,
-                    ))),
+                    Err(Error::Tcp(
+                        ntcp::EndpointError::Connection(ntcp::Error::WouldBlock | ntcp::Error::NoMemory)
+                        | ntcp::EndpointError::FastPathPending,
+                    )),
                 ) => {
                     if let Some(c) = self.connections[conn_slot].value.as_mut() {
                         c.write_waiting = Some(crate::TxTimestampRequest::default());
@@ -6739,9 +6740,10 @@ impl<P: PacketIo> Network<P> {
                 self.spill_pending_fast_path_tx(id, core_slot, &payload[accepted..])?;
                 Ok(false)
             }
-            Err(Error::Tcp(ntcp::EndpointError::Connection(
-                ntcp::Error::WouldBlock | ntcp::Error::NoMemory,
-            ))) => {
+            Err(Error::Tcp(
+                ntcp::EndpointError::Connection(ntcp::Error::WouldBlock | ntcp::Error::NoMemory)
+                | ntcp::EndpointError::FastPathPending,
+            )) => {
                 if let Some(c) = self.connections[id.slot].value.as_mut() {
                     c.write_waiting = Some(crate::TxTimestampRequest::default());
                 }

@@ -2554,7 +2554,10 @@ impl Endpoint {
         let connection = &self.slots[idx].as_ref().unwrap().connection;
         let (tuple, closed, now) = (connection.scoped_tuple(), connection.state() == crate::State::Closed, self.now);
         self.fast_path_sync_for_abort(idx);
-        if closed { return FastPathInjectOutcome::Done; }
+        if closed {
+            self.refresh(idx);
+            return FastPathInjectOutcome::Done;
+        }
         self.drops_mut().record(crate::DropReason::FastPathFlightMismatch, now, 0, || crate::DropSubject::Transport {
             protocol: 6, source: tuple.tuple.remote, destination: tuple.tuple.local,
         });
@@ -3280,17 +3283,21 @@ impl Endpoint {
         }
     }
 
+    /// Takes the slot off the fast path. False if it is parked: what the general path has of the
+    /// connection is stale until the adapter has handed back the rest.
     #[inline(always)]
-    pub(crate) fn fast_path_ensure_cold_slot_with_reason(&mut self, index: usize, reason: FastPathExitReason) {
-        if self.fast_path_active != 0 { self.fast_path_ensure_cold_slot_slow(index, reason); }
+    #[must_use]
+    pub(crate) fn fast_path_ensure_cold_slot_with_reason(&mut self, index: usize, reason: FastPathExitReason) -> bool {
+        self.fast_path_live == 0 || self.fast_path_ensure_cold_slot_slow(index, reason)
     }
 
     #[cold]
     #[inline(never)]
-    fn fast_path_ensure_cold_slot_slow(&mut self, index: usize, reason: FastPathExitReason) {
+    fn fast_path_ensure_cold_slot_slow(&mut self, index: usize, reason: FastPathExitReason) -> bool {
         if self.hot_fast_path.get(index).is_some_and(HotFastPathConn::fast_ok) {
             let _ = self.fast_path_sync_to_cold_slot_with_reason(index, reason);
         }
+        !self.fast_path_slot_sync_pending(index as u32)
     }
 
     #[inline(always)]
@@ -5337,7 +5344,7 @@ mod tests {
     #[test]
     fn calls_on_a_parked_connection_leave_its_handover_possible() {
         type Call = fn(&mut Endpoint, ConnectionId) -> Result<(), crate::EndpointError>;
-        let refused: [(&str, Call); 29] = [
+        let refused: [(&str, Call); 30] = [
             ("write", |e, id| e.write(id, b"early").map(drop)),
             ("write_shared", |e, id| e.write_shared(id, crate::Payload::from_vec(vec![1; 9]), false, false, None).map(drop)),
             ("write_urgent", |e, id| e.write_urgent(id, b"!").map(drop)),
@@ -5360,7 +5367,8 @@ mod tests {
             ("set_tx_timestamp_capacity", |e, id| e.set_tx_timestamp_capacity(id, 4)),
             ("set_user_mss", |e, id| e.set_user_mss(id, Some(900))),
             ("lower_mss", |e, id| e.lower_mss(id, 900)),
-            ("set_route_mtu", |e, id| e.set_route_mtu(e.now, id, Some(900))),
+            ("set_route_mtu", |e, id| e.set_route_mtu(e.now, id, Some(1_400))),
+            ("set_search_aging", |e, id| e.set_search_aging(e.now, id, crate::SearchAging::Infinity)),
             ("set_user_timeout", |e, id| e.set_user_timeout(id, 9_000_000)),
             ("set_application_timeout", |e, id| e.set_application_timeout(id, Some(9_000_000))),
             ("set_keepalive", |e, id| e.set_keepalive(id, Some(Default::default()))),
@@ -5388,11 +5396,14 @@ mod tests {
             }),
         ];
         let reply = [0x5au8; 64];
+        let mut cfg = fp_cfg(true, false);
+        cfg.connection.pmtud = Some(crate::PmtudConfig::new(1500));
         // The call itself parks a connection that still is on the fast path.
         for parked in [true, false] {
             for (calls, ok) in [(&refused[..], false), (&served[..], true)] {
                 for (label, call) in calls {
-                    let mut fx = Fx::armed(true, false);
+                    let mut fx = Fx::new(fp_cfg(true, false), cfg.clone());
+                    fx.arm(1, 1480);
                     fx.t += 100;
                     assert!(matches!(fx.rx_data(b"request"), FastPathPipeRxOutcome::FastData { .. }));
                     let (s, e, _) = fx.tx(64);
@@ -5401,7 +5412,8 @@ mod tests {
                     let before = fx.conn().fast_path_test_pipe_state();
                     let bytes = fx.srv.buffer_bytes();
                     let result = call(&mut fx.srv, fx.sid);
-                    assert_eq!(result.is_ok(), ok, "{label}: {result:?}");
+                    let refusal = if *label == "release" { crate::Error::InvalidState.into() } else { crate::EndpointError::FastPathPending };
+                    assert_eq!(result, if ok { Ok(()) } else { Err(refusal) }, "{label}");
                     assert!(fx.conn().fast_path_test_pipe_state() == before && fx.srv.buffer_bytes() == bytes, "{label}");
                     assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &reply, 0)]), Done, "{label}");
                     fx.t += 50;
@@ -5417,6 +5429,7 @@ mod tests {
         fx.t += 100;
         fx.tx(64);
         assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_none());
+        fx.srv.advance_clock(fx.t).unwrap();
         fx.srv.abort(fx.sid).unwrap();
         fx.srv.release(fx.sid).unwrap();
         drain_tx(&mut fx.srv, fx.t);

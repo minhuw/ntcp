@@ -2265,6 +2265,7 @@ impl<P: PacketIo> Network<P> {
                 self.endpoint
                     .fast_path_slot_hot(c.core.index() as u32)
                     .is_some_and(|h| h.fast_ok())
+                    || self.endpoint.fast_path_slot_sync_pending(c.core.index() as u32)
                     || self
                         .endpoint
                         .stream_io(c.core)
