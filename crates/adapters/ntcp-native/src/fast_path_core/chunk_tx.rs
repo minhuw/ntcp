@@ -6,7 +6,9 @@ use super::rings::{
     AgeList, AgeNode, ConnTxFifo, FastPathDelayedAckRing, FastPathRetxRing,
 };
 use super::{AllocError, PendingFastRx};
-use ntcp::{Endpoint, FAST_PATH_NONE_U16, FastPathFlightSlice, HotFastPathConn, Instant};
+use ntcp::{
+    Endpoint, FAST_PATH_NONE_U16, FastPathFlightSlice, FastPathInjectOutcome, HotFastPathConn, Instant,
+};
 use ntcp_buffer::{ChunkArena, ChunkRef, ChunkSlice, TxChunk, TxChunkSource, TxPart};
 use std::{collections::VecDeque, io};
 
@@ -1138,6 +1140,8 @@ pub(crate) enum HandoffOutcome {
     Blocked,
 }
 
+/// Hands the flights of `core_slot` to the general path. Unless it had no memory for them, or this
+/// function had none, the adapter's records are gone afterwards.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1149,28 +1153,28 @@ fn inject_conn_tx_to_cold(
     chunk_pool: &mut FastPathChunkPool,
     handoff_scratch: &mut Vec<u8>,
     core_slot: u32,
-) -> bool {
+) -> FastPathInjectOutcome {
+    use FastPathInjectOutcome::NoMemory;
     let has_chunks = chunk_retx.conn_has_flights(core_slot);
     if !has_chunks {
-        let (Some(ring), Some(fifo)) = (retx_ring, fifo) else { return true; };
-        if fifo.is_empty() {
-            return true;
-        }
+        let (Some(ring), Some(fifo)) = (retx_ring, fifo) else {
+            return endpoint.fast_path_inject_flights(core_slot, &[]);
+        };
         if let Some(single) = ring.peek_single_slot(fifo) {
-            if !endpoint.fast_path_inject_flights(core_slot, &[ring.flight_slice(single)]) {
-                return false;
+            let outcome = endpoint.fast_path_inject_flights(core_slot, &[ring.flight_slice(single)]);
+            if outcome != NoMemory {
+                ring.commit_detach_single_slot(fifo, single);
             }
-            ring.commit_detach_single_slot(fifo, single);
-            return true;
+            return outcome;
         }
         let mut slots = Vec::new();
         ring.collect_conn_fifo(fifo, &mut slots);
         let flights: Vec<_> = slots.iter().map(|&s| ring.flight_slice(s)).collect();
-        if !endpoint.fast_path_inject_flights(core_slot, &flights) {
-            return false;
+        let outcome = endpoint.fast_path_inject_flights(core_slot, &flights);
+        if outcome != NoMemory {
+            ring.commit_detach_conn_fifo(fifo);
         }
-        ring.commit_detach_conn_fifo(fifo);
-        return true;
+        return outcome;
     }
 
     let mut ring_slots = Vec::new();
@@ -1184,11 +1188,11 @@ fn inject_conn_tx_to_cold(
     let mut chunk_nodes = Vec::new();
     chunk_retx.collect_conn_nodes(core_slot, &mut chunk_nodes);
     let Ok(scratch_ranges) = chunk_retx.prepare_handoff_scratch(&chunk_nodes, chunk_pool, handoff_scratch) else {
-        return false;
+        return NoMemory;
     };
     let mut flights = Vec::new();
     if flights.try_reserve_exact(ring_slots.len() + chunk_nodes.len()).is_err() {
-        return false;
+        return NoMemory;
     }
     if has_ring {
         let ring = retx_ring.as_deref().unwrap();
@@ -1199,17 +1203,17 @@ fn inject_conn_tx_to_cold(
     for (&node_idx, &range) in chunk_nodes.iter().zip(scratch_ranges.iter()) {
         flights.push(chunk_retx.flight_slice(node_idx, chunk_pool, handoff_scratch, range));
     }
-    let injected = endpoint.fast_path_inject_flights(core_slot, &flights);
+    let outcome = endpoint.fast_path_inject_flights(core_slot, &flights);
     drop(flights);
     handoff_scratch.clear();
-    if !injected {
-        return false;
+    if outcome == NoMemory {
+        return outcome;
     }
     if has_ring && let (Some(ring), Some(fifo)) = (retx_ring, fifo) {
         ring.commit_detach_conn_fifo(fifo);
     }
     chunk_retx.commit_detach_conn_fifo(core_slot, chunk_pool);
-    true
+    outcome
 }
 
 #[cold]
@@ -1241,12 +1245,18 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
     let (mut rx_injected, mut pto_promoted, mut delack_promoted) = (false, false, false);
     let _ = endpoint.advance_clock(now);
 
+    // The stack's word counts as well: a flight without its record has to come out here.
     let has_tx = (retx_ring.is_some() && fifo.as_deref().is_some_and(|f| !f.is_empty()))
-        || chunk_retx.conn_has_flights(core_slot);
+        || chunk_retx.conn_has_flights(core_slot)
+        || endpoint.fast_path_slot_hot(core_slot).is_some_and(HotFastPathConn::has_flight);
     if has_tx {
-        if !inject_conn_tx_to_cold(endpoint, retx_ring, fifo, chunk_retx, chunk_pool, handoff_scratch, core_slot) {
-            handoff.mark_pending(core_slot, false, false);
-            return HandoffOutcome::Blocked;
+        match inject_conn_tx_to_cold(endpoint, retx_ring, fifo, chunk_retx, chunk_pool, handoff_scratch, core_slot) {
+            FastPathInjectOutcome::NoMemory => {
+                handoff.mark_pending(core_slot, false, false);
+                return HandoffOutcome::Blocked;
+            }
+            // After a contradiction the connection is closed, which is dealt with next.
+            FastPathInjectOutcome::Done | FastPathInjectOutcome::Contradiction => {}
         }
         clear_delack();
         if endpoint.fast_path_slot_is_closed(core_slot) {
@@ -1280,12 +1290,16 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
 
     clear_delack();
 
-    if (endpoint.fast_path_slot_hot(core_slot).is_some_and(HotFastPathConn::fast_ok)
-        || endpoint.fast_path_slot_sync_pending(core_slot))
-        && !endpoint.fast_path_inject_flights(core_slot, &[])
+    if endpoint.fast_path_slot_hot(core_slot).is_some_and(HotFastPathConn::fast_ok)
+        || endpoint.fast_path_slot_sync_pending(core_slot)
     {
-        handoff.mark_pending(core_slot, false, false);
-        return HandoffOutcome::Blocked;
+        match endpoint.fast_path_inject_flights(core_slot, &[]) {
+            FastPathInjectOutcome::NoMemory => {
+                handoff.mark_pending(core_slot, false, false);
+                return HandoffOutcome::Blocked;
+            }
+            FastPathInjectOutcome::Done | FastPathInjectOutcome::Contradiction => {}
+        }
     }
 
     if let Some(is_delack) = handoff.take_pto_flags(core_slot) && !endpoint.fast_path_slot_is_closed(core_slot) {

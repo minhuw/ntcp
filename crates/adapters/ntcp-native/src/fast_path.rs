@@ -4292,7 +4292,9 @@ impl<P: PacketIo> Network<P> {
                         count,
                     )
                 };
-                if self.endpoint.fast_path_inject_flights(core_slot, reinject) {
+                if self.endpoint.fast_path_inject_flights(core_slot, reinject)
+                    != ntcp::FastPathInjectOutcome::NoMemory
+                {
                     graduated = false;
                 } else {
                     // Simultaneous DMA-slab + BufferMemory exhaustion: store retx-only

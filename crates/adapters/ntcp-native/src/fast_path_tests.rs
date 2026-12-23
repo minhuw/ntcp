@@ -1057,6 +1057,7 @@ fn flight_without_its_record_ends_the_connection() {
             "all={all}: {events:?}, handoff pending: {}",
             h.server.is_fast_path_handoff_pending(core_slot),
         );
+        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathFlightMismatch], 1);
         assert!(!h.server.is_fast_path_handoff_pending(core_slot) && h.server.fast_path_stats().retx_ring_live == 0);
         assert_eq!(h.server.fast_path_stats().sync_pending_flows, 0);
         assert!(matches!(h.client.try_read(h.c, &mut [0; 16]), Err(Error::ConnectionClosed(Some(CloseReason::Reset)))));

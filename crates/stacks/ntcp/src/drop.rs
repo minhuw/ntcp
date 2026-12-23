@@ -87,6 +87,7 @@ drop_reasons! {
     InvalidMetadata = "INVALID_METADATA",
     FastPathSyncPending = "FAST_PATH_SYNC_PENDING",
     FastPathRxRewind = "FAST_PATH_RX_REWIND",
+    FastPathFlightMismatch = "FAST_PATH_FLIGHT_MISMATCH",
     IpOutnoroutes = "IP_OUTNOROUTES",
     BackendRefused = "BACKEND_REFUSED",
     NeighFailed = "NEIGH_FAILED",

@@ -23033,10 +23033,10 @@ impl Connection {
         max_additional_budget: usize,
         flights: &[crate::FastPathFlightSlice<'_>],
         expect_cold_aligned: bool,
-    ) -> Result<(usize, usize), (usize, usize)> {
+    ) -> Result<(usize, usize), crate::fast_path::FastPathStageError> {
+        use crate::fast_path::FastPathStageError::{Contradiction, NoMemory};
         let old_charge = self.buffer_charge();
-        let fail = || Err((old_charge, old_charge));
-        let Some(first) = flights.first() else { return fail() };
+        let Some(first) = flights.first() else { return Err(Contradiction) };
         let last = flights.last().unwrap();
         let (mut total_bytes, mut total_wire_segs, mut expect_seq) = (0usize, 0usize, first.seq_start);
         for f in flights {
@@ -23046,13 +23046,13 @@ impl Connection {
                 || flen != Seq(f.seq_end).distance_from(Seq(f.seq_start)) as usize
                 || (f.gso_size() != 0 && segs > usize::from(u16::MAX))
             {
-                return fail();
+                return Err(Contradiction);
             }
             expect_seq = f.seq_end;
             let (Some(nb), Some(ns)) =
                 (total_bytes.checked_add(flen), total_wire_segs.checked_add(segs))
             else {
-                return fail();
+                return Err(Contradiction);
             };
             (total_bytes, total_wire_segs) = (nb, ns);
         }
@@ -23064,7 +23064,7 @@ impl Connection {
                     || self.snd_una != Seq(first.seq_start)
                     || self.snd_nxt != Seq(first.seq_start)))
         {
-            return fail();
+            return Err(Contradiction);
         }
         let (byte_wanted, byte_target) = self.ledger_growth(total_bytes);
         let flight_needed = total_wire_segs.saturating_add(SPARE);
@@ -23076,12 +23076,12 @@ impl Connection {
             .grow_ledgers_and_entries(needed_entries, wanted, target, chunk_cost, max_additional_budget)
             .is_err()
         {
-            return fail();
+            return Err(NoMemory { old_charge, new_charge: old_charge });
         }
         for f in flights {
             if self.send.append_sent(pool, f.payload) != f.payload.len() {
                 self.send.truncate(pool, 0);
-                return Err((old_charge, self.buffer_charge()));
+                return Err(NoMemory { old_charge, new_charge: self.buffer_charge() });
             }
         }
         Ok((old_charge, self.buffer_charge()))

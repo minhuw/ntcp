@@ -347,6 +347,22 @@ impl FastPathFlightSlice<'_> {
     }
 }
 
+/// What became of a handover of flights (`Endpoint::fast_path_inject_flights`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum FastPathInjectOutcome {
+    /// The general path has all of the connection's state, or the connection was over already:
+    /// the caller drops its flights.
+    Done,
+    /// No memory for the flights. The connection waits, parked: the caller keeps its flights and
+    /// offers them again.
+    NoMemory,
+    /// The flights, or the receive edge, contradict the connection's sequence state, which no
+    /// retry mends: the connection was aborted and counted
+    /// (`DropReason::{FastPathFlightMismatch, FastPathRxRewind}`), and the caller drops its flights.
+    Contradiction,
+}
+
 /// One clean original in-flight reply extracted during live-flight graduation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FastPathExtractedFlight {
@@ -547,6 +563,13 @@ pub struct FastPathSlowSync {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FastPathSyncResult { NotFast, Synced(FastPathSlowSync), Aborted }
+
+/// Why `Connection::fast_path_stage_flights` took no flight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FastPathStageError {
+    NoMemory { old_charge: usize, new_charge: usize },
+    Contradiction,
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FastPathSlotMeta {
@@ -2454,30 +2477,24 @@ impl Endpoint {
         let tx_instant = self.fast_path_cold_meta[idx].instant_from_us32(hot.last_tx_us, self.config.connection.timebase);
         self.fast_path_inject_flights(slot, &[FastPathFlightSlice {
             seq_start: hot.snd_una, seq_end: hot.snd_nxt, payload: unacked_payload, tx_instant, seg_mss: 0,
-        }])
+        }]) == FastPathInjectOutcome::Done
     }
 
     #[cold]
     #[inline(never)]
-    pub fn fast_path_inject_flights(&mut self, slot: u32, flights: &[FastPathFlightSlice<'_>]) -> bool {
+    pub fn fast_path_inject_flights(&mut self, slot: u32, flights: &[FastPathFlightSlice<'_>]) -> FastPathInjectOutcome {
         let idx = slot as usize;
-        if self.slots.get(idx).and_then(Option::as_ref).is_none() { return false; }
+        if self.slots.get(idx).and_then(Option::as_ref).is_none() { return FastPathInjectOutcome::Done; }
         let hot = self.hot_fast_path[idx];
         let sync_needed = hot.fast_ok() || self.fast_path_cold_meta[idx].sync_pending;
         if flights.is_empty() {
-            if hot.has_flight() {
-                self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::ApiControl);
-                return false;
-            }
-            if sync_needed { self.fast_path_finish_sync(idx, FastPathExitReason::ApiControl); }
-            return true;
-        }
-        if !hot.has_flight() {
+            if hot.has_flight() { return self.fast_path_abort_flight_mismatch(idx); }
             if sync_needed && matches!(self.fast_path_finish_sync(idx, FastPathExitReason::ApiControl), FastPathSyncResult::Aborted) {
-                return true;
+                return FastPathInjectOutcome::Contradiction;
             }
-            return self.slots[idx].as_ref().is_some_and(|s| s.connection.state() == crate::State::Closed);
+            return FastPathInjectOutcome::Done;
         }
+        if !hot.has_flight() { return self.fast_path_abort_flight_mismatch(idx); }
         let (mut expect_seq, mut total_bytes) = (hot.snd_una, 0usize);
         for f in flights {
             let flen = f.payload.len();
@@ -2485,25 +2502,28 @@ impl Endpoint {
                 || flen != crate::seq::Seq(f.seq_end).distance_from(crate::seq::Seq(f.seq_start)) as usize
                 || (f.gso_size() != 0 && f.wire_seg_count() > usize::from(u16::MAX))
             {
-                return false;
+                return self.fast_path_abort_flight_mismatch(idx);
             }
             expect_seq = f.seq_end;
-            let Some(next) = total_bytes.checked_add(flen) else { return false };
+            let Some(next) = total_bytes.checked_add(flen) else { return self.fast_path_abort_flight_mismatch(idx) };
             total_bytes = next;
         }
-        if expect_seq != hot.snd_nxt || total_bytes != hot.flight_bytes() as usize { return false; }
+        if expect_seq != hot.snd_nxt || total_bytes != hot.flight_bytes() as usize {
+            return self.fast_path_abort_flight_mismatch(idx);
+        }
 
         let room = self.buffer_room();
         let staged = self.slots[idx].as_mut().unwrap().connection
             .fast_path_stage_flights(&mut self.tx_pool, room, flights, !sync_needed);
         let (old_charge, new_charge) = match staged {
             Ok(c) => c,
-            Err((old_c, cur_c)) => {
-                if old_c != cur_c { self.recharge(old_c, cur_c); }
+            Err(FastPathStageError::NoMemory { old_charge, new_charge }) => {
+                if old_charge != new_charge { self.recharge(old_charge, new_charge); }
                 self.settle_tx_pool_charge();
                 self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure);
-                return false;
+                return FastPathInjectOutcome::NoMemory;
             }
+            Err(FastPathStageError::Contradiction) => return self.fast_path_abort_flight_mismatch(idx),
         };
 
         let cc_already_recorded = !self.fast_path_cold_meta[idx].pipe_flights.is_empty();
@@ -2512,7 +2532,7 @@ impl Endpoint {
             self.recharge(old_charge, new_charge);
             self.settle_tx_pool_charge();
             self.refresh(idx);
-            return true;
+            return FastPathInjectOutcome::Contradiction;
         }
         self.slots[idx].as_mut().unwrap().connection
             .fast_path_commit_staged_fast_flights(flights, cc_already_recorded, last_ack_progress);
@@ -2523,7 +2543,24 @@ impl Endpoint {
         self.recharge(old_charge, new_charge);
         self.settle_tx_pool_charge();
         self.refresh(idx);
-        true
+        FastPathInjectOutcome::Done
+    }
+
+    /// Ends a connection whose flights contradict each other or its sequence state. A retry would
+    /// find the same, so waiting for one would hold the connection for ever.
+    #[cold]
+    #[inline(never)]
+    fn fast_path_abort_flight_mismatch(&mut self, idx: usize) -> FastPathInjectOutcome {
+        let connection = &self.slots[idx].as_ref().unwrap().connection;
+        let (tuple, closed, now) = (connection.scoped_tuple(), connection.state() == crate::State::Closed, self.now);
+        self.fast_path_sync_for_abort(idx);
+        if closed { return FastPathInjectOutcome::Done; }
+        self.drops_mut().record(crate::DropReason::FastPathFlightMismatch, now, 0, || crate::DropSubject::Transport {
+            protocol: 6, source: tuple.tuple.remote, destination: tuple.tuple.local,
+        });
+        self.slots[idx].as_mut().unwrap().connection.abort();
+        self.refresh(idx);
+        FastPathInjectOutcome::Contradiction
     }
 
     #[cold]
@@ -3657,6 +3694,7 @@ mod tests {
         seq::Seq, test_support,
         wire::{self, ACK, FIN, Options, PSH},
     };
+    use FastPathInjectOutcome::{Contradiction, Done, NoMemory};
 
     const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     const SERVER_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -4174,7 +4212,7 @@ mod tests {
         now += 50_000;
         srv.on_timeout(now, 16).unwrap();
         drain_b(&mut cli, &mut srv, &mut now, true);
-        assert!(srv.fast_path_inject_flights(slot_a, &[flight(r2_s, r2_e, t_tx2, &reply2, 0)]) && srv.fast_path_sync_pending == 0);
+        assert!(srv.fast_path_inject_flights(slot_a, &[flight(r2_s, r2_e, t_tx2, &reply2, 0)]) == Done && srv.fast_path_sync_pending == 0);
         let ps = srv.slots[sid_a.index()].as_ref().unwrap().connection.fast_path_test_pipe_state();
         assert_eq!((ps.2, ps.5, ps.6, ps.7), (64, Seq(r2_s), Seq(r2_e), Seq(c_seq)));
         let tx_a = drain_tx(&mut srv, now);
@@ -4313,7 +4351,7 @@ mod tests {
         let payloads: Vec<[u8; 64]> = (992..1024usize).map(|k| [k as u8; 64]).collect();
         let tx_insts: Vec<Instant> = fx.meta().pipe_flights.iter().map(|m| m.tx_instant).collect();
         let slices: Vec<_> = (0..32).map(|k| flight(ends[992 + k].wrapping_sub(64), ends[992 + k], tx_insts[k], &payloads[k], 0)).collect();
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) && !fx.hot().fast_ok() && !fx.hot().has_flight());
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done && !fx.hot().fast_ok() && !fx.hot().has_flight());
         assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t), 4);
         assert!(unread.iter().all(Option::is_none));
         assert_eq!((fx.conn().fast_path_test_pipe_state().2, fx.conn().fast_path_test_pipe_state().3), (32 * 64, 32));
@@ -4346,7 +4384,7 @@ mod tests {
 
         let pre = fx.conn().fast_path_test_pipe_state();
         let pre_buf = fx.share_tight(512, 1_024, 2_048);
-        assert!(!fx.srv.fast_path_inject_flights(fx.slot, &sl) && !fx.srv.fast_path_retire_evicted_slot(fx.slot, &reply));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &sl) == NoMemory && !fx.srv.fast_path_retire_evicted_slot(fx.slot, &reply));
         let h = fx.hot();
         assert!(!h.fast_ok() && h.has_flight() && (h.snd_una, h.snd_nxt) == (s, e));
         assert!(!fx.srv.fast_path_candidate_quick(fx.sid) && !fx.srv.fast_path_promote_timeout(fx.slot, t_tx + 500_000));
@@ -4355,9 +4393,9 @@ mod tests {
         assert_eq!((after.2, after.3, after.5, after.7, fx.srv.buffer_bytes()), (0, 0, pre.5, pre.7, pre_buf));
 
         fx.srv.leave_buffer_memory();
-        assert!(!crate::allocation_tests::fail_after(0, || fx.srv.fast_path_inject_flights(fx.slot, &sl)));
+        assert!(crate::allocation_tests::fail_after(0, || fx.srv.fast_path_inject_flights(fx.slot, &sl) == NoMemory));
         assert!(fx.hot().has_flight() && fx.conn().fast_path_test_pipe_state().2 == 0);
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &sl) && !fx.hot().fast_ok() && !fx.hot().has_flight());
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &sl) == Done && !fx.hot().fast_ok() && !fx.hot().has_flight());
         let st = fx.conn().fast_path_test_pipe_state();
         assert_eq!((st.2, st.3, st.4, st.5, st.6, st.7), (64, 1, Some(45), Seq(s), Seq(e), Seq(fx.c_seq)));
         let rto = fx.conn().fast_path_test_rtt_state().2;
@@ -4396,7 +4434,7 @@ mod tests {
         }
         let slices: Vec<_> = (0..1024).map(|i| flight(starts[i], ends[i], instants[i], &payloads[i], 0)).collect();
         let base = fx.share_tight(4_096, 8_192, 16_384);
-        assert!(!fx.srv.fast_path_inject_flights(fx.slot, &slices));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == NoMemory);
         assert!(!fx.hot().fast_ok() && fx.hot().has_flight() && fx.hot().flight_bytes() == 1024 * 64);
         assert_eq!((fx.srv.buffer_bytes(), fx.conn().fast_path_test_pipe_state().2, fx.conn().fast_path_test_pipe_state().3), (base, 0, 0));
         let mut pending_rx = [Some(crate::RxFrame::from_vec(vec![0x99u8; 32]))];
@@ -4404,7 +4442,7 @@ mod tests {
 
         fx.srv.leave_buffer_memory();
         fx.srv.fast_path_note_next_exit_reason(fx.slot, FastPathExitReason::TxFallback);
-        let mut inject = || assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices));
+        let mut inject = || assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done);
         #[cfg(debug_assertions)]
         let work = crate::rack::verify_work::measure(&mut inject);
         #[cfg(not(debug_assertions))]
@@ -4530,7 +4568,7 @@ mod tests {
             payloads.push(b); starts.push(s); ends.push(e); insts.push(fx.t);
         }
         let sl: Vec<_> = (0..16).map(|i| flight(starts[i], ends[i], insts[i], &payloads[i], 0)).collect();
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &sl));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &sl) == Done);
         fx.t += 40;
         fx.send_sack_dupacks(starts[0], (starts[1], ends[15]), 3, 40);
         let _ = drain_tx(&mut fx.srv, fx.t + 10);
@@ -4621,7 +4659,7 @@ mod tests {
         let pto = (srtt * 2 + 2_000) as u32;
         assert_eq!((fx.srv.fast_path_effective_pto_us(fx.slot), fx.srv.fast_path_flight_pto_deadline(fx.slot)), (pto, Some(t_ack + u64::from(pto))));
         let rem: Vec<_> = (10..20).map(|i| flight(starts[i], ends[i], insts[i], &payloads[i], 0)).collect();
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &rem));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &rem) == Done);
         let rto = fx.conn().fast_path_test_rtt_state().2;
         let exp_tlp = (t_ack + u64::from(pto)).min(t_ack + rto);
         assert_eq!(fx.conn().fast_path_test_loss_deadlines(), (Some(exp_tlp), Some(t_ack + rto)));
@@ -4651,7 +4689,7 @@ mod tests {
             assert!(exp_pto < 10_000 && fx.srv.fast_path_effective_pto_us(fx.slot) == exp_pto && pto_dl == fx.t + u64::from(exp_pto));
             let rem: Vec<_> = segs[2..4].iter().map(|&(s, e)| flight(s, e, t_tx, &payload, 0)).collect();
             fx.srv.fast_path_note_next_exit_reason(fx.slot, FastPathExitReason::PtoPromotion);
-            assert!(fx.srv.fast_path_inject_flights(fx.slot, &rem) && fx.srv.fast_path_promote_timeout(fx.slot, pto_dl));
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &rem) == Done && fx.srv.fast_path_promote_timeout(fx.slot, pto_dl));
             fx.srv.on_timeout(pto_dl, 16).unwrap();
             assert!(fx.srv.fast_path_promote_timeout(fx.slot, pto_dl));
             let (tlp_after, rto_after) = fx.conn().fast_path_test_loss_deadlines();
@@ -4671,7 +4709,7 @@ mod tests {
         let (s, e, _) = fx.tx(64);
         assert_eq!((s, e), (init_snd, init_snd.wrapping_add(64)));
         fx.share_tight(128, 256, 512);
-        assert!(!fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &[0x33u8; 64], 0)]));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &[0x33u8; 64], 0)]) == NoMemory);
         assert!(fx.meta().sync_pending && !fx.hot().fast_ok());
         fx.srv.on_timeout(stale_due + 1_000, 16).unwrap();
         assert!(drain_tx(&mut fx.srv, stale_due + 1_000).is_empty() && fx.srv.fast_path_invalidate_slot(fx.slot).is_none());
@@ -4700,7 +4738,7 @@ mod tests {
         fx.t += 5_000;
         let rcv0 = fx.hot().rcv_nxt;
         assert!(matches!(fx.rx_data(b"hello-1!"), FastPathPipeRxOutcome::FastData { payload_len: 8, .. }) && fx.srv.next_deadline().is_none());
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
         let due = fx.srv.next_deadline().unwrap();
         fx.srv.on_timeout(due, 8).unwrap();
         let tx = drain_tx(&mut fx.srv, due);
@@ -4711,7 +4749,7 @@ mod tests {
         assert!(matches!(fx.rx_data(b"seg-2a!!"), FastPathPipeRxOutcome::FastData { payload_len: 8, .. }));
         fx.t += 10;
         assert!(matches!(fx.rx_data(b"seg-2b!!"), FastPathPipeRxOutcome::FastData { payload_len: 8, need_immediate_ack: true, .. }));
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
         let tx = drain_tx(&mut fx.srv, fx.t);
         assert_eq!(wire::parse_unchecked(tx[0].0, &tx[0].1).unwrap().header.acknowledgment, rcv1.wrapping_add(16));
     }
@@ -4733,7 +4771,7 @@ mod tests {
         fx.arm(1, 1480);
         let reply2 = vec![0x7au8; 1400];
         let (r2_s, r2_e, _) = fx.tx(1400);
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(r2_s, r2_e, fx.t, &reply2, 0)]));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(r2_s, r2_e, fx.t, &reply2, 0)]) == Done);
         fx.t += 50;
         let rep = fx.srv.slots[fx.sid.index()].as_mut().unwrap().connection.cold.pmtud.as_mut().unwrap().legacy_report(fx.t, Seq(r2_s), 1452, 20, 1280);
         assert_eq!((rep.feedback, fx.srv.path_mtu_info(fx.sid).unwrap().unwrap().current_mtu), (crate::PmtuFeedback::Decreased { mtu: 1280 }, 1280));
@@ -4834,7 +4872,7 @@ mod tests {
         assert_eq!((fx.srv.fast_path_tx_stream_end(fx.slot), fx.srv.send_progress(fx.sid).unwrap().acknowledged), (Some(184 + (1u64 << 32)), 72 + (1u64 << 32)));
         fx.srv.fast_path_cold_meta[fx.slot as usize].tx_wrap_hi -= 1u64 << 32;
         let sl: Vec<_> = flights[1..].iter().map(|(s, e, t, b)| flight(*s, *e, *t, b, 0)).collect();
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &sl) && fx.srv.send_progress(fx.sid).unwrap() == exp && fx.srv.stream_state(fx.sid).unwrap().send_progress() == exp);
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &sl) == Done && fx.srv.send_progress(fx.sid).unwrap() == exp && fx.srv.stream_state(fx.sid).unwrap().send_progress() == exp);
 
         // 3. Coalesced multi-reply RTT handoff + mid-segment partial ACK.
         let mut fx = Fx::cubic(true, 262_144);
@@ -4844,7 +4882,7 @@ mod tests {
         fx.t = t1 + 30; let (f3_s, f3_e, _) = fx.tx(408);
         fx.t = t1 + 45;
         assert!(matches!(fx.rx_ack(f1_e), FastPathPipeRxOutcome::FastPureAck { acked_bytes: 272, in_flight_segs: 2, .. }));
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(f2_s, f2_e, t1 + 15, &p2, 0), flight(f3_s, f3_e, t1 + 30, &p3, 0)]));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(f2_s, f2_e, t1 + 15, &p2, 0), flight(f3_s, f3_e, t1 + 30, &p3, 0)]) == Done);
         let rtt_before = fx.conn().fast_path_test_rtt_state();
         fx.t += 35; fx.cold_ack(f2_s.wrapping_add(136));
         assert_eq!((fx.conn().fast_path_test_rtt_state(), fx.conn().fast_path_test_pipe_state().2, fx.conn().fast_path_test_pipe_state().3), (rtt_before, 612, 2));
@@ -4882,7 +4920,7 @@ mod tests {
             let ts = fx.ts_opt();
             let ack = build_cli_seg(fx.c_seq, e, ACK, 4096, ts, &[]);
             assert_eq!(fx.srv.fast_path_rx_accept_pipelined(fx.slot, (ack_ns / 1_000) as u32, fx.key, &ack), FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::RttRangeOrClock));
-            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, tx_ns, payload, 0)]));
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, tx_ns, payload, 0)]) == Done);
             fx.srv.input(ack_ns, c2s_ip(), &ack).unwrap();
             assert_eq!(fx.conn().fast_path_test_pipe_state().2, 0);
         }
@@ -4990,7 +5028,7 @@ mod tests {
         let pkt = build_cli_seg(fx.c_seq, unaligned, ACK, fx.peer_wnd, ts, &[]);
         assert_eq!(fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &pkt), FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::AckOutOfRange));
         assert_eq!(fx.hot().snd_una, una_before);
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(f_ack2, f1_e, t1, &[0xBBu8; 500], 0), flight(f2_s, f2_e, t2, &vec![0xCCu8; f2_len as usize], mss)]));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(f_ack2, f1_e, t1, &[0xBBu8; 500], 0), flight(f2_s, f2_e, t2, &vec![0xCCu8; f2_len as usize], mss)]) == Done);
         fx.srv.input(fx.t, c2s_ip(), &pkt).unwrap();
         #[cfg(debug_assertions)]
         fx.conn().fast_path_test_audit_rack();
@@ -5014,7 +5052,7 @@ mod tests {
         assert!(fx.srv.fast_path_inject_flights(fx.slot, &[
             flight(f0_rem, f0_e, t0, &b0, mss), flight(f1_s, f1_e, t0 + 50, &b1, 0),
             flight(f2_s, f2_e, t0 + 100, &b2, mss), flight(f3_s, f3_e, t0 + 150, &b3, 0),
-        ]));
+        ]) == Done);
         assert_eq!((fx.conn().fast_path_test_rack_shape(), fx.conn().fast_path_test_snd_sml()), ((4, 10, (b0.len() + b1.len() + b2.len() + b3.len()) as u32, 10), Seq(f2_e)));
         #[cfg(debug_assertions)]
         fx.conn().fast_path_test_audit_rack();
@@ -5069,7 +5107,7 @@ mod tests {
         assert!(matches!(fx.rx_ack(part_e), FastPathPipeRxOutcome::FastPureAck { acked_segs: 3, in_flight_segs: 1, .. }));
         let rem_len = 4 * usize::from(mss);
         let rem_payload: Vec<u8> = (0..rem_len).map(|i| (i & 0xff) as u8).collect();
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(part_e, g_e, gso_tx_t, &rem_payload, mss)]));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(part_e, g_e, gso_tx_t, &rem_payload, mss)]) == Done);
         assert_eq!(fx.conn().fast_path_test_rack_shape(), (1, 4, rem_len as u32, 4));
         assert_eq!(fx.srv.fast_path_graduate_with_cold_flights(fx.sid, 1, mtu_p, 1460, &mut ext, &mut pbuf), None);
         assert_eq!(fx.srv.fast_path_graduate_with_cold_flights(fx.sid, 1, mtu_p, u16::MAX, &mut ext, &mut pbuf), Some(1));
@@ -5187,7 +5225,7 @@ mod tests {
         let mut backing = Some(crate::RxFrame::copy_from_slice(&single));
         assert_eq!(fx.srv.input_ipv4_tcp_with_hash(fx.t, CLIENT_IP, SERVER_IP, 0, 0, &single, Some(&mut backing), Default::default()).unwrap(), crate::InputDisposition::Dropped);
         assert_eq!(fx.srv.drop_counts()[crate::DropReason::FastPathSyncPending], 4);
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(r_s, r_e, t_tx, &[0x55u8; 64], 0)]));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(r_s, r_e, t_tx, &[0x55u8; 64], 0)]) == Done);
         assert!(!fx.srv.fast_path_slot_sync_pending(fx.slot) && fx.conn().fast_path_test_receive_next() == Seq(fx.c_seq) && fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind] == 0);
 
         // 2. Fail-closed abort on backward/refused reset_start (empty queue, non-empty queue, live inject).
@@ -5226,7 +5264,7 @@ mod tests {
         assert!(fx3.srv.fast_path_sync_to_cold_slot(fx3.sid.index()).is_none());
         let cold_rcv = fx3.conn().fast_path_test_receive_next();
         fx3.srv.hot_fast_path[fx3.sid.index()].rcv_nxt = cold_rcv.0.wrapping_sub(16);
-        assert!(fx3.srv.fast_path_inject_flights(fx3.slot, &[flight(r_s, r_e, fx3.t, &[0x77u8; 64], 0)]));
+        assert!(fx3.srv.fast_path_inject_flights(fx3.slot, &[flight(r_s, r_e, fx3.t, &[0x77u8; 64], 0)]) == Contradiction);
         assert_aborted(&fx3, cold_rcv);
         assert_eq!(fx3.conn().fast_path_test_last_rewind_abort_route(), Some(FastPathRewindAbortRoute::DeltaUnderflow));
     }
@@ -5252,6 +5290,8 @@ mod tests {
             assert!(fx.srv.fast_path_slot_is_closed(fx.slot), "{label}: still open");
             assert_eq!(fx.conn().close_reason(), Some(crate::CloseReason::Aborted), "{label}");
             assert!(!fx.hot().fast_ok() && !fx.hot().has_flight() && fx.srv.fast_path_live == 0, "{label}");
+            let drops = fx.srv.drop_counts();
+            assert_eq!((drops[crate::DropReason::FastPathFlightMismatch], drops[crate::DropReason::FastPathRxRewind]), (1, 0), "{label}");
             let rst = drain_tx(&mut fx.srv, fx.t + 10).into_iter().find_map(|(ip, b)| {
                 wire::parse_unchecked(ip, &b).ok().filter(|p| p.header.flags & wire::RST != 0).map(|p| p.header.sequence)
             });
@@ -5265,7 +5305,7 @@ mod tests {
                 let ((s1, e1, _), (s2, e2, _)) = (fx.tx(64), fx.tx(32));
                 if parked { assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_none() && fx.meta().sync_pending); }
                 let flights = offer([flight(s1, e1, fx.t, &p1, 0), flight(s2, e2, fx.t, &p2, 0)]);
-                let _ = fx.srv.fast_path_inject_flights(fx.slot, &flights);
+                assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &flights), Contradiction, "{label}");
                 assert_aborted(fx, e2, label);
             }
         }
@@ -5276,7 +5316,7 @@ mod tests {
         let (s, e, _) = fx.tx(64);
         fx.t += 50;
         assert!(matches!(fx.rx_ack(e), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
-        let _ = fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &p1, 0)]);
+        assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &p1, 0)]), Contradiction);
         assert_aborted(fx, e, "acknowledged");
 
         // Bytes were queued behind the flights' back, as if the slot had not been parked.
@@ -5287,7 +5327,7 @@ mod tests {
         fx.srv.fast_path_set_sync_pending(fx.slot as usize, false);
         assert_eq!(fx.srv.write(fx.sid, b"early").unwrap(), 5);
         fx.srv.fast_path_set_sync_pending(fx.slot as usize, true);
-        let _ = fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &p1, 0)]);
+        assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &p1, 0)]), Contradiction);
         assert_aborted(fx, e, "bytes queued");
     }
 
@@ -5552,7 +5592,7 @@ mod tests {
         let exp_pto = (u64::from(fx.hot().srtt_ticks) * 2 + 2_000) as u32;
         assert!(exp_pto < 5_000 && fx.srv.fast_path_effective_pto_us(fx.slot) == exp_pto && fx.srv.fast_path_flight_pto_deadline(fx.slot) == Some(t_tx + u64::from(exp_pto)));
         let (p0, p1) = (vec![0x41u8; usize::from(mss)], vec![0x42u8; 472]);
-        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(f0_s, f0_e, t_tx, &p0, 0), flight(f1_s, f1_e, t_tx, &p1, 0)]));
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(f0_s, f0_e, t_tx, &p0, 0), flight(f1_s, f1_e, t_tx, &p1, 0)]) == Done);
         assert_eq!(fx.conn().fast_path_test_loss_deadlines(), (Some(t_tx + u64::from(exp_pto)), Some(t_tx + 200_000)));
     }
 
@@ -6070,7 +6110,7 @@ mod tests {
                     })
                     .collect()
             };
-            assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices));
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done);
             let dl = fx.conn().next_deadline().unwrap();
             fx.srv.on_timeout(dl, 16).unwrap();
             assert!(fx.conn().iw_setup_loss(), "fast-path IW burst loss must latch iw_setup_loss (gso={use_gso})");
@@ -6135,7 +6175,7 @@ mod tests {
                 flight(s4, e4, fx.t, &p1, 0),
                 flight(s5, e5, fx.t, &p1, 0),
             ];
-            assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices));
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done);
             let dl = fx.conn().next_deadline().unwrap();
             fx.srv.on_timeout(dl, 16).unwrap();
             assert!(fx.conn().iw_setup_loss() && fx.conn().iw_test_state().1);
@@ -6151,7 +6191,7 @@ mod tests {
             let (s, e, segs) = fx.tx(5_000);
             assert_eq!(segs, 1);
             let payload = vec![0x77u8; 5_000];
-            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &payload, 0)]));
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &payload, 0)]) == Done);
             assert_eq!(fx.conn().iw_test_state().0, Some((5_000, true)));
             let dl = fx.conn().next_deadline().unwrap();
             fx.srv.on_timeout(dl, 16).unwrap();
@@ -6870,7 +6910,7 @@ mod tests {
         let (new_cl2, new_snap2) = s2.rebind(cl2, req2).unwrap();
         fx2.srv.apply_path_budget(fx2.sid, crate::PreparedPath { client: new_cl2, snapshot: new_snap2 }).unwrap();
         assert!(fx2.srv.fast_path_slot_sync_pending(fx2.slot) && fx2.meta().max_acked_ip_len == 0);
-        assert!(fx2.srv.fast_path_inject_flights(fx2.slot, &[flight(s_f, e_f, 2_100, &[0x44; 64], 0)]));
+        assert!(fx2.srv.fast_path_inject_flights(fx2.slot, &[flight(s_f, e_f, 2_100, &[0x44; 64], 0)]) == Done);
         assert_eq!(fx2.conn().pmtud.as_ref().unwrap().test_max_acked(), 0, "deferred sync after path replacement must NOT re-poison max_acked");
 
         // Case 3: Same-path PMTU decrease on live fast path drops fast path first, lowers MSS,
