@@ -284,11 +284,14 @@ fn close_queue_backpressure_and_startup_failure_join() {
     let caller = std::thread::spawn(move || rt.call(1, Op::Close));
     for _ in 0..REQUESTS { assert!(matches!(rx.recv().unwrap().op, Op::Ready)); }
     let req = rx.recv().unwrap(); assert!(matches!(req.op, Op::Close)); req.reply.send(Ok(Reply::default())).unwrap(); assert!(caller.join().unwrap().is_ok());
-    // A failed start has joined its worker.
-    let workers = || std::fs::read_dir("/proc/self/task").unwrap().filter(|t| {
-        std::fs::read_to_string(t.as_ref().unwrap().path().join("comm")).is_ok_and(|name| name.trim() == "ntcp-socket")
-    }).count();
-    for _ in 0..20 { assert!(Runtime::spawn(|| Err(EADDRINUSE)).is_err_and(|e| e == EADDRINUSE) && workers() == 0); }
+    // A failed start has joined its worker: a thread's locals go before a join returns.
+    // /proc/self/task may list the thread for a moment longer.
+    struct Ended(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Ended { fn drop(&mut self) { std::thread::sleep(std::time::Duration::from_millis(20)); self.0.store(true, Ordering::SeqCst); } }
+    thread_local! { static LOCAL: std::cell::RefCell<Option<Ended>> = const { std::cell::RefCell::new(None) }; }
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false)); let flag = ended.clone();
+    let failed = Runtime::spawn(move || { LOCAL.set(Some(Ended(flag))); Err(EADDRINUSE) });
+    assert!(failed.is_err_and(|e| e == EADDRINUSE) && ended.load(Ordering::SeqCst));
 }
 
 #[test]
