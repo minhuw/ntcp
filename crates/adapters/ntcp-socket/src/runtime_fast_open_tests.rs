@@ -19,7 +19,7 @@ fn read_bytes(o: &mut Owner, id: u64, n: usize) -> Vec<u8> { o.execute(id, Op::R
 fn accept_read(o: &mut Owner, l: u64, n: usize) -> Vec<u8> { let s = accept(o, l); read_bytes(o, s, n) }
 fn send_buf(b: &[u8], f: i32) -> Op { Op::Send(vec![(b.as_ptr() as usize, b.len())], f) }
 fn tfo_send(b: &[u8], f: i32) -> Op { Op::SendTo(vec![(b.as_ptr() as usize, b.len())], f, Some(remote()), None) }
-fn wait_req(id: u64, op: Op) -> (Request, Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op: Op::Wait(Box::new(op), None), reply, deadline: None, send: None, closing: None }, rx) }
+fn wait_req(id: u64, op: Op) -> (Request, Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op: Op::Wait(Box::new(op), None), reply, deadline: None, send: None, closing: None, waiter: None }, rx) }
 fn drain_egress(a: &mut Owner) { a.service_egress().unwrap(); while try_capture(a).is_some() {} }
 fn defer_connect(a: &mut Owner, id: u64) { set(a, id, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1); assert_eq!(a.execute(id, Op::Connect(remote())).unwrap().value, 0); }
 fn tfo_listener_at(b: &mut Owner, addr: SocketAddr, backlog: i32) -> u64 { let l = new(b, SOCK_NONBLOCK); (set(b, l, IPPROTO_TCP, TCP_FASTOPEN, 4), b.execute(l, Op::Bind(addr)).unwrap(), b.execute(l, Op::Listen(backlog)).unwrap()); l }
@@ -328,7 +328,7 @@ fn fast_open_options_mss_blocking_and_close_barrier() {
     mock_io(&a).lock().unwrap().block = true;
     let (c, (reply, rx)) = (new(&mut a, SOCK_NONBLOCK), mpsc::sync_channel(1));
     (assert_eq!(a.execute(c, tfo_send(b"held", MSG_FASTOPEN)).unwrap().value, 4), a.service_egress().unwrap(), assert!(a.endpoint.is_output_reserved(cid(&a, c))));
-    let mut req = Request { id: c, op: Op::Close, reply, deadline: None, send: None, closing: None };
+    let mut req = Request { id: c, op: Op::Close, reply, deadline: None, send: None, closing: None, waiter: None };
     assert!(!a.service(&mut req) && a.sockets.contains_key(&c) && rx.try_recv().is_err());
     mock_io(&a).lock().unwrap().block = false;
     (a.test_now = Some(a.now() + 1000), assert_eq!(segment(&tfo_capture(&mut a)).payload, b"held"), assert!(!a.service(&mut req) && !a.sockets.contains_key(&c)), a.service_egress().unwrap(), assert!(a.service(&mut req)), rx.recv().unwrap().unwrap());

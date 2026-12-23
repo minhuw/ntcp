@@ -2044,6 +2044,7 @@ fn four_path_pressure_close_and_so_linger_zero_never_stalls_on_pending_dscp_rebi
                         deadline: None,
                         send: None,
                         closing: None,
+                        waiter: None,
                     });
 
                     let mut close_result = None;
@@ -2115,6 +2116,7 @@ fn four_path_pressure_close_and_so_linger_zero_never_stalls_on_pending_dscp_rebi
                 deadline: None,
                 send: None,
                 closing: None,
+                waiter: None,
             });
             let mut listener_closed = false;
             let mut saw_rst = false;

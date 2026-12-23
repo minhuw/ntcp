@@ -21,7 +21,11 @@ enum Side { Input, Output }
 
 fn side(op: &Op) -> Side {
     let op = if let Op::Wait(op, _) = op { &**op } else { op };
-    if matches!(op, Op::Read(_) | Op::Peek(_) | Op::ReadTo(..) | Op::Accept(_)) { Side::Input } else { Side::Output }
+    match op {
+        Op::Read(_) | Op::Peek(_) | Op::ReadTo(..) | Op::Accept(_) => Side::Input,
+        Op::Await(events) if events & EPOLLIN != 0 => Side::Input,
+        _ => Side::Output,
+    }
 }
 
 #[derive(Default)]
@@ -140,6 +144,17 @@ impl Pending {
         }
     }
 
+    /// Takes out the request of a caller that a signal has interrupted, if it still waits.
+    pub(super) fn withdraw(&mut self, id: u64, waiter: &std::sync::Arc<Waiter>) -> Option<Box<Request>> {
+        let of_caller = |r: &Request| r.waiter.as_ref().is_some_and(|answer| answer.is_for(waiter));
+        let arrival = self.by_socket
+            .range((id, Side::Input, 0)..=(id, Side::Output, u64::MAX))
+            .map(|&(_, _, arrival)| arrival)
+            .find(|arrival| self.requests.get(arrival).is_some_and(|r| of_caller(r)))?;
+        let request = self.requests.remove(&arrival)?;
+        self.finish(arrival, &request);
+        Some(request)
+    }
     pub(super) fn remove_socket(&mut self, id: u64) -> Vec<Box<Request>> {
         let arrivals: Vec<_> = self.by_socket.range((id, Side::Input, 0)..=(id, Side::Output, u64::MAX)).map(|k| k.2).collect();
         let mut removed = Vec::new();

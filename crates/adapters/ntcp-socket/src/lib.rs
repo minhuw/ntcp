@@ -49,8 +49,10 @@ mod socket_options;
 mod stdio;
 mod timestamping;
 mod transport;
+mod waiter;
 use fd_table::FdTable;
 use runtime::{Op, Reply, Runtime};
+use waiter::{Answer, Waiter};
 type Result<T> = std::result::Result<T, i32>;
 thread_local! {
     #[cfg(test)]
@@ -606,39 +608,20 @@ impl Deadline {
         let micros = if dontwait { 0 } else { call(id, Op::GetTimeout(send))?.timeout_us };
         Ok(Self { start, budget: (micros != 0).then(|| std::time::Duration::from_micros(micros)) })
     }
-    fn poll_ms(&self) -> Result<i32> {
-        match self.budget {
-            None => Ok(10),
-            Some(budget) => {
-                let left = budget.checked_sub(self.start.elapsed()).ok_or(EAGAIN)?;
-                if left.is_zero() { return Err(EAGAIN); }
-                Ok(left.as_millis().saturating_add(1).min(10) as i32)
-            }
-        }
+    fn left(&self) -> Result<Option<std::time::Duration>> {
+        self.budget.map(|b| b.checked_sub(self.start.elapsed()).ok_or(EAGAIN)).transpose()
     }
 }
 fn wait_until(id: u64, events: i32, deadline: &Deadline) -> Result<()> {
-    loop {
-        let ms = deadline.poll_ms()?;
-        if call(id, Op::Ready)?.value & (events | EPOLLERR | EPOLLHUP) != 0 { return Ok(()); }
-        let mut p = pollfd { fd: runtime()?.wake, events: POLLIN, revents: 0 };
-        raw(unsafe { syscall(SYS_poll, &mut p, 1, ms) })?;
-        drain_wake();
-    }
-}
-fn drain_wake() {
-    if let Some(Ok(r)) = RUNTIME.get() {
-        let mut n = 0u64;
-        unsafe { syscall(SYS_read, r.wake, &mut n, 8); }
-    }
+    if events & EPOLLIN != 0 && TOKENS.lock().map_err(|_| EIO)?.buffered(id) != 0 { return Ok(()); }
+    runtime()?.wait(id, Op::Await(events), deadline.left()?).map(|_| ())
 }
 fn retry(id: u64, op: Op, dontwait: bool, events: i32) -> Result<Reply> {
     retry_until(id, op, dontwait, events, &Deadline::socket(id, events == EPOLLOUT, dontwait)?)
 }
 fn retry_until(id: u64, op: Op, dontwait: bool, _events: i32, deadline: &Deadline) -> Result<Reply> {
     if dontwait || !blocking(id)? { return call(id, op); }
-    let left = deadline.budget.map(|b| b.checked_sub(deadline.start.elapsed()).ok_or(EAGAIN)).transpose()?;
-    call(id, Op::Wait(Box::new(op), left))
+    runtime()?.wait(id, op, deadline.left()?)
 }
 fn maybe_sigpipe(res: &Result<Reply>, flags: i32) {
     if matches!(res, Err(EPIPE)) && flags & MSG_NOSIGNAL == 0 {
@@ -773,9 +756,10 @@ pub unsafe extern "C" fn ntcp_managed_connect(fd: i32, p: *const sockaddr, len: 
         let deadline = Deadline::socket(id, true, false)?;
         let remote = unsafe { address(p, len)? };
         match call(id, Op::Connect(remote)) {
-            Err(EINPROGRESS) if blocking(id)? => retry_until(id, Op::FinishConnect, false, EPOLLOUT, &deadline)
+            // EALREADY: another connect has started it and was interrupted or timed out.
+            Err(started @ (EINPROGRESS | EALREADY)) if blocking(id)? => retry_until(id, Op::FinishConnect, false, EPOLLOUT, &deadline)
                 .map(|_| 0)
-                .map_err(|e| if e == EAGAIN { EINPROGRESS } else { e }),
+                .map_err(|e| if e == EAGAIN { started } else { e }),
             result => result.map(|_| 0),
         }
     }) as i32
@@ -1810,10 +1794,10 @@ mod tests {
             assert_eq!(timeout_micros(v), want);
         }
         let mut dl = Deadline { start: std::time::Instant::now(), budget: Some(std::time::Duration::from_micros(u64::MAX)) };
-        assert_eq!(dl.poll_ms(), Ok(10));
+        assert!(dl.left().unwrap().is_some_and(|left| left > std::time::Duration::from_secs(1 << 40)));
         dl.budget = Some(std::time::Duration::from_millis(20));
         std::thread::sleep(std::time::Duration::from_millis(35));
-        assert_eq!((dl.poll_ms(), dl.poll_ms()), (Err(EAGAIN), Err(EAGAIN)));
+        assert_eq!((dl.left(), dl.left()), (Err(EAGAIN), Err(EAGAIN)));
         let (tfd, tok) = token(SOCK_CLOEXEC | SOCK_NONBLOCK).unwrap();
         assert!(tok.matches(tfd) && (unsafe { syscall(SYS_fcntl, tfd, F_GETFD) } & FD_CLOEXEC as i64) != 0);
         unsafe { syscall(SYS_close, tfd); }

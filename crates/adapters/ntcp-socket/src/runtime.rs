@@ -64,6 +64,10 @@ pub enum Op {
     New(i32),
     NewDomain(i32, i32),
     Wait(Box<Op>, Option<std::time::Duration>),
+    /// Ends the request of this caller early. See `waiter`.
+    Withdraw(std::sync::Arc<Waiter>),
+    /// Succeeds when the socket is ready for one of these events.
+    Await(i32),
     FinishConnect,
     SetFastOpenClientEnabled(bool),
     SetFastOpenClientDefaultPolicy(FastOpenClientPolicy),
@@ -219,6 +223,8 @@ struct Request {
     deadline: Option<MonotonicTime>,
     send: Option<LogicalSend>,
     closing: Option<(ConnectionId, LingerWait)>,
+    /// Wakes a caller that sleeps in `Runtime::wait`. After `reply`, which must be gone by then.
+    waiter: Option<Answer>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LingerWait {
@@ -240,7 +246,6 @@ impl LingerWait {
 }
 pub struct Runtime {
     tx: SyncSender<Request>,
-    pub wake: i32,
     pub family: i32,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -250,8 +255,6 @@ pub struct Runtime {
 impl Runtime {
     #[cfg(test)]
     pub(crate) fn in_memory_test() -> Self {
-        let wake = unsafe { syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC) as i32 };
-        assert!(wake >= 0);
         let (tx, rx) = mpsc::sync_channel::<Request>(REQUESTS);
         std::thread::spawn(move || {
             set_internal(true);
@@ -268,7 +271,7 @@ impl Runtime {
                 let _ = request.reply.send(result);
             }
         });
-        Self { tx, wake, family: AF_INET, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None }
+        Self { tx, family: AF_INET, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None }
     }
 
     pub fn start(config: SocketConfig) -> Result<Self> {
@@ -288,8 +291,6 @@ impl Runtime {
         }))
     }
     fn spawn(start: impl FnOnce() -> Result<Owner> + Send + 'static + std::panic::UnwindSafe) -> Result<Self> {
-        let wake = unsafe { syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC) as i32 };
-        if wake < 0 { return Err(errno()); }
         let (tx, rx) = mpsc::sync_channel(REQUESTS);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -301,23 +302,19 @@ impl Runtime {
                 let _ = std::panic::catch_unwind(|| match start() {
                     Ok(mut owner) => {
                         let _ = ready_tx.send(Ok(crate::ip::family(owner.local)));
-                        owner.run(rx, wake, &stopping);
+                        owner.run(rx, &stopping);
                     }
                     Err(e) => { let _ = ready_tx.send(Err(e)); }
                 });
-                signal(wake);
                 crate::bell::ring_all();
             });
-        let worker = match spawned {
-            Ok(w) => w,
-            Err(_) => { unsafe { syscall(SYS_close, wake) }; return Err(EAGAIN); }
-        };
+        let worker = spawned.map_err(|_| EAGAIN)?;
         let family = match ready_rx.recv().unwrap_or(Err(EIO)) {
             Ok(f) => f,
-            Err(e) => { close_failed_startup(worker, wake); return Err(e); }
+            Err(e) => { let _ = worker.join(); return Err(e); }
         };
         Ok(Self {
-            tx, wake, family, stop, worker: Mutex::new(Some(worker)),
+            tx, family, stop, worker: Mutex::new(Some(worker)),
             #[cfg(test)] virtual_clocks: None,
         })
     }
@@ -329,7 +326,6 @@ impl Runtime {
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
-        signal(self.wake);
         if let Ok(mut w) = self.worker.lock() && let Some(w) = w.take() { let _ = w.join(); }
     }
     pub fn call(&self, id: u64, op: Op) -> Result<Reply> {
@@ -344,25 +340,34 @@ impl Runtime {
         self.call_once(id, op)
     }
     fn call_once(&self, id: u64, op: Op) -> Result<Reply> {
+        self.submit(id, op, None)?.recv().unwrap_or(Err(EIO))
+    }
+    /// Lets the calling thread wait for its socket, until `left` is over or a signal ends the call.
+    pub fn wait(&self, id: u64, op: Op, left: Option<std::time::Duration>) -> Result<Reply> {
+        let send = matches!(op, Op::Send(..) | Op::SendTo(..));
+        let waiter = std::sync::Arc::new(Waiter::default());
+        let answer = self.submit(id, Op::Wait(Box::new(op), left), Some(waiter.answer()))?;
+        if !waiter.sleep(left.is_some(), send) {
+            // This fails only when the loop is over, and then it has let go of every request.
+            let _ = self.submit(id, Op::Withdraw(waiter), None);
+        }
+        answer.recv().unwrap_or(Err(EIO))
+    }
+    fn submit(&self, id: u64, op: Op, waiter: Option<Answer>) -> Result<Receiver<Result<Reply>>> {
         if self.stop.load(Ordering::Acquire) { return Err(ECANCELED); }
         let (reply, rx) = mpsc::sync_channel(1);
         let deadline = if let Op::Wait(_, Some(d)) = &op { self.monotonic_now().checked_add(*d) } else { None };
-        let request = Request { id, op, reply, deadline, send: None, closing: None };
+        let request = Request { id, op, reply, deadline, send: None, closing: None, waiter };
         // Waits for room, which each pass of the loop makes. EAGAIN would say something about
         // the socket that nobody has looked at.
         self.tx.send(request).map_err(|_| EIO)?;
-        rx.recv().unwrap_or(Err(EIO))
+        Ok(rx)
     }
 }
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.stop();
-        unsafe { syscall(SYS_close, self.wake); }
     }
-}
-fn close_failed_startup(worker: std::thread::JoinHandle<()>, wake: i32) {
-    let _ = worker.join();
-    unsafe { syscall(SYS_close, wake) };
 }
 pub fn signal(fd: i32) {
     let one = 1u64;
@@ -998,6 +1003,10 @@ impl Owner {
     // "Insufficient resources" is ENOBUFS, as on Linux. EAGAIN would tell a caller that its
     // timeout has passed, or make it try again at once.
     fn admit_request(&mut self, mut r: Request) {
+        if let Op::Withdraw(waiter) = &r.op {
+            if let Some(request) = self.pending.withdraw(r.id, waiter) { self.conclude(*request, EINTR); }
+            return;
+        }
         // A close takes effect in its first turn, so it is refused before that or not at all.
         let refused = matches!(r.op, Op::Close) && self.admission_full(&r);
         if !refused && self.service(&mut r) { return; }
@@ -1184,7 +1193,7 @@ impl Owner {
         }
         Ok(())
     }
-    fn run(&mut self, rx: Receiver<Request>, wake: i32, stop: &std::sync::atomic::AtomicBool) {
+    fn run(&mut self, rx: Receiver<Request>, stop: &std::sync::atomic::AtomicBool) {
         assert!(self.egress.is_some());
         let mut input = vec![0; 65535 + self.link_offset()];
         let mut after_output = Vec::with_capacity(BUDGET);
@@ -1234,7 +1243,6 @@ impl Owner {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
             }
-            signal(wake);
         }
         for (arrival, request, _) in after_output { self.pending.put_back(arrival, request); }
         let error = if stop.load(Ordering::Acquire) { ECANCELED } else { EIO };
@@ -2768,6 +2776,9 @@ impl Owner {
                     Handle::Fresh => 0,
                     Handle::Listener(_) => return Err(EINVAL),
                 };
+            }
+            Op::Await(events) => {
+                if self.refresh_readiness(id)? & (events | EPOLLERR | EPOLLHUP) == 0 { return Err(EAGAIN); }
             }
             Op::Ready => {
                 out.value = self.refresh_readiness(id)?;

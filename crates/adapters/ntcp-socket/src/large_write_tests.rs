@@ -6,7 +6,7 @@ use crate::timestamping as ts;
 pub(super) fn logical_request(a: &mut Owner, id: u64, op: Op) -> (Request, Receiver<Result<Reply>>) {
     a.execute(id, Op::Flags(F_SETFL, 0)).unwrap();
     let (reply, rx) = mpsc::sync_channel(1);
-    (Request { id, op: Op::Wait(Box::new(op), None), reply, deadline: None, send: None, closing: None }, rx)
+    (Request { id, op: Op::Wait(Box::new(op), None), reply, deadline: None, send: None, closing: None, waiter: None }, rx)
 }
 pub(super) fn advance(a: &mut Owner, b: &mut Owner) { pump(a, b); b.advance_clock(210_000); b.endpoint.on_timeout(b.now(), BUDGET).unwrap(); pump(a, b); }
 fn zc_ranges(o: &Owner, id: u64) -> Vec<(u32, u32)> { o.sockets[&id].completions.iter().filter_map(Completion::range).collect() }
@@ -63,7 +63,7 @@ fn logical_faults_max_count_close_later_page_fault_and_lowat() {
         match mode {
             0 => { a.execute(c, Op::Shutdown(SHUT_WR)).unwrap(); assert!(a.service(&mut req)); }
             1 => { a.pending.push_back(req); a.execute(c, Op::Close).unwrap(); }
-            _ => { a.pending.push_back(req); a.enable_egress(1, None).unwrap(); let (_tx, ch) = mpsc::sync_channel(1); a.run(ch, -1, &std::sync::atomic::AtomicBool::new(true)); }
+            _ => { a.pending.push_back(req); a.enable_egress(1, None).unwrap(); let (_tx, ch) = mpsc::sync_channel(1); a.run(ch, &std::sync::atomic::AtomicBool::new(true)); }
         }
         assert_eq!(rx.recv().unwrap().unwrap().value, SPACE as i32);
     }

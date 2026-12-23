@@ -103,17 +103,7 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
     let dontwait = !blocking(id)?;
     let mut deadline = Deadline::socket(id, false, false)?;
     let input = TOKENS.lock().map_err(|_| EIO)?.get(&fd).ok_or(EBADF)?.input.clone();
-    let mut bytes = loop {
-        match input.bytes.try_lock() {
-            Ok(bytes) => break bytes,
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(EIO),
-            Err(std::sync::TryLockError::WouldBlock) if dontwait => return Err(EAGAIN),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                deadline.poll_ms()?;
-                std::thread::yield_now();
-            }
-        }
-    };
+    let mut bytes = lock_input(&input, id, 0, &deadline)?;
     loop {
         let events = pipe_poll(output, POLLOUT, 0)?;
         if events & POLLERR != 0 {

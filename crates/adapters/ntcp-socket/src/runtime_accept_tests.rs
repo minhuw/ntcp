@@ -31,7 +31,7 @@ fn held_child(siblings: usize, flags: i32) -> (Owner, u64, ConnectionId, Arc<Mut
 fn held_ack_accept_takes_children_immediately_in_order_and_drains() {
     let accept_one = |b: &mut Owner, l: u64| {
         let (reply, rx) = mpsc::sync_channel(1);
-        let mut req = Request { id: l, op: Op::Wait(Box::new(Op::Accept(SOCK_NONBLOCK)), None), reply, deadline: None, send: None, closing: None };
+        let mut req = Request { id: l, op: Op::Wait(Box::new(Op::Accept(SOCK_NONBLOCK)), None), reply, deadline: None, send: None, closing: None, waiter: None };
         assert!(b.service(&mut req)); rx.recv().unwrap().unwrap().value as u64
     };
     let check_acks = |st: &Arc<Mutex<MockIoState>>, n: usize| {

@@ -76,11 +76,11 @@ fn start_open(a: &mut Owner, client: u64, mode: Open, remote: SocketAddr, blocki
     let (reply, rx) = mpsc::sync_channel(1);
     if blocking && mode.connect() {
         assert_eq!(a.execute(client, Op::Connect(remote)).unwrap_err(), EINPROGRESS);
-        let mut req = Request { id: client, op: Op::Wait(Box::new(Op::FinishConnect), None), reply, deadline: None, send: None, closing: None };
+        let mut req = Request { id: client, op: Op::Wait(Box::new(Op::FinishConnect), None), reply, deadline: None, send: None, closing: None, waiter: None };
         assert!(!a.service(&mut req));
         return (req, rx);
     }
-    let mut req = Request { id: client, op: Op::Wait(Box::new(mode.op(remote)), None), reply, deadline: None, send: None, closing: None };
+    let mut req = Request { id: client, op: Op::Wait(Box::new(mode.op(remote)), None), reply, deadline: None, send: None, closing: None, waiter: None };
     if blocking { assert!(!a.service(&mut req)); if !mode.connect() { assert_eq!(req.send.as_ref().unwrap().accepted, if mode.warm() { 5 } else { 0 }); } }
     else if mode.warm() { assert_eq!(a.execute(client, mode.op(remote)).unwrap().value, 5); } else { assert_eq!(a.execute(client, mode.op(remote)).unwrap_err(), EINPROGRESS); }
     (req, rx)

@@ -155,8 +155,8 @@ fn clock_routes_tfo_control_and_tcp_info_prefix() {
     let (mut a, _, c, _, _) = pair(); let full = a.execute(c, Op::Transport(1)).unwrap().bytes; assert_eq!(full.len(), 280);
     for req in [0, 1, 192, 280, 512] { assert_eq!(a.execute(c, Op::TransportPrefix(1, req)).unwrap().bytes, full[..req.min(280)]); }
     a.execute(c, Op::Flags(F_SETFL, 0)).unwrap(); let (reply, _) = mpsc::sync_channel(1);
-    for _ in 0..a.request_limit() { let mut r = Request { id: c, op: Op::Wait(Box::new(Op::Read(1)), None), reply: reply.clone(), deadline: None, send: None, closing: None }; assert!(!a.service(&mut r)); a.pending.push_back(r); }
-    let (rtx, rrx) = mpsc::sync_channel(1); let mut ctrl = Request { id: 0, op: Op::SetFastOpenClientEnabled(false), reply: rtx, deadline: None, send: None, closing: None };
+    for _ in 0..a.request_limit() { let mut r = Request { id: c, op: Op::Wait(Box::new(Op::Read(1)), None), reply: reply.clone(), deadline: None, send: None, closing: None, waiter: None }; assert!(!a.service(&mut r)); a.pending.push_back(r); }
+    let (rtx, rrx) = mpsc::sync_channel(1); let mut ctrl = Request { id: 0, op: Op::SetFastOpenClientEnabled(false), reply: rtx, deadline: None, send: None, closing: None, waiter: None };
     assert!(!a.admission_full(&ctrl) && a.service(&mut ctrl) && rrx.try_recv().unwrap().is_ok());
 }
 
@@ -279,16 +279,16 @@ fn connect_timeouts_keepalive_detached_buffers_transfer_and_freebind() {
 fn close_queue_backpressure_and_startup_failure_join() {
     if !run_child("runtime::tests::close_queue_backpressure_and_startup_failure_join", "NTCP_TEST_STARTUP_CLOSE_CHILD") { return; }
     let (tx, rx) = mpsc::sync_channel(REQUESTS);
-    for _ in 0..REQUESTS { let (reply, _) = mpsc::sync_channel(1); tx.send(Request { id: 1, op: Op::Ready, reply, deadline: None, send: None, closing: None }).unwrap(); }
-    let rt = Runtime { tx, wake: -1, family: AF_INET, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None };
+    for _ in 0..REQUESTS { let (reply, _) = mpsc::sync_channel(1); tx.send(Request { id: 1, op: Op::Ready, reply, deadline: None, send: None, closing: None, waiter: None }).unwrap(); }
+    let rt = Runtime { tx, family: AF_INET, stop: Default::default(), worker: Mutex::new(None), virtual_clocks: None };
     let caller = std::thread::spawn(move || rt.call(1, Op::Close));
     for _ in 0..REQUESTS { assert!(matches!(rx.recv().unwrap().op, Op::Ready)); }
     let req = rx.recv().unwrap(); assert!(matches!(req.op, Op::Close)); req.reply.send(Ok(Reply::default())).unwrap(); assert!(caller.join().unwrap().is_ok());
-    let (wake, (tx, rx), open) = (unsafe { syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC) as i32 }, mpsc::sync_channel(0), Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    let obs = open.clone();
-    let w = std::thread::spawn(move || { rx.recv().unwrap(); obs.store(unsafe { syscall(SYS_fcntl, wake, F_GETFD) } >= 0, Ordering::SeqCst); signal(wake); });
-    let cl = std::thread::spawn(move || close_failed_startup(w, wake)); tx.send(()).unwrap(); cl.join().unwrap();
-    assert!(open.load(Ordering::SeqCst) && unsafe { syscall(SYS_fcntl, wake, F_GETFD) } == -1);
+    // A failed start has joined its worker.
+    let workers = || std::fs::read_dir("/proc/self/task").unwrap().filter(|t| {
+        std::fs::read_to_string(t.as_ref().unwrap().path().join("comm")).is_ok_and(|name| name.trim() == "ntcp-socket")
+    }).count();
+    for _ in 0..20 { assert!(Runtime::spawn(|| Err(EADDRINUSE)).is_err_and(|e| e == EADDRINUSE) && workers() == 0); }
 }
 
 #[test]
@@ -406,6 +406,7 @@ fn short_write_single_tx_chunk_nonblocking_and_blocking() {
         deadline: None,
         send: None,
         closing: None,
+        waiter: None,
     };
     assert!(a.service(&mut nb));
     let n = rx.recv().unwrap().unwrap().value as usize;
@@ -461,6 +462,7 @@ fn send_advances_endpoint_clock_before_user_timeout_anchor() {
         deadline: None,
         send: None,
         closing: None,
+        waiter: None,
     };
     assert!(a.service(&mut req));
     assert_eq!(rx.recv().unwrap().unwrap().value, data.len() as i32);
@@ -545,6 +547,7 @@ fn blocking_read_req(id: u64, cap: usize) -> (Request, mpsc::Receiver<Result<Rep
         deadline: None,
         send: None,
         closing: None,
+        waiter: None,
     };
     (req, rx)
 }

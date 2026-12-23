@@ -2,7 +2,7 @@
 use super::*;
 
 fn native_owner(cfg: EndpointConfig) -> Owner { let l = Ipv4Addr::new(10, 73, 0, 2); Owner::with_config(l, (l, 32), [2; 32], None, cfg).unwrap() }
-fn req(id: u64, op: Op) -> (Request, Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op, reply, deadline: None, send: None, closing: None }, rx) }
+fn req(id: u64, op: Op) -> (Request, Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op, reply, deadline: None, send: None, closing: None, waiter: None }, rx) }
 fn close_full_listener(start: impl FnOnce() -> Owner + Send + 'static + std::panic::UnwindSafe) {
     let (tx, rx) = mpsc::sync_channel(1);
     let rt = std::sync::Arc::new(Runtime::spawn(move || {
@@ -146,6 +146,79 @@ mod packet_admission {
         let waiting = b.pending.len();
         b.execute(pairs[7].1, Op::Close).unwrap();
         assert!(readers[7].iter().all(|rx| rx.try_recv().unwrap().unwrap_err() == EBADF) && b.pending.len() == waiting - 3);
+    }
+
+    /// A caller that may be interrupted: its request, and what it does when a signal comes.
+    fn caller(o: &mut Owner, id: u64, op: Op) -> (std::sync::Arc<Waiter>, Receiver<Result<Reply>>) {
+        let waiter = std::sync::Arc::new(Waiter::default());
+        let (mut r, rx) = req(id, Op::Wait(Box::new(op), None));
+        r.waiter = Some(waiter.answer());
+        o.admit_request(r);
+        (waiter, rx)
+    }
+    fn withdraw(o: &mut Owner, id: u64, waiter: &std::sync::Arc<Waiter>) { o.admit_request(req(id, Op::Withdraw(waiter.clone())).0); }
+
+    #[test]
+    fn a_withdrawn_request_has_one_answer_and_takes_nothing_with_it() {
+        let (mut a, mut b, clients, servers) = pair(NetProfile::Pipeline, 128);
+        let (client, server) = (clients[0], servers[0]);
+        let answer = |rx: &Receiver<Result<Reply>>| rx.try_recv().unwrap().map(|r| r.bytes);
+        // Few waiters, and so many that they do not all have a turn in each pass.
+        b.execute(server, Op::Flags(F_SETFL, 0)).unwrap();
+        a.execute(client, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
+        for (crowd, gone) in [(2, vec![0]), (50, vec![0, 24, 47])] {
+            let mut callers: Vec<_> = (0..crowd).map(|_| caller(&mut b, server, Op::Read(8))).collect();
+            // The oldest, one in the middle and the youngest go. The others keep their order.
+            for at in gone {
+                let (waiter, rx) = callers.remove(at);
+                assert!(rx.try_recv().is_err());
+                withdraw(&mut b, server, &waiter);
+                assert_eq!(answer(&rx), Err(EINTR));
+                assert!(waiter.sleep(false, false) && b.pending.len() == callers.len());
+                withdraw(&mut b, server, &waiter);
+            }
+            // Data for the oldest that is left. A withdrawal that comes too late changes nothing.
+            for (i, (waiter, rx)) in callers.iter().enumerate() {
+                a.execute(client, Op::Write(vec![i as u8; 8])).unwrap();
+                exchange(&mut a, &mut b);
+                b.step_once().unwrap();
+                withdraw(&mut b, server, waiter);
+                assert_eq!(answer(rx), Ok(vec![i as u8; 8]), "{i} of {crowd}");
+                exchange(&mut a, &mut b);
+            }
+            assert!(b.pending.is_empty());
+        }
+        // A send tells what it has transferred, and the stream goes on from there.
+        let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        let (waiter, rx) = caller(&mut b, server, Op::Send(vec![(data.as_ptr() as usize, data.len())], 0));
+        b.step_once().unwrap();
+        assert!(rx.try_recv().is_err());
+        withdraw(&mut b, server, &waiter);
+        let sent = rx.try_recv().unwrap().unwrap().value as usize;
+        assert!(sent != 0 && sent < data.len());
+        let (waiter, rx) = caller(&mut b, server, Op::Send(vec![(data[sent..].as_ptr() as usize, 1000)], 0));
+        withdraw(&mut b, server, &waiter);
+        assert_eq!(rx.try_recv().unwrap().unwrap_err(), EINTR);
+        let mut read = 0;
+        while read < sent {
+            exchange(&mut a, &mut b);
+            let bytes = a.execute(client, Op::Read(BYTES)).unwrap().bytes;
+            assert_eq!(bytes, data[read..read + bytes.len()]);
+            read += bytes.len();
+        }
+        assert_eq!((read, a.execute(client, Op::Read(1)).unwrap_err()), (sent, EAGAIN));
+        // A connect goes on without its caller, and nobody else is there to finish it.
+        let l = listen_at(&mut b, 8082, 1);
+        let c = new(&mut a, 0);
+        assert_eq!(a.execute(c, Op::Connect("192.0.2.2:8082".parse().unwrap())).unwrap_err(), EINPROGRESS);
+        let (waiter, rx) = caller(&mut a, c, Op::FinishConnect);
+        withdraw(&mut a, c, &waiter);
+        assert_eq!(rx.try_recv().unwrap().unwrap_err(), EINTR);
+        assert_eq!(a.execute(c, Op::Connect("192.0.2.2:8082".parse().unwrap())).unwrap_err(), EALREADY);
+        exchange(&mut a, &mut b);
+        assert!(b.execute(l, Op::Accept(0)).is_ok() && a.execute(c, Op::Await(EPOLLOUT)).is_ok());
+        assert!(a.execute(c, Op::Connect("192.0.2.2:8082".parse().unwrap())).is_ok());
+        assert_eq!(a.execute(c, Op::Connect("192.0.2.2:8082".parse().unwrap())).unwrap_err(), EISCONN);
     }
 
     #[test]

@@ -363,6 +363,7 @@ impl Owner {
             if continuing { send.batch_turns += 1; }
             let _ = self.refresh_readiness(request.id);
             self.touch(request.id);
+            if send.accepted != 0 && !send.wait_handshake && let Some(waiter) = &request.waiter { waiter.partial(); }
             request.send = Some(send);
             return false;
         }

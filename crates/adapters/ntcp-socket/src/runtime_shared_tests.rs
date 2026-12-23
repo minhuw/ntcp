@@ -12,7 +12,7 @@ fn attach(o: &mut Owner, limit: usize, segs: usize) -> Shared {
     o.enable_egress(4, None).unwrap(); st
 }
 fn cid(a: &Owner, id: u64) -> ConnectionId { let Handle::Connection(c) = a.sockets[&id].handle else { panic!() }; c }
-fn req(id: u64, op: Op) -> (Request, mpsc::Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op, reply, deadline: None, send: None, closing: None }, rx) }
+fn req(id: u64, op: Op) -> (Request, mpsc::Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op, reply, deadline: None, send: None, closing: None, waiter: None }, rx) }
 fn try_send_zc(a: &mut Owner, id: u64, srcs: Vec<(usize, usize)>) -> Result<i32> {
     let (mut r, rx) = req(id, Op::Send(srcs, MSG_ZEROCOPY));
     for _ in 0..2 * BUDGET { if a.service(&mut r) { return rx.recv().unwrap().map(|rep| rep.value); } }

@@ -72,7 +72,7 @@ fn pair_with_ecn(ecn: bool) -> Pair {
 }
 fn send_zc(a: &mut Owner, id: u64, ptr: *const u8, len: usize) {
     let (reply, rx) = mpsc::sync_channel(1);
-    let mut r = Request { id, op: Op::Send(vec![(ptr as usize, len)], MSG_ZEROCOPY), reply, deadline: None, send: None, closing: None };
+    let mut r = Request { id, op: Op::Send(vec![(ptr as usize, len)], MSG_ZEROCOPY), reply, deadline: None, send: None, closing: None, waiter: None };
     assert!(a.service(&mut r) && rx.recv().unwrap().unwrap().value == len as i32);
 }
 fn verify_zc(a: &mut Owner, b: &mut Owner, c: u64, srv: u64, sa: &Wire, sb: &Wire, ipv6: bool) {

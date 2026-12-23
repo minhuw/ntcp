@@ -46,7 +46,7 @@ fn rx_stamp(value: u64) -> PacketTimestamp {
 }
 fn connection(o: &Owner, id: u64) -> ConnectionId { let Handle::Connection(c) = o.sockets[&id].handle else { panic!() }; c }
 fn advance(o: &mut Owner, d: u64) { o.test_now = Some(o.now() + d); }
-fn req(id: u64, op: Op) -> (Request, mpsc::Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op, reply, deadline: None, send: None, closing: None }, rx) }
+fn req(id: u64, op: Op) -> (Request, mpsc::Receiver<Result<Reply>>) { let (reply, rx) = mpsc::sync_channel(1); (Request { id, op, reply, deadline: None, send: None, closing: None, waiter: None }, rx) }
 fn datagram(f: &[u8]) -> &[u8] { &f[14..14 + usize::from(u16::from_be_bytes([f[16], f[17]]))] }
 fn mtu(o: &mut Owner, s: u64) -> i32 { o.execute(s, Op::Get(IPPROTO_IP, IP_MTU)).unwrap().value }
 fn ingress(o: &mut Owner, st: &Wire, ip: &[u8]) {
@@ -150,7 +150,7 @@ fn receive_errors_tx_timestamp_eviction_fallback_and_output_error() {
     a.execute(c, Op::Set(SOL_SOCKET, SO_SNDBUF, 1000)).unwrap(); a.execute(c, Op::Set(SOL_SOCKET, SO_ZEROCOPY, 1)).unwrap(); a.execute(c, Op::Flags(F_SETFL, 0)).unwrap();
     let bytes = vec![7u8; 150000]; let (mut r, res) = req(c, Op::Wait(Box::new(Op::Send(vec![(bytes.as_ptr() as usize, 150000)], MSG_ZEROCOPY)), None));
     assert!(!a.service(&mut r)); a.pending.push_back(r); st.lock().unwrap().output_error = Some(io::ErrorKind::BrokenPipe);
-    let (_tx, rx) = mpsc::sync_channel(1); a.run(rx, -1, &std::sync::atomic::AtomicBool::new(false));
+    let (_tx, rx) = mpsc::sync_channel(1); a.run(rx, &std::sync::atomic::AtomicBool::new(false));
     assert_eq!((res.recv().unwrap().unwrap().value, a.sockets[&c].zc_reserved), (4344, 0));
 }
 
@@ -377,7 +377,7 @@ fn scheduled_refill_isolation_rx_retention_linger_gso_and_clock() {
     st.lock().unwrap().push_rx(f);
     let (tx, rx) = mpsc::sync_channel(2);
     let reps: Vec<_> = [Op::Read(100), Op::Write(vec![2; 71])].into_iter().map(|op| { let (r, res) = req(srv, op); tx.send(r).unwrap(); res }).collect();
-    drop(tx); let before = b.clock_reads; b.run(rx, -1, &std::sync::atomic::AtomicBool::new(false));
+    drop(tx); let before = b.clock_reads; b.run(rx, &std::sync::atomic::AtomicBool::new(false));
     assert_eq!((reps[0].recv().unwrap().unwrap().bytes, reps[1].recv().unwrap().unwrap().value, b.clock_reads - before), (vec![1; 18], 71, 24));
 }
 

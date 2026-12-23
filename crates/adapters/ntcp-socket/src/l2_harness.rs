@@ -183,6 +183,7 @@ impl Node {
             deadline,
             send: None,
             closing: None,
+            waiter: None,
         };
         PendingOp { req, rx }
     }
