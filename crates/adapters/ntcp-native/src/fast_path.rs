@@ -12054,7 +12054,6 @@ mod tests {
             assert!(matches!(h.server.try_write(s1, b"after", WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));
             assert!(matches!(h.server.write_turn(s1, b"after", true, || now), Err(Error::WouldBlock(BlockReason::SendBuffer))));
             assert!(matches!(h.server.try_write_vectored(s1, &[std::io::IoSlice::new(b"after")]), Err(Error::WouldBlock(BlockReason::SendBuffer))));
-            assert!(matches!(h.server.shutdown_write(s1), Err(Error::NoMemory)));
             assert!(matches!(h.server.set_nodelay(s1, true), Err(Error::NoMemory)));
             let pr = h.server.push(s1, now).unwrap();
             assert!(pr.transmitted == 0 && pr.tx_blocked && !pr.more && pr.more_work && !h.server.is_stopped());

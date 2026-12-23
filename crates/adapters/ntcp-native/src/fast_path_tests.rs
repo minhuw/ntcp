@@ -944,6 +944,112 @@ fn writer_waiting_on_a_blocked_handoff_is_woken_when_it_is_through() {
     }
 }
 
+/// What each way to write answers.
+fn write_answers(net: &mut Network<TestIo>, id: ConnId) -> Vec<String> {
+    let now = net.now;
+    let slices = [std::io::IoSlice::new(b"la"), std::io::IoSlice::new(b"te")];
+    vec![
+        format!("{:?}", net.try_write(id, b"late", WriteOptions::default())),
+        format!("{:?}", net.write_turn(id, b"late", true, || now)),
+        format!("{:?}", net.write_turn(id, &[0; 4_000], true, || now)),
+        format!("{:?}", net.write_turn_vectored(id, &slices, true, || now)),
+        format!("{:?}", net.try_write_vectored(id, &slices)),
+        format!("{:?}", net.try_write_shared(id, &mut Payload::from_vec(b"late".to_vec()))),
+    ]
+}
+
+/// A shutdown while memory pressure keeps the connection from the cold path takes effect for the
+/// caller at once and for the peer after all that was written before it.
+#[test]
+fn shutdown_write_waits_for_a_blocked_handoff() {
+    let refused = {
+        let mut h = FastPathHarness::builder().build();
+        h.server.shutdown_write(h.s).unwrap();
+        write_answers(&mut h.server, h.s)
+    };
+    assert!(refused.iter().all(|r| r.starts_with("Err")), "{refused:?}");
+
+    for (then, waits) in [
+        ("drive", true),
+        ("shut down again", true),
+        ("push", true),
+        ("push", false),
+        ("close", true),
+        ("abort", true),
+    ] {
+        let mut h = FastPathHarness::builder().connect(false).port(7040).build_with(
+            |_| {},
+            |cfg| cfg.tcp.connection.adaptive_ack = false,
+        );
+        let pairs = h.connect_n(1, false);
+        let (c, s) = pairs[0];
+        h.graduate_zero_cold_tx(&pairs);
+        let core_slot = h.server.connections[s.slot()].value.as_ref().unwrap().core.index() as u32;
+        let now = h.now;
+        assert_eq!(h.server.write_turn(s, &[7; 1_000], true, || now).unwrap().0, 1_000);
+        let base = h.server.endpoint.buffer_bytes();
+        let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+        h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+        assert!(matches!(h.server.set_nodelay(s, true), Err(Error::NoMemory)));
+        assert!(h.server.is_fast_path_handoff_pending(core_slot));
+        if waits {
+            // This writer would be woken once the handoff is through.
+            let refused = h.server.try_write(s, b"late", WriteOptions::default());
+            assert!(matches!(refused, Err(Error::WouldBlock(BlockReason::SendBuffer))));
+        }
+        drain_all_events(&mut h.server);
+
+        h.server.shutdown_write(s).unwrap();
+        assert_eq!(write_answers(&mut h.server, s), refused, "{then}");
+        // `readiness` leaves a waiting writer too. Without one, and without time for a timeout, the
+        // connection is fit for the fast path again after "push".
+        assert!(!waits || !h.server.readiness(s).unwrap().writable);
+        for _ in 0..if then == "push" { 0 } else { 5 } {
+            let now = h.tick(1_000);
+            assert!(!h.server.drive(now, BUDGET).unwrap().more_work, "{then}");
+            assert!(h.server.next_deadline().unwrap() > now, "{then}: a caller would spin");
+        }
+        assert!(h.server.is_fast_path_handoff_pending(core_slot));
+        assert_eq!(write_answers(&mut h.server, s), refused, "{then}");
+        match then {
+            "shut down again" => h.server.shutdown_write(s).unwrap(),
+            "close" => h.server.close(s).unwrap(),
+            "abort" => h.server.abort(s).unwrap(),
+            _ => {}
+        }
+        h.server.endpoint.leave_buffer_memory();
+        if then == "push" {
+            // Completes the handoff before a drive carries the shutdown out.
+            h.server.push(s, h.now).unwrap();
+            assert!(!h.server.is_fast_path_handoff_pending(core_slot));
+            assert!(!waits || !h.server.readiness(s).unwrap().writable);
+        }
+        let mut events = drain_all_events(&mut h.server);
+        assert_eq!(write_answers(&mut h.server, s), refused, "{then}");
+
+        let (mut got, mut end) = (0, None);
+        for _ in 0..400 {
+            h.step(5_000);
+            events.extend(drain_all_events(&mut h.server));
+            match h.client.try_read_len(c, &mut [0; 2_048]) {
+                Ok(0) => { end = Some("EOF"); break }
+                Ok(n) => got += n,
+                Err(Error::WouldBlock(_)) => {}
+                Err(_) => { end = Some("reset"); break }
+            }
+        }
+        let wanted = if then == "abort" { "reset" } else { "EOF" };
+        assert_eq!((got, end), (1_000, Some(wanted)), "{then}");
+        assert!(!events.contains(&Event::Writable(s)), "{then}: {events:?}");
+        if !matches!(then, "close" | "abort") {
+            h.server.shutdown_write(s).unwrap();
+            h.client.try_write(c, b"half open", WriteOptions::default()).unwrap();
+            h.step(5_000);
+            assert_eq!(read_all_len(&mut h.server, s), b"half open");
+        }
+    }
+}
+
 /// Two requests that arrive swapped leave the receiver a report of the gap that the second one has
 /// closed again. The next departure settles it, also when it is a TSO group.
 #[test]
