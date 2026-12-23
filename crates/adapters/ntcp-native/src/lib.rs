@@ -480,6 +480,9 @@ pub struct Network<P: PacketIo> {
     ipv4_header: ntcp_ip::TcpHeaderCache,
     tx_completion: ntcp_io::TxCompletion,
     tx_epoch: u64,
+    // When to try again what the backend refused for a while
+    // (`PacketIo::tx_retry_later`), and the epoch of the drive it refused.
+    tx_retry: (u64, Instant),
     tx_submitted: u64,
     tcp_delta: u64,
     segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
@@ -1116,6 +1119,7 @@ impl<P: PacketIo> Network<P> {
             ipv4_header: Default::default(),
             tx_completion,
             tx_epoch: 1,
+            tx_retry: (0, 0),
             tx_submitted: 0,
             tcp_delta: 0,
             segmentation,

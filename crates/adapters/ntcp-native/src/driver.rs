@@ -1,4 +1,5 @@
 use super::*;
+use crate::fast_path_core::ticks_from_us;
 use crate::inbox::Handed;
 use ntcp::DropReason;
 use ntcp::RxFrame;
@@ -1061,10 +1062,13 @@ impl<P: PacketIo> Network<P> {
         if self.stopped {
             return None;
         }
-        if self.work_pending() {
-            return Some(self.now);
+        let due = if self.work_pending() { Some(self.now) } else { self.timer_deadline() };
+        let (refused, retry) = self.tx_retry;
+        if refused == self.tx_epoch && !self.teardown_requested {
+            // Whatever is due before the retry would only be refused too.
+            return due.map(|at| at.max(retry));
         }
-        self.timer_deadline()
+        due
     }
     pub(crate) fn work_pending(&self) -> bool {
         !self.retained.is_empty()
@@ -1478,6 +1482,8 @@ impl<P: PacketIo> Network<P> {
             core::hint::cold_path();
             let _ = self.retry_pending_fast_path_handoffs(now);
         }
+        // What wants another drive whether or not the backend takes output.
+        let input_work = report.more_work;
         let cold_egress_due = |this: &Self| {
             this.endpoint.has_pending_output()
                 || this.icmp_due()
@@ -1574,7 +1580,16 @@ impl<P: PacketIo> Network<P> {
         debug_assert_eq!(self.tx_pending, self.tx.iter().filter(|s| s.pending.as_ref().is_some_and(|p| !p.held)).count());
         debug_assert_eq!(self.tx_held, self.tx.iter().filter(|s| s.pending.as_ref().is_some_and(|p| p.held)).count());
         report.tx_blocked |= self.tx_pending != 0;
+        if (report.tx_blocked || self.tx_staged != 0) && self.io.tx_retry_later() {
+            core::hint::cold_path();
+            // As ntcp-socket does, a millisecond later.
+            let wait = ticks_from_us(self.config.tcp.connection.timebase, 1_000).max(1);
+            self.tx_retry = (self.tx_epoch, now.saturating_add(wait));
+            report.more_work = input_work;
+            return Ok(());
+        }
         if self.tx_staged != 0
+            || !self.retained.is_empty()
             || (FAST_PATH && self.has_staged_fast_path_tx())
             || if self.tx_held == 0 {
                 self.endpoint.has_pending_output()
@@ -1969,10 +1984,7 @@ impl<P: PacketIo> Network<P> {
             receive_work += taken;
             handoffs = more;
         }
-        if (receive_work == budget.receive && budget.receive != 0)
-            || !self.retained.is_empty()
-            || handoffs
-        {
+        if (receive_work == budget.receive && budget.receive != 0) || handoffs {
             report.more_work = true;
         }
         Ok(())
