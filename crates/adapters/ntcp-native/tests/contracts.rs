@@ -142,3 +142,29 @@ fn a_full_device_is_work_now() {
         assert_eq!((report.more_work, report.tx_blocked, pair.client.next_deadline()), (true, true, Some(pair.now)));
     }
 }
+
+#[test]
+fn a_write_that_takes_a_part_is_told_when_to_go_on() {
+    let data = vec![1; 65_536];
+    let slices = [std::io::IoSlice::new(&data[..30_000]), std::io::IoSlice::new(&data[30_000..])];
+    for how in ["try_write", "write_turn", "write_turn_vectored", "try_write_vectored", "try_write_shared"] {
+        let (mut pair, client, server) = quiet_pair();
+        pair.client.set_send_buffer(client, 8_192).unwrap();
+        let (now, mut payload) = (pair.now, Payload::from_vec(data.clone()));
+        let accepted = match how {
+            "try_write" => write_ok(&mut pair.client, client, &data),
+            "write_turn" => pair.client.write_turn(client, &data, true, || now).unwrap().0,
+            "write_turn_vectored" => pair.client.write_turn_vectored(client, &slices, true, || now).unwrap().0,
+            "try_write_vectored" => pair.client.try_write_vectored(client, &slices).unwrap().accepted,
+            _ => pair.client.try_write_shared(client, &mut payload).unwrap().accepted,
+        };
+        assert!(accepted > 0 && accepted < data.len(), "{how}: {accepted}");
+        let (mut got, mut writable) = (0, false);
+        for _ in 0..400 {
+            pair.step();
+            got += read_all(&mut pair.server, server).len();
+            writable |= drain_events(&mut pair.client).contains(&Event::Writable(client));
+        }
+        assert_eq!((got, writable), (accepted, true), "{how}");
+    }
+}
