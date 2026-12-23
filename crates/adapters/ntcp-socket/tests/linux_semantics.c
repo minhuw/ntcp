@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 
@@ -175,11 +176,18 @@ static void backlog_is(int fd, int queued, int backlog) {
         fprintf(stderr, "queue %u of %u, expected %d of %d\n", info.tcpi_unacked, info.tcpi_sacked, queued, backlog); abort();
     }
 }
+// Waits until `queued` connections have arrived, however long the machine takes for them.
+static void backlog_fills(int fd, int queued, int backlog) {
+    struct tcp_info info; socklen_t len = sizeof(info); double start = now_sec();
+    do { CHECK(!getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len)); usleep(1000); } while ((int)info.tcpi_unacked < queued && now_sec() - start < 10);
+    if (now_sec() - start > .5) fprintf(stderr, "slowest arrival of %d connections: %.0f ms\n", queued, (now_sec() - start) * 1e3);
+    backlog_is(fd, queued, backlog);
+}
 // listen() again changes the backlog and nothing else.
 static void listen_again(void) {
     int fd = listen4(local_ip, LISTEN_PORT, 4, 1), kids[6]; backlog_is(fd, 0, 4);
     for (int i = 0; i < 3; ++i) tell("dial %d 0", LISTEN_PORT);
-    usleep(500000); backlog_is(fd, 3, 4);
+    backlog_fills(fd, 3, 4);
     CHECK(!listen(fd, 4)); backlog_is(fd, 3, 4); CHECK(!listen(fd, 1)); backlog_is(fd, 3, 1);
     CHECK(get_opt_int(fd, SOL_SOCKET, SO_ACCEPTCONN) == 1);
     for (int i = 0; i < 3; ++i) CHECK((kids[i] = accept(fd, NULL, NULL)) >= 0);
@@ -221,6 +229,163 @@ static void many_waiters(void) {
     CHECK(!close(listener));
 }
 
+// A wait on an epoll by one of WAITS, or on the epoll as a descriptor.
+struct ep_wait { int ep, ms, how; struct epoll_event event; double end; };
+static long ep_wait(void *p) {
+    struct ep_wait *w = p; struct timespec t; long n;
+    if (w->how == 0) n = epoll_wait(w->ep, &w->event, 1, w->ms);
+    else if (w->how == 1) n = epoll_pwait(w->ep, &w->event, 1, w->ms, NULL);
+    else if (w->how == 2) n = epoll_pwait2(w->ep, &w->event, 1, ms_spec(&t, w->ms), NULL);
+    else n = WAITS[w->how - 3].call(w->ep, w->ep, w->ms, NULL);  // poll and select
+    w->end = now_sec(); return n;
+}
+static const char *const EP_WAITS[] = {"epoll_wait", "epoll_pwait", "epoll_pwait2", "poll on the epoll", "select on the epoll"};
+enum { EVENT_WAITS = 3, EP_WAIT_KINDS = 5 };
+static int is_readable(int fd) { struct pollfd p = {.fd = fd, .events = POLLIN}; int n = poll(&p, 1, 0); CHECK(n >= 0 && p.revents == (n ? POLLIN : 0)); return n; }
+static void read_one(int fd) { char byte; CHECK(recv(fd, &byte, 1, 0) == 1); }
+
+// A thread that already waits on an epoll sees the sockets that join later.
+static void epoll_joined_while_waiting(void) {
+    int conns = 0;
+    for (int how = 0; how < EP_WAIT_KINDS; ++how) {
+        int ep = epoll_create1(0); CHECK(ep >= 0); struct aside waiter; struct ep_wait w = {.ep = ep, .ms = -1, .how = how};
+        aside_start(&waiter, EP_WAITS[how], ep_wait, &w); usleep(50000);
+        int quiet = connect4(peer_ip, PEER_PORT, 0), fd = connect4(peer_ip, PEER_PORT, 0);
+        epoll_ctl_u64(ep, EPOLL_CTL_ADD, quiet, EPOLLIN, 1); epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 2);
+        usleep(100000);
+        CHECK(!atomic_load(&waiter.done));
+        tell("send %d 1 0", conns + 1); CHECK(aside_join(&waiter, 2000) == 1);
+        if (how < EVENT_WAITS) CHECK(w.event.data.u64 == 2 && w.event.events == EPOLLIN);
+        // One that is ready when it joins, and a timeout that spans the change.
+        CHECK(!close(ep)); ep = epoll_create1(0); CHECK(ep >= 0);
+        w = (struct ep_wait){.ep = ep, .ms = 20000, .how = how};
+        aside_start(&waiter, EP_WAITS[how], ep_wait, &w); usleep(50000);
+        CHECK(is_readable(fd)); epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 3); CHECK(aside_join(&waiter, 2000) == 1);
+        if (how < EVENT_WAITS) CHECK(w.event.data.u64 == 3);
+        CHECK(!close(ep)); ep = epoll_create1(0); CHECK(ep >= 0);
+        w = (struct ep_wait){.ep = ep, .ms = 300, .how = how}; double start = now_sec();
+        aside_start(&waiter, EP_WAITS[how], ep_wait, &w); usleep(50000);
+        epoll_ctl_u64(ep, EPOLL_CTL_ADD, quiet, EPOLLIN, 4);
+        CHECK(aside_join(&waiter, 5000) == 0 && w.end - start >= .299 && w.end - start < 2);
+        CHECK(!close(ep) && !close(fd) && !close(quiet)); conns += 2;
+    }
+}
+
+// An epoll is readable while an event waits in it, for poll and select and in another epoll.
+static void epoll_as_descriptor(void) {
+    for (int order = 0; order < 2; ++order) {  // The inner epoll joins the outer one before and after its first socket.
+        int fd = connect4(peer_ip, PEER_PORT, 0), inner = epoll_create1(0), outer = epoll_create1(0); struct epoll_event e;
+        CHECK(inner >= 0 && outer >= 0);
+        if (order) epoll_ctl_u64(inner, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+        epoll_ctl_u64(outer, EPOLL_CTL_ADD, inner, EPOLLIN, 9);
+        if (!order) epoll_ctl_u64(inner, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+        for (int round = 0; round < 3; ++round) {
+            for (int w = 0; w < NWAITS; ++w) WAIT_CHECK(w, !WAITS[w].call(inner, outer, 0, NULL) && !WAITS[w].call(inner, outer, 20, NULL));
+            for (int w = 0; w < NWAITS; ++w) {
+                tell("send %d 1 20", order); WAIT_CHECK(w, WAITS[w].call(inner, outer, w & 1 ? -1 : 5000, NULL) == 1);
+                CHECK(is_readable(inner) && epoll_wait(outer, &e, 1, 0) == 1 && e.data.u64 == 9 && e.events == EPOLLIN);
+                CHECK(epoll_wait(inner, &e, 1, -1) == 1 && e.data.u64 == 1 && is_readable(inner));  // Level-triggered: still there.
+                read_one(fd); CHECK(!is_readable(inner) && !epoll_wait(outer, &e, 1, 0) && !epoll_wait(inner, &e, 1, 0));
+            }
+            // Edge-triggered: readable until the event is taken, not until the data is.
+            epoll_ctl_u64(inner, EPOLL_CTL_MOD, fd, EPOLLIN | EPOLLET, 2); CHECK(!is_readable(inner));
+            tell("send %d 1 0", order); CHECK(epoll_wait(outer, &e, 1, 2000) == 1 && is_readable(inner));
+            CHECK(epoll_wait(inner, &e, 1, 0) == 1 && e.data.u64 == 2 && !is_readable(inner) && !epoll_wait(outer, &e, 1, 0));
+            // Armed again it is there at once, and gone with the registration.
+            epoll_ctl_u64(inner, EPOLL_CTL_MOD, fd, EPOLLIN, 3); CHECK(is_readable(inner) && epoll_wait(outer, &e, 1, 0) == 1);
+            epoll_ctl_u64(inner, EPOLL_CTL_DEL, fd, 0, 0); CHECK(!is_readable(inner) && !epoll_wait(outer, &e, 1, 0));
+            read_one(fd); epoll_ctl_u64(inner, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+        }
+        tell("send %d 1 0", order); CHECK(epoll_wait(outer, &e, 1, 2000) == 1 && !close(fd));
+        CHECK(!is_readable(inner) && !epoll_wait(outer, &e, 1, 0) && !close(inner) && !close(outer));
+    }
+}
+
+// Every descriptor of an epoll names the same one: event loops register through a dup.
+static void epoll_dup(void) {
+    for (int order = 0; order < 2; ++order) {
+        int fd = connect4(peer_ip, PEER_PORT, 0), ep = epoll_create1(0); struct epoll_event e; CHECK(ep >= 0);
+        if (order) epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+        int name = fcntl(ep, F_DUPFD_CLOEXEC, 3), third = dup(ep); CHECK(name >= 0 && third >= 0 && dup2(ep, third) == third);
+        if (!order) epoll_ctl_u64(name, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+        e = (struct epoll_event){.events = EPOLLIN}; CHECK_ERRNO(epoll_ctl(order ? third : ep, EPOLL_CTL_ADD, fd, &e), EEXIST);
+        struct aside waiter; struct ep_wait w = {.ep = ep, .ms = -1};
+        aside_start(&waiter, "epoll_wait beside a dup", ep_wait, &w); usleep(50000); CHECK(!atomic_load(&waiter.done));
+        tell("send %d 1 0", order); CHECK(aside_join(&waiter, 2000) == 1 && w.event.data.u64 == 1);
+        CHECK(is_readable(name) && epoll_wait(third, &e, 1, 0) == 1);
+        epoll_ctl_u64(third, EPOLL_CTL_MOD, fd, EPOLLIN, 5); CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 5);
+        CHECK(!close(ep)); CHECK_ERRNO(epoll_wait(ep, &e, 1, 0), EBADF);
+        CHECK(epoll_wait(name, &e, 1, 1000) == 1 && e.data.u64 == 5); read_one(fd); CHECK(!epoll_wait(name, &e, 1, 0));
+        tell("send %d 1 20", order); CHECK(epoll_wait(third, &e, 1, 2000) == 1 && !close(name) && !close(third) && !close(fd));
+    }
+}
+
+// An idle waiter hears of an event when it comes, not at the next look.
+static void epoll_wakes_at_once(void) {
+    enum { EVENTS = 60 }; double late[EVENTS]; int ep = epoll_create1(0); CHECK(ep >= 0);
+    for (int i = 0; i < EVENTS; ++i) {
+        int fd = connect4(peer_ip, PEER_PORT, 0); epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
+        struct aside waiter; struct ep_wait w = {.ep = ep, .ms = i & 1 ? -1 : 20000};
+        aside_start(&waiter, "epoll_wait", ep_wait, &w); usleep(15000 + i * 7919 % 10000);
+        double start = now_sec(); CHECK(!shutdown(fd, SHUT_RD) && aside_join(&waiter, 2000) == 1); late[i] = w.end - start;
+        CHECK(!close(fd));
+    }
+    for (int i = 0; i < EVENTS; ++i) for (int j = i + 1; j < EVENTS; ++j) if (late[j] < late[i]) { double t = late[i]; late[i] = late[j]; late[j] = t; }
+    // A loaded machine delays many of them. Whoever looks every few milliseconds has hardly any below one.
+    fprintf(stderr, "slowest wake-ups: quartile %.2f ms, median %.2f ms, maximum %.2f ms\n", late[EVENTS / 4] * 1e3, late[EVENTS / 2] * 1e3, late[EVENTS - 1] * 1e3);
+    CHECK(late[EVENTS / 4] < .001 && !close(ep));
+}
+
+// Several threads share an epoll. Whatever they are doing when an event comes, one of them takes it.
+static int shared_ep, shared_fds[8]; static uint32_t shared_events; static atomic_int shared_seen[8];
+static long shared_worker(void *unused) {
+    (void)unused; struct epoll_event e[2];
+    for (;;) {
+        int n = epoll_wait(shared_ep, e, 2, -1); CHECK(n > 0);
+        for (int i = 0; i < n; ++i) {
+            if (e[i].data.u64 == 99) return 0;  // Level-triggered, for every worker.
+            int fd = shared_fds[e[i].data.u64]; char bytes[16]; ssize_t got;
+            while ((got = recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT)) > 0) atomic_fetch_add(&shared_seen[e[i].data.u64], (int)got);
+            CHECK(got == -1 && errno == EAGAIN);
+            if (shared_events & EPOLLONESHOT) epoll_ctl_u64(shared_ep, EPOLL_CTL_MOD, fd, shared_events, e[i].data.u64);
+        }
+    }
+}
+static void epoll_shared_by_threads(void) {
+    static const uint32_t KINDS[] = {EPOLLIN, EPOLLIN | EPOLLET, EPOLLIN | EPOLLONESHOT}; enum { WORKERS = 6, FDS = 8, ROUNDS = 150 };
+    for (int kind = 0; kind < 3; ++kind) {
+        shared_ep = epoll_create1(0); CHECK(shared_ep >= 0); shared_events = KINDS[kind]; struct aside workers[WORKERS];
+        for (int i = 0; i < WORKERS; ++i) aside_start(&workers[i], "a worker", shared_worker, NULL);
+        for (int i = 0; i < FDS; ++i) {
+            atomic_store(&shared_seen[i], 0); shared_fds[i] = connect4(peer_ip, PEER_PORT, 0);
+            epoll_ctl_u64(shared_ep, EPOLL_CTL_ADD, shared_fds[i], shared_events, (uint64_t)i);
+        }
+        for (int round = 1; round <= ROUNDS; ++round) {
+            int first = round % FDS, burst = 1 + round % 3;
+            for (int i = 0; i < burst; ++i) tell("send %d 1 0", kind * FDS + (first + i) % FDS);
+            double start = now_sec(); int want = 0, seen; for (int r = 1; r <= round; ++r) want += 1 + r % 3;
+            do { seen = 0; for (int i = 0; i < FDS; ++i) seen += atomic_load(&shared_seen[i]); usleep(200); } while (seen < want && now_sec() - start < 3);
+            if (seen != want) { fprintf(stderr, "kind %d, round %d: %d of %d bytes seen, an event is lost\n", kind, round, seen, want); abort(); }
+        }
+        int over = eventfd(1, 0); CHECK(over >= 0); epoll_ctl_u64(shared_ep, EPOLL_CTL_ADD, over, EPOLLIN, 99);
+        for (int i = 0; i < WORKERS; ++i) aside_join(&workers[i], 3000);
+        for (int i = 0; i < FDS; ++i) CHECK(!close(shared_fds[i]));
+        CHECK(!close(over) && !close(shared_ep));
+    }
+}
+
+// A ready socket joins at any moment around the start of the wait.
+static void epoll_join_race(void) {
+    int fd = connect4(peer_ip, PEER_PORT, 0); tell("send 0 1 0"); struct pollfd p = {.fd = fd, .events = POLLIN}; CHECK(poll(&p, 1, 2000) == 1);
+    for (int i = 0; i < 600; ++i) {
+        int ep = epoll_create1(0); CHECK(ep >= 0); struct aside waiter; struct ep_wait w = {.ep = ep, .ms = -1, .how = i % EP_WAIT_KINDS};
+        aside_start(&waiter, EP_WAITS[w.how], ep_wait, &w); usleep((useconds_t)(i * 37 % 300));
+        epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, i & 1 ? EPOLLIN | EPOLLET : EPOLLIN, 7);
+        CHECK(aside_join(&waiter, 3000) == 1 && !close(ep));
+    }
+    CHECK(!close(fd));
+}
+
 static const struct { const char *name; void (*run)(void); } CASES[] = {
     {"errqueue_beside_reader", errqueue_beside_reader},
     {"event_bits", event_bits},
@@ -228,6 +393,12 @@ static const struct { const char *name; void (*run)(void); } CASES[] = {
     {"signal_ends_waits", signal_ends_waits},
     {"listen_again", listen_again},
     {"many_waiters", many_waiters},
+    {"epoll_joined_while_waiting", epoll_joined_while_waiting},
+    {"epoll_as_descriptor", epoll_as_descriptor},
+    {"epoll_dup", epoll_dup},
+    {"epoll_wakes_at_once", epoll_wakes_at_once},
+    {"epoll_shared_by_threads", epoll_shared_by_threads},
+    {"epoll_join_race", epoll_join_race},
 };
 
 int main(int argc, char **argv) {
