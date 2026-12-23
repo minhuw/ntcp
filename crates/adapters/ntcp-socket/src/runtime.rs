@@ -1981,7 +1981,13 @@ impl Owner {
                 (s.bound_addr, s.zone) = (Some(addr), zone);
             }
             Op::Listen(backlog) => {
-                if !matches!(s.handle, Handle::Fresh) || s.deferred_peer.is_some() { return Err(EOPNOTSUPP); }
+                let backlog = (backlog as u32).min(self.defaults.max_connections as u32) as usize;
+                // On a listening socket Linux changes the backlog and nothing else.
+                if let Handle::Listener(listener) = s.handle {
+                    self.endpoint.set_listener_backlog(listener, backlog).map_err(engine)?;
+                    return Ok(out);
+                }
+                if !matches!(s.handle, Handle::Fresh) || s.deferred_peer.is_some() { return Err(EINVAL); }
                 let (fast_open_limit, cookie_policy, cookie_lease) = (s.fast_open_limit, s.fast_open_cookie_policy.clone(), s.fast_open_key_lease);
                 let (capacities, locks, app_to, syn_retries, user_mss, hop_limit, dscp, mark) = ((s.send_capacity, s.receive_capacity), (s.send_locked, s.receive_locked), user_timeout_us(s.user_timeout_ms)?, s.syn_retries, s.user_mss, s.wire_hop_limit(self.local, self.defaults.hop_limit), s.wire_tos(self.local) >> 2, s.mark);
                 let zone = s.zone.map(|z| z.link);
@@ -1994,8 +2000,7 @@ impl Owner {
                         local
                     }
                 };
-                let backlog = (backlog as u32).min(self.defaults.max_connections as u32);
-                let listener = self.endpoint.listen_scoped(local, zone, backlog as usize).map_err(engine)?;
+                let listener = self.endpoint.listen_scoped(local, zone, backlog).map_err(engine)?;
                 let setup = (|| -> Result<()> {
                     self.endpoint.set_listener_user_mss(listener, user_mss).map_err(engine)?;
                     self.endpoint.set_listener_hop_limit(listener, hop_limit).map_err(engine)?;
