@@ -8,7 +8,8 @@ use std::{cell::RefCell, io::IoSlice, rc::Rc, sync::atomic::Ordering};
 const BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
 const PORT: u16 = 9700;
 const FRAMES: usize = 40;
-const MSG: usize = 64;
+// Above the 256 octets up to which a waiting payload is copied and its frame given back.
+const MSG: usize = 300;
 
 // A server with 16 connections, as a xylem client thread runs them, has room for 17 frames a burst; the
 // DPDK backend polls the 16 of them that make whole vector-RX groups.
