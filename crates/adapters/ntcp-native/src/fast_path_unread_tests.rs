@@ -1,7 +1,7 @@
 // Connections that stay on the fast path while the application is behind: window updates after
 // reads, and delayed ACKs that come due.
 use super::*;
-use crate::test_support::{BUDGET, FastPathHarness, Stepped, drain_all_events, make_pattern, read_all_frames, read_all_len, us_to_ticks};
+use crate::test_support::{BUDGET, FastPathHarness, Stepped, drain_all_events, make_pattern, read_all_frames, read_all_len, refuse, us_to_ticks};
 
 const DELACK_US: u64 = 10_000;
 
@@ -1071,6 +1071,54 @@ fn small_payloads_that_find_the_pool_empty_go_to_the_heap() {
         let fast_path = h.server.fast_path.as_deref_mut().unwrap();
         assert!(!fast_path.conn_has_pending_rx(h.s.slot()));
         taken.into_iter().for_each(|slot| fast_path.small_rx_pool.push(slot));
+    }
+}
+
+/// Without memory for a chunk, a small payload keeps its device frame, and none is lost.
+#[test]
+fn a_small_payload_that_finds_no_memory_keeps_its_frame() {
+    let mut h = pair_with_device_frames(65_536, 7550);
+    let data = make_pattern(400, 7, 3);
+    // As many as the pool's buffer takes.
+    assert_eq!(unread_requests(&mut h, &data[..240], 40), 240);
+    let promoted = h.server_stats.rx_promote_calls.get();
+    let refused = refuse::during(|size| size == crate::fast_path::SMALL_RX_BYTES, || {
+        assert_eq!(unread_requests(&mut h, &data[240..280], 40), 40);
+    });
+    assert_eq!((refused, h.server_stats.rx_promote_calls.get()), (1, promoted + 1));
+    assert_eq!((unread_in(&h), h.server_fast_ok()), ((0, 280), true));
+    assert_eq!(unread_requests(&mut h, &data[280..], 40), 120);
+    assert!(h.read_server_str() == data);
+}
+
+/// `try_read` names the octets it gives, wherever they waited: in the burst, in the pool's buffer or
+/// in chunks, and whether a read takes a part of that, all of it or more.
+#[test]
+fn a_read_names_the_octets_it_gives() {
+    for (i, (requests, in_the_burst)) in [(1, true), (1, false), (6, false), (60, false)].into_iter().enumerate() {
+        let mut h = pair_with_device_frames(65_536, 7551 + i as u16);
+        let (slot, data) = (h.s.slot(), make_pattern(requests * 40, 7, i));
+        let fast_path = h.server.fast_path.as_ref().unwrap();
+        let mut at = h.server.connections[slot].value.as_ref().unwrap().read_cursor + fast_path.native_to_core[slot].read_cursor_delta;
+        if in_the_burst {
+            unread_request(&mut h, &data);
+        } else {
+            assert_eq!(unread_requests(&mut h, &data, 40), data.len());
+        }
+        assert_eq!(h.server.fast_path.as_ref().unwrap().active_fast_rx_live, usize::from(in_the_burst));
+        let mut got = Vec::new();
+        for size in [2, 38, 2, 300].into_iter().cycle() {
+            let mut out = [0; 300];
+            match h.server.try_read(h.s, &mut out[..size]) {
+                Ok(ReadOutcome::Data { len, range, .. }) => {
+                    assert_eq!((range.start, range.end), (at, at + len as u64), "{requests} requests, {size} asked for after {}", got.len());
+                    (at, got) = (range.end, [&got, &out[..len]].concat());
+                }
+                Err(Error::WouldBlock(BlockReason::Receive)) => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(got == data);
     }
 }
 

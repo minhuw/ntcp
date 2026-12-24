@@ -1532,3 +1532,48 @@ impl FastPathHarness {
         }
     }
 }
+
+/// Refuses allocations of the sizes a test names, on its own thread.
+#[allow(unsafe_code)]
+pub(crate) mod refuse {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ARMED: Cell<Option<fn(usize) -> bool>> = const { Cell::new(None) };
+        static REFUSED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn refused(size: usize) -> bool {
+        let hit = ARMED.try_with(Cell::get).ok().flatten().is_some_and(|hit| hit(size));
+        if hit {
+            REFUSED.with(|n| n.set(n.get() + 1));
+        }
+        hit
+    }
+
+    struct Allocator;
+    #[global_allocator]
+    static ALLOCATOR: Allocator = Allocator;
+    // SAFETY: all of it is `System`'s, or null, which a caller has to expect.
+    unsafe impl GlobalAlloc for Allocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if refused(layout.size()) { std::ptr::null_mut() } else { unsafe { System.alloc(layout) } }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if refused(size) { std::ptr::null_mut() } else { unsafe { System.realloc(ptr, layout, size) } }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    /// Runs `call` without memory for a block whose size `hit` picks. Returns how often it asked.
+    pub(crate) fn during(hit: fn(usize) -> bool, call: impl FnOnce()) -> usize {
+        REFUSED.set(0);
+        ARMED.set(Some(hit));
+        call();
+        ARMED.set(None);
+        REFUSED.get()
+    }
+}

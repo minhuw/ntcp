@@ -12,61 +12,21 @@
 
 use super::*;
 use crate::fast_path_tests::two_fragments;
-use crate::test_support::{BUDGET, FastPathHarness, Stepped, TestIo, drain_all_events, make_pattern};
+use crate::test_support::{BUDGET, FastPathHarness, Stepped, TestIo, drain_all_events, make_pattern, refuse};
 use stateright::{Checker, Expectation, Model, Property};
 use std::sync::{Arc, OnceLock};
 
-/// Refuses the allocation by which the stack's queue grows for the adapter's frames.
-#[allow(unsafe_code)]
-mod refuse {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
-
-    thread_local! {
-        static ARMED: Cell<bool> = const { Cell::new(false) };
-        static REFUSED: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// Four or more frames in one block: fewer are the list the adapter hands over.
-    fn refused(size: usize) -> bool {
-        let frame = size_of::<ntcp_io::RxFrame>();
-        let hit = size >= 4 * frame && size.is_multiple_of(frame) && ARMED.try_with(Cell::get).unwrap_or(false);
-        if hit {
-            REFUSED.with(|n| n.set(n.get() + 1));
-        }
-        hit
-    }
-
-    struct Allocator;
-    #[global_allocator]
-    static ALLOCATOR: Allocator = Allocator;
-    // SAFETY: all of it is `System`'s, or null, which a caller has to expect.
-    unsafe impl GlobalAlloc for Allocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if refused(layout.size()) { std::ptr::null_mut() } else { unsafe { System.alloc(layout) } }
-        }
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            if refused(size) { std::ptr::null_mut() } else { unsafe { System.realloc(ptr, layout, size) } }
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-    }
-
-    /// Runs `call` without memory for the queue. Returns how often it asked.
-    pub(super) fn during(call: impl FnOnce()) -> usize {
-        REFUSED.set(0);
-        ARMED.set(true);
-        call();
-        ARMED.set(false);
-        REFUSED.get()
-    }
-}
-
-// One for the pool of small buffers, one that finds no room there and is copied to the heap, and one
-// that keeps its frame.
-const SEGMENTS: [usize; 3] = [100, 200, 300];
+// One for the pool of small buffers, one that finds no room there and is copied to a chunk on the
+// heap, one that has room behind it in the chunk, and one that keeps its frame.
+const SEGMENTS: [usize; 4] = [100, 200, 40, 300];
 const REPLY: &[u8] = b"reply";
+
+/// Whether a block is what the stack's queue grows by for the adapter's frames: four or more in one,
+/// as fewer are the list the adapter hands over.
+fn is_queue(size: usize) -> bool {
+    let frame = size_of::<ntcp_io::RxFrame>();
+    size >= 4 * frame && size.is_multiple_of(frame)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 enum Action {
@@ -105,7 +65,7 @@ impl Action {
     /// How often at most in a trace.
     fn budget(self) -> usize {
         match self {
-            Arrive => 3,
+            Arrive => 4,
             ReadPart | Write | Ack | Leave | StackLeaves => 2,
             _ => 1,
         }
@@ -234,6 +194,8 @@ struct Snapshot {
     refused_appends: usize,
     /// Newer input came past the fast path while the adapter held unread data.
     past_unread: bool,
+    /// A payload was copied behind another one in a chunk.
+    shared_chunk: bool,
     // What must not happen.
     starved: bool,
     in_order: bool,
@@ -289,6 +251,7 @@ struct Run {
     returns_unread: usize,
     refused_appends: usize,
     past_unread: bool,
+    shared_chunk: bool,
     starved: bool,
     wrong_end: bool,
 }
@@ -310,13 +273,18 @@ impl Run {
         Self {
             h, core, client_core, slot, data: make_pattern(SEGMENTS.iter().sum(), 7, 1), segments: 0, sent: 0, late: None, fragment: None, got: Vec::new(),
             replies: 0, memory_gone: false, ended: None, closed_over_both: false, read_at: None, felt_shortage: false, returns: 0, returns_unread: 0, refused_appends: 0,
-            past_unread: false, starved: false, wrong_end: false,
+            past_unread: false, shared_chunk: false, starved: false, wrong_end: false,
         }
     }
 
     fn unread(&self) -> (usize, usize) {
         let h = &self.h;
         (h.server.endpoint.stream_state(self.core).map_or(0, |s| s.readable_bytes()), h.server.fast_path_unread_rx_bytes(h.s.slot()))
+    }
+
+    /// Where the last frame that waits with the adapter begins, and its length.
+    fn last_frame(&self) -> Option<(*const u8, usize)> {
+        self.h.server.fast_path.as_ref().unwrap().pending_fast_rx[self.h.s.slot()].frames.back().map(|f| (f.as_ptr(), f.len()))
     }
 
     fn in_order(&self) -> bool { self.data.starts_with(&self.got) }
@@ -374,7 +342,7 @@ impl Run {
     }
 
     fn take(&mut self, action: Action) {
-        let was_fast = self.fast();
+        let (was_fast, last_frame) = (self.fast(), self.last_frame());
         match action {
             Arrive => {
                 self.send_segment();
@@ -397,7 +365,7 @@ impl Run {
                 // None if the client holds it back for its congestion window.
                 let whole = self.h.to_server.borrow_mut().pop_back();
                 if let Some(whole) = whole {
-                    let [first, second] = two_fragments(&whole, 80);
+                    let [first, second] = two_fragments(&whole, 40);
                     self.fragment = Some(second);
                     self.arrives(first, true);
                 }
@@ -430,11 +398,12 @@ impl Run {
             Leave => drop(self.h.server.sync_fast_path_conn_to_cold(self.core)),
             LeaveRefused => {
                 let (h, core) = (&mut self.h, self.core);
-                self.refused_appends += refuse::during(|| drop(h.server.sync_fast_path_conn_to_cold(core)));
+                self.refused_appends += refuse::during(is_queue, || drop(h.server.sync_fast_path_conn_to_cold(core)));
             }
             StackLeaves => drop(self.h.server.endpoint.fast_path_invalidate_slot(self.slot)),
             Close | Abort | Shutdown | PeerFin | PeerReset => self.end(action),
         }
+        self.shared_chunk |= last_frame.zip(self.last_frame()).is_some_and(|(old, new)| old.0 == new.0 && old.1 < new.1);
         // Half a datagram is no input yet.
         let input = matches!(action, Arrive | ArriveAhead | LateArrives | FragmentCompletes | Ack | PeerFin | PeerReset);
         if (action == MemoryGone && was_fast) || input {
@@ -512,6 +481,7 @@ impl Run {
             returns_unread: self.returns_unread.min(2),
             refused_appends: self.refused_appends.min(1),
             past_unread: self.past_unread,
+            shared_chunk: self.shared_chunk,
             starved: self.starved,
             in_order: self.in_order(),
             wrong_end: self.wrong_end,
@@ -600,9 +570,10 @@ impl Model for Unread {
     type State = Replayed;
     type Action = Action;
 
-    /// Nothing unread; fast over unread data; and a fragment ahead of what it waits for.
+    /// Nothing unread; fast over unread data; a fragment ahead of what it waits for; and a small
+    /// payload in the burst that the next drive copies behind another one.
     fn init_states(&self) -> Vec<Replayed> {
-        [vec![], vec![Arrive, Leave, Write], vec![FragmentAhead, Write]].map(|trace| Self::state(trace, 0)).into()
+        [vec![], vec![Arrive, Leave, Write], vec![FragmentAhead, Write], vec![Arrive; 3]].map(|trace| Self::state(trace, 0)).into()
     }
 
     fn actions(&self, state: &Replayed, actions: &mut Vec<Action>) {
@@ -646,6 +617,7 @@ impl Model for Unread {
             Property::sometimes("two returns over unread data", |_, s: &Replayed| s.seen.returns_unread == 2),
             Property::sometimes("a refused append", |_, s: &Replayed| s.seen.refused_appends != 0),
             Property::sometimes("newer input past the fast path and unread data", |_, s: &Replayed| s.seen.past_unread),
+            Property::sometimes("a payload behind another one in its chunk", |_, s: &Replayed| s.seen.shared_chunk),
             Property::sometimes("closed with data in both places", |_, s: &Replayed| s.seen.closed_over_both),
         ]
     }
