@@ -703,6 +703,39 @@ pub(crate) struct RetainedQueueInternalSnap {
     pub(crate) capacity: usize,
 }
 
+/// How long a link that empties by itself may stand still, in microseconds.
+/// One IEEE 802.3 PAUSE frame stops a link for at most 65,535 quanta of 512
+/// bit times, 3.36 ms at 10 Gb/s: from that speed on, such a link has moved
+/// again by then. A slower link, or one that is paused again and again, can
+/// stand still for longer.
+const LINK_STILL_US: u64 = 4_000;
+
+/// Since when the link has got nothing done, watched while packets are
+/// retained. It has got something done when
+/// - the backend took a frame, whoever sent it (`tx_submitted`),
+/// - the backend reclaimed a transmit descriptor or buffer, or
+/// - a retained packet was delivered, or dropped with its connection.
+///
+/// Until then the network leaves its input in the device, once every place for
+/// retained packets is taken or the receive budget went into trying them again
+/// in vain. If the link stays still for `LINK_STILL_US`, waiting is of no use:
+/// the peer may need this very reception to make room, as on a local socket.
+#[derive(Default)]
+pub(crate) struct LinkWatch {
+    /// When the link last got something done, or the first packet was retained.
+    since: Instant,
+    /// `tx_submitted` at that time.
+    submitted: u64,
+    /// The last drive that offered the blocked frames again.
+    offered: Instant,
+}
+
+impl LinkWatch {
+    fn start(now: Instant, submitted: u64) -> Self {
+        Self { since: now, submitted, offered: now }
+    }
+}
+
 pub(super) struct RetainedInput {
     // A receive buffer, holding the datagram's copy unless `frame` holds it.
     bytes: Vec<u8>,
@@ -1573,6 +1606,10 @@ impl<P: PacketIo> Network<P> {
         self.flush_transmit_mode::<FAST_PATH>()?;
         if budget.reclaim != 0 {
             report.reclaimed = self.io.reclaim_transmit(budget.reclaim).map_err(Error::Backend)?;
+            if report.reclaimed != 0 && !self.retained.is_empty() {
+                core::hint::cold_path();
+                self.link_watch = LinkWatch::start(now, self.tx_submitted);
+            }
         }
         self.collect_core_events_for_drive::<FAST_PATH>();
         if FAST_PATH
@@ -1765,6 +1802,32 @@ impl<P: PacketIo> Network<P> {
         (attempts, delivered)
     }
 
+    /// Replays retained packets. Returns how much of the receive budget that
+    /// used up, and whether the link stands still (`LinkWatch`). If it does,
+    /// the tries, all in vain, use up nothing, and every owner had one: a
+    /// packet received for an owner whose turn didn't come could overtake its
+    /// retained ones.
+    #[cold]
+    #[inline(never)]
+    fn replay_and_watch_link(&mut self, now: Instant, budget: WorkBudget) -> (usize, bool) {
+        if self.link_watch.submitted != self.tx_submitted {
+            self.link_watch = LinkWatch::start(now, self.tx_submitted);
+        }
+        // Measured up to the last offer, not up to now: a caller that comes
+        // back late hasn't seen the link stand still in between.
+        let limit = ticks_from_us(self.config.tcp.connection.timebase, LINK_STILL_US);
+        let still = budget.receive != 0 && self.link_watch.offered - self.link_watch.since >= limit;
+        let tries = if still { budget.receive.max(self.retained.owner_count()) } else { budget.receive };
+        let (tried, delivered) = self.replay_retained_inputs(now, tries);
+        if delivered != 0 {
+            self.link_watch = LinkWatch::start(now, self.tx_submitted);
+        }
+        if budget.transmit != 0 {
+            self.link_watch.offered = now;
+        }
+        if still && delivered == 0 { (0, true) } else { (tried.min(budget.receive), false) }
+    }
+
     #[inline(always)]
     fn drive_receive<const FAST_PATH: bool, const ETHERNET: bool>(
         &mut self,
@@ -1775,14 +1838,17 @@ impl<P: PacketIo> Network<P> {
         fast_tx_segs: &mut usize,
         fast_tx_subs: &mut usize,
     ) -> Result<()> {
-        let (mut receive_work, _) = if self.retained.is_empty() {
-            (0, 0)
+        // `link_still`: receive without a place, too. What needs one is dropped,
+        // as from a full socket backlog, and TCP sends it again.
+        let (mut receive_work, link_still) = if self.retained.is_empty() {
+            (0, false)
         } else {
-            self.replay_retained_inputs(now, budget.receive)
+            self.replay_and_watch_link(now, budget)
         };
         let mut handoffs = false;
         if self.inlet.as_ref().is_some_and(|i| i.pending()) {
-            let (taken, more) = self.take_handoffs((budget.receive - receive_work).div_ceil(2));
+            let (taken, more) =
+                self.take_handoffs((budget.receive - receive_work).div_ceil(2), link_still);
             receive_work += taken;
             handoffs = more;
         }
@@ -1803,10 +1869,10 @@ impl<P: PacketIo> Network<P> {
         let mut rx_meta = ReceivedPacket::default();
         // Set only where the device came up short, constant per exit.
         let mut drained = false;
-        while receive_work < budget.receive && !self.receive_free.is_empty() {
+        while receive_work < budget.receive && (!self.receive_free.is_empty() || link_still) {
             if ETHERNET && use_burst_rx && !self.endpoint.has_output_reservations() {
                 let cap = (budget.receive - receive_work)
-                    .min(self.receive_free.len())
+                    .min(if link_still { RX_BURST_MAX } else { self.receive_free.len() })
                     .min(RX_BURST_MAX);
                 if FAST_PATH && self.has_active_fast_path_flows() {
                     let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
@@ -1998,7 +2064,7 @@ impl<P: PacketIo> Network<P> {
             self.release_held_frames();
         }
         if handoffs && receive_work < budget.receive {
-            let (taken, more) = self.take_handoffs(budget.receive - receive_work);
+            let (taken, more) = self.take_handoffs(budget.receive - receive_work, link_still);
             receive_work += taken;
             handoffs = more;
         }
@@ -4164,11 +4230,11 @@ impl<P: PacketIo> Network<P> {
         }
         result
     }
-    fn take_handoffs(&mut self, limit: usize) -> (usize, bool) {
+    fn take_handoffs(&mut self, limit: usize, link_still: bool) -> (usize, bool) {
         let Some(inlet) = self.inlet.take() else {
             return (0, false);
         };
-        let limit = limit.min(self.receive_free.len());
+        let limit = if link_still { limit } else { limit.min(self.receive_free.len()) };
         let taken = inlet.drain(limit, |packet, handoff| match packet {
             Handed::Bytes(packet) => {
                 if let Err(error) = self.take_handoff(packet, handoff, &mut None) {
@@ -4597,12 +4663,17 @@ impl<P: PacketIo> Network<P> {
             self.config.tcp.dscp,
         )
     }
+    // `retain` for a caller that can't act on the error: the drop is recorded here.
     pub(crate) fn retain_deferred_icmp(
         &mut self,
         icmp: DeferredIcmp,
         metadata: ntcp::RxPacketMetadata,
     ) -> Result<()> {
-        self.retain(icmp.owner(), None, Some(icmp), metadata, &mut None)
+        let retained = self.retain(icmp.owner(), None, Some(icmp), metadata, &mut None);
+        if let Err(error) = &retained {
+            self.input_failed(error, &[]);
+        }
+        retained
     }
 
     // Keeps a datagram whose connection's output is reserved, or a deferred
@@ -4618,6 +4689,9 @@ impl<P: PacketIo> Network<P> {
         held: &mut Option<RxFrame>,
     ) -> Result<()> {
         let mut bytes = self.receive_free.pop().ok_or(Error::Capacity)?;
+        if self.retained.is_empty() {
+            self.link_watch = LinkWatch::start(self.now, self.tx_submitted);
+        }
         let mut len = 0;
         let mut frame = None;
         if let Some(processed) = processed {

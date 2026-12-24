@@ -37,7 +37,10 @@ pub struct NetworkConfig {
     /// Receive timestamp ranges kept per connection. Any but 0 turns the network's fast path off.
     pub rx_timestamp_ranges: usize,
     pub timestamp_clock_capacity: usize,
-    /// Retained receive slots; `None` derives one per output owner.
+    /// Places for packets that wait because the backend refused their connection's last frame;
+    /// `None` derives one per output owner. While all are taken the network receives nothing. Once
+    /// the backend has stood still for 4 ms it goes on, and drops what finds no place
+    /// (`DropReason::SocketBacklog`).
     pub retained_receive_packets: Option<usize>,
     /// Dynamic ARP entry limit for `EthernetNextHop::Arp`.
     pub neighbor_entries: usize,
