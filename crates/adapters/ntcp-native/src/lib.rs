@@ -3501,6 +3501,19 @@ impl<P: PacketIo> Network<P> {
         (!self.retained.is_empty()).then(|| self.link_watch.internal_snapshot(self.now, self.tx_submitted, limit))
     }
 
+    /// Whose frame the backend is offered next: the frames that wait, by the distance of their slot
+    /// from the cursor, with their connections, then the connections that have output to reserve.
+    pub(crate) fn tx_turns_snapshot(&self) -> (Vec<(usize, Option<usize>)>, Vec<usize>) {
+        let distance = |slot: usize| (slot + self.tx.len() - self.tx_cursor) % self.tx.len();
+        let mut waiting: Vec<_> = self
+            .tx_frames
+            .iter()
+            .filter_map(|&slot| Some((distance(slot), self.tx[slot].pending.as_ref()?.owner().map(|c| c.index()))))
+            .collect();
+        waiting.sort_unstable();
+        (waiting, self.endpoint.ready_connections().map(|c| c.index()).collect())
+    }
+
     pub(crate) fn is_conn_output_reserved(&self, id: ConnId) -> bool {
         self.conn(id)
             .ok()

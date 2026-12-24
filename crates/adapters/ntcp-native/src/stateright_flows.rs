@@ -90,6 +90,10 @@ impl MockQueue {
 #[derive(Default)]
 struct MockWireState {
     blocked: bool,
+    /// So many frames are taken all the same.
+    room: usize,
+    /// So many calls more report one buffer reclaimed each.
+    reclaims: usize,
     blocked_port_mask: u8,
     port_map: [u16; 3],
 }
@@ -147,9 +151,12 @@ impl PacketIo for MockWire {
         Ok(Some(pkt.len()))
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
-        let s = self.ctrl.0.lock().unwrap();
+        let mut s = self.ctrl.0.lock().unwrap();
         if s.blocked {
-            return Ok(TxOutcome::WouldBlock);
+            if s.room == 0 {
+                return Ok(TxOutcome::WouldBlock);
+            }
+            s.room -= 1;
         }
         if s.blocked_port_mask != 0 {
             let ip_off = usize::from(self.layer == PacketLayer::Ethernet) * 14;
@@ -170,6 +177,12 @@ impl PacketIo for MockWire {
         drop(s);
         self.outgoing.push(packet.to_vec());
         Ok(TxOutcome::Submitted)
+    }
+    fn reclaim_transmit(&mut self, budget: usize) -> io::Result<usize> {
+        let mut s = self.ctrl.0.lock().unwrap();
+        let reclaimed = s.reclaims.min(budget).min(1);
+        s.reclaims -= reclaimed;
+        Ok(reclaimed)
     }
 }
 
@@ -2711,21 +2724,33 @@ fn l4_real_retained_queue_per_owner_fifo_and_fairness_bfs() {
 enum StillLinkAction {
     /// The peer of a connection sends its next segment, or the one that was dropped again.
     Arrive(usize),
-    Drive,
+    Drive(LinkAct),
+    /// A drive that offers the blocked frames and receives nothing.
+    Offer,
     /// The link starts or stops taking frames.
     Flip,
+}
+
+/// What a link that stands still does during a drive all the same.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum LinkAct {
+    Nothing,
+    TakeOne,
+    GiveBufferBack,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct StillLinkSnapshot {
     network: NetworkInternalSnap,
     link_watch: Option<(u64, u64, bool)>,
+    tx_turns: (Vec<(usize, Option<usize>)>, Vec<usize>),
     timer_in: Option<u64>,
     /// How long ago the held data went out: its timer can be hidden behind another one.
     data_sent_ago: Option<u64>,
     output_reserved: [bool; 2],
     open: bool,
-    flips: u8,
+    /// Flips and acts, of which there is a limited number.
+    link_acts: u8,
     /// The connections of the packets in the device, in order.
     device: Vec<usize>,
     retained: [usize; 2],
@@ -2737,6 +2762,8 @@ struct StillLinkSnapshot {
     /// what its application read, not by `LinkWatch`.
     quiet: u64,
     waited: bool,
+    /// The link took a frame, or gave a buffer back, and every retained packet stayed.
+    stayed: [bool; 2],
     served_while_still: bool,
     dropped_early: bool,
     left_too_long: bool,
@@ -2766,6 +2793,11 @@ impl std::hash::Hash for StillLinkState {
 struct StillLinkBfsModel {
     places: usize,
     receive: usize,
+    /// The time from one drive to the next.
+    tick: u64,
+    /// Whether there are drives that receive nothing. With them the link can stand still before each
+    /// connection had a try.
+    offers: bool,
 }
 
 impl StillLinkBfsModel {
@@ -2775,11 +2807,19 @@ impl StillLinkBfsModel {
         SocketAddrV4::new(Ipv4Addr::new(10, 95, 0, 99), 51_002),
     ];
     const EXPECTED: [&'static [u8]; 2] = [b"0a0b", b"1a1b"];
-    const TICK: u64 = 2 * MS;
     const STILL: u64 = crate::driver::LINK_STILL_US;
-    /// Two drives more than reception can take to go on.
-    const LONGEST: u64 = Self::STILL + 4 * Self::TICK;
-    const FLIPS: u8 = 3;
+    /// How often the link flips or acts.
+    const LINK_ACTS: u8 = 1;
+
+    /// Later than that reception must have gone on. A frame taken is seen by the next drive only.
+    fn latest(&self) -> u64 {
+        Self::STILL.next_multiple_of(self.tick)
+    }
+
+    /// Two drives more.
+    fn longest(&self) -> u64 {
+        self.latest() + 3 * self.tick
+    }
 
     /// Whether the places can run out.
     fn scarce(&self) -> bool {
@@ -2789,8 +2829,9 @@ impl StillLinkBfsModel {
     fn replay(&self, trace: &[StillLinkAction]) -> StillLinkSnapshot {
         let mut cfg = fast_bfs_config(*Self::SRV.ip(), SynCookies::Off);
         cfg.retained_receive_packets = Some(self.places);
+        cfg.tcp.max_connections = 2;
         let mut w = MockStation::build(PacketLayer::Ip, |w| Network::new(cfg, w, [73; 32], 0)).unwrap();
-        let listener = w.network.listen(Self::SRV.port(), 8).unwrap();
+        let listener = w.network.listen(Self::SRV.port(), 2).unwrap();
         let mut now = MS;
         let mut ack = [0u32; 2];
         let conns = [0, 1].map(|i| {
@@ -2817,13 +2858,13 @@ impl StillLinkBfsModel {
             let snap = w.network.internal_snapshot().retained;
             keys.map(|key| snap.chains.iter().find(|c| c.0 == key).map_or(0, |c| c.2.len()))
         };
-        let (mut open, mut flips) = (false, 0u8);
+        let (mut open, mut link_acts) = (false, 0u8);
         let mut data_sent = None;
         let mut device = Vec::new();
         let (mut arrived, mut refused) = ([0u8; 2], [0u8; 2]);
         let mut delivered = [Vec::new(), Vec::new()];
         let mut quiet = 0;
-        let (mut waited, mut served_while_still) = (false, false);
+        let (mut waited, mut stayed, mut served_while_still) = (false, [false; 2], false);
         let (mut dropped_early, mut left_too_long, mut not_due) = (false, false, false);
 
         for &action in trace {
@@ -2844,17 +2885,28 @@ impl StillLinkBfsModel {
                 }
                 StillLinkAction::Flip => {
                     open = !open;
-                    flips += 1;
+                    link_acts += 1;
                     w.ctrl.set_blocked(!open);
                 }
-                StillLinkAction::Drive => {
+                StillLinkAction::Drive(_) | StillLinkAction::Offer => {
+                    let (act, receive) = match action {
+                        StillLinkAction::Drive(act) => (act, self.receive),
+                        _ => (LinkAct::Nothing, 0),
+                    };
                     let before = retained_now(&w);
                     let had = [0, 1].map(|i| before[i] + delivered[i].len() / 2);
                     let still = quiet >= Self::STILL;
-                    now += Self::TICK;
-                    w.network.drive_step(now, WorkBudget::new(self.receive, 16, 16, 16));
+                    link_acts += u8::from(act != LinkAct::Nothing);
+                    {
+                        let mut link = w.ctrl.0.lock().unwrap();
+                        link.room = usize::from(act == LinkAct::TakeOne);
+                        link.reclaims = usize::from(act == LinkAct::GiveBufferBack);
+                    }
+                    now += self.tick;
+                    w.network.drive_step(now, WorkBudget::new(receive, 16, 16, 16));
                     let sent = w.sent();
                     let submitted = !sent.is_empty();
+                    let reclaimed = act == LinkAct::GiveBufferBack;
                     if sent.iter().any(|frame| frame.ends_with(b"hold")) {
                         data_sent = Some(now);
                     }
@@ -2874,13 +2926,17 @@ impl StillLinkBfsModel {
                         }
                     }
                     waited |= !device.is_empty();
-                    left_too_long |= !device.is_empty() && taken == 0 && quiet > Self::STILL;
+                    // A retained packet delivered is reception, too, and may use up the budget.
+                    let received = taken != 0 || (0..2).any(|i| after[i] < before[i]);
+                    left_too_long |= receive != 0 && !device.is_empty() && !received && quiet > self.latest();
                     let first = before == [0; 2] && after != [0; 2];
-                    let replayed = (0..2).any(|i| after[i] < before[i]);
-                    quiet = if submitted || replayed || first || after == [0; 2] {
+                    let all_stay = before != [0; 2] && (0..2).all(|i| after[i] >= before[i]);
+                    stayed[0] |= submitted && all_stay;
+                    stayed[1] |= reclaimed && all_stay;
+                    quiet = if submitted || reclaimed || first || after == [0; 2] {
                         0
                     } else {
-                        (quiet + Self::TICK).min(Self::LONGEST)
+                        (quiet + self.tick).min(self.longest())
                     };
                     not_due |= after != [0; 2] && w.network.next_deadline() != Some(now);
                 }
@@ -2891,11 +2947,12 @@ impl StillLinkBfsModel {
         StillLinkSnapshot {
             network: w.network.internal_snapshot(),
             link_watch: w.network.link_watch_snapshot(),
+            tx_turns: w.network.tx_turns_snapshot(),
             timer_in: w.network.timer_deadline().map(|at| at.saturating_sub(now)),
             data_sent_ago: data_sent.map(|at| now - at),
             output_reserved: conns.map(|id| w.network.is_conn_output_reserved(id)),
             open,
-            flips,
+            link_acts,
             device,
             retained: retained_now(&w),
             arrived,
@@ -2904,6 +2961,7 @@ impl StillLinkBfsModel {
             counted: (c.drops[DropReason::SocketBacklog], c.discarded),
             quiet,
             waited,
+            stayed,
             served_while_still,
             dropped_early,
             left_too_long,
@@ -2928,16 +2986,22 @@ impl Model for StillLinkBfsModel {
                 actions.push(StillLinkAction::Arrive(i));
             }
         }
-        if s.flips < Self::FLIPS {
+        if s.link_acts < Self::LINK_ACTS {
             actions.push(StillLinkAction::Flip);
+            if !s.open {
+                actions.extend([LinkAct::TakeOne, LinkAct::GiveBufferBack].map(StillLinkAction::Drive));
+            }
         }
         // Until nothing but the clock would change, or reception has failed to go on.
         let retained = s.retained != [0; 2];
         if (!s.device.is_empty() && !s.left_too_long)
             || (s.open && (retained || s.output_reserved != [false; 2]))
-            || (retained && s.quiet < Self::LONGEST)
+            || (retained && s.quiet < self.longest())
         {
-            actions.push(StillLinkAction::Drive);
+            actions.push(StillLinkAction::Drive(LinkAct::Nothing));
+        }
+        if self.offers && retained && s.quiet < self.longest() {
+            actions.push(StillLinkAction::Offer);
         }
     }
 
@@ -2979,6 +3043,12 @@ impl Model for StillLinkBfsModel {
                 let s = &s.snapshot;
                 s.waited && s.refused == [0; 2] && complete(s)
             }),
+            Property::sometimes("the_link_took_a_frame_while_every_retained_packet_stayed", |_: &Self, s: &Self::State| {
+                s.snapshot.stayed[0]
+            }),
+            Property::sometimes("the_link_gave_a_buffer_back_while_every_retained_packet_stayed", |_: &Self, s: &Self::State| {
+                s.snapshot.stayed[1]
+            }),
             Property::sometimes("served_a_connection_while_the_link_stood_still", |_: &Self, s: &Self::State| {
                 s.snapshot.served_while_still
             }),
@@ -2996,14 +3066,14 @@ impl Model for StillLinkBfsModel {
 #[test]
 fn l4_real_still_link_goes_on_receiving_bfs() {
     // One place, and a receive budget that trying one retained packet again uses up.
-    for (places, receive) in [(1, 16), (4, 1)] {
-        let model = StillLinkBfsModel { places, receive };
+    for (places, receive, tick, offers) in [(1, 16, 2 * MS, false), (4, 1, 2 * MS, false), (4, 1, 5 * MS, true)] {
+        let model = StillLinkBfsModel { places, receive, tick, offers };
         let checker = model.checker().threads(num_threads()).spawn_bfs().join();
         checker.assert_properties();
         let states = checker.unique_state_count();
         assert!(states > 100, "expected a nontrivial still-link state space, got {states}");
         eprintln!(
-            "[L4 BFS 3b: StillLinkBfsModel, {places} places, receive budget {receive}] proved 5 safety/progress properties, reached every regime, across {states} unique canonical states"
+            "[L4 BFS 3b: StillLinkBfsModel, {places} places, receive budget {receive}, a drive every {tick} us] proved 5 safety/progress properties, reached every regime, across {states} unique canonical states"
         );
     }
 }

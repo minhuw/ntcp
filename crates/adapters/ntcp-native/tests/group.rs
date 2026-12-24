@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use ntcp_io::{ClockDescriptor, ClockDomain, PacketIo, PacketLayer, TimestampUnit, TxOutcome};
 use ntcp_native::*;
-use std::{net::{IpAddr, SocketAddr, SocketAddrV6}, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+use std::{net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6}, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 
 fn group_cfg(c: &mut NetworkConfig, send_cap: usize) {
     (c.tcp.connection.send_capacity, c.tcp.connection.send_capacity_max, c.tcp.connection.receive_capacity) = (send_cap, 0, 4096);
@@ -202,9 +202,10 @@ fn packets_without_a_place_wait_for_a_link_that_takes_a_frame_now_and_then() {
     }
 }
 
-/// And so is a retained packet that no longer waits, here because its connection was aborted.
+/// A retained packet that goes with its aborted connection leaves its place to the next one. That is
+/// nothing the link did, so the 4 ms go on.
 #[test]
-fn packets_without_a_place_wait_anew_after_a_retained_one_is_gone() {
+fn a_place_an_aborted_connection_leaves_is_taken_by_the_next_packet() {
     let mut pair = Pair::build(false, false, |_| {}, |c| c.retained_receive_packets = Some(2), |w| w, |w| w);
     let [(gone, gone_s), (kept, kept_s)] = [(); 2].map(|()| pair.connect_drained(true));
     pair.server_ctrl.set_blocked(true);
@@ -214,17 +215,34 @@ fn packets_without_a_place_wait_anew_after_a_retained_one_is_gone() {
         write_ok(&mut pair.client, id, data);
         pair.client.drive_step(pair.now, BUDGET);
     }
-    let drive = |pair: &mut Pair, times: usize| {
+    let mut drive = |pair: &mut Pair, times: usize| {
         for _ in 0..times { pair.now += MS; pair.server.drive_step(pair.now, BUDGET); }
         (pair.to_server.len(), pair.server.stack_counters().drops[DropReason::SocketBacklog])
     };
-    assert_eq!(drive(&mut pair, 4), (2, 0));
+    assert_eq!(drive(&mut pair, 3), (2, 0));
     pair.server.abort(gone_s).unwrap();
     assert_eq!(drive(&mut pair, 1), (1, 0));
-    assert_eq!(drive(&mut pair, 3), (1, 0));
+    assert_eq!(drive(&mut pair, 2), (0, 1));
     pair.server_ctrl.set_blocked(false);
-    assert_eq!(drive(&mut pair, 10), (0, 0));
+    pair.steps(2_000);
     assert_eq!(read_all(&mut pair.server, kept_s), b"234");
+}
+
+/// Once its frame is out, all that is retained for a connection goes on in one drive.
+#[test]
+fn a_connection_gets_all_its_retained_packets_at_once() {
+    let mut pair = Pair::build(false, false, |_| {}, |_| {}, |w| w, |w| w);
+    let (client, server) = pair.connect_drained(true);
+    pair.server_ctrl.set_blocked(true);
+    write_ok(&mut pair.server, server, b"held");
+    pair.server.drive_step(pair.now, BUDGET);
+    for data in [b"1", b"2", b"3", b"4"] { write_ok(&mut pair.client, client, data); pair.client.drive_step(pair.now, BUDGET); }
+    pair.server.drive_step(pair.now, BUDGET);
+    assert_eq!(pair.server.stack_counters().retained_input, 4);
+    pair.server_ctrl.set_blocked(false);
+    pair.server.drive_step(pair.now, WorkBudget::new(0, 32, 32, 32));
+    pair.server.drive_step(pair.now, BUDGET);
+    assert_eq!((read_all(&mut pair.server, server), pair.server.stack_counters().retained_input), (b"1234".to_vec(), 0));
 }
 
 /// With a receive budget of 1 and drives 5 ms apart, the link stands still before every blocked
@@ -287,6 +305,108 @@ impl PacketIo for ShortLink {
     fn transmit(&mut self, packet: &[u8]) -> std::io::Result<TxOutcome> {
         if self.wire.outgoing().len() >= self.limit { return Ok(TxOutcome::WouldBlock); }
         self.wire.transmit(packet)
+    }
+}
+
+/// Hosts on the link that answer no ARP: the SYN-ACK for each is held, and its SYNs that come again
+/// are retained. Nothing the link does helps these packets. So they may neither stop the input of
+/// others nor cost them a packet, whether the link is idle in between or always has a frame of another
+/// connection to send, as in the first case without such hosts. There the places are enough for what is
+/// retained because of the link. One silent host takes every place; trying the packets of 40 again
+/// would use up a receive budget of 32.
+#[test]
+fn hosts_that_answer_no_arp_do_not_stop_reception() {
+    for (silent, places, busy) in [(0, 200, true), (1, 200, false), (1, 200, true), (1, 20, false), (40, 1_000, false), (40, 1_000, true)] {
+        let ([ip_s, ip_p], [mac_s, mac_p, mac_x]) = ([1, 2].map(|i| Ipv4Addr::new(10, 0, 0, i)), [1, 2, 9].map(|i| [2, 0, 0, 0, 0, i]));
+        let config = |ip, mac, other| {
+            let mut c = eth_arp_config(ip, mac, None);
+            (c.tcp.max_connections, c.neighbor_entries, c.retained_receive_packets) = (64, 64, Some(places));
+            c.static_neighbors = vec![other];
+            c
+        };
+        let (to_server, to_peer) = (Queue::default(), Queue::default());
+        // The peer empties the link once a millisecond.
+        let link = ShortLink { wire: Wire::ethernet(to_server.clone(), to_peer.clone()), limit: 2 };
+        let mut server = Network::new(config(ip_s, mac_s, (ip_p, mac_p)), link, [1; 32], 0).unwrap();
+        let mut peer = Network::new(config(ip_p, mac_p, (ip_s, mac_s)), Wire::ethernet(to_peer, to_server.clone()), [2; 32], 0).unwrap();
+        server.set_drop_feed(10_000).unwrap();
+        let listener = server.listen(80, 64).unwrap();
+        let mut now = 0;
+        let ends = [(); 6].map(|()| {
+            let client = peer.connect(SocketAddr::new(ip_s.into(), 80)).unwrap();
+            loop {
+                now += MS;
+                peer.drive_step(now, BUDGET);
+                server.drive_step(now, BUDGET);
+                if let Ok(id) = server.accept(listener) { break (client, id); }
+                assert!(now < SECOND);
+            }
+        });
+        for (client, id) in ends { peer.set_nodelay(client, true).unwrap(); server.set_nodelay(id, true).unwrap(); }
+        let syn = |i: usize| if silent != 0 {
+            let from = Ipv4Addr::new(10, 0, 0, 100 + (i % silent) as u8);
+            to_server.push(eth_frame(mac_s, mac_x, 0x0800, &tcp_packet(from.into(), ip_s.into(), 5_000, 80, 1, 0, SYN, &[])));
+        };
+        for i in 0..400 { syn(i); }
+
+        let what = format!("{silent} silent hosts, busy {busy}");
+        let (mut asked, mut got, mut most, mut always_pending) = ([0; 6], [0; 6], 0, true);
+        for ms in 0..400 {
+            now += MS;
+            syn(ms);
+            if ms < 200 && ms % 20 == 0 { for i in 0..6 { write_ok(&mut peer, ends[i].0, b"r"); asked[i] += 1; } }
+            // The last connection sends nothing of its own.
+            if ms < 200 { for end in &ends[..if busy { 5 } else { 1 }] { write_ok(&mut server, end.1, b"x"); } }
+            peer.drive_step(now, BUDGET);
+            for end in ends { read_all(&mut peer, end.0); }
+            // Three drives while the link takes at most two frames.
+            for _ in 0..3 {
+                let report = server.drive(now, BUDGET).unwrap();
+                always_pending &= report.tx_blocked || ms >= 200;
+                most = most.max(server.stack_counters().retained_input);
+            }
+            for i in 0..6 { got[i] += read_all(&mut server, ends[i].1).len(); }
+            if ms % 20 == 10 { assert_eq!(got[5], asked[5], "{what}: input waits at {ms} ms"); }
+        }
+        assert_eq!((got, busy && !always_pending), (asked, false), "{what}");
+        let (least, places_ran_out) = match silent { 0 => (0, false), 1 => (places, true), _ => (100, false) };
+        assert!(most >= least, "{what}: {most} retained at most");
+        assert!(silent != 0 || (1..places).contains(&most), "{what}: {most} retained at most");
+        let mut dropped = 0;
+        server.drain_drop_events(|event| if event.reason == DropReason::SocketBacklog {
+            let DropSubject::Transport { source, .. } = event.subject else { panic!("{what}: {event:?}") };
+            assert_ne!(source.ip(), IpAddr::V4(ip_p), "{what}");
+            dropped += 1;
+        });
+        assert_eq!((dropped != 0, dropped), (places_ran_out, server.stack_counters().drops[DropReason::SocketBacklog]), "{what}");
+    }
+}
+
+/// The 4 ms are time on the caller's clock, whatever its unit, and end with the last drive that offered
+/// the blocked frame: one that only receives has seen nothing of the link.
+#[test]
+fn packets_without_a_place_wait_for_drives_that_offer_frames() {
+    for unit in [1, 1_000] {
+        let config = |c: &mut NetworkConfig| {
+            c.retained_receive_packets = Some(1);
+            c.tcp.connection.timebase.units_per_second = SECOND * unit;
+        };
+        let mut pair = Pair::build(false, false, config, config, |w| w, |w| w);
+        pair.step_us = MS * unit;
+        let (client, server) = pair.connect_drained(true);
+        pair.server_ctrl.set_blocked(true);
+        write_ok(&mut pair.server, server, b"held");
+        pair.server.drive_step(pair.now, BUDGET);
+        for data in [b"1", b"2"] { write_ok(&mut pair.client, client, data); pair.client.drive_step(pair.now, BUDGET); }
+        pair.server.drive_step(pair.now, BUDGET);
+        let only_receive = WorkBudget::new(32, 0, 32, 32);
+        let mut dropped = Vec::new();
+        for budget in [&[BUDGET; 2][..], &[only_receive; 10], &[BUDGET; 2]].concat() {
+            pair.now += MS * unit;
+            pair.server.drive_step(pair.now, budget);
+            dropped.push(pair.server.stack_counters().drops[DropReason::SocketBacklog]);
+        }
+        assert_eq!((dropped, pair.to_server.len()), ([vec![0; 13], vec![1]].concat(), 0), "{unit} units a microsecond");
     }
 }
 

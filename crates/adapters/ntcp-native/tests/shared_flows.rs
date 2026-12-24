@@ -1290,3 +1290,58 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     assert_eq!(got, expected, "all unacked + unsent bytes must arrive in order after OOM wakeup");
     let _ = flows;
 }
+
+/// Every frame arrives at member 0, which hands it to its owner, member 1. With member 1's link still
+/// and its only place taken, handed-over packets go on after 4 ms like those of its own device: the
+/// connection that isn't blocked is served, the others' packets are dropped once each.
+#[test]
+fn handed_over_packets_without_a_place_go_on_once_the_link_stands_still() {
+    let (flows, stations) = hash_members(2, INBOX, |c| c.retained_receive_packets = Some(1));
+    let mut lan = Lan::new(stations, Dispatch::Queue0, Some(flows));
+    let listeners = [0, 1].map(|k| lan.network(k).listen(80, 4).unwrap());
+    let mut ends = Vec::new();
+    while ends.len() < 2 {
+        assert!(lan.now < 60 * SECOND, "no two connections of member 1");
+        let client = lan.peer.network.connect(SocketAddr::new(ADDRESS.into(), 80)).unwrap();
+        let (mut found, limit) = (None, lan.now + 5 * SECOND);
+        assert!(lan.run(limit, |lan| {
+            for k in 0..2 { if let Ok(id) = lan.network(k).accept(listeners[k]) { found = Some((k, id)); } }
+            found.is_some()
+        }));
+        lan.peer.network.set_nodelay(client, true).unwrap();
+        if let Some((1, server)) = found { ends.push((client, server)); }
+    }
+    lan.run_draining(500_000, true);
+    let count = |lan: &mut Lan| { let c = lan.network(1).stack_counters(); (c.handoffs_received, c.drops[DropReason::SocketBacklog], c.discarded) };
+    let before = count(&mut lan);
+
+    lan.members[1].as_ref().unwrap().ctrl.set_blocked(true);
+    let start = lan.now;
+    write_ok(lan.network(1), ends[0].1, b"held");
+    lan.network(1).drive_step(start, BUDGET);
+    for (i, data) in [(0, b"1"), (0, b"2"), (1, b"f"), (0, b"3")] {
+        write_ok(&mut lan.peer.network, ends[i].0, data);
+        lan.peer.network.drive_step(start, BUDGET);
+    }
+    let sent = lan.peer.sent();
+    lan.queues[0].extend(sent);
+    let mut seen = Vec::new();
+    for ms in 0..7 {
+        lan.network(0).drive_step(start + ms * MS, BUDGET);
+        lan.network(1).drive_step(start + ms * MS, BUDGET);
+        let (now, free) = (count(&mut lan), read_all(lan.network(1), ends[1].1));
+        seen.push((now.0 - before.0, now.1 - before.1, now.2 - before.2, free));
+    }
+    assert_eq!(seen[..5], [(); 5].map(|()| (1, 0, 0, vec![])), "one packet retained, the rest left in the inbox");
+    assert_eq!(seen[5..], [(4, 2, 2, b"f".to_vec()), (4, 2, 2, vec![])]);
+
+    lan.now = start + 7 * MS;
+    lan.members[1].as_ref().unwrap().ctrl.set_blocked(false);
+    let (mut at_server, mut at_client, limit) = (Vec::new(), Vec::new(), lan.now + 5 * SECOND);
+    lan.run(limit, |lan| {
+        at_server.extend(read_all(lan.network(1), ends[0].1));
+        at_client.extend(read_all(&mut lan.peer.network, ends[0].0));
+        at_server.len() >= 3 && at_client.len() >= 4
+    });
+    assert_eq!((&at_server[..], &at_client[..]), (&b"123"[..], &b"held"[..]));
+}

@@ -31,6 +31,7 @@ impl PendingFrame {
     pub(super) fn has_context(&self) -> bool { self.context.is_some() }
     pub(super) fn has_group(&self) -> bool { self.group.is_some() }
     pub(super) fn has_owner(&self) -> bool { self.owner.is_some() }
+    pub(super) fn owner(&self) -> Option<ntcp::ConnectionId> { self.owner }
     pub(super) fn is_held(&self) -> bool { self.held }
 }
 pub(super) struct TxSlot {
@@ -599,6 +600,15 @@ impl RetainedQueue {
         Some(node.item)
     }
 
+    /// `pop_front_for_owner` for an owner that keeps its turn if it has more.
+    fn remove_front(&mut self, owner: ntcp::ConnectionId) -> Option<RetainedInput> {
+        let item = self.pop_front_for_owner(owner)?;
+        if !self.has_owner(owner) {
+            self.order.retain(|&other| other != owner);
+        }
+        Some(item)
+    }
+
     fn rekey_non_icmp(
         &mut self,
         old_owner: ntcp::ConnectionId,
@@ -707,19 +717,24 @@ pub(crate) struct RetainedQueueInternalSnap {
 /// One IEEE 802.3 PAUSE frame stops a link for at most 65,535 quanta of 512
 /// bit times, 3.36 ms at 10 Gb/s: from that speed on, such a link has moved
 /// again by then. A slower link, or one that is paused again and again, can
-/// stand still for longer.
+/// stand still for longer. The time is only as fine as the caller's clock: if
+/// that moves in steps of 4 ms or more, one step during a far shorter stop
+/// counts as all of it.
 pub(crate) const LINK_STILL_US: u64 = 4_000;
 
 /// Since when the link has got nothing done, watched while packets are
-/// retained. It has got something done when
-/// - the backend took a frame, whoever sent it (`tx_submitted`),
-/// - the backend reclaimed a transmit descriptor or buffer, or
-/// - a retained packet was delivered, or dropped with its connection.
+/// retained. It has got something done when the backend took a frame, whoever
+/// sent it (`tx_submitted`), or reclaimed a transmit descriptor or buffer.
 ///
 /// Until then the network leaves its input in the device, once every place for
 /// retained packets is taken or the receive budget went into trying them again
 /// in vain. If the link stays still for `LINK_STILL_US`, waiting is of no use:
 /// the peer may need this very reception to make room, as on a local socket.
+///
+/// Reception never waits like that for a retained packet that the link can't
+/// help: its connection's frame is held until the neighbour's address is
+/// known, which takes input, or its handoff from the fast path is refused.
+/// Such packets give their places up when none is free.
 #[derive(Default)]
 pub(crate) struct LinkWatch {
     /// When the link last got something done, or the first packet was retained.
@@ -755,6 +770,18 @@ pub(super) struct RetainedInput {
     envelope: Option<ProcessedEnvelope>,
     icmp: Option<DeferredIcmp>,
     metadata: ntcp::RxPacketMetadata,
+}
+
+impl RetainedInput {
+    fn datagram(&self) -> &[u8] {
+        match &self.frame {
+            #[allow(unsafe_code)]
+            // SAFETY: `datagram` points at `len` bytes of the frame's memory,
+            // which stay valid and unchanged while `self` holds the frame.
+            Some((_, datagram)) => unsafe { core::slice::from_raw_parts(*datagram, self.len) },
+            None => &self.bytes[..self.len],
+        }
+    }
 }
 
 impl<P: PacketIo> Network<P> {
@@ -1661,14 +1688,15 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Replay up to `limit` packets retained while their owning connection's
-    /// output was reserved. Returns `(attempts, delivered)`. Only syncs each
+    /// output was reserved. Tries in vain count as well, but for `free_tries`
+    /// of them, and an owner has at most one. Returns the count. Only syncs each
     /// replayed item's own connection if needed, never perturbing unrelated
     /// `FAST_PATH_OK` connections. Per-owner FIFO chains rotate blocked
     /// multi-packet owners in strictly O(1) while preserving per-owner FIFO
     /// and avoiding cross-connection starvation even when `limit == 1`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn replay_retained_inputs(&mut self, now: Instant, limit: usize) -> (usize, usize) {
+    fn replay_retained_inputs(&mut self, now: Instant, limit: usize, free_tries: usize) -> usize {
         #[inline]
         fn is_fresh_tcp_syn(processed: Processed<'_>) -> bool {
             let packet = processed.packet();
@@ -1681,7 +1709,10 @@ impl<P: PacketIo> Network<P> {
         let mut owners_left = self.retained.owner_count();
         let mut attempts = 0usize;
         let mut delivered = 0usize;
-        while attempts < limit && owners_left != 0 {
+        let counted = |attempts: usize, delivered: usize| {
+            delivered + (attempts - delivered).saturating_sub(free_tries)
+        };
+        while counted(attempts, delivered) < limit && owners_left != 0 {
             let Some(owner) = self.retained.pop_front_owner() else {
                 break;
             };
@@ -1698,6 +1729,11 @@ impl<P: PacketIo> Network<P> {
                 && (self.fast_path_state_unsynced(owner.index() as u32)
                     || self.endpoint.fast_path_slot_sync_pending(owner.index() as u32))
             {
+                if self.receive_free.is_empty()
+                    && let Some(item) = self.retained.pop_front_for_owner(owner)
+                {
+                    self.drop_retained(item);
+                }
                 self.retained.push_back_owner(owner);
                 continue;
             }
@@ -1805,12 +1841,13 @@ impl<P: PacketIo> Network<P> {
             owners_left = owners_left
                 .saturating_add(self.retained.owner_count().saturating_sub(owners_before));
         }
-        (attempts, delivered)
+        counted(attempts, delivered)
     }
 
     /// Replays retained packets. Returns how much of the receive budget that
-    /// used up, and whether the link stands still (`LinkWatch`). If it does,
-    /// the tries, all in vain, use up nothing, and every owner had one: a
+    /// used up, and whether the link stands still (`LinkWatch`). Tries in vain
+    /// use up nothing if it does, nor for owners whose frame waits for a
+    /// neighbour's address. While any budget is left every owner had its try: a
     /// packet received for an owner whose turn didn't come could overtake its
     /// retained ones.
     #[cold]
@@ -1822,16 +1859,56 @@ impl<P: PacketIo> Network<P> {
         // Measured up to the last offer, not up to now: a caller that comes
         // back late hasn't seen the link stand still in between.
         let limit = ticks_from_us(self.config.tcp.connection.timebase, LINK_STILL_US);
-        let still = budget.receive != 0 && self.link_watch.offered - self.link_watch.since >= limit;
-        let tries = if still { budget.receive.max(self.retained.owner_count()) } else { budget.receive };
-        let (tried, delivered) = self.replay_retained_inputs(now, tries);
-        if delivered != 0 {
-            self.link_watch = LinkWatch::start(now, self.tx_submitted);
-        }
+        let still = self.link_watch.offered - self.link_watch.since >= limit;
+        let free_tries = if still { usize::MAX } else { self.owners_waiting_for_neighbors() };
+        let used = self.replay_retained_inputs(now, budget.receive, free_tries);
         if budget.transmit != 0 {
             self.link_watch.offered = now;
         }
-        if still && delivered == 0 { (0, true) } else { (tried.min(budget.receive), false) }
+        if self.receive_free.is_empty() {
+            self.free_places_waiting_for_neighbors(budget.receive);
+        }
+        // `drive_receive` takes bursts while no output is reserved, as large as
+        // the places that are free, and would never end without one.
+        assert!(
+            budget.receive == 0 || !self.receive_free.is_empty() || self.endpoint.has_output_reservations(),
+            "a retained packet keeps the last place though nothing holds its connection's output",
+        );
+        (used, still)
+    }
+
+    /// The connection whose frame in this transmit slot is held until its
+    /// neighbour's address is known.
+    fn held_for_neighbor(&self, frame: usize) -> Option<ntcp::ConnectionId> {
+        self.tx[frame].pending.as_ref().filter(|p| p.held)?.owner
+    }
+
+    fn owners_waiting_for_neighbors(&self) -> usize {
+        if self.tx_held == 0 {
+            return 0;
+        }
+        let owners = self.tx_frames.iter().filter_map(|&frame| self.held_for_neighbor(frame));
+        owners.filter(|&owner| self.retained.has_owner(owner)).count()
+    }
+
+    /// Makes up to `count` places free: drops packets retained for connections
+    /// whose frame waits for a neighbour's address.
+    fn free_places_waiting_for_neighbors(&mut self, count: usize) {
+        let mut next = 0;
+        while self.tx_held != 0
+            && self.receive_free.len() < count
+            && let Some(frame) = next_live(&self.tx_frames, next)
+        {
+            match self.held_for_neighbor(frame).and_then(|owner| self.retained.remove_front(owner)) {
+                Some(item) => self.drop_retained(item),
+                None => next = frame + 1,
+            }
+        }
+    }
+
+    fn drop_retained(&mut self, item: RetainedInput) {
+        self.drop_ip(DropReason::SocketBacklog, item.datagram());
+        self.receive_free.push(item.bytes);
     }
 
     #[inline(always)]
@@ -1845,7 +1922,8 @@ impl<P: PacketIo> Network<P> {
         fast_tx_subs: &mut usize,
     ) -> Result<()> {
         // `link_still`: receive without a place, too. What needs one is dropped,
-        // as from a full socket backlog, and TCP sends it again.
+        // as from a full socket backlog. The peer sends data, a SYN or a FIN
+        // again, but not a bare ACK, a RST or an ICMP message.
         let (mut receive_work, link_still) = if self.retained.is_empty() {
             (0, false)
         } else {
@@ -1877,8 +1955,9 @@ impl<P: PacketIo> Network<P> {
         let mut drained = false;
         while receive_work < budget.receive && (!self.receive_free.is_empty() || link_still) {
             if ETHERNET && use_burst_rx && !self.endpoint.has_output_reservations() {
+                // At least 1: see the end of `replay_and_watch_link`.
                 let cap = (budget.receive - receive_work)
-                    .min(if link_still { RX_BURST_MAX } else { self.receive_free.len() })
+                    .min(self.receive_free.len())
                     .min(RX_BURST_MAX);
                 if FAST_PATH && self.has_active_fast_path_flows() {
                     let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
@@ -4669,17 +4748,13 @@ impl<P: PacketIo> Network<P> {
             self.config.tcp.dscp,
         )
     }
-    // `retain` for a caller that can't act on the error: the drop is recorded here.
-    pub(crate) fn retain_deferred_icmp(
-        &mut self,
-        icmp: DeferredIcmp,
-        metadata: ntcp::RxPacketMetadata,
-    ) -> Result<()> {
-        let retained = self.retain(icmp.owner(), None, Some(icmp), metadata, &mut None);
-        if let Err(error) = &retained {
-            self.input_failed(error, &[]);
+    // `retain` for a caller that can't act on the error: the drop of the
+    // message, `datagram`, is recorded here.
+    pub(crate) fn retain_deferred_icmp(&mut self, icmp: DeferredIcmp, datagram: &[u8]) {
+        let metadata = ntcp::RxPacketMetadata::default();
+        if self.retain(icmp.owner(), None, Some(icmp), metadata, &mut None).is_err() {
+            self.drop_ip(DropReason::SocketBacklog, datagram);
         }
-        retained
     }
 
     // Keeps a datagram whose connection's output is reserved, or a deferred
@@ -5648,5 +5723,36 @@ impl<P: PacketIo> Network<P> {
         vacate(live_connections, index);
         give_back(free_connections, connections, index);
         ports.give(port, binding);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::FastPathHarness;
+
+    /// An owner that lost its last packet has no turn left, and one again with its next packet.
+    /// Otherwise its turns would add up for as long as packets are dropped.
+    #[test]
+    fn a_retained_packet_that_is_removed_takes_its_owners_turn_along() {
+        let mut h = FastPathHarness::builder().connect(false).port(9126).build();
+        let owners = h.connect_n(2, false).into_iter().map(|(_, s)| h.server.connections[s.slot()].value.as_ref().unwrap().core);
+        let owners: Vec<_> = owners.collect();
+        let mut queue = RetainedQueue::with_capacity(3).unwrap();
+        let mut push = |queue: &mut RetainedQueue, owner| {
+            let metadata = ntcp::RxPacketMetadata::default();
+            let item = RetainedInput { bytes: Vec::new(), len: 0, frame: None, owner, envelope: None, icmp: None, metadata };
+            assert!(queue.push(owner, item).is_none());
+        };
+        push(&mut queue, owners[1]);
+        for _ in 0..3 {
+            push(&mut queue, owners[0]);
+            push(&mut queue, owners[0]);
+            assert!(queue.remove_front(owners[0]).is_some());
+            assert_eq!((queue.len(), queue.owner_count()), (2, 2));
+            assert!(queue.remove_front(owners[0]).is_some() && queue.remove_front(owners[0]).is_none());
+            assert_eq!((queue.len(), queue.owner_count()), (1, 1));
+        }
+        assert_eq!((queue.pop_front_owner(), queue.pop_front_owner()), (Some(owners[1]), None));
     }
 }
