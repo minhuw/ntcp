@@ -163,9 +163,41 @@ impl RxFrame {
         self.len -= count as u32;
     }
 
+    /// How many bytes `try_append` still takes: what a heap frame's
+    /// allocation has behind the frame's bytes, none for a backend's frame.
+    #[inline]
+    pub fn spare(&self) -> usize {
+        if !self.is_heap() {
+            return 0;
+        }
+        // The context and the token are the allocation's start and size.
+        self.context as usize + self.token - (self.data.as_ptr() as usize + self.len())
+    }
+
+    /// Copies `bytes` behind the frame's own, in place, so that a holder can
+    /// gather small payloads in one frame. False, with nothing changed, if
+    /// `spare` is too small. The truesize has covered the room all along.
+    /// Bytes `truncate` cut off are overwritten, so nobody may still read
+    /// them.
+    #[inline]
+    pub fn try_append(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > self.spare() {
+            return false;
+        }
+        // SAFETY: a heap frame's data points into the allocation release_heap
+        // frees, which has `spare` bytes behind the frame's and belongs to it
+        // alone, so `bytes` lies elsewhere.
+        unsafe {
+            let end = self.data.as_ptr().add(self.len());
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), end, bytes.len());
+        }
+        self.len += bytes.len() as u32;
+        true
+    }
+
     /// Keeps only the first `len` bytes; no effect when the frame is
     /// already that short. As for `advance`, the bytes cut off stay valid
-    /// until the frame is dropped.
+    /// until the frame is dropped or appended to.
     #[inline]
     pub fn truncate(&mut self, len: usize) {
         if len < self.len() {
@@ -239,6 +271,30 @@ mod tests {
         let empty = RxFrame::from_vec(Vec::new());
         assert!(empty.is_empty());
         assert_eq!(empty.truesize(), 0);
+    }
+
+    #[test]
+    fn heap_frames_take_more_bytes_up_to_their_allocation() {
+        let mut bytes = Vec::with_capacity(8);
+        bytes.extend_from_slice(&[1, 2, 3]);
+        let mut frame = RxFrame::from_vec(bytes);
+        assert_eq!(frame.spare(), 5);
+        assert!(frame.try_append(&[4, 5]) && frame.try_append(&[]));
+        assert_eq!((&frame[..], frame.spare(), frame.truesize()), (&[1, 2, 3, 4, 5][..], 3, 8));
+        // What was read gives no room back, what was cut off does.
+        frame.advance(4);
+        assert!(!frame.try_append(&[6; 4]) && frame.try_append(&[6; 3]));
+        assert_eq!((&frame[..], frame.spare()), (&[5, 6, 6, 6][..], 0));
+        frame.truncate(1);
+        assert!(frame.try_append(&[7]));
+        assert_eq!((&frame[..], frame.spare(), frame.truesize()), (&[5, 7][..], 2, 8));
+        assert_eq!(RxFrame::copy_from_slice(&[9; 71]).spare(), 0);
+
+        let (_, released, mut device) = backend_frame([7; 32], 4, 20);
+        assert!(device.spare() == 0 && !device.try_append(&[1]) && device.try_append(&[]));
+        assert_eq!(&device[..], &[7; 20]);
+        drop(device);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -75,7 +75,7 @@ fn queue_fast_ack(acks: &mut VecDeque<u32>, core_slot: u32) {
 /// 2 KiB NIC mbufs immediately instead of pinning an atomic `RxFrame` per
 /// small held request.
 const SMALL_RX_SLOTS: usize = 256;
-const SMALL_RX_BYTES: usize = 256;
+pub(crate) const SMALL_RX_BYTES: usize = 256;
 const SMALL_RX_NONE: u16 = u16::MAX;
 
 /// Mirrors `ntcp::fast_path::PIPE_SLOT_COUNT_MASK` for read-only pre-validation.
@@ -1405,6 +1405,23 @@ impl FastPathState {
         } else {
             false
         }
+    }
+
+    /// Copies a small payload behind what `conn_slot` holds unread, where
+    /// [`Self::try_copybreak_small_rx`] has no place for it. Payloads that wait share a heap chunk,
+    /// instead of each keeping its device frame, which a full pool would have to copy later on. No
+    /// chunk is larger than a device frame, and all of it is charged: the window counts no more for
+    /// waiting payloads than it would for their frames, and no less than the memory they take. False
+    /// if there is no memory.
+    #[inline]
+    fn append_small_rx(&mut self, conn_slot: usize, bytes: &[u8]) -> bool {
+        let was_active = self.conn_has_pending_rx(conn_slot);
+        let frame = self.rx_frame_truesize as usize;
+        let copied = self.pending_fast_rx[conn_slot].append_copy(bytes, SMALL_RX_BYTES, frame);
+        if copied && !was_active {
+            self.pending_fast_rx_count += 1;
+        }
+        copied
     }
 
     #[inline]
@@ -5886,12 +5903,9 @@ impl<P: PacketIo> Network<P> {
             unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
         let copied_tail = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
-            let ok = fast_path.try_copybreak_small_rx(
-                conn_slot,
-                &tail_bytes[consumed..payload_len],
-                slot.payload_len,
-                false,
-            );
+            let tail = &tail_bytes[consumed..payload_len];
+            let ok = fast_path.try_copybreak_small_rx(conn_slot, tail, slot.payload_len, false)
+                || (tail.len() <= SMALL_RX_BYTES && fast_path.append_small_rx(conn_slot, tail));
             fast_path.fast_rx_slots[conn_slot].clear();
             fast_path.active_fast_rx_live -= 1;
             ok
@@ -7591,7 +7605,9 @@ impl<P: PacketIo> Network<P> {
     ///   coalesced length fits in `256 B`), leaving the backend mbuf untouched
     ///   for bulk `release_rx_burst` with zero `promote_rx_slot` / `RxFrame` /
     ///   atomic refcount churn (`#341`).
-    /// - Larger payloads (or pool/capacity overflow) fall back to zero-copy
+    /// - Payloads `<= 256 B` that find no place there are copied into the heap
+    ///   chunk at the tail of `pending_fast_rx[conn_slot]`.
+    /// - Larger payloads (or a refused allocation) fall back to zero-copy
     ///   `promote_rx_slot` into `pending_fast_rx[conn_slot]`.
     #[inline(never)]
     fn move_active_fast_rx_to_pending(&mut self, conn_slot: usize) -> Result<()> {
@@ -7622,12 +7638,10 @@ impl<P: PacketIo> Network<P> {
             // SAFETY: `slot.payload_ptr` is valid inside the active
             // burst prior to `maybe_release_empty_fast_path_rx_burst`.
             let src = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
-            let copied = self
-                .fast_path
-                .as_deref_mut()
-                .unwrap()
-                .try_copybreak_small_rx(conn_slot, src, slot.payload_len, true);
-            if copied {
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            if fast_path.try_copybreak_small_rx(conn_slot, src, slot.payload_len, true)
+                || fast_path.append_small_rx(conn_slot, src)
+            {
                 self.maybe_release_empty_fast_path_rx_burst();
                 return Ok(());
             }
@@ -13665,7 +13679,8 @@ mod tests {
                 let fp = h.server.fast_path.as_ref().unwrap();
                 assert_eq!((fp.small_rx[h.s.slot()].len(), fp.small_rx[h.s.slot()].segs, fp.pending_fast_rx[h.s.slot()].bytes, fp.active_fast_rx_live), (200, 2, 100, 1));
             }
-            assert_eq!(h.server_stats.rx_promote_calls.get() - p0, 1);
+            // The third found no room in the pool's buffer and is copied to the heap.
+            assert_eq!(h.server_stats.rx_promote_calls.get() - p0, 0);
             let mut got_a = Vec::new();
             for sz in [50usize, 170, 110, 70] {
                 let mut tmp = vec![0u8; sz];

@@ -347,6 +347,34 @@ impl PendingFastRx {
         self.truesize = self.truesize.saturating_add(frame.truesize().min(u32::MAX as usize) as u32);
         self.frames.push_back(frame);
     }
+    /// Copies `bytes` behind what is queued: into the last frame if that has room, else into a new
+    /// heap chunk of at least `least` octets, which `bytes` fit in. A chunk that follows a full one
+    /// is twice as large, up to `most`, so the room without data stays in proportion to the data.
+    /// False, with nothing changed, if there is no memory.
+    #[inline]
+    pub(crate) fn append_copy(&mut self, bytes: &[u8], least: usize, most: usize) -> bool {
+        debug_assert!(bytes.len() <= least);
+        let last = self.frames.back_mut();
+        if !last.is_some_and(|last| last.try_append(bytes)) && !self.push_chunk(bytes, least, most) {
+            return false;
+        }
+        self.bytes += bytes.len();
+        true
+    }
+    #[cold]
+    #[inline(never)]
+    fn push_chunk(&mut self, bytes: &[u8], least: usize, most: usize) -> bool {
+        let full = self.frames.back().filter(|last| last.is_heap()).map_or(0, RxFrame::truesize);
+        let mut chunk = Vec::new();
+        if self.frames.try_reserve(1).is_err() || chunk.try_reserve_exact((2 * full).min(most).max(least)).is_err() {
+            return false;
+        }
+        chunk.extend_from_slice(bytes);
+        let chunk = RxFrame::from_vec(chunk);
+        self.truesize = self.truesize.saturating_add(chunk.truesize().min(u32::MAX as usize) as u32);
+        self.frames.push_back(chunk);
+        true
+    }
     #[inline(always)]
     pub(crate) fn pop_front(&mut self) -> Option<RxFrame> {
         let frame = self.frames.pop_front()?;
@@ -428,7 +456,49 @@ impl PendingFastRx {
 
 #[cfg(test)]
 mod tests {
-    use super::copy_small_slice;
+    use super::{PendingFastRx, copy_small_slice};
+    use ntcp_io::{RxFrame, RxFrameVtable};
+
+    static LEAKED: RxFrameVtable = RxFrameVtable { release: |_, _| {} };
+
+    /// A frame of a device, whose memory nobody takes back.
+    fn device_frame(bytes: Vec<u8>, truesize: u32) -> RxFrame {
+        let bytes: &'static mut [u8] = bytes.leak();
+        #[allow(unsafe_code)]
+        // SAFETY: the bytes are leaked, and nobody else knows of them.
+        unsafe {
+            RxFrame::from_raw_parts(core::ptr::NonNull::from(&mut *bytes).cast(), bytes.len() as u32, truesize, &LEAKED, core::ptr::null_mut(), 0)
+        }
+    }
+
+    #[test]
+    fn small_payloads_share_chunks_that_grow_only_behind_a_full_one() {
+        let mut queue = PendingFastRx::default();
+        let mut expected = Vec::new();
+        let sizes = |queue: &PendingFastRx| queue.frames.iter().map(RxFrame::truesize).collect::<Vec<_>>();
+        // Behind each device frame a chunk of the least size, however many there were before.
+        for i in 0..3 {
+            queue.push_back(device_frame(vec![i; 300], 2_048));
+            assert!(queue.append_copy(&[i + 10], 256, 2_048) && queue.append_copy(&[i + 20; 255], 256, 2_048));
+            expected.extend([vec![i; 300], vec![i + 10], vec![i + 20; 255]].concat());
+        }
+        assert_eq!(sizes(&queue), [2_048, 256].repeat(3));
+        // Full ones are followed by larger ones, up to the largest.
+        for i in 0..40 {
+            assert!(queue.append_copy(&[i; 200], 256, 1_000));
+            expected.extend([i; 200]);
+        }
+        assert_eq!(sizes(&queue)[6..], [512, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000]);
+        assert_eq!((queue.bytes, queue.truesize as usize), (expected.len(), sizes(&queue).iter().sum()));
+        // A backend without frames of its own has chunks of the least size only.
+        assert!(queue.append_copy(&[7; 256], 256, 0) && queue.append_copy(&[8; 256], 256, 0));
+        assert_eq!(sizes(&queue)[15..], [256]);
+        expected.extend([[7; 256], [8; 256]].concat());
+
+        let mut got = vec![0; expected.len()];
+        assert_eq!(queue.read_into(&mut got), expected.len());
+        assert!(got == expected && queue.is_empty() && (queue.bytes, queue.truesize) == (0, 0));
+    }
 
     #[test]
     fn copy_small_slice_matches_memcpy_all_lengths_and_alignments() {

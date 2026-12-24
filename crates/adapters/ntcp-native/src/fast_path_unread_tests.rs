@@ -589,7 +589,8 @@ fn bytes_stay_in_order_over_exits_and_returns_with_partial_reads() {
             let was_fast = h.server_fast_ok();
             match random(13) {
                 0..=3 => {
-                    let end = data.len().min(sent + 1 + random(1_400));
+                    let most = [120, 1_400][random(2)];
+                    let end = data.len().min(sent + 1 + random(most));
                     let now = h.tick(10);
                     if let Ok((n, _)) = h.client.write_turn(h.c, &data[sent..end], true, || now) {
                         sent += n;
@@ -910,10 +911,33 @@ fn a_pure_ack_brings_a_connection_with_unread_data_back() {
 /// the reads swap the two.
 #[test]
 fn a_return_is_refused_while_older_data_waits_with_the_adapter() {
-    let mut h = pair(false, false, 7389);
-    let (slot, core) = (h.server_core_slot(), h.server_core());
     let data = make_pattern(900, 5, 1);
+    // 400 octets in a frame of their own.
+    let mut h = pair(false, false, 7389);
     unread_request(&mut h, &data[..400]);
+    a_return_is_refused(h, &data);
+    // And in a chunk that small payloads share, once what came before it is read.
+    let mut h = pair(false, false, 7388);
+    let before = make_pattern(256, 3, 2);
+    for part in before.chunks(64).chain(data[..400].chunks(50)) {
+        unread_request(&mut h, part);
+        let now = h.now;
+        h.client.drive_step(now, BUDGET);
+    }
+    // The next drive moves the last one off the ring.
+    let now = h.tick(10);
+    h.server.drive_step(now, BUDGET);
+    let mut got = [0; 256];
+    assert!(h.server.try_read_len(h.s, &mut got).unwrap() == 256 && got[..] == before);
+    let fast_path = h.server.fast_path.as_ref().unwrap();
+    assert!(!fast_path.small_rx[h.s.slot()].is_active() && fast_path.fast_rx_slots[h.s.slot()].payload_len == 0);
+    assert!(fast_path.pending_fast_rx[h.s.slot()].frames.len() < 4);
+    a_return_is_refused(h, &data);
+}
+
+/// With the first 400 octets of `data` unread with the adapter.
+fn a_return_is_refused(mut h: FastPathHarness, data: &[u8]) {
+    let (slot, core) = (h.server_core_slot(), h.server_core());
     assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_some() && !h.server_fast_ok());
     let now = h.tick(1_000);
     h.client.write_turn(h.c, &data[400..], true, || now).unwrap();
@@ -931,6 +955,214 @@ fn a_return_is_refused_while_older_data_waits_with_the_adapter() {
     assert!(!h.server_fast_ok());
     assert_eq!(refused(&h), before + 1);
     assert!(h.read_server_str() == data);
+}
+
+const FRAME: u32 = 2_368;
+
+/// A pair whose server lends device frames of `FRAME` octets and offers `window`.
+fn pair_with_device_frames(window: usize, port: u16) -> FastPathHarness {
+    let mut h = FastPathHarness::builder().port(port).server_rx_truesize(FRAME).build_with(
+        |_| {},
+        |cfg| {
+            cfg.tcp.connection.receive_capacity = window;
+            cfg.tcp.connection.receive_capacity_max = 0;
+        },
+    );
+    h.graduate_adaptive_ack();
+    h
+}
+
+/// The client sends `data` in requests of `size` octets, which the application does not read. Up to
+/// where the client may not send any more.
+fn unread_requests(h: &mut FastPathHarness, data: &[u8], size: usize) -> usize {
+    let mut sent = 0;
+    for part in data.chunks(size) {
+        let now = h.tick(10);
+        sent += h.client.write_turn(h.c, part, true, || now).unwrap().0;
+        for _ in 0..200 {
+            h.server.drive_step(h.now, BUDGET);
+            h.client.drive_step(h.now, BUDGET);
+            if h.client.transport_info(h.c).unwrap().notsent_bytes == 0 {
+                break;
+            }
+            h.tick(1_000);
+        }
+        if h.client.transport_info(h.c).unwrap().notsent_bytes != 0 {
+            break;
+        }
+    }
+    // The last one may have waited for an ACK. One drive takes it, the next moves it off the ring.
+    for _ in 0..2 {
+        let now = h.tick(10);
+        h.server.drive_step(now, BUDGET);
+    }
+    sent
+}
+
+/// Small payloads that wait give their device frames back at once and share chunks on the heap,
+/// which grow with what waits, up to a frame's size, and are charged in full.
+#[test]
+fn small_payloads_that_wait_share_chunks_on_the_heap() {
+    for (i, frames) in [false, true].into_iter().enumerate() {
+        let mut h = pair_with_device_frames(262_144, 7520 + i as u16);
+        let slot = h.s.slot();
+        let promoted = h.server_stats.rx_promote_calls.get();
+        let data = make_pattern(16_301, 7, 5);
+        assert_eq!(unread_requests(&mut h, &data[..16_000], 40), 16_000);
+        assert_eq!(h.server_stats.rx_promote_calls.get(), promoted, "a small payload that waits kept its device frame");
+        let sizes = |h: &FastPathHarness| {
+            let queue = &h.server.fast_path.as_ref().unwrap().pending_fast_rx[slot];
+            let sizes: Vec<_> = queue.frames.iter().map(ntcp_io::RxFrame::truesize).collect();
+            assert_eq!((queue.truesize as usize, queue.bytes), (sizes.iter().sum(), queue.frames.iter().map(ntcp_io::RxFrame::len).sum()));
+            sizes
+        };
+        let grown = sizes(&h);
+        let frame = FRAME as usize;
+        assert!(grown[..5] == [256, 512, 1_024, 2_048, frame] && grown[5..].iter().all(|&s| s == frame), "{grown:?}");
+        // Six payloads found room in the pool's buffer.
+        assert_eq!((grown.len(), unread_in(&h)), (10, (0, 16_000)));
+        assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, 16_000);
+
+        // A payload that keeps its frame. This one is on the heap and has room for the octet behind it.
+        assert_eq!(unread_requests(&mut h, &data[16_000..], 300), 301);
+        assert_eq!((h.server_stats.rx_promote_calls.get(), &sizes(&h)[10..]), (promoted + 1, &[frame][..]));
+        assert!(h.server_fast_ok());
+
+        let mut got = Vec::new();
+        if frames {
+            got = read_all_frames(&mut h.server, h.s);
+        }
+        while got.len() < data.len() {
+            for size in [2, 38] {
+                let mut out = [0; 38];
+                let n = h.server.try_read_len(h.s, &mut out[..size]).unwrap();
+                got.extend_from_slice(&out[..n]);
+            }
+        }
+        assert!(got == data);
+        assert!(matches!(h.server.try_read_len(h.s, &mut [0; 8]), Err(Error::WouldBlock(BlockReason::Receive))));
+        let fast_path = h.server.fast_path.as_ref().unwrap();
+        assert!(!fast_path.conn_has_pending_rx(slot) && fast_path.pending_fast_rx[slot].truesize == 0);
+    }
+}
+
+/// With all of the pool's buffers taken, a small payload still gives its device frame back: one that
+/// waits, and what a read leaves of one.
+#[test]
+fn small_payloads_that_find_the_pool_empty_go_to_the_heap() {
+    for (i, in_the_burst) in [false, true].into_iter().enumerate() {
+        let mut h = pair_with_device_frames(65_536, 7540 + i as u16);
+        let pool = &mut h.server.fast_path.as_deref_mut().unwrap().small_rx_pool;
+        let taken: Vec<_> = core::iter::from_fn(|| pool.pop()).collect();
+        let promoted = h.server_stats.rx_promote_calls.get();
+        let data = make_pattern(42, 7, 1);
+        unread_request(&mut h, &data);
+        if !in_the_burst {
+            let now = h.tick(10);
+            h.server.drive_step(now, BUDGET);
+        }
+        assert_eq!(h.server.fast_path.as_ref().unwrap().active_fast_rx_live, usize::from(in_the_burst));
+        let mut got = [0; 42];
+        assert_eq!(h.server.try_read_len(h.s, &mut got[..2]).unwrap(), 2);
+        assert!(unread_in(&h) == (0, 40) && h.server.readiness(h.s).unwrap().readable);
+        assert_eq!(h.server.try_read_len(h.s, &mut got[2..]).unwrap(), 40);
+        assert!(got[..] == data && h.server_fast_ok());
+        assert_eq!(h.server_stats.rx_promote_calls.get(), promoted, "in the burst {in_the_burst}");
+        let fast_path = h.server.fast_path.as_deref_mut().unwrap();
+        assert!(!fast_path.conn_has_pending_rx(h.s.slot()));
+        taken.into_iter().for_each(|slot| fast_path.small_rx_pool.push(slot));
+    }
+}
+
+/// However many small payloads wait, the window shrinks by what they take, its right edge stays or
+/// moves on, and the peer has to stop at the end. The heap they take stays in proportion.
+#[test]
+fn the_window_bounds_the_small_payloads_that_wait() {
+    for (i, size) in [1, 38, 255].into_iter().enumerate() {
+        const WINDOW: usize = 32_768;
+        let mut h = pair_with_device_frames(WINDOW, 7522 + i as u16);
+        let data = make_pattern(3 * WINDOW, 3, 8);
+        let (mut sent, mut edge) = (0, None::<u32>);
+        let (slot, requests) = (h.s.slot(), 16);
+        let mut most = 0;
+        for _ in 0..4_096 {
+            let taken = unread_requests(&mut h, &data[sent..data.len().min(sent + requests * size)], size);
+            sent += taken;
+            let before = h.now;
+            let _ = h.server.write_turn(h.s, b"reply", true, || before);
+            let unread = unread_in(&h).0 + unread_in(&h).1;
+            for (e, w) in edges_sent_by_server(&h) {
+                assert!(edge.is_none_or(|old| e.wrapping_sub(old) < 1 << 31), "{size}: the right edge moved back with {unread} unread");
+                assert!(w as usize <= WINDOW - unread.min(WINDOW), "{size}: {w} offered with {unread} unread");
+                edge = Some(e);
+            }
+            let queue = &h.server.fast_path.as_ref().unwrap().pending_fast_rx[slot];
+            assert!(queue.truesize as usize <= 3 * queue.bytes + 256, "{size}: {} octets take {}", queue.bytes, queue.truesize);
+            most = most.max(queue.truesize);
+            let now = h.tick(100);
+            h.client.drive_step(now, BUDGET);
+            h.read_client_str();
+            if h.client.transport_info(h.c).unwrap().notsent_bytes != 0 || taken < requests * size {
+                break;
+            }
+        }
+        assert!(sent < data.len(), "{size}: nothing stops the peer");
+        assert!(most > 0, "{size}: nothing waited in a chunk");
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            got.extend(h.read_server_str());
+            h.step(10_000);
+        }
+        assert!(got == data[..sent], "{size}: {} of {sent}", got.len());
+    }
+}
+
+/// What waits in chunks goes the ways all unread data goes: to the stack in order, or away with a
+/// connection that ends.
+#[test]
+fn an_exit_or_an_end_with_payloads_in_chunks() {
+    for (i, way) in ["exit", "return", "close", "abort", "peer's FIN", "peer's reset"].into_iter().enumerate() {
+        let mut h = pair_with_device_frames(65_536, 7525 + i as u16);
+        let data = make_pattern(4_000, 9, i);
+        assert_eq!(unread_requests(&mut h, &data[..3_900], 50), 3_900, "{way}");
+        assert_eq!((unread_in(&h), h.server_fast_ok()), ((0, 3_900), true), "{way}");
+        assert!(h.server.readiness(h.s).unwrap().readable, "{way}");
+        let base = h.server.endpoint.buffer_bytes();
+        match way {
+            "exit" | "return" => {
+                leave(&mut h);
+                assert_eq!(unread_in(&h), (3_900, 0));
+                assert!(h.server.endpoint.buffer_bytes() >= base + 3_900, "not charged by the stack");
+                if way == "return" {
+                    reply(&mut h, b"back");
+                    assert!(h.server_fast_ok(), "refused: {:?}", last_reject(&h));
+                }
+                assert_eq!(unread_requests(&mut h, &data[3_900..], 100), 100, "{way}");
+                let got = h.read_server_str();
+                assert!(got == data, "{way}: {} of {} octets", got.len(), data.len());
+            }
+            "close" | "abort" => {
+                if way == "close" { h.server.close(h.s).unwrap() } else { h.server.abort(h.s).unwrap() }
+                let now = h.tick(10);
+                h.server.drive_step(now, BUDGET);
+                assert!(flags_sent_by_server(&h).iter().any(|&(_, f)| f & RST != 0), "{way}");
+            }
+            _ => {
+                if way == "peer's FIN" { h.client.shutdown_write(h.c).unwrap() } else { h.client.abort(h.c).unwrap() }
+                let now = h.tick(10);
+                h.client.drive_step(now, BUDGET);
+                h.server.drive_step(now, BUDGET);
+                let mut got = vec![0; 5_000];
+                match h.server.try_read_len(h.s, &mut got) {
+                    Ok(n) => assert!(got[..n] == data[..3_900] || n == 0 && way != "peer's FIN", "{way}: {n}"),
+                    Err(error) => assert_eq!(way, "peer's reset", "{error:?}"),
+                }
+            }
+        }
+        let fast_path = h.server.fast_path.as_ref().unwrap();
+        assert!(!fast_path.conn_has_pending_rx(h.s.slot()), "{way}");
+        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::FastPathRxRewind], 0, "{way}");
+    }
 }
 
 /// A prune cuts the window's ceiling to two segments. What was offered before may not be taken back,

@@ -63,7 +63,9 @@ mod refuse {
     }
 }
 
-const SEGMENTS: [usize; 3] = [100, 700, 300];
+// One for the pool of small buffers, one that finds no room there and is copied to the heap, and one
+// that keeps its frame.
+const SEGMENTS: [usize; 3] = [100, 200, 300];
 const REPLY: &[u8] = b"reply";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -150,6 +152,9 @@ fn side(net: &Network<TestIo>, id: ConnId, core: ntcp::ConnectionId, now: u64) -
         ("unread truesize", u64::from(queue.truesize)),
         ("small unread", if small.is_active() { small.len() as u64 } else { 0 }),
         ("small unread truesize", if small.is_active() { u64::from(small.truesize) } else { 0 }),
+        // Whether the next small payload is copied behind the last one, or needs a place of its own.
+        ("room behind small unread", if small.is_active() { crate::fast_path::SMALL_RX_BYTES as u64 - u64::from(small.end) } else { 0 }),
+        ("room behind the last frame", queue.frames.back().map_or(0, ntcp_io::RxFrame::spare) as u64),
         ("in the burst", u64::from(fast_path.fast_rx_slots[id.slot].payload_len)),
         ("flags", u64::from(fast_path.conn_fast_path_flags[slot as usize])),
         ("send limit", u64::from(fast_path.conn_send_cap[slot as usize])),
