@@ -1206,6 +1206,43 @@ fn a_hand_over_does_not_wait_for_a_chunk() {
     }
 }
 
+/// Connections share the chunk that the stack fills last. A hand-over can leave room in a new one, and
+/// nobody gave that room back. A writer that waits for room hears of it nevertheless, whether the new
+/// chunk is one of the device's or not.
+#[test]
+fn a_writer_hears_of_room_that_a_hand_over_leaves() {
+    let data = make_pattern(60_000, 7, 3);
+    for dry in [false, true] {
+        let (mut h, pairs, pool) = pairs_with_chunks(2, 7_845 + u16::from(dry), 8_192, |_| {}, |_| {});
+        let (sender, writer) = (pairs[0].1, pairs[1].1);
+        let _ = h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, writer));
+        send(&mut h, sender, &data);
+        allow(&pool, pool.live());
+        // The writer fills the stack's chunk, and there is no other.
+        let mut written = 0;
+        let refused = loop {
+            match h.server.try_write(writer, &data[written..], WriteOptions::default()) {
+                Ok(receipt) => written += receipt.accepted,
+                Err(refused) => break refused,
+            }
+        };
+        assert!(matches!(refused, Error::WouldBlock(BlockReason::SendBuffer)), "{refused:?}");
+        assert!(fast_ok(&h, sender) && !fast_ok(&h, writer));
+        drain_all_events(&mut h.server);
+
+        if !dry {
+            allow(&pool, 4_096);
+        }
+        h.server.set_nodelay(sender, true).unwrap();
+        let events = drain_all_events(&mut h.server);
+        assert!(events.contains(&Event::Writable(writer)), "dry {dry}: {events:?}");
+        written += h.server.try_write(writer, &data[written..], WriteOptions::default()).unwrap().accepted;
+        allow(&pool, 4_096);
+        send(&mut h, writer, &data[written..]);
+        finish(&mut h, &pairs, &data, vec![]);
+    }
+}
+
 /// What was handed over like that is in none of the device's chunks, and a backend that takes an
 /// aggregate copies it into one first. The other senders hold all that there are and let go of none,
 /// because their peers don't read. Still everything arrives.

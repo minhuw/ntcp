@@ -2782,7 +2782,14 @@ impl Endpoint {
         self.recharge(old_charge, new_charge);
         self.settle_tx_pool_charge();
         self.refresh(idx);
+        self.fast_path_share_room_left();
         FastPathInjectOutcome::Done
+    }
+
+    /// Connections share the chunk that is filled last. If a hand-over leaves room in it, those that
+    /// wait for memory have to hear of that: nobody gave it back, which is what they wait for.
+    fn fast_path_share_room_left(&mut self) {
+        if self.tx_pool.tail_remaining() != 0 { self.wake_memory_waiters(); }
     }
 
     /// Appends `bytes`, which the adapter accepted and has not sent yet, to what `id` has queued, as
@@ -2798,6 +2805,7 @@ impl Endpoint {
         self.tx_pool.set_takes_over(true);
         let written = self.write_stream_checked(id, bytes, None, check);
         self.tx_pool.set_takes_over(false);
+        self.fast_path_share_room_left();
         written.map(|((), count)| count)
     }
 

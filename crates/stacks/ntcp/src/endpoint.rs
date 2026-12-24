@@ -7813,7 +7813,7 @@ impl Endpoint {
         }
     }
 
-    fn wake_memory_waiters(&mut self) {
+    pub(crate) fn wake_memory_waiters(&mut self) {
         let mut spent = 0usize;
         loop {
             let Some(index) = self.memory_waiters.iter().next() else {
