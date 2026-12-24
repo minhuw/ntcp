@@ -112,6 +112,8 @@ pub struct WireState {
     pub tx_calls: usize, pub tx_frames: usize, pub cut_count: usize, pub aggregates_count: usize, pub offloaded_count: usize,
     pub tx_completion: TxCompletion, pub tx_completed: u64, pub rx_hw_clock: Option<ClockDescriptor>, pub rx_tick: u64,
     pub device_counters: DeviceCounters, pub device_counters_calls: usize, pub rx_frames_outstanding_override: Option<usize>,
+    /// So many calls more report one buffer reclaimed each.
+    pub reclaims: usize,
 }
 
 #[derive(Clone, Default)]
@@ -257,6 +259,7 @@ impl PacketIo for Wire {
     fn tx_completion(&self) -> TxCompletion { self.ctrl.lock().tx_completion }
     fn tx_submissions_completed(&self) -> u64 { self.ctrl.lock().tx_completed }
     fn tx_retry_later(&self) -> bool { self.ctrl.lock().tx_mode == TxMode::Down }
+    fn reclaim_transmit(&mut self, budget: usize) -> io::Result<usize> { let mut s = self.ctrl.lock(); let n = s.reclaims.min(budget).min(1); s.reclaims -= n; Ok(n) }
 }
 
 // Ethernet fast-path burst backend. With a frame pool, as DPDK with its mbufs, a burst slot takes a pool

@@ -3495,6 +3495,12 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
+    /// `LinkWatch`, which starts anew with the first retained packet: nothing without one.
+    pub(crate) fn link_watch_snapshot(&self) -> Option<(u64, u64, bool)> {
+        let limit = fast_path_core::ticks_from_us(self.config.tcp.connection.timebase, driver::LINK_STILL_US);
+        (!self.retained.is_empty()).then(|| self.link_watch.internal_snapshot(self.now, self.tx_submitted, limit))
+    }
+
     pub(crate) fn is_conn_output_reserved(&self, id: ConnId) -> bool {
         self.conn(id)
             .ok()

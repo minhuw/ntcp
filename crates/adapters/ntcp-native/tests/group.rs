@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use ntcp_io::{ClockDescriptor, ClockDomain, TimestampUnit};
+use ntcp_io::{ClockDescriptor, ClockDomain, PacketIo, PacketLayer, TimestampUnit, TxOutcome};
 use ntcp_native::*;
 use std::{net::{IpAddr, SocketAddr, SocketAddrV6}, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 
@@ -89,6 +89,259 @@ fn backend_backpressure_retains_input_and_abort_withdraws_unsent_frame() {
         }
     }
     assert!(reset && pair.client.stack_counters().retained_input == 0);
+}
+
+/// The server's link takes nothing. Of three connections two have a frame that waits for it, and the
+/// first has sent more than there are places: two of its packets are retained. Its third one and one
+/// of each other connection are left in the device. Returns the clients' and the server's ends.
+fn full_places() -> (Pair, [ConnId; 3], [ConnId; 3]) {
+    let mut pair = Pair::build(false, false, |_| {}, |c| c.retained_receive_packets = Some(2), |w| w, |w| w);
+    let ends = [(); 3].map(|()| pair.connect_drained(true));
+    let (clients, servers) = (ends.map(|e| e.0), ends.map(|e| e.1));
+
+    // An earlier wait ends with a retained ACK, which nothing answers. Its time may not count later.
+    write_ok(&mut pair.server, servers[0], b"a");
+    pair.server.drive_step(pair.now, BUDGET);
+    pair.server_ctrl.set_blocked(true);
+    write_ok(&mut pair.server, servers[0], b"b");
+    assert!(pair.server.drive(pair.now, BUDGET).unwrap().tx_blocked);
+    while pair.to_server.is_empty() { pair.now += MS; pair.client.drive_step(pair.now, BUDGET); }
+    pair.server.drive_step(pair.now, BUDGET);
+    assert_eq!(pair.server.stack_counters().retained_input, 1);
+    pair.server_ctrl.set_blocked(false);
+    pair.steps(200);
+    assert_eq!((read_all(&mut pair.client, clients[0]), pair.server.stack_counters().retained_input), (b"ab".to_vec(), 0));
+
+    pair.server_ctrl.set_blocked(true);
+    for id in &servers[..2] { write_ok(&mut pair.server, *id, b"held"); }
+    assert!(pair.server.drive(pair.now, BUDGET).unwrap().tx_blocked);
+    for (i, data) in [(0, b"1"), (0, b"2"), (0, b"3"), (1, b"b"), (2, b"f")] {
+        write_ok(&mut pair.client, clients[i], data);
+        pair.client.drive_step(pair.now, BUDGET);
+    }
+    assert_eq!(pair.to_server.len(), 5);
+    pair.server.drive_step(pair.now, BUDGET);
+    assert_eq!((pair.to_server.len(), pair.server.stack_counters().retained_input), (3, 2));
+    (pair, clients, servers)
+}
+/// Drives the server of `full_places` every millisecond, `times` times, while its link takes nothing:
+/// the rest stays in the device.
+fn wait_with_full_places(pair: &mut Pair, times: usize) {
+    for _ in 0..times {
+        // The wait for the link has no timer of its own and relies on this.
+        assert_eq!(pair.server.next_deadline(), Some(pair.now));
+        pair.now += MS;
+        let report = pair.server.drive(pair.now, BUDGET).unwrap();
+        assert!(report.more_work && report.tx_blocked);
+        assert_eq!((report.received, report.discarded, pair.to_server.len()), (0, 0, 3));
+    }
+}
+/// The link takes frames again: everything arrives.
+fn finish_full_places(mut pair: Pair, clients: [ConnId; 3], servers: [ConnId; 3], mut free: Vec<u8>) -> Counters {
+    pair.server_ctrl.set_blocked(false);
+    let (mut at_server, mut at_client) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+    for _ in 0..2_000 {
+        pair.step();
+        for i in 0..2 {
+            at_server[i].extend(read_all(&mut pair.server, servers[i]));
+            at_client[i].extend(read_all(&mut pair.client, clients[i]));
+        }
+        free.extend(read_all(&mut pair.server, servers[2]));
+    }
+    assert_eq!((at_server, at_client, &free[..]), ([b"123".to_vec(), b"b".to_vec()], [b"held".to_vec(), b"held".to_vec()], &b"f"[..]));
+    pair.server.stack_counters()
+}
+
+/// One IEEE 802.3 PAUSE frame stops a link for up to 3.36 ms at 10 Gb/s. A link that takes frames
+/// again within 4 ms, or that the caller didn't look at in the meantime, costs no packet.
+#[test]
+fn packets_without_a_place_wait_for_a_link_that_moves_again() {
+    for (drives, late) in [(3, 0), (0, 50 * MS), (3, 50 * MS)] {
+        let (mut pair, clients, servers) = full_places();
+        wait_with_full_places(&mut pair, drives);
+        pair.now += late;
+        let c = finish_full_places(pair, clients, servers, Vec::new());
+        assert_eq!((c.retained_input, c.drops[DropReason::SocketBacklog]), (0, 0), "{drives} drives, then {late} us later");
+    }
+}
+
+/// A buffer reclaimed is progress, too: the 4 ms start anew.
+#[test]
+fn packets_without_a_place_wait_for_a_link_that_still_reclaims_buffers() {
+    let (mut pair, clients, servers) = full_places();
+    pair.server_ctrl.lock().reclaims = 20;
+    wait_with_full_places(&mut pair, 20 + 3);
+    let c = finish_full_places(pair, clients, servers, Vec::new());
+    assert_eq!((c.retained_input, c.drops[DropReason::SocketBacklog]), (0, 0));
+}
+
+/// So is a frame taken, whichever connection sent it: retained packets may wait for the last one.
+#[test]
+fn packets_without_a_place_wait_for_a_link_that_takes_a_frame_now_and_then() {
+    for waiting in 0..8 {
+        let mut pair = Pair::build(false, false, |_| {}, |c| c.retained_receive_packets = Some(1), |w| w, |w| w);
+        let ends = [(); 8].map(|()| pair.connect_drained(true));
+        pair.server_ctrl.set_blocked(true);
+        for (_, server) in ends { write_ok(&mut pair.server, server, b"held"); }
+        pair.server.drive_step(pair.now, BUDGET);
+        for data in [b"1", b"2"] {
+            write_ok(&mut pair.client, ends[waiting].0, data);
+            pair.client.drive_step(pair.now, BUDGET);
+        }
+        let mut got = Vec::new();
+        for ms in 0..40 {
+            let (taken, takes_one) = (pair.to_client.len(), ms % 3 == 2);
+            for _ in 0..if takes_one { 16 } else { 1 } {
+                pair.server_ctrl.set_blocked(!takes_one || pair.to_client.len() != taken);
+                pair.server.drive_step(pair.now, WorkBudget::new(32, 1, 32, 32));
+            }
+            got.extend(read_all(&mut pair.server, ends[waiting].1));
+            pair.now += MS;
+        }
+        assert_eq!((&got[..], pair.server.stack_counters().drops[DropReason::SocketBacklog]), (&b"12"[..], 0), "connection {waiting}");
+    }
+}
+
+/// And so is a retained packet that no longer waits, here because its connection was aborted.
+#[test]
+fn packets_without_a_place_wait_anew_after_a_retained_one_is_gone() {
+    let mut pair = Pair::build(false, false, |_| {}, |c| c.retained_receive_packets = Some(2), |w| w, |w| w);
+    let [(gone, gone_s), (kept, kept_s)] = [(); 2].map(|()| pair.connect_drained(true));
+    pair.server_ctrl.set_blocked(true);
+    for id in [gone_s, kept_s] { write_ok(&mut pair.server, id, b"held"); }
+    pair.server.drive_step(pair.now, BUDGET);
+    for (id, data) in [(gone, b"1"), (kept, b"2"), (kept, b"3"), (kept, b"4")] {
+        write_ok(&mut pair.client, id, data);
+        pair.client.drive_step(pair.now, BUDGET);
+    }
+    let drive = |pair: &mut Pair, times: usize| {
+        for _ in 0..times { pair.now += MS; pair.server.drive_step(pair.now, BUDGET); }
+        (pair.to_server.len(), pair.server.stack_counters().drops[DropReason::SocketBacklog])
+    };
+    assert_eq!(drive(&mut pair, 4), (2, 0));
+    pair.server.abort(gone_s).unwrap();
+    assert_eq!(drive(&mut pair, 1), (1, 0));
+    assert_eq!(drive(&mut pair, 3), (1, 0));
+    pair.server_ctrl.set_blocked(false);
+    assert_eq!(drive(&mut pair, 10), (0, 0));
+    assert_eq!(read_all(&mut pair.server, kept_s), b"234");
+}
+
+/// With a receive budget of 1 and drives 5 ms apart, the link stands still before every blocked
+/// connection had its turn. One of them isn't blocked any more: its new packet may not overtake the
+/// retained one.
+#[test]
+fn a_new_packet_does_not_overtake_a_retained_one_once_the_link_stands_still() {
+    let mut pair = Pair::build(false, false, |_| {}, |c| c.retained_receive_packets = Some(16), |w| w, |w| w);
+    let ends = [(); 8].map(|()| pair.connect_drained(true));
+    pair.server_ctrl.set_blocked(true);
+    for (_, server) in ends { write_ok(&mut pair.server, server, b"held"); }
+    pair.server.drive_step(pair.now, BUDGET);
+    for (client, _) in ends.into_iter().rev() {
+        write_ok(&mut pair.client, client, b"1");
+        pair.client.drive_step(pair.now, BUDGET);
+    }
+    pair.server.drive_step(pair.now, BUDGET);
+    assert_eq!((pair.to_server.len(), pair.server.stack_counters().retained_input), (0, 8));
+
+    pair.server_ctrl.set_blocked(false);
+    pair.server.drive_step(pair.now, WorkBudget::new(0, 1, 32, 32));
+    pair.server_ctrl.set_blocked(true);
+    let port = tcp_ports(&pair.to_client.pop().unwrap()).1;
+    assert!(pair.to_client.is_empty());
+    let (client, server) = ends.into_iter().find(|e| pair.client.connection_info(e.0).unwrap().local.port() == port).unwrap();
+    write_ok(&mut pair.client, client, b"2");
+    pair.client.drive_step(pair.now, BUDGET);
+    let mut got = Vec::new();
+    for _ in 0..20 {
+        if pair.to_server.is_empty() { break; }
+        pair.now += 5 * MS;
+        pair.server.drive_step(pair.now, WorkBudget::new(1, 32, 32, 32));
+        got.extend(read_all(&mut pair.server, server));
+    }
+    assert_eq!((pair.to_server.len(), &got[..]), (0, &b"1"[..]));
+}
+
+/// Once the link has got nothing done for 4 ms the network receives again: the connection that isn't
+/// blocked is served, and what finds no place is dropped, counted and sent again.
+#[test]
+fn packets_without_a_place_are_dropped_once_the_link_stands_still() {
+    let (mut pair, clients, servers) = full_places();
+    wait_with_full_places(&mut pair, 4);
+    pair.now += MS;
+    let report = pair.server.drive(pair.now, BUDGET).unwrap();
+    let c = pair.server.stack_counters();
+    assert_eq!((report.received, report.discarded, pair.to_server.len(), c.retained_input), (3, 2, 0, 2));
+    assert_eq!(c.drops[DropReason::SocketBacklog], 2);
+    let free = read_all(&mut pair.server, servers[2]);
+    assert_eq!(free, b"f");
+    assert_eq!(finish_full_places(pair, clients, servers, free).retained_input, 0);
+}
+
+/// A link of `limit` packets each way that only the receiver empties, as a local socket.
+struct ShortLink { wire: Wire, limit: usize }
+impl PacketIo for ShortLink {
+    fn layer(&self) -> PacketLayer { self.wire.layer() }
+    fn max_packet_len(&self) -> Option<usize> { self.wire.max_packet_len() }
+    fn receive(&mut self, out: &mut [u8]) -> std::io::Result<Option<usize>> { self.wire.receive(out) }
+    fn transmit(&mut self, packet: &[u8]) -> std::io::Result<TxOutcome> {
+        if self.wire.outgoing().len() >= self.limit { return Ok(TxOutcome::WouldBlock); }
+        self.wire.transmit(packet)
+    }
+}
+
+/// `count` connections send `len` octets each way over a full link. Only receiving more makes room
+/// on the other end's link, so an end that stopped would stop the other one for good. Returns the
+/// packets each end dropped for want of a place.
+fn exchange_over_a_full_link(count: usize, places: Option<usize>, len: usize, limit: usize) -> [u64; 2] {
+    let ips: [IpAddr; 2] = [[10, 75, 0, 1].into(), [10, 75, 0, 2].into()];
+    let (a, b) = Wire::ip_pair();
+    let mut now = 0;
+    let mut ends = [(a, 0), (b, 1)].map(|(wire, i)| {
+        let mut c = base_config(ips[i]);
+        (c.tcp.max_connections, c.retained_receive_packets) = (count, places);
+        Network::new(c, ShortLink { wire, limit }, [i as u8 + 1; 32], now).unwrap()
+    });
+    let listener = ends[1].listen(PORT, count).unwrap();
+    let mut ids = [Vec::new(), Vec::new()];
+    for _ in 0..count {
+        ids[0].push(ends[0].connect(SocketAddr::new(ips[1], PORT)).unwrap());
+        while ids[1].len() < ids[0].len() {
+            now += MS;
+            assert!(now < 10 * SECOND, "handshakes did not finish");
+            for end in &mut ends { end.drive_step(now, BUDGET); }
+            ids[1].extend(ends[1].accept(listener));
+        }
+    }
+    let data = pattern(len);
+    let mut sent = [vec![0; count], vec![0; count]];
+    let mut got = [vec![Vec::new(); count], vec![Vec::new(); count]];
+    let end = now + 60 * SECOND;
+    while got.iter().flatten().any(|g| g.len() < len) {
+        now += MS;
+        assert!(now < end, "{count} connections stopped at {:?}", got.map(|g| g.iter().map(Vec::len).sum::<usize>()));
+        for i in 0..2 {
+            for (c, &id) in ids[i].iter().enumerate() { sent[i][c] += write_all(&mut ends[i], id, &data[sent[i][c]..]); }
+            ends[i].drive_step(now, BUDGET);
+            for (c, &id) in ids[i].iter().enumerate() { got[i][c].extend(read_all(&mut ends[i], id)); }
+        }
+    }
+    assert!(got.iter().flatten().all(|g| *g == data));
+    ends.map(|end| end.stack_counters().drops[DropReason::SocketBacklog])
+}
+
+/// Both ends hold all the packets they have places for.
+#[test]
+fn two_ends_of_a_full_link_without_a_free_place_do_not_stop_each_other() {
+    let dropped = exchange_over_a_full_link(1, None, 200_000, 4);
+    assert!(dropped.iter().all(|&n| n != 0), "the places never ran out: {dropped:?}");
+}
+
+/// Places are left, but trying the packets of 40 blocked connections again uses up a receive budget
+/// of 32.
+#[test]
+fn two_ends_of_a_full_link_with_more_blocked_connections_than_budget_do_not_stop_each_other() {
+    assert_eq!((exchange_over_a_full_link(40, Some(4_000), 60_000, 4), BUDGET.receive), ([0, 0], 32));
 }
 
 #[test]

@@ -708,7 +708,7 @@ pub(crate) struct RetainedQueueInternalSnap {
 /// bit times, 3.36 ms at 10 Gb/s: from that speed on, such a link has moved
 /// again by then. A slower link, or one that is paused again and again, can
 /// stand still for longer.
-const LINK_STILL_US: u64 = 4_000;
+pub(crate) const LINK_STILL_US: u64 = 4_000;
 
 /// Since when the link has got nothing done, watched while packets are
 /// retained. It has got something done when
@@ -733,6 +733,12 @@ pub(crate) struct LinkWatch {
 impl LinkWatch {
     fn start(now: Instant, submitted: u64) -> Self {
         Self { since: now, submitted, offered: now }
+    }
+    /// Its two times as ages, and whether frames went out since. Only what
+    /// `replay_and_watch_link` can tell apart: nothing older than the limit.
+    #[cfg(test)]
+    pub(crate) fn internal_snapshot(&self, now: Instant, submitted: u64, limit: u64) -> (u64, u64, bool) {
+        ((self.offered - self.since).min(limit), (now - self.since).min(limit), submitted != self.submitted)
     }
 }
 
