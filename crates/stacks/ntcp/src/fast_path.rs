@@ -132,14 +132,40 @@ fn update_fast_rtt_inner<const IS_NS: bool, const CLEAR_ZERO_RTT_BLOCK: bool>(
     hot.rto_16us = rto_16us.max(u32::from(rto_min_16us)).min(u32::from(u16::MAX)) as u16;
 }
 
-/// What a read of a fast connection asks of its `Connection`, whose lines are cold by then. A copy,
-/// renewed whenever the original changes: [`Endpoint::fast_path_renew_receive_view`].
+/// What the reads and the segments of a fast connection with unread data ask of its `Connection`,
+/// whose lines are cold by then. A copy, renewed whenever the original changes:
+/// [`Endpoint::fast_path_renew_receive_view`].
+#[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct FastPathReceiveView {
+    pub(crate) capacity: usize,
+    /// The payload and the truesize of a segment, as measured.
+    pub(crate) scaling: (u32, u32),
+    pub(crate) ssthresh: u32,
+    /// The least a window has to open for a new edge.
+    pub(crate) window_threshold: u32,
     /// While more than this is still offered, no read calls for a window update.
     pub(crate) read_window_cutoff: u32,
     /// The stack holds unread data.
     pub(crate) unread: bool,
+}
+
+impl FastPathReceiveView {
+    /// The window field for a segment, with `old` octets still offered and `unread_rmem` of the
+    /// receive memory taken.
+    fn select_window(&self, old: u32, shift: u8, unread_rmem: usize) -> u16 {
+        let unit = 1u32 << shift;
+        let free = self.capacity.saturating_sub(crate::connection::win_from_space(self.scaling, unread_rmem));
+        let quota = (free.min(u32::MAX as usize) as u32).min(self.ssthresh);
+        let retained = (old >> shift).min(u32::from(u16::MAX));
+        let candidate = (quota >> shift).min(u32::from(u16::MAX));
+        if candidate <= retained {
+            return retained as u16;
+        }
+        let old_field = (old + (unit - 1)) >> shift;
+        debug_assert!(old_field <= candidate);
+        if (candidate << shift) - old >= self.window_threshold { candidate as u16 } else { old_field as u16 }
+    }
 }
 
 /// 1-cache-line (64 B) established fast-path connection state.
@@ -2515,9 +2541,12 @@ impl Endpoint {
 
     #[inline]
     fn fast_path_receive_view(&self, idx: usize) -> &FastPathReceiveView {
-        let view = &self.fast_path_receive[idx];
-        debug_assert_eq!(Some(*view), self.slots[idx].as_ref().map(|s| s.connection.fast_path_receive_view()));
-        view
+        debug_assert!(self.fast_path_receive_view_is_current(idx));
+        &self.fast_path_receive[idx]
+    }
+
+    fn fast_path_receive_view_is_current(&self, idx: usize) -> bool {
+        self.slots[idx].as_ref().is_some_and(|s| s.connection.fast_path_receive_view() == self.fast_path_receive[idx])
     }
 
     /// To call after every change of what [`FastPathReceiveView`] copies, while the connection is on
@@ -2914,10 +2943,7 @@ impl Endpoint {
             let old = full_bytes.saturating_sub(deficit);
             let unread_rmem = (unread_rx_truesize as usize)
                 .saturating_add(usize::from(unread_rx_segs).saturating_mul(crate::rx_queue::RX_ENTRY_TRUESIZE));
-            let adv_wnd = self.slots.get(idx).and_then(Option::as_ref).map_or(
-                (old >> local_shift).min(u32::from(u16::MAX)) as u16,
-                |s| s.connection.fast_path_select_window_with_unread(old, local_shift, unread_rmem),
-            );
+            let adv_wnd = self.fast_path_receive_view(idx).select_window(old, local_shift, unread_rmem);
             let new_old = old.max(u32::from(adv_wnd) << local_shift);
             (adv_wnd, full_bytes.saturating_sub(new_old))
         }
@@ -3481,6 +3507,7 @@ impl Endpoint {
             else { (hot.rcv_wnd_deficit, meta.rcv_wnd_deficit_u32) = (u16::MAX, next_def); }
         }
         Self::fast_path_set_wnd_flags(hot, meta, new_thresh, still_needed);
+        debug_assert!(self.fast_path_receive_view_is_current(idx));
     }
 
     #[cold]
@@ -3496,6 +3523,7 @@ impl Endpoint {
             .map(|s| s.connection.fast_path_check_rcv_autotune(now_inst, crate::seq::Seq(hot.rcv_nxt), rx_delta, rem_wnd, req_len, tsecr, |view| views[idx] = view))
         else { return };
         Self::fast_path_set_wnd_flags(&mut self.hot_fast_path[idx], &mut self.fast_path_cold_meta[idx], threshold, grow_needed);
+        debug_assert!(self.fast_path_receive_view_is_current(idx));
     }
 
     #[inline(always)]
@@ -5764,6 +5792,34 @@ mod tests {
     }
 
     fn frames(parts: &[&[u8]]) -> Vec<Option<crate::RxFrame>> { parts.iter().map(|p| Some(crate::RxFrame::copy_from_slice(p))).collect() }
+
+    /// A segment larger than all before it changes how much window the memory backs, even where the
+    /// window has no room to grow. The view has to show that, too.
+    #[test]
+    fn the_receive_view_follows_what_a_segment_measures() {
+        let mut cfg = fp_cfg(true, false);
+        (cfg.connection.receive_capacity, cfg.connection.receive_capacity_max) = (16_384, 65_536);
+        let mut fx = Fx::new(fp_cfg(true, false), cfg);
+        fx.arm(1, 1480);
+        let state = |fx: &Fx| (fx.conn().fast_path_test_measured().1, fx.conn().receive_ssthresh());
+        let (mut grown, mut only_measured) = (0, 0);
+        for len in (540..1_440).step_by(60) {
+            for _ in 0..12 {
+                fx.t += 100;
+                let before = state(&fx);
+                assert!(matches!(fx.rx_data(&vec![7; len]), FastPathPipeRxOutcome::FastData { .. }), "{len}");
+                let after = state(&fx);
+                grown += usize::from(after.1 != before.1);
+                only_measured += usize::from(after.0 != before.0 && after.1 == before.1);
+                assert!(fx.srv.fast_path_receive_view_is_current(fx.slot as usize), "{len}: {before:?} {after:?}");
+                fx.tx(64);
+                fx.t += 100;
+                let ack = fx.hot().snd_nxt;
+                assert!(matches!(fx.rx_ack(ack), FastPathPipeRxOutcome::FastPureAck { .. }), "{len}");
+            }
+        }
+        assert!(grown != 0 && only_measured != 0, "grown {grown} times, measured without that {only_measured} times");
+    }
 
     /// A heap frame may hold many payloads or be a smaller copy, and of the first frame a part may
     /// have been read, so neither is measured.

@@ -2091,9 +2091,9 @@ impl Endpoint {
         config.validate_preallocation()?;
         let mut slots = reserved_vec(count)?;
         slots.resize_with(count, || None);
+        let fast_path_receive = reserved_filled(count, crate::fast_path::FastPathReceiveView::default())?;
         let hot_fast_path = reserved_filled(count, crate::HotFastPathConn::default())?;
         let fast_path_cold_meta = reserved_filled(count, crate::fast_path::FastPathSlotMeta::default())?;
-        let fast_path_receive = reserved_filled(count, crate::fast_path::FastPathReceiveView::default())?;
         let lookup_key: [u8; 16] =
             keyed_mac(&secret, b"ntcp lookup key").finalize().into_bytes()[..16].try_into().unwrap();
         let cookie_material = keyed_mac(&secret, b"ntcp syn cookie key").finalize().into_bytes();

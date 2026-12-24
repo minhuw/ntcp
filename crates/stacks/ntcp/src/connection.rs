@@ -1890,6 +1890,16 @@ impl Drop for Connection {
     }
 }
 
+/// The window that `space` octets of receive memory back, by the measured `(payload, truesize)`.
+#[inline]
+pub(crate) fn win_from_space((len, truesize): (u32, u32), space: usize) -> usize {
+    if len == truesize || space == 0 {
+        space
+    } else {
+        (space as u64 * u64::from(len) / u64::from(truesize)) as usize
+    }
+}
+
 impl Connection {
     #[cfg(test)]
     pub(crate) fn with_local_tx<R>(&mut self, f: impl FnOnce(&mut Self, &mut TxPool) -> R) -> R {
@@ -9909,9 +9919,13 @@ impl Connection {
         false
     }
 
-    /// The part of the receive side a fast connection's reads ask for.
+    /// The part of the receive side a fast connection's reads and segments ask for.
     pub(crate) fn fast_path_receive_view(&self) -> crate::fast_path::FastPathReceiveView {
         crate::fast_path::FastPathReceiveView {
+            capacity: self.receive_capacity,
+            scaling: self.rcv_scaling,
+            ssthresh: self.rcv_ssthresh,
+            window_threshold: self.window_threshold(),
             read_window_cutoff: self.read_window_cutoff,
             unread: self.receive.readable() != 0,
         }
@@ -10049,12 +10063,7 @@ impl Connection {
     }
 
     fn win_from_space(&self, space: usize) -> usize {
-        let (len, truesize) = self.rcv_scaling;
-        if len == truesize || space == 0 {
-            space
-        } else {
-            (space as u64 * u64::from(len) / u64::from(truesize)) as usize
-        }
+        win_from_space(self.rcv_scaling, space)
     }
 
     fn receive_free(&self) -> usize {
@@ -22360,32 +22369,6 @@ impl Connection {
         let candidate =
             (self.read_window_ceiling() >> local_shift).min(u32::from(u16::MAX)) as u16;
         (candidate, self.window_threshold(), self.receive_tuned && self.rcv_ssthresh < space)
-    }
-
-    #[inline]
-    pub(crate) fn fast_path_select_window_with_unread(
-        &self,
-        old: u32,
-        shift: u8,
-        unread_rmem: usize,
-    ) -> u16 {
-        let unit = 1u32 << shift;
-        let free = self
-            .receive_capacity
-            .saturating_sub(self.win_from_space(unread_rmem));
-        let quota = (free.min(u32::MAX as usize) as u32).min(self.rcv_ssthresh);
-        let retained = (old >> shift).min(u32::from(u16::MAX));
-        let candidate = (quota >> shift).min(u32::from(u16::MAX));
-        if candidate <= retained {
-            return retained as u16;
-        }
-        let old_field = (old + (unit - 1)) >> shift;
-        debug_assert!(old_field <= candidate);
-        if (candidate << shift) - old >= self.window_threshold() {
-            candidate as u16
-        } else {
-            old_field as u16
-        }
     }
 
     fn advance_iw_epoch_ack(&mut self, ack: Seq, tx_crossed: bool, fast_single_flight: bool) {
