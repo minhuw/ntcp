@@ -2593,13 +2593,14 @@ impl<P: PacketIo> Network<P> {
         let Some(r) = self.fast_path.as_ref() else {
             return false;
         };
-        if r.active_fast_rx_live == 0 && r.pending_fast_rx_count == 0 {
-            return false;
+        if r.pending_fast_rx_count != 0
+            && (r.conn_has_pending_rx(conn_slot) || self.stack_unread(conn_slot) != 0)
+        {
+            return true;
         }
-        (r.fast_rx_slots[conn_slot].is_active()
-            && r.fast_rx_slots[conn_slot].generation == self.connections[conn_slot].generation)
-            || (r.pending_fast_rx_count != 0
-                && (r.conn_has_pending_rx(conn_slot) || self.stack_unread(conn_slot) != 0))
+        r.active_fast_rx_live != 0
+            && r.fast_rx_slots[conn_slot].is_active()
+            && r.fast_rx_slots[conn_slot].generation == self.connections[conn_slot].generation
     }
 
     /// Octets the stack holds unread of `conn_slot` while it is on the fast path or parked.
@@ -5050,8 +5051,7 @@ impl<P: PacketIo> Network<P> {
         Ok(frame)
     }
 
-    /// The read of a connection marked for the long way. Nothing there would do anything if the
-    /// stack says so; then it is the ordinary read, and what is still unread keeps the mark.
+    /// The ordinary read of a marked connection whose unread data, if any, is still in the burst.
     #[cold]
     #[inline(never)]
     fn try_read_fast_rx_marked(
@@ -5060,11 +5060,7 @@ impl<P: PacketIo> Network<P> {
         generation: u64,
         out: &mut [u8],
     ) -> Option<usize> {
-        let fast_path = self.fast_path.as_deref_mut().unwrap();
-        if self.endpoint.fast_path_long_read_needed(fast_path.native_to_core[conn_slot].core_slot) {
-            return self.try_read_fast_rx_long(conn_slot, generation, out);
-        }
-        fast_path.clear_long_read(conn_slot);
+        self.fast_path.as_deref_mut().unwrap().clear_long_read(conn_slot);
         let read = self.try_read_fast_rx_slot(conn_slot, generation, out);
         if self.has_pending_fast_rx_slot(conn_slot) {
             self.fast_path.as_deref_mut().unwrap().mark_long_read(conn_slot);
@@ -5824,15 +5820,31 @@ impl<P: PacketIo> Network<P> {
         }
 
         if fast_path.pending_fast_rx_count != 0 {
-            if fast_path.pending_fast_rx[conn_slot].long_read {
-                core::hint::cold_path();
-                return self.try_read_fast_rx_marked(conn_slot, generation, out);
-            }
+            let queue = &mut fast_path.pending_fast_rx[conn_slot];
             let small = fast_path.small_rx[conn_slot];
+            if queue.long_read {
+                // Nothing of the long way would do anything if the stack says so. Then it is the
+                // ordinary read, and what is still unread keeps the mark.
+                if self.endpoint.fast_path_long_read_needed(meta.core_slot) {
+                    core::hint::cold_path();
+                    return self.try_read_fast_rx_long(conn_slot, generation, out);
+                }
+                if !small.is_active() && queue.is_empty() {
+                    core::hint::cold_path();
+                    return self.try_read_fast_rx_marked(conn_slot, generation, out);
+                }
+            }
             if small.is_active() {
                 let avail = small.len();
-                if out.len() >= avail
-                    && fast_path.pending_fast_rx[conn_slot].is_empty()
+                if avail > out.len() {
+                    let end = small.off + out.len() as u16;
+                    copy_small_slice(out, fast_path.small_rx_pool.slice(small.pool_slot, small.off, end));
+                    fast_path.small_rx[conn_slot].off = end;
+                    meta.read_cursor_delta += out.len() as u64;
+                    self.clear_empty_reader_slot(conn_slot);
+                    return Some(out.len());
+                }
+                if queue.is_empty()
                     && (fast_path.active_fast_rx_live == 0
                         || !fast_path.fast_rx_slots[conn_slot].is_active())
                 {
@@ -5840,7 +5852,7 @@ impl<P: PacketIo> Network<P> {
                     copy_small_slice(&mut out[..avail], src);
                     fast_path.small_rx[conn_slot] = SmallRxEntry::default();
                     fast_path.small_rx_pool.push(small.pool_slot);
-                    fast_path.pending_fast_rx_count -= 1;
+                    fast_path.pending_fast_rx_count -= 1 + usize::from(core::mem::take(&mut queue.long_read));
                     meta.read_cursor_delta += avail as u64;
                     if let Some(conn) = self.connections[conn_slot].value.as_mut() {
                         conn.pending_events &= !READABLE;
@@ -5850,8 +5862,12 @@ impl<P: PacketIo> Network<P> {
                 }
                 return self.try_read_fast_rx_queued(conn_slot, generation, out);
             }
-            if !fast_path.pending_fast_rx[conn_slot].is_empty() {
-                core::hint::cold_path();
+            if !queue.is_empty() {
+                if queue.read_part(out) {
+                    meta.read_cursor_delta += out.len() as u64;
+                    self.clear_empty_reader_slot(conn_slot);
+                    return Some(out.len());
+                }
                 return self.try_read_fast_rx_queued(conn_slot, generation, out);
             }
         }
@@ -6032,9 +6048,13 @@ impl<P: PacketIo> Network<P> {
         let still_unread = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             fast_path.native_to_core[conn_slot].read_cursor_delta += copied as u64;
-            fast_path.conn_has_pending_rx(conn_slot)
+            let still_unread = fast_path.conn_has_pending_rx(conn_slot)
                 || (fast_path.fast_rx_slots[conn_slot].is_active()
-                    && fast_path.fast_rx_slots[conn_slot].generation == generation)
+                    && fast_path.fast_rx_slots[conn_slot].generation == generation);
+            if !still_unread {
+                fast_path.clear_long_read(conn_slot);
+            }
+            still_unread
         };
         if let Some(conn) = self.connections[conn_slot].value.as_mut() {
             if still_unread {

@@ -382,6 +382,17 @@ impl PendingFastRx {
         self.truesize = self.truesize.saturating_sub(frame.truesize().min(u32::MAX as usize) as u32);
         Some(frame)
     }
+    /// Fills `dst` from the oldest frame if that has more than `dst` asks for.
+    #[inline(always)]
+    pub(crate) fn read_part(&mut self, dst: &mut [u8]) -> bool {
+        let Some(front) = self.frames.front_mut().filter(|front| front.len() > dst.len()) else {
+            return false;
+        };
+        copy_small_slice(dst, &front[..dst.len()]);
+        front.advance(dst.len());
+        self.bytes -= dst.len();
+        true
+    }
     #[inline]
     pub(crate) fn read_into(&mut self, dst: &mut [u8]) -> usize {
         let mut copied = 0usize;
@@ -391,7 +402,7 @@ impl PendingFastRx {
             };
             let slice = front.as_slice();
             let take = slice.len().min(dst.len() - copied);
-            dst[copied..copied + take].copy_from_slice(&slice[..take]);
+            copy_small_slice(&mut dst[copied..], &slice[..take]);
             copied += take;
             if take == slice.len() {
                 let popped = self.frames.pop_front().expect("front exists");
@@ -496,7 +507,10 @@ mod tests {
         expected.extend([[7; 256], [8; 256]].concat());
 
         let mut got = vec![0; expected.len()];
-        assert_eq!(queue.read_into(&mut got), expected.len());
+        assert!(!queue.read_part(&mut got[..300]), "all of a frame is not a part of it");
+        let (first, rest) = got.split_at_mut(299);
+        assert!(queue.read_part(first) && queue.bytes == expected.len() - 299);
+        assert_eq!(queue.read_into(rest), rest.len());
         assert!(got == expected && queue.is_empty() && (queue.bytes, queue.truesize) == (0, 0));
     }
 

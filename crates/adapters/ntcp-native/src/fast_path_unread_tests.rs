@@ -1468,7 +1468,7 @@ fn a_marked_read_does_the_same_the_ordinary_way_and_the_long_way() {
                 match action {
                     0..=4 => {
                         let now = h.tick(50);
-                        let _ = h.client.write_turn(h.c, &data[..1 + n % 1_400], true, || now);
+                        let _ = h.client.write_turn(h.c, &data[..1 + n % [120, 1_400][seed / 2 % 2]], true, || now);
                         h.server.drive_step(now, BUDGET);
                     }
                     5..=10 => {
