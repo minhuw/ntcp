@@ -1923,6 +1923,7 @@ pub struct Endpoint {
     ingress_bytes: Option<core::ops::Range<usize>>,
     pub(crate) hot_fast_path: Vec<crate::HotFastPathConn>,
     pub(crate) fast_path_cold_meta: Vec<crate::fast_path::FastPathSlotMeta>,
+    pub(crate) fast_path_receive: Vec<crate::fast_path::FastPathReceiveView>,
     pub(crate) fast_path_demux: crate::FastPathDemuxTable,
     pub(crate) fast_path_rto_min_16us: u16,
     pub(crate) fast_path_max_flight_payload: u16,
@@ -2092,6 +2093,7 @@ impl Endpoint {
         slots.resize_with(count, || None);
         let hot_fast_path = reserved_filled(count, crate::HotFastPathConn::default())?;
         let fast_path_cold_meta = reserved_filled(count, crate::fast_path::FastPathSlotMeta::default())?;
+        let fast_path_receive = reserved_filled(count, crate::fast_path::FastPathReceiveView::default())?;
         let lookup_key: [u8; 16] =
             keyed_mac(&secret, b"ntcp lookup key").finalize().into_bytes()[..16].try_into().unwrap();
         let cookie_material = keyed_mac(&secret, b"ntcp syn cookie key").finalize().into_bytes();
@@ -2218,6 +2220,7 @@ impl Endpoint {
             slots,
             hot_fast_path,
             fast_path_cold_meta,
+            fast_path_receive,
             fast_path_demux,
             fast_path_active: 0,
             fast_path_egress_armed: 0,

@@ -9909,16 +9909,18 @@ impl Connection {
         false
     }
 
-    /// Whether a read can call for a window update at all while `old` octets are still offered.
-    #[inline]
-    pub(crate) fn fast_path_read_window_low(&self, old: u32) -> bool {
-        old <= self.read_window_cutoff
+    /// The part of the receive side a fast connection's reads ask for.
+    pub(crate) fn fast_path_receive_view(&self) -> crate::fast_path::FastPathReceiveView {
+        crate::fast_path::FastPathReceiveView {
+            read_window_cutoff: self.read_window_cutoff,
+            unread: self.receive.readable() != 0,
+        }
     }
 
     /// [`Self::read_window_update`] for a fast connection, whose next ACK would add `credit` to the
     /// `old` octets it still offers.
     pub(crate) fn fast_path_window_credit_due(&self, old: u32, credit: u32) -> bool {
-        self.fast_path_read_window_low(old) && credit >= self.read_window_threshold(old)
+        old <= self.read_window_cutoff && credit >= self.read_window_threshold(old)
     }
 
     #[cfg(test)]
@@ -10064,9 +10066,11 @@ impl Connection {
     //= reason=The window the receive memory backs follows the measured payload-to-truesize ratio of full-size in-order segments, as Linux's scaling_ratio, so a window offered is a window the memory can hold. Deliberate deviation from Linux (n0bw Q2): Linux derives both the window and the memory limit (sk_rcvbuf) from scaling_ratio, which starts at 50% (TCP_DEFAULT_SCALING_RATIO = 128/256), so it offers half its buffer until the first measurement. ntcp configures receive sizes in window bytes (n0bw D2): its window ratio starts at 1:1, so the configured window is offered in full, while its memory limit starts at Linux's 50% (twice the window), so the frames of that window, each counting RX_ENTRY_TRUESIZE, have room for their overhead; the first full-size in-order segment sets both to the measured ratio.
     //# Hence, implementers should take care to not open the TCP window
     //# drastically beyond the requirements of the connection.
-    fn measure_receive_scaling(&mut self, size: usize, len: usize, truesize: usize) {
+    /// Whether it measured, and may have changed the scaling.
+    fn measure_receive_scaling(&mut self, size: usize, len: usize, truesize: usize) -> bool {
         let rcv_mss = usize::from(self.received_mss.value(self.receive_mss()));
-        if size > rcv_mss && len != 0 && truesize != 0 {
+        let measures = size > rcv_mss && len != 0 && truesize != 0;
+        if measures {
             let ratio = (len as u32, (truesize + RX_ENTRY_TRUESIZE) as u32);
             if self.rcv_limit_scaling != ratio {
                 self.rcv_memory_limit.set(RCV_MEMORY_LIMIT_UNSET);
@@ -10074,6 +10078,7 @@ impl Connection {
             self.rcv_scaling = ratio;
             self.rcv_limit_scaling = ratio;
         }
+        measures
     }
 
     //= https://www.rfc-editor.org/rfc/rfc7323#section-7
@@ -22315,14 +22320,20 @@ impl Connection {
         (old_charge, self.buffer_charge(), init_ack_progress)
     }
 
+    /// The window field for all of the window, the least step for a new edge, and whether there is
+    /// more to grow. Calls `renew` with the new view if that has changed.
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_grow_window_in_place(
         &mut self,
         req_len: usize,
         truesize: usize,
+        mut renew: impl FnMut(crate::fast_path::FastPathReceiveView),
     ) -> (u16, u32, bool) {
-        self.measure_receive_scaling(req_len, req_len, truesize);
+        if self.measure_receive_scaling(req_len, req_len, truesize) {
+            core::hint::cold_path();
+            renew(self.fast_path_receive_view());
+        }
         let frame_truesize = truesize.saturating_add(RX_ENTRY_TRUESIZE);
         let space = self
             .receive_capacity
@@ -22339,6 +22350,7 @@ impl Connection {
                 if inc != 0 {
                     self.rcv_ssthresh += room.min(inc.max(2 * req_len as u32));
                     self.refresh_read_window_cutoff();
+                    renew(self.fast_path_receive_view());
                 }
             }
         }
@@ -22617,6 +22629,7 @@ impl Connection {
         remaining_wnd: u32,
         req_len: usize,
         tsecr: Option<u32>,
+        mut renew: impl FnMut(crate::fast_path::FastPathReceiveView),
     ) -> (bool, u32) {
         if !self.receive_tuned {
             return (false, self.window_threshold());
@@ -22650,6 +22663,7 @@ impl Connection {
             self.rcvq_time = self.now;
             if let Some(target) = target {
                 self.raise_receive_clamp(target);
+                renew(self.fast_path_receive_view());
             }
         }
         self.now = prev_now;

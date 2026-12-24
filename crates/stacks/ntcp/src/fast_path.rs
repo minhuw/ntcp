@@ -132,6 +132,16 @@ fn update_fast_rtt_inner<const IS_NS: bool, const CLEAR_ZERO_RTT_BLOCK: bool>(
     hot.rto_16us = rto_16us.max(u32::from(rto_min_16us)).min(u32::from(u16::MAX)) as u16;
 }
 
+/// What a read of a fast connection asks of its `Connection`, whose lines are cold by then. A copy,
+/// renewed whenever the original changes: [`Endpoint::fast_path_renew_receive_view`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FastPathReceiveView {
+    /// While more than this is still offered, no read calls for a window update.
+    pub(crate) read_window_cutoff: u32,
+    /// The stack holds unread data.
+    pub(crate) unread: bool,
+}
+
 /// 1-cache-line (64 B) established fast-path connection state.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
@@ -2180,6 +2190,7 @@ impl Endpoint {
         self.clear_timer_turn_if_owner(idx);
         self.output.remove(idx);
         self.hot_fast_path[idx] = hot;
+        self.fast_path_renew_receive_view(idx);
         self.record_fast_path_graduation(idx);
         Some(count)
     }
@@ -2498,9 +2509,21 @@ impl Endpoint {
     pub fn fast_path_long_read_needed(&self, slot: u32) -> bool {
         let idx = slot as usize;
         let Some(hot) = self.hot_fast_path.get(idx).filter(|h| h.fast_ok()) else { return true };
-        let old = self.fast_path_remaining_window(idx, hot);
-        self.slots[idx].as_ref().is_none_or(|s| s.connection.fast_path_read_window_low(old))
-            || self.fast_path_unread(slot) != 0
+        let view = self.fast_path_receive_view(idx);
+        view.unread || self.fast_path_remaining_window(idx, hot) <= view.read_window_cutoff
+    }
+
+    #[inline]
+    fn fast_path_receive_view(&self, idx: usize) -> &FastPathReceiveView {
+        let view = &self.fast_path_receive[idx];
+        debug_assert_eq!(Some(*view), self.slots[idx].as_ref().map(|s| s.connection.fast_path_receive_view()));
+        view
+    }
+
+    /// To call after every change of what [`FastPathReceiveView`] copies, while the connection is on
+    /// the fast path or parked, and before it goes there. What grows the window does it itself.
+    fn fast_path_renew_receive_view(&mut self, idx: usize) {
+        self.fast_path_receive[idx] = self.slots[idx].as_ref().unwrap().connection.fast_path_receive_view();
     }
 
     /// Whether reads have opened the window of a fast connection enough for an ACK that only says so,
@@ -2694,6 +2717,7 @@ impl Endpoint {
             Ok(charge) => {
                 // All of the state first: the charge may take every connection off the fast path.
                 if live.is_some() {
+                    self.fast_path_renew_receive_view(idx);
                     let meta = &mut self.fast_path_cold_meta[idx];
                     (meta.enter_rcv_nxt, meta.rx_wrap_hi) = (hot.rcv_nxt, 0);
                     self.events.push(idx);
@@ -2738,7 +2762,12 @@ impl Endpoint {
     pub fn fast_path_unread(&self, slot: u32) -> usize {
         let idx = slot as usize;
         if !self.hot_fast_path.get(idx).is_some_and(HotFastPathConn::fast_ok) && !self.fast_path_slot_sync_pending(slot) { return 0; }
-        self.slots[idx].as_ref().map_or(0, |s| s.connection.fast_path_unread())
+        let unread = || self.slots[idx].as_ref().map_or(0, |s| s.connection.fast_path_unread());
+        if !self.fast_path_receive[idx].unread {
+            debug_assert_eq!(unread(), 0);
+            return 0;
+        }
+        unread()
     }
 
     /// Whether `slot` is on the fast path and may stay there with [`Self::fast_path_unread`]: over its
@@ -2761,6 +2790,7 @@ impl Endpoint {
     pub fn fast_path_read_unread(&mut self, slot: u32, out: &mut [u8]) -> usize {
         if self.fast_path_unread(slot) == 0 { return 0; }
         let (count, charge) = self.slots[slot as usize].as_mut().unwrap().connection.fast_path_read_unread(out);
+        self.fast_path_renew_receive_view(slot as usize);
         if let Some((old, new)) = charge { self.recharge(old, new); }
         count
     }
@@ -2771,6 +2801,7 @@ impl Endpoint {
     pub fn fast_path_read_unread_frames(&mut self, slot: u32, out: &mut [Option<crate::RxFrame>]) -> (usize, usize) {
         if self.fast_path_unread(slot) == 0 { return (0, 0); }
         let (frames, count, charge) = self.slots[slot as usize].as_mut().unwrap().connection.fast_path_read_unread_frames(out);
+        self.fast_path_renew_receive_view(slot as usize);
         if let Some((old, new)) = charge { self.recharge(old, new); }
         (frames, count)
     }
@@ -3435,8 +3466,9 @@ impl Endpoint {
     #[inline(never)]
     fn fast_path_grow_window_in_place(&mut self, idx: usize, req_len: usize) {
         let truesize = (self.fast_path_rx_frame_truesize as usize).max(req_len);
+        let views = &mut self.fast_path_receive;
         let Some((new_cand, new_thresh, still_needed)) = self.slots.get_mut(idx).and_then(Option::as_mut)
-            .map(|s| s.connection.fast_path_grow_window_in_place(req_len, truesize))
+            .map(|s| s.connection.fast_path_grow_window_in_place(req_len, truesize, |view| views[idx] = view))
         else { return };
         let (hot, meta) = (&mut self.hot_fast_path[idx], &mut self.fast_path_cold_meta[idx]);
         let local_shift = (hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
@@ -3459,8 +3491,9 @@ impl Endpoint {
         let rx_delta = self.fast_path_cold_meta[idx].rx_bytes_delta(hot.rcv_nxt);
         let local_shift = (hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
         let rem_wnd = (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(self.fast_path_deficit(idx, &hot));
+        let views = &mut self.fast_path_receive;
         let Some((grow_needed, threshold)) = self.slots.get_mut(idx).and_then(Option::as_mut)
-            .map(|s| s.connection.fast_path_check_rcv_autotune(now_inst, crate::seq::Seq(hot.rcv_nxt), rx_delta, rem_wnd, req_len, tsecr))
+            .map(|s| s.connection.fast_path_check_rcv_autotune(now_inst, crate::seq::Seq(hot.rcv_nxt), rx_delta, rem_wnd, req_len, tsecr, |view| views[idx] = view))
         else { return };
         Self::fast_path_set_wnd_flags(&mut self.hot_fast_path[idx], &mut self.fast_path_cold_meta[idx], threshold, grow_needed);
     }
@@ -3792,6 +3825,7 @@ impl Endpoint {
         }
         self.output.remove(index);
         self.hot_fast_path[index] = hot;
+        self.fast_path_renew_receive_view(index);
         self.record_fast_path_graduation(index);
         true
     }
