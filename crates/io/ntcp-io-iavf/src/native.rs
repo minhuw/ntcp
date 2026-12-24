@@ -463,6 +463,7 @@ impl<B: BarAccess> Iavf<B> {
             return Err(TransmitError::InvalidInput);
         }
         let slices = collect_slices(header, parts);
+        let mut no_chunk = false;
         let res = self.submit_retry(|s| {
             let (mut params, mut prep_called) = (None, false);
             let copied = s.tx_chunks.copy_slices_in_with_prep(&slices, |buf| {
@@ -470,6 +471,7 @@ impl<B: BarAccess> Iavf<B> {
                 params = prepare_ipv4_tcp_tso_header(buf, buf.len(), mss);
                 params.is_some()
             });
+            no_chunk = copied.is_none();
             let Some((iova, len, dma_ref)) = copied else {
                 if prep_called { return Err(TxSubmitError::InvalidInput); }
                 s.tx.stats.tx_nombuf += 1;
@@ -477,6 +479,9 @@ impl<B: BarAccess> Iavf<B> {
             };
             s.tx.submit_chunk_tso(iova, len, dma_ref, params.expect("prep succeeded"))
         });
+        // Connections may hold every chunk until their peers acknowledge what is in this aggregate, so
+        // it can't wait for one. Its segments can go as frames, which the bounce buffers take.
+        if no_chunk && matches!(res, Ok(Submit::WouldBlock)) { return Err(TransmitError::Unsupported); }
         Self::outcome(res)
     }
 

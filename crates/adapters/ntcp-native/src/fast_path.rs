@@ -3875,7 +3875,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Stream chunk-backed `conn_unsent_tx[core_slot]` spans directly into cold
-    /// `Endpoint::write_stream_checked` in exact FIFO order without intermediate
+    /// `Endpoint::fast_path_inject_unsent` in exact FIFO order without intermediate
     /// buffer copies, releasing consumed `ChunkRef`s immediately. Returns `false`
     /// (leaving any unwritten tail intact at the front of `conn_unsent_tx`) on
     /// cold `WouldBlock` / `NoMemory`.
@@ -3923,11 +3923,11 @@ impl<P: PacketIo> Network<P> {
                 (
                     span_len,
                     self.endpoint
-                        .write_stream_checked(core, bytes, None, crate::check_write_state),
+                        .fast_path_inject_unsent(core, bytes, crate::check_write_state),
                 )
             };
             match write_outcome {
-                (span_len, Ok(((), accepted))) => {
+                (span_len, Ok(accepted)) => {
                     let fast_path = self.fast_path.as_deref_mut().unwrap();
                     if accepted != 0
                         && let Some(q) = fast_path.conn_unsent_tx.get_mut(idx)
@@ -7019,10 +7019,10 @@ impl<P: PacketIo> Network<P> {
         );
         match self
             .endpoint
-            .write_stream_checked(core, payload, None, crate::check_write_state)
+            .fast_path_inject_unsent(core, payload, crate::check_write_state)
         {
-            Ok(((), accepted)) if accepted == payload.len() => Ok(true),
-            Ok(((), accepted)) => {
+            Ok(accepted) if accepted == payload.len() => Ok(true),
+            Ok(accepted) => {
                 if let Some(c) = self.connections[id.slot].value.as_mut() {
                     c.write_waiting = Some(crate::TxTimestampRequest::default());
                 }

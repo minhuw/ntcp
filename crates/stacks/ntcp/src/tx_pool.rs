@@ -129,6 +129,7 @@ pub(crate) struct TxPool {
     source: TxSource,
     tail: Option<ChunkRef>,
     tail_remaining: u32,
+    takes_over: bool,
     chunk_bytes: usize,
     storage_bytes: usize,
 }
@@ -151,6 +152,7 @@ impl TxPool {
             source,
             tail: None,
             tail_remaining: 0,
+            takes_over: false,
             chunk_bytes: 0,
             storage_bytes: 0,
         }
@@ -288,6 +290,19 @@ impl TxPool {
         (offset, taken)
     }
 
+    /// Whether what is appended from now on was accepted before and is handed over by the fast path.
+    /// Such data goes to the heap if the source has no chunk: the fast path may hold the device's last
+    /// ones, for this very data, and lets go of them only once it is here. The backend copies it when
+    /// it is sent.
+    #[inline]
+    pub(crate) fn set_takes_over(&mut self, takes_over: bool) { self.takes_over = takes_over; }
+
+    #[cold]
+    #[inline(never)]
+    fn chunk_to_take_over(&self) -> Option<ntcp_buffer::TxChunk> {
+        if self.takes_over { ntcp_buffer::TxChunk::try_heap(self.chunk_size()) } else { None }
+    }
+
     pub(crate) fn append_into(
         &mut self,
         mut bytes: &[u8],
@@ -297,7 +312,8 @@ impl TxPool {
         while !bytes.is_empty() {
             let mut private = false;
             if self.tail.is_none() {
-                let Some(chunk) = self.source.allocate_for_write(bytes.len()) else { break };
+                let chunk = self.source.allocate_for_write(bytes.len()).or_else(|| self.chunk_to_take_over());
+                let Some(chunk) = chunk else { break };
                 let rem = chunk.remaining() as u32;
                 if rem == 0 {
                     break;

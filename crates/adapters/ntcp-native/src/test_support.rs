@@ -395,6 +395,7 @@ pub(crate) struct TestChunkPool {
     pub(crate) limit: AtomicUsize,
     pub(crate) live: AtomicUsize,
     pub(crate) allocs: AtomicUsize,
+    pub(crate) refusals: AtomicUsize,
 }
 
 impl TestChunkPool {
@@ -404,6 +405,7 @@ impl TestChunkPool {
             limit: AtomicUsize::new(limit),
             live: AtomicUsize::new(0),
             allocs: AtomicUsize::new(0),
+            refusals: AtomicUsize::new(0),
         })
     }
     pub(crate) fn live(&self) -> usize { self.live.load(Ordering::Acquire) }
@@ -413,6 +415,7 @@ impl TestChunkPool {
         let limit = self.limit.load(Ordering::Acquire);
         self.live
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < limit).then_some(cur + 1))
+            .inspect_err(|_| drop(self.refusals.fetch_add(1, Ordering::Relaxed)))
             .ok()?;
         self.allocs.fetch_add(1, Ordering::Relaxed);
         let mut mem = std::mem::ManuallyDrop::new(Vec::<u8>::with_capacity(self.chunk_size));
@@ -748,11 +751,22 @@ impl PacketIo for TestIo {
         assert!(self.tx_stage.is_empty(), "staged scalar frames must flush before transmit_packet");
         assert!(packet.payload.len() <= MAX_FAST_PATH_TX_PARTS);
         inc(&self.stats.tx_packet_calls, 1);
-        let mut has_chunk = false;
+        let (mut has_chunk, mut foreign) = (false, false);
         for part in packet.payload {
             if let TxPart::Chunk(cs) = part {
-                assert!(core::ptr::eq(cs.chunk().vtable(), &TEST_CHUNK_VTABLE));
+                foreign |= !core::ptr::eq(cs.chunk().vtable(), &TEST_CHUNK_VTABLE);
                 has_chunk = true;
+            }
+        }
+        if foreign {
+            // Only what is handed over while the device has no chunk is in none of its chunks. As iavf and
+            // mlx5 do, an aggregate is copied into one, until it is sent, or refused if there is none. A
+            // frame has a buffer of its own for that.
+            let pool = self.chunk_pool.as_ref().unwrap();
+            assert_ne!(pool.refusals.load(Ordering::Relaxed), 0);
+            if request.segmentation.is_some() {
+                let Some(copy) = pool.try_alloc_chunk() else { return Err(TransmitError::Unsupported) };
+                self.reclaimable_chunks.push(copy);
             }
         }
         if has_chunk {

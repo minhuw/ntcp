@@ -2750,8 +2750,10 @@ impl Endpoint {
         }
 
         let room = self.buffer_room();
+        self.tx_pool.set_takes_over(true);
         let staged = self.slots[idx].as_mut().unwrap().connection
             .fast_path_stage_flights(&mut self.tx_pool, room, flights, !sync_needed);
+        self.tx_pool.set_takes_over(false);
         let (old_charge, new_charge) = match staged {
             Ok(c) => c,
             Err(FastPathStageError::NoMemory { old_charge, new_charge }) => {
@@ -2781,6 +2783,22 @@ impl Endpoint {
         self.settle_tx_pool_charge();
         self.refresh(idx);
         FastPathInjectOutcome::Done
+    }
+
+    /// Appends `bytes`, which the adapter accepted and has not sent yet, to what `id` has queued, as
+    /// `write_stream_checked` does. Gives how many of them fit.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_inject_unsent<E: From<crate::EndpointError>>(
+        &mut self,
+        id: ConnectionId,
+        bytes: &[u8],
+        check: impl FnOnce(crate::StreamState<'_>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.tx_pool.set_takes_over(true);
+        let written = self.write_stream_checked(id, bytes, None, check);
+        self.tx_pool.set_takes_over(false);
+        written.map(|((), count)| count)
     }
 
     /// Ends a connection whose flights contradict each other or its sequence state. A retry would

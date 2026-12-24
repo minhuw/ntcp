@@ -1,7 +1,11 @@
 // Senders on the fast path that can't send what they have: they wait outside
 // `FastPathState::unsent_tx_conns`, where nobody looks at them, until something lets them send.
 use super::*;
-use crate::test_support::{BUDGET, FastPathHarness, Stepped, drain_all_events, make_pattern, read_all_len, tight_buffer_memory, us_to_ticks};
+use crate::test_support::{
+    BUDGET, FastPathHarness, Stepped, TestChunkPool, default_bulk_tso_caps, drain_all_events, make_pattern, read_all_len,
+    tight_buffer_memory, us_to_ticks,
+};
+use std::sync::{Arc, atomic::Ordering};
 
 type Pairs = Vec<(ConnId, ConnId)>;
 
@@ -1085,4 +1089,176 @@ fn asking_for_readiness_starts_a_handoff_only_once() {
         send(&mut h, s, &data[100..]);
         finish(&mut h, &pairs[..1], &data, vec![]);
     }
+}
+
+/// `n` pairs on the fast path whose server takes aggregates, and the pool that all of its chunks come
+/// from, those of the adapter and those of the stack.
+fn pairs_with_chunks(
+    n: usize,
+    port: u16,
+    chunk: usize,
+    client: impl FnOnce(&mut NetworkConfig),
+    server: impl FnOnce(&mut NetworkConfig),
+) -> (FastPathHarness, Pairs, Arc<TestChunkPool>) {
+    let mut h = FastPathHarness::builder()
+        .connect(false)
+        .port(port)
+        .server_tso(Some(default_bulk_tso_caps(true)))
+        .server_chunks(chunk, 4_096)
+        .build_with(
+            |cfg| {
+                (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0);
+                client(cfg);
+            },
+            |cfg| {
+                (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (262_144, 0);
+                server(cfg);
+            },
+        );
+    let pairs = h.connect_n(n, true);
+    (h.c, h.s) = pairs[0];
+    assert!(pairs.iter().all(|&(_, s)| fast_ok(&h, s)));
+    let pool = h.server_pool.clone().unwrap();
+    (h, pairs, pool)
+}
+
+fn allow(pool: &TestChunkPool, chunks: usize) { pool.limit.store(chunks, Ordering::Release) }
+
+fn is_dry(pool: &TestChunkPool) -> bool { pool.live() >= pool.limit.load(Ordering::Acquire) }
+
+/// How a sender comes to leave the fast path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Exit {
+    /// A call for which the stack has to have everything.
+    Call,
+    /// A write that finds no chunk.
+    Write,
+    /// A lost segment.
+    Loss,
+    /// The stack takes the connection off, and has it parked until we hand it over.
+    Stack,
+    Close,
+}
+
+/// One case of `a_hand_over_does_not_wait_for_a_chunk`.
+#[track_caller]
+fn hand_over_when_dry(i: usize, exit: Exit, n: usize) {
+    const CHUNK: usize = 2_048;
+    const CHUNKS: usize = 63;
+    let case = format!("{exit:?}, {n} connections");
+    let (mut h, pairs, pool) = pairs_with_chunks(n, 7_830 + i as u16, CHUNK, |_| {}, |_| {});
+    allow(&pool, pool.live() + CHUNKS);
+    let idle = h.server.endpoint.buffer_bytes();
+    let each = CHUNKS * CHUNK / n;
+    let more = if exit == Exit::Write { 1_000 } else { 0 };
+    let data = make_pattern(each + more, 7, 3);
+    for &(_, s) in &pairs {
+        send(&mut h, s, &data[..each]);
+    }
+    assert!(is_dry(&pool) && pairs.iter().all(|&(_, s)| fast_ok(&h, s) && unsent(&h, s) != 0), "{case}");
+
+    for &(c, s) in &pairs {
+        match exit {
+            Exit::Call => assert!(h.server.set_nodelay(s, true).is_ok(), "{case}"),
+            Exit::Write => {
+                let written = h.server.try_write(s, &data[each..], WriteOptions::default());
+                assert!(written.as_ref().is_ok_and(|r| r.accepted == more), "{case}: {written:?}");
+            }
+            Exit::Loss => {
+                let port = client_port(&h, c);
+                let first = receivers(&h).iter().position(|&p| p == port).unwrap();
+                h.to_client.borrow_mut().remove(first).unwrap();
+            }
+            Exit::Stack => {
+                let slot = core_slot(&h, s);
+                let _ = h.server.endpoint.fast_path_invalidate_slot(slot);
+                assert!(h.server.endpoint.fast_path_slot_sync_pending(slot), "{case}");
+            }
+            Exit::Close => h.server.close(s).unwrap(),
+        }
+    }
+    if exit != Exit::Close {
+        finish(&mut h, &pairs, &data, vec![]);
+        assert!(exits(&h) >= n as u64, "{case}: {}", exits(&h));
+    } else {
+        let mut got = vec![Vec::new(); n];
+        for _ in 0..400 {
+            h.step(100);
+            for (&(c, _), got) in pairs.iter().zip(&mut got) {
+                got.extend(read_all_len(&mut h.client, c));
+            }
+        }
+        assert!(got.iter().all(|got| *got == data), "{case}: {:?} of {each}", got.iter().map(Vec::len).collect::<Vec<_>>());
+    }
+    // The stack keeps the chunk that it filled last, and each connection its ledgers.
+    let charge = h.server.endpoint.buffer_bytes();
+    assert!(pool.live() <= 1 && charge < idle + each, "{case}: {} chunks, charge {idle} to {charge}", pool.live());
+}
+
+/// What a few senders have in flight and unsent may hold every chunk of the device. If they leave the
+/// fast path then, only their hand-over lets go of chunks, so it can't wait for one.
+#[test]
+fn a_hand_over_does_not_wait_for_a_chunk() {
+    for (i, exit) in [Exit::Call, Exit::Write, Exit::Loss, Exit::Stack, Exit::Close].into_iter().enumerate() {
+        for n in [1, 3] {
+            hand_over_when_dry(i, exit, n);
+        }
+    }
+}
+
+/// What was handed over like that is in none of the device's chunks, and a backend that takes an
+/// aggregate copies it into one first. The other senders hold all that there are and let go of none,
+/// because their peers don't read. Still everything arrives.
+#[test]
+fn what_was_handed_over_leaves_while_others_hold_every_chunk() {
+    const CHUNK: usize = 4_096;
+    let data = make_pattern(400_000, 7, 3);
+    let (mut h, pairs, pool) = pairs_with_chunks(3, 7_840, CHUNK, |cfg| {
+        (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (20_000, 0);
+    }, |_| {});
+    let ((c, s), others) = (pairs[0], &pairs[1..]);
+    allow(&pool, pool.live() + 60);
+    // Their windows close.
+    for &(_, s) in others {
+        send(&mut h, s, &data[..40_000]);
+    }
+    for _ in 0..20 {
+        h.step(100);
+    }
+    let mut written = 60_000;
+    send(&mut h, s, &data[..written]);
+    // They write whatever finds a chunk.
+    let mut taken = [40_000; 2];
+    let mut fill = |h: &mut FastPathHarness| {
+        for (&(_, s), taken) in others.iter().zip(&mut taken) {
+            while let Ok(receipt) = h.server.try_write(s, &data[*taken..*taken + 1_000], WriteOptions::default()) {
+                *taken += receipt.accepted;
+            }
+        }
+    };
+    fill(&mut h);
+    assert!(is_dry(&pool) && fast_ok(&h, s) && others.iter().all(|&(_, s)| !fast_ok(&h, s)));
+
+    let (before, mut got) = (timeouts(&h), Vec::new());
+    h.server.set_nodelay(s, true).unwrap();
+    fill(&mut h);
+    assert!(is_dry(&pool), "{} of {}", pool.live(), pool.limit.load(Ordering::Acquire));
+    for _ in 0..400 {
+        let now = h.tick(100);
+        h.client.drive_step(now, BUDGET);
+        got.extend(read_all_len(&mut h.client, c));
+        h.client.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+        fill(&mut h);
+        if got.len() == written && written < 200_000 {
+            // It goes on like that.
+            if let Ok(receipt) = h.server.try_write(s, &data[written..written + 20_000], WriteOptions::default()) {
+                written += receipt.accepted;
+                h.server.push_step(s, now);
+            }
+        }
+    }
+    assert!(got.len() >= 60_000 && got == data[..written], "{} of {written}", got.len());
+    assert_eq!(timeouts(&h), before);
+    assert_ne!(h.server.stack_counters().segmentation_refused, 0);
 }

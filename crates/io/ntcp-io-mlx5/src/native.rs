@@ -559,7 +559,8 @@ impl Mlx5 {
         let cs_flags = MLX5_ETH_WQE_L3_CSUM | MLX5_ETH_WQE_L4_CSUM;
         let max_sges = self.sq.max_wqe_ds().saturating_sub(1 + eth_seg_ds_count(lso_hdr.len()));
         if max_sges == 0 { return Err(TransmitError::InvalidInput); }
-        self.submit_with_retry(|this| {
+        let mut no_chunk = false;
+        let outcome = self.submit_with_retry(|this| {
             let mut sges = [(0u64, 0u32, 0u32); MAX_STACK_SGES];
             if extra_hdr_payload.is_empty()
                 && let Some((cnt, rets)) = this.try_build_zero_copy_sges(parts, max_sges, &mut sges)
@@ -567,11 +568,17 @@ impl Mlx5 {
             {
                 return Ok(this.sq.post_lso(lso_hdr, mss, &sges[..cnt], rets, cs_flags)?);
             }
-            match this.copy_parts_to_registered_sge(extra_hdr_payload, parts, 0, payload_len)? {
+            let copied = this.copy_parts_to_registered_sge(extra_hdr_payload, parts, 0, payload_len)?;
+            no_chunk = copied.is_none() && payload_len > this.tx_bounce.buf_size();
+            match copied {
                 Some((sge, rets)) => Ok(this.sq.post_lso(lso_hdr, mss, &[sge], rets, cs_flags)?),
                 None => { this.sq.stats.tx_nombuf += 1; Ok(TxOutcome::WouldBlock) }
             }
-        })
+        })?;
+        // Connections may hold every chunk until their peers acknowledge what is in this aggregate, so
+        // it can't wait for one. Its segments can go as frames, which the bounce buffers take.
+        if no_chunk && outcome == TxOutcome::WouldBlock { return Err(TransmitError::Unsupported); }
+        Ok(outcome)
     }
 
     fn submit_non_lso_packet(&mut self, packet: &TxPacket<'_>, total_len: usize, cs_flags: u8, when: Option<u64>, force_cqe: bool) -> Result<TxOutcome, TransmitError> {

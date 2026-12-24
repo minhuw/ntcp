@@ -855,6 +855,43 @@ fn transmit_packet_contracts_and_tx_completion_counter() {
     ));
 }
 
+/// An aggregate that has to be copied takes a chunk, and connections may hold all of them until their
+/// peers acknowledge the very bytes that wait here. So it is refused then. Its sender falls back to
+/// frames, and those are copied into buffers of their own.
+#[test]
+fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
+    let mut spec = EpSpec::std();
+    (spec.cfg.tcp_segmentation, spec.chunk_n) = (true, 2);
+    let (mut io, mut sim) = (make_iavf(&spec), SimNic::default());
+    let mut source = io.tx_chunk_source();
+    let mut held: Vec<_> = std::iter::from_fn(|| source.allocate()).collect();
+    let mut heap = ntcp_io::TxChunk::heap(16_384);
+    let body = pattern(12_000, 5);
+    assert_eq!((held.len(), held[0].append(&body), heap.append(&body)), (2, 12_000, 12_000));
+
+    let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_448 }), ..Default::default() };
+    let checksums = TransmitRequest { ipv4_checksum_offload: true, tcp_checksum_offload: true, ..Default::default() };
+    let (header, mut frame) = (tcp_header(54 + 6_000, 0x10), tcp_header(54 + 1_448, 0x10));
+    let seed = pseudo(&frame, 20 + 1_448);
+    frame[50..52].copy_from_slice(&seed.to_be_bytes());
+    {
+        let part = |chunk, from, len| TxPart::Chunk(ntcp_io::ChunkSlice::new(chunk, from..from + len).unwrap());
+        // In more pieces than the device takes, and in none of its chunks.
+        let pieces: Vec<_> = (0..60).map(|i| part(&held[0], i * 200, 100)).collect();
+        for (payload, first) in [(&pieces[..], part(&held[0], 0, 1_448)), (&[part(&heap, 0, 6_000)][..], part(&heap, 0, 1_448))] {
+            let sent = io.transmit_packet(&TxPacket { header: &header, payload }, tso);
+            assert!(matches!(sent, Err(TransmitError::Unsupported)), "{sent:?}");
+            let sent = io.transmit_packet(&TxPacket { header: &frame, payload: &[first] }, checksums);
+            assert_eq!(sent.unwrap(), TxOutcome::Submitted);
+        }
+    }
+    held.pop();
+    let foreign = [TxPart::Chunk(ntcp_io::ChunkSlice::new(&heap, 0..6_000).unwrap())];
+    assert_eq!(io.transmit_packet(&TxPacket { header: &header, payload: &foreign }, tso).unwrap(), TxOutcome::Submitted);
+    io.flush_transmit().unwrap();
+    assert_eq!((sim.drain_tx(&io).len(), sim.stats.tso_aggregates), (2 + 5, 1));
+}
+
 fn tcp_header(total: usize, flags: u8) -> Vec<u8> {
     let mut h = vec![0u8; 54];
     h[0..6].copy_from_slice(&SERVER_MAC);

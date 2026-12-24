@@ -23,8 +23,9 @@ use crate::{
     },
 };
 use ntcp_io::{
-    ClockDescriptor, ClockDomain, PacketIo, TimestampPoint, TimestampUnit, TransmitTime,
-    TxCompletion, TxOutcome, TxTimestampRequest,
+    ChunkSlice, ClockDescriptor, ClockDomain, PacketIo, TcpSegmentationRequest, TimestampPoint,
+    TimestampUnit, TransmitError, TransmitRequest, TransmitTime, TxChunk, TxCompletion, TxOutcome,
+    TxPacket, TxPart, TxTimestampRequest,
 };
 use ntcp_native::{
     CallerTimebase, ConnId, EthernetNextHop, Event, Link, Network, NetworkConfig, ReadOutcome,
@@ -471,6 +472,45 @@ fn end_to_end_tso_zero_copy_chunks_and_mprq_hardware_lro() {
     }
     assert!(c.backend().tx_queue_stats().lso_wqes > 0 && c.backend().tx_queue_stats().sge_packets > 0);
     assert!(s.backend().rx_queue_stats().lro_packets > 0 && s.backend().rx_frames_outstanding() == Some(0));
+}
+
+/// An aggregate that has to be copied takes a chunk, and connections may hold all of them until their
+/// peers acknowledge the very bytes that wait here. So it is refused then. Its sender falls back to
+/// frames, and those are copied into buffers of their own.
+#[test]
+fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
+    let cfg = Mlx5Config { tcp_segmentation: true, max_lso_bytes: 65_535, ..Default::default() };
+    let (mut io, mut mem) = SimEndpointMem::create(256, 32, false, cfg, false, 256);
+    let mut source = io.tx_chunk_source();
+    let mut held: Vec<_> = std::iter::from_fn(|| source.allocate()).collect();
+    let mut heap = TxChunk::heap(16_384);
+    let body: Vec<u8> = (0..12_000).map(|i| (i % 251) as u8).collect();
+    assert_eq!((held.len(), held[0].append(&body), heap.append(&body)), (16, 12_000, 12_000));
+
+    let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_448 }), ..Default::default() };
+    let header = |payload_len: u16| {
+        let mut h = [0u8; 54];
+        (h[12], h[14], h[20], h[22], h[23], h[46], h[47]) = (0x08, 0x45, 0x40, 64, 6, 5 << 4, 0x10);
+        h[16..18].copy_from_slice(&(40 + payload_len).to_be_bytes());
+        h
+    };
+    let (header, frame) = (header(6_000), header(1_448));
+    {
+        let part = |chunk, from, len| TxPart::Chunk(ChunkSlice::new(chunk, from..from + len).unwrap());
+        // In more pieces than the device takes, and in none of its chunks.
+        let pieces: Vec<_> = (0..60).map(|i| part(&held[0], i * 200, 100)).collect();
+        for (payload, first) in [(&pieces[..], part(&held[0], 0, 1_448)), (&[part(&heap, 0, 6_000)][..], part(&heap, 0, 1_448))] {
+            let sent = io.transmit_packet(&TxPacket { header: &header, payload }, tso);
+            assert!(matches!(sent, Err(TransmitError::Unsupported)), "{sent:?}");
+            let sent = io.transmit_packet(&TxPacket { header: &frame, payload: &[first] }, TransmitRequest::default());
+            assert_eq!(sent.unwrap(), TxOutcome::Submitted);
+        }
+    }
+    held.pop();
+    let foreign = [TxPart::Chunk(ChunkSlice::new(&heap, 0..6_000).unwrap())];
+    assert_eq!(io.transmit_packet(&TxPacket { header: &header, payload: &foreign }, tso).unwrap(), TxOutcome::Submitted);
+    io.flush_transmit().unwrap();
+    assert_eq!((mem.drain_tx_wqes(&io).len(), io.tx_queue_stats().lso_wqes), (2 + 5, 1));
 }
 
 #[test]
