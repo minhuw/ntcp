@@ -11228,51 +11228,68 @@ mod tests {
         assert_eq!((read_all_len(&mut h.client, c2), read_all_len(&mut h.client, c1)), (b"isolated-fast-rep".to_vec(), b"blocked-slow-s1".to_vec()));
     }
 
-    /// A packet is retained, its connection sends on the fast path again, and memory is too short to
-    /// take that back. The link can't help the packet, so with no place free it gives its own up, even
-    /// while the link takes frames of another connection all the time.
+    /// Packets are retained, their connections send on the fast path again, and memory is too short to
+    /// take that back. The link can't help these packets. So they stop reception neither by the places
+    /// they take nor by the tries, even while the link takes frames of another connection all the time.
+    /// With no place free one gives its own up; otherwise they wait for memory.
     #[test]
-    fn a_retained_packet_whose_handoff_is_refused_does_not_stop_reception() {
-        let mut h = FastPathHarness::builder().connect(false).port(9124).build_with(
-            |_| {},
-            |cfg| {
-                cfg.retained_receive_packets = Some(1);
-                cfg.tcp.connection.adaptive_ack = false;
-                cfg.tcp.connection.delayed_ack_us = 0;
-            },
-        );
-        let pairs = h.connect_n(2, true);
-        let ((c1, s1), (c2, s2)) = (pairs[0], pairs[1]);
-        let core1 = h.server.connections[s1.slot()].value.as_ref().unwrap().core;
+    fn retained_packets_whose_handoff_is_refused_do_not_stop_reception() {
+        for (refused, places, receive, dropped) in [(1, 1, 32, 1), (3, 4, 3, 0)] {
+            let mut h = FastPathHarness::builder().connect(false).port(9124).build_with(
+                |_| {},
+                |cfg| {
+                    cfg.retained_receive_packets = Some(places);
+                    cfg.tcp.connection.adaptive_ack = false;
+                    cfg.tcp.connection.delayed_ack_us = 0;
+                },
+            );
+            let mut pairs = h.connect_n(refused + 1, true);
+            let (c2, s2) = pairs.pop().unwrap();
+            let core = |h: &FastPathHarness, s: ConnId| h.server.connections[s.slot()].value.as_ref().unwrap().core;
 
-        // The link refuses the ACK of "1", so "2" is retained.
-        assert!(h.server.sync_fast_path_conn_to_cold(core1));
-        h.server_stats.tx_blocked.set(true);
-        for data in [b"1", b"2"] {
+            // The link refuses the ACK of "1", so "2" is retained.
+            for &(_, s) in &pairs {
+                let core = core(&h, s);
+                assert!(h.server.sync_fast_path_conn_to_cold(core));
+            }
+            h.server_stats.tx_blocked.set(true);
+            for data in [b"1", b"2"] {
+                let now = h.tick(100);
+                for &(c, _) in &pairs { h.client.write_turn(c, data, true, || now).unwrap(); }
+                for _ in 0..2 { h.server.drive_step(now, BUDGET); }
+            }
+            assert_eq!(h.server.retained.len(), refused);
+            h.server_stats.tx_blocked.set(false);
             let now = h.tick(100);
-            h.client.write_turn(c1, data, true, || now).unwrap();
-            h.server.drive_step(now, BUDGET);
-        }
-        assert_eq!((h.server.retained.len(), h.server.endpoint.is_output_reserved(core1)), (1, true));
-        assert_eq!(read_all_len(&mut h.server, s1), b"1");
-        h.server_stats.tx_blocked.set(false);
-        let now = h.tick(100);
-        h.server.drive_step(now, WorkBudget::new(0, 16, 16, 16));
-        assert_eq!((h.server.retained.len(), h.server.endpoint.is_output_reserved(core1)), (1, false));
-        assert_eq!(h.server.write_turn(s1, b"reply", true, || now).unwrap().0, 5);
-        assert!(h.server.fast_path_state_unsynced(core1.index() as u32), "not on the fast path again");
+            h.server.drive_step(now, WorkBudget::new(0, 16, 16, 16));
+            assert!(!h.server.endpoint.has_output_reservations());
+            for &(_, s) in &pairs {
+                assert_eq!(read_all_len(&mut h.server, s), b"1");
+                assert_eq!(h.server.write_turn(s, b"reply", true, || now).unwrap().0, 5);
+                assert!(h.server.fast_path_state_unsynced(core(&h, s).index() as u32), "not on the fast path again");
+            }
 
-        let base = h.server.endpoint.buffer_bytes();
-        let shared = tight_buffer_memory(base, base + 1, base + 2, base + 3);
-        h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
-        for i in 0..20u8 {
-            let now = h.tick(1_000);
-            h.client.write_turn(c2, &[i], true, || now).unwrap();
-            h.server.drive_step(now, BUDGET);
-            assert_eq!(read_all_len(&mut h.server, s2), [i], "input waits after {i} ms");
-            let _ = h.server.write_turn(s2, &[i], true, || now).unwrap();
+            let base = h.server.endpoint.buffer_bytes();
+            let shared = tight_buffer_memory(base, base + 1, base + 2, base + 3);
+            h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+            for i in 0..20u8 {
+                let now = h.tick(1_000);
+                h.client.write_turn(c2, &[i], true, || now).unwrap();
+                h.server.drive_step(now, WorkBudget::new(receive, 32, 32, 32));
+                assert_eq!(read_all_len(&mut h.server, s2), [i], "input waits after {i} ms");
+                let _ = h.server.write_turn(s2, &[i], true, || now).unwrap();
+            }
+            let drops = |h: &FastPathHarness| h.server.stack_counters().drops[ntcp::DropReason::SocketBacklog];
+            assert_eq!((h.server.retained.len(), drops(&h)), (refused - dropped, dropped as u64));
+
+            h.server.endpoint.leave_buffer_memory();
+            for _ in 0..2 {
+                let now = h.tick(1_000);
+                h.server.drive_step(now, BUDGET);
+            }
+            let read: usize = pairs.iter().map(|&(_, s)| read_all_len(&mut h.server, s).len()).sum();
+            assert_eq!((h.server.retained.len(), read, drops(&h)), (0, refused - dropped, dropped as u64));
         }
-        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::SocketBacklog], 1);
     }
 
     /// The message a handoff replays may find its connection's output reserved again and no place free.

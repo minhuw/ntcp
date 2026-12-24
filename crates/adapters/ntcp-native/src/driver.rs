@@ -734,7 +734,8 @@ pub(crate) const LINK_STILL_US: u64 = 4_000;
 /// Reception never waits like that for a retained packet that the link can't
 /// help: its connection's frame is held until the neighbour's address is
 /// known, which takes input, or its handoff from the fast path is refused.
-/// Such packets give their places up when none is free.
+/// Trying these again uses no receive budget, and when no place is free, they
+/// give theirs up.
 #[derive(Default)]
 pub(crate) struct LinkWatch {
     /// When the link last got something done, or the first packet was retained.
@@ -1688,8 +1689,10 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Replay up to `limit` packets retained while their owning connection's
-    /// output was reserved. Tries in vain count as well, but for `free_tries`
-    /// of them, and an owner has at most one. Returns the count. Only syncs each
+    /// output was reserved. A try that finds it reserved still counts as well,
+    /// but for `free_tries` of them; one that is in vain for another reason
+    /// doesn't, such as a refused handoff. An owner has at most one try in vain.
+    /// Returns the count. Only syncs each
     /// replayed item's own connection if needed, never perturbing unrelated
     /// `FAST_PATH_OK` connections. Per-owner FIFO chains rotate blocked
     /// multi-packet owners in strictly O(1) while preserving per-owner FIFO
@@ -1707,18 +1710,18 @@ impl<P: PacketIo> Network<P> {
         }
 
         let mut owners_left = self.retained.owner_count();
-        let mut attempts = 0usize;
+        let mut reserved = 0usize;
         let mut delivered = 0usize;
-        let counted = |attempts: usize, delivered: usize| {
-            delivered + (attempts - delivered).saturating_sub(free_tries)
+        let counted = |reserved: usize, delivered: usize| {
+            delivered + reserved.saturating_sub(free_tries)
         };
-        while counted(attempts, delivered) < limit && owners_left != 0 {
+        while counted(reserved, delivered) < limit && owners_left != 0 {
             let Some(owner) = self.retained.pop_front_owner() else {
                 break;
             };
             owners_left -= 1;
-            attempts += 1;
             if self.endpoint.is_output_reserved(owner) {
+                reserved += 1;
                 self.retained.push_back_owner(owner);
                 continue;
             }
@@ -1841,15 +1844,15 @@ impl<P: PacketIo> Network<P> {
             owners_left = owners_left
                 .saturating_add(self.retained.owner_count().saturating_sub(owners_before));
         }
-        counted(attempts, delivered)
+        counted(reserved, delivered)
     }
 
     /// Replays retained packets. Returns how much of the receive budget that
     /// used up, and whether the link stands still (`LinkWatch`). Tries in vain
-    /// use up nothing if it does, nor for owners whose frame waits for a
+    /// use up nothing if it does, nor do as many of them as frames wait for a
     /// neighbour's address. While any budget is left every owner had its try: a
     /// packet received for an owner whose turn didn't come could overtake its
-    /// retained ones.
+    /// retained ones. So the tries have no limit of their own.
     #[cold]
     #[inline(never)]
     fn replay_and_watch_link(&mut self, now: Instant, budget: WorkBudget) -> (usize, bool) {
@@ -1860,13 +1863,10 @@ impl<P: PacketIo> Network<P> {
         // back late hasn't seen the link stand still in between.
         let limit = ticks_from_us(self.config.tcp.connection.timebase, LINK_STILL_US);
         let still = self.link_watch.offered - self.link_watch.since >= limit;
-        let free_tries = if still { usize::MAX } else { self.owners_waiting_for_neighbors() };
+        let free_tries = if still { usize::MAX } else { self.tx_held };
         let used = self.replay_retained_inputs(now, budget.receive, free_tries);
         if budget.transmit != 0 {
             self.link_watch.offered = now;
-        }
-        if self.receive_free.is_empty() {
-            self.free_places_waiting_for_neighbors(budget.receive);
         }
         // `drive_receive` takes bursts while no output is reserved, as large as
         // the places that are free, and would never end without one.
@@ -1877,33 +1877,31 @@ impl<P: PacketIo> Network<P> {
         (used, still)
     }
 
-    /// The connection whose frame in this transmit slot is held until its
-    /// neighbour's address is known.
-    fn held_for_neighbor(&self, frame: usize) -> Option<ntcp::ConnectionId> {
-        self.tx[frame].pending.as_ref().filter(|p| p.held)?.owner
+    /// Whether the next packet finds a place if it needs one.
+    #[inline(always)]
+    fn has_place(&mut self, waiting_slot: &mut usize) -> bool {
+        !self.receive_free.is_empty() || self.free_place_waiting_for_neighbor(waiting_slot)
     }
 
-    fn owners_waiting_for_neighbors(&self) -> usize {
-        if self.tx_held == 0 {
-            return 0;
-        }
-        let owners = self.tx_frames.iter().filter_map(|&frame| self.held_for_neighbor(frame));
-        owners.filter(|&owner| self.retained.has_owner(owner)).count()
-    }
-
-    /// Makes up to `count` places free: drops packets retained for connections
-    /// whose frame waits for a neighbour's address.
-    fn free_places_waiting_for_neighbors(&mut self, count: usize) {
-        let mut next = 0;
+    /// Makes a place free: drops the oldest packet retained for a connection
+    /// whose frame waits for a neighbour's address. Only one, whenever reception
+    /// can't go on without: the address may be next in the device, and then the
+    /// others are delivered. `slot` is the transmit slot to search from. It moves
+    /// on, so that a drive goes through the slots once.
+    #[cold]
+    #[inline(never)]
+    fn free_place_waiting_for_neighbor(&mut self, slot: &mut usize) -> bool {
         while self.tx_held != 0
-            && self.receive_free.len() < count
-            && let Some(frame) = next_live(&self.tx_frames, next)
+            && let Some(frame) = next_live(&self.tx_frames, *slot)
         {
-            match self.held_for_neighbor(frame).and_then(|owner| self.retained.remove_front(owner)) {
-                Some(item) => self.drop_retained(item),
-                None => next = frame + 1,
+            let owner = self.tx[frame].pending.as_ref().filter(|p| p.held).and_then(|p| p.owner);
+            if let Some(item) = owner.and_then(|owner| self.retained.remove_front(owner)) {
+                self.drop_retained(item);
+                return true;
             }
+            *slot = frame + 1;
         }
+        false
     }
 
     fn drop_retained(&mut self, item: RetainedInput) {
@@ -1929,10 +1927,11 @@ impl<P: PacketIo> Network<P> {
         } else {
             self.replay_and_watch_link(now, budget)
         };
+        let mut waiting_slot = 0;
         let mut handoffs = false;
         if self.inlet.as_ref().is_some_and(|i| i.pending()) {
-            let (taken, more) =
-                self.take_handoffs((budget.receive - receive_work).div_ceil(2), link_still);
+            let limit = (budget.receive - receive_work).div_ceil(2);
+            let (taken, more) = self.take_handoffs(limit, link_still, &mut waiting_slot);
             receive_work += taken;
             handoffs = more;
         }
@@ -1953,7 +1952,7 @@ impl<P: PacketIo> Network<P> {
         let mut rx_meta = ReceivedPacket::default();
         // Set only where the device came up short, constant per exit.
         let mut drained = false;
-        while receive_work < budget.receive && (!self.receive_free.is_empty() || link_still) {
+        while receive_work < budget.receive && (self.has_place(&mut waiting_slot) || link_still) {
             if ETHERNET && use_burst_rx && !self.endpoint.has_output_reservations() {
                 // At least 1: see the end of `replay_and_watch_link`.
                 let cap = (budget.receive - receive_work)
@@ -2149,7 +2148,8 @@ impl<P: PacketIo> Network<P> {
             self.release_held_frames();
         }
         if handoffs && receive_work < budget.receive {
-            let (taken, more) = self.take_handoffs(budget.receive - receive_work, link_still);
+            let limit = budget.receive - receive_work;
+            let (taken, more) = self.take_handoffs(limit, link_still, &mut waiting_slot);
             receive_work += taken;
             handoffs = more;
         }
@@ -4315,34 +4315,54 @@ impl<P: PacketIo> Network<P> {
         }
         result
     }
-    fn take_handoffs(&mut self, limit: usize, link_still: bool) -> (usize, bool) {
+    /// Takes up to `limit` packets that other members handed over, while there is
+    /// a place for the next one or once the link stands still. Returns their
+    /// number and whether more may wait.
+    fn take_handoffs(
+        &mut self,
+        limit: usize,
+        link_still: bool,
+        waiting_slot: &mut usize,
+    ) -> (usize, bool) {
         let Some(inlet) = self.inlet.take() else {
             return (0, false);
         };
-        let limit = if link_still { limit } else { limit.min(self.receive_free.len()) };
-        let taken = inlet.drain(limit, |packet, handoff| match packet {
-            Handed::Bytes(packet) => {
-                if let Err(error) = self.take_handoff(packet, handoff, &mut None) {
-                    self.input_failed(&error, packet);
+        let mut taken = 0;
+        let more = loop {
+            let count = match limit - taken {
+                0 => break true,
+                left if self.has_place(waiting_slot) => left.min(self.receive_free.len()),
+                left if link_still => left,
+                _ => break true,
+            };
+            let drained = inlet.drain(count, |packet, handoff| match packet {
+                Handed::Bytes(packet) => {
+                    if let Err(error) = self.take_handoff(packet, handoff, &mut None) {
+                        self.input_failed(&error, packet);
+                    }
                 }
-            }
-            Handed::Frame(frame) => {
-                let mut held = Some(frame);
-                // SAFETY: `frame` is dropped after last use of `packet` or moved into Host/retain.
-                #[allow(unsafe_code)]
-                let packet = unsafe {
-                    let frame = held.as_ref().unwrap();
-                    core::slice::from_raw_parts(frame.as_ptr(), frame.len())
-                };
-                if let Err(error) = self.take_handoff(packet, handoff, &mut held) {
-                    self.input_failed(&error, packet);
+                Handed::Frame(frame) => {
+                    let mut held = Some(frame);
+                    // SAFETY: `frame` is dropped after last use of `packet` or moved into Host/retain.
+                    #[allow(unsafe_code)]
+                    let packet = unsafe {
+                        let frame = held.as_ref().unwrap();
+                        core::slice::from_raw_parts(frame.as_ptr(), frame.len())
+                    };
+                    if let Err(error) = self.take_handoff(packet, handoff, &mut held) {
+                        self.input_failed(&error, packet);
+                    }
+                    drop(held);
                 }
-                drop(held);
+            });
+            taken += drained;
+            if drained < count {
+                break false;
             }
-        });
+        };
         self.inlet = Some(inlet);
         self.counters.handoffs_received += taken as u64;
-        (taken, taken == limit)
+        (taken, more)
     }
     fn hand_off(&mut self, owner: usize, packet: &[u8], handoff: flows::Handoff) -> bool {
         let flows = self.flows.as_ref().expect("a member of shared flows");

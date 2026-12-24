@@ -1291,6 +1291,38 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     let _ = flows;
 }
 
+/// Member 0 hands member 1 the SYNs of a host that answers no ARP, more than member 1 has places, and
+/// then data of another connection. With no place free an older SYN makes room for the next packet, so
+/// that a single drive gets to the data.
+#[test]
+fn handed_over_packets_of_a_host_that_answers_no_arp_do_not_stop_the_others() {
+    let (flows, stations) = hash_members(2, INBOX, |c| c.retained_receive_packets = Some(4));
+    let mut lan = Lan::new(stations, Dispatch::Queue0, Some(flows.clone()));
+    let local = SocketAddrV4::new(ADDRESS, LISTEN);
+    let listeners = [0, 1].map(|k| lan.network(k).listen(LISTEN, 4).unwrap());
+    let client = open_from(&mut lan, peer_ports_of(&flows, local, 1, 1)[0], 0, 0).connection;
+    let mut accepted = None;
+    assert!(lan.run(5 * SECOND, |lan| { accepted = lan.network(1).accept(listeners[1]).ok(); accepted.is_some() }));
+    let server = accepted.unwrap();
+    lan.run_draining(500_000, true);
+
+    let silent = (5_000..).map(|port| SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 77), port)).find(|&from| flows.owner(local, from) == Some(1)).unwrap();
+    let now = lan.now;
+    // The first SYN opens a connection, whose SYN-ACK is held.
+    for syns in [1, 20] {
+        lan.queues[0].extend(vec![tcp_eth(silent, local, 1, 0, SYN); syns]);
+        if syns != 1 {
+            write_ok(&mut lan.peer.network, client, b"data");
+            lan.peer.network.drive_step(now, BUDGET);
+            let sent = lan.peer.sent();
+            lan.queues[0].extend(sent);
+        }
+        for k in 0..2 { lan.network(k).drive_step(now, BUDGET); }
+    }
+    let count = lan.network(1).stack_counters();
+    assert_eq!((read_all(lan.network(1), server), count.retained_input, count.drops[DropReason::SocketBacklog]), (b"data".to_vec(), 3, 17));
+}
+
 /// Every frame arrives at member 0, which hands it to its owner, member 1. With member 1's link still
 /// and its only place taken, handed-over packets go on after 4 ms like those of its own device: the
 /// connection that isn't blocked is served, the others' packets are dropped once each.

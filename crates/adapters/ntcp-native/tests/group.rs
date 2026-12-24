@@ -313,10 +313,10 @@ impl PacketIo for ShortLink {
 /// others nor cost them a packet, whether the link is idle in between or always has a frame of another
 /// connection to send, as in the first case without such hosts. There the places are enough for what is
 /// retained because of the link. One silent host takes every place; trying the packets of 40 again
-/// would use up a receive budget of 32.
+/// would use up a receive budget of 32. With a single place reception needs it again for each SYN.
 #[test]
 fn hosts_that_answer_no_arp_do_not_stop_reception() {
-    for (silent, places, busy) in [(0, 200, true), (1, 200, false), (1, 200, true), (1, 20, false), (40, 1_000, false), (40, 1_000, true)] {
+    for (silent, places, busy) in [(0, 200, true), (1, 200, false), (1, 200, true), (1, 20, false), (1, 1, false), (40, 1_000, false), (40, 1_000, true)] {
         let ([ip_s, ip_p], [mac_s, mac_p, mac_x]) = ([1, 2].map(|i| Ipv4Addr::new(10, 0, 0, i)), [1, 2, 9].map(|i| [2, 0, 0, 0, 0, i]));
         let config = |ip, mac, other| {
             let mut c = eth_arp_config(ip, mac, None);
@@ -379,6 +379,74 @@ fn hosts_that_answer_no_arp_do_not_stop_reception() {
             dropped += 1;
         });
         assert_eq!((dropped != 0, dropped), (places_ran_out, server.stack_counters().drops[DropReason::SocketBacklog]), "{what}");
+    }
+}
+
+/// The server has lost a host's address and holds a retransmission for it when the host sends 10 full
+/// segments, and then the answer to the ARP request. The segments are retained until it is read. With
+/// one place left they all stay. With all places taken the oldest makes room, also when the last ones
+/// come after 4 ms without anything to send. Its sender repeats it at once, as the later ones arrive.
+#[test]
+fn packets_that_wait_for_a_lost_address_keep_their_places() {
+    for (places, wait, dropped) in [(11, 0, 0), (10, 0, 1), (9, 5, 2)] {
+        let ([ip_s, ip_h], [mac_s, mac_h]) = ([1, 2].map(|i| Ipv4Addr::new(10, 0, 0, i)), [1, 2].map(|i| [2, 0, 0, 0, 0, i]));
+        let station = |ip, mac, known: Option<_>| {
+            let mut c = eth_arp_config(ip, mac, None);
+            c.retained_receive_packets = Some(places);
+            c.tcp.connection.receive_capacity = 65_536;
+            c.tcp.connection.send_capacity = 65_536;
+            c.static_neighbors.extend(known);
+            Station::build(PacketLayer::Ethernet, |w| Network::new(c, w, [ip.octets()[3]; 32], 0)).unwrap()
+        };
+        let (mut server, mut host) = (station(ip_s, mac_s, None), station(ip_h, mac_h, Some((ip_s, mac_s))));
+        let listener = server.network.listen(80, 4).unwrap();
+        let client = host.network.connect(SocketAddr::new(ip_s.into(), 80)).unwrap();
+        let mut now = 0;
+        let id = loop {
+            now += MS;
+            host.step(now);
+            server.deliver(&host.sent());
+            server.step(now);
+            host.deliver(&server.sent());
+            if let Ok(id) = server.network.accept(listener) { break id; }
+            assert!(now < SECOND);
+        };
+        for _ in 0..2 { now += MS; host.step(now); server.deliver(&host.sent()); server.step(now); host.deliver(&server.sent()); }
+
+        // Nothing arrives at the host any more, until the server asks everyone for its address.
+        write_ok(&mut server.network, id, b"a");
+        let mut frames = Vec::new();
+        while !arps(&frames).iter().any(|(to, _)| *to == ntcp_ethernet::BROADCAST) {
+            now += 10 * MS;
+            assert!(now < 200 * SECOND, "the address is not lost");
+            server.step(now);
+            frames = server.sent();
+        }
+        let data = pattern(10 * 1_448);
+        assert_eq!(write_ok(&mut host.network, client, &data), data.len());
+        host.step(now);
+        let segments = host.sent();
+        assert_eq!(segments.len(), 10);
+        server.deliver(&segments[..1]);
+        for _ in 0..wait { now += MS; server.step(now); }
+        server.deliver(&segments[1..]);
+        for _ in 0..3 { now += 20; server.step(now); }
+        let drops = |server: &Station| server.network.stack_counters().drops[DropReason::SocketBacklog];
+        assert_eq!((server.network.stack_counters().retained_input, drops(&server)), (10 - dropped, dropped as u64));
+
+        server.incoming.push(arp_frame(mac_s, &arp_reply(mac_h, ip_h, mac_s, ip_s)));
+        let (mut got, answered) = (Vec::new(), now);
+        while got.len() < data.len() {
+            now += 20;
+            assert!(now < answered + 10 * MS, "{places} places: {} octets", got.len());
+            server.step(now);
+            host.deliver(&server.sent());
+            host.step(now);
+            server.deliver(&host.sent());
+            got.extend(read_all(&mut server.network, id));
+        }
+        assert!(got == data);
+        assert_eq!(drops(&server), dropped as u64);
     }
 }
 
