@@ -12310,6 +12310,9 @@ mod tests {
             h.now = pto1.max(t_tx + us_to_ticks(&h.server, 25_000));
             h.server.drive_step(h.now, BUDGET);
             assert!(h.server.is_fast_path_handoff_pending(cs1) && h.server.fast_path.as_ref().unwrap().retx_ring.live_count() == 1);
+            // The timer that fired is gone: only the retry is left to wait for.
+            let retry_at = h.server.fast_path.as_ref().unwrap().handoff_retry_at.unwrap();
+            assert_eq!(h.server.next_deadline(), Some(retry_at));
 
             let now = h.now;
             assert!(matches!(h.server.try_write(s1, b"after", WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));

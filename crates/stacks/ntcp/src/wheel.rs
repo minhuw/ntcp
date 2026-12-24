@@ -960,6 +960,52 @@ mod tests {
         }
     }
 
+    /// While timers are due, others and they themselves are moved, also within the current tick, and
+    /// time jumps. None fires before its deadline, late, twice or out of order.
+    #[test]
+    fn socket_wheel_matches_oracle_when_timers_change_during_a_drain() {
+        for g in geometries() {
+            for seed in 1..9u64 {
+                let cap = [1usize, 2, 7, 100][seed as usize % 4];
+                let (mut wheel, mut oracle) = (SocketWheel::new(cap, g).unwrap(), vec![None; cap]);
+                let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                let mut next = move || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng >> 7 };
+                let mut now = next() % 5_000;
+                wheel.forward(now);
+                for step in 0..800 {
+                    let mut change = |wheel: &mut SocketWheel, oracle: &mut Vec<Option<u64>>, slot: usize| {
+                        let dl = match next() % 8 {
+                            0 | 1 => None,
+                            2 => Some(now),
+                            3 => Some(now / g.tick * g.tick + next() % g.tick),
+                            4 => Some(now.saturating_sub(next() % (3 * g.tick))),
+                            5 => Some(now.saturating_add(next() % (3 * g.tick))),
+                            6 => Some(now.saturating_add(next() >> (next() % 50))),
+                            _ => Some(u64::MAX - next() % 3),
+                        };
+                        wheel.set(slot, dl);
+                        oracle[slot] = dl;
+                        next()
+                    };
+                    let mut r = change(&mut wheel, &mut oracle, step % cap);
+                    for _ in 0..r % 6 { r = change(&mut wheel, &mut oracle, r as usize % cap); }
+                    if r % 3 == 0 { wheel.forward(now); }
+                    for left in (0..3 * cap).rev() {
+                        let due = wheel.due_by(now);
+                        assert_eq!(due, oracle_min(&oracle, now), "seed {seed} step {step} now {now}");
+                        let Some((_, slot)) = due else { break };
+                        if r % 3 == 0 { r = change(&mut wheel, &mut oracle, r as usize % cap); }
+                        if left > cap { r = change(&mut wheel, &mut oracle, slot); } else { wheel.set(slot, None); oracle[slot] = None; }
+                    }
+                    let first = oracle_min(&oracle, u64::MAX);
+                    assert_eq!((wheel.first(), wheel.armed_count as usize), (first, oracle.iter().flatten().count()));
+                    assert!(wheel.earliest_possible() <= first.map_or(u64::MAX, |(d, _)| d));
+                    now = now.saturating_add(match r % 8 { 0 => 0, 1 => 1, 2 => g.tick, 3 => g.tick << (r % 30), 4 => first.map_or(0, |(d, _)| d.saturating_sub(now).min(1 << 50)), _ => r % (g.tick * 70) });
+                }
+            }
+        }
+    }
+
     #[test]
     fn timer_heap_keeps_the_order_while_timers_come_move_and_go() {
         const IDS: u64 = 200;

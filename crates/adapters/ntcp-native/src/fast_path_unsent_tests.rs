@@ -312,6 +312,23 @@ fn a_waiting_sender_the_stack_parks_is_handed_over() {
     }
 }
 
+/// Another sender may start to wait before anybody looks for the one the stack parked.
+#[test]
+fn a_parked_sender_is_not_forgotten_when_another_starts_to_wait() {
+    let data = make_pattern(60_000, 7, 3);
+    let (mut h, pairs) = pairs(2, 7_640, |_| {}, |_| {});
+    let (parked, other) = (pairs[0].1, pairs[1].1);
+    send(&mut h, parked, &data);
+    assert!(h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, parked)).is_none());
+    send(&mut h, other, &data);
+    assert_eq!((turns(&h), h.server.next_deadline()), ((0, 2), Some(h.now)));
+
+    let now = h.now;
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((turns(&h), fast_ok(&h, parked), fast_ok(&h, other)), ((0, 1), false, true));
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
 /// So it does for want of memory, and then the handover itself is refused. Nobody asks again before
 /// there is memory, and the retry takes the unsent data along.
 #[test]
@@ -340,6 +357,44 @@ fn a_waiting_sender_without_memory_is_handed_over_later() {
     let now = h.now;
     h.server.drive_step(now, BUDGET);
     assert_eq!((turns(&h), pairs.iter().map(|&(_, s)| unsent(&h, s)).sum()), ((0, 0), 0usize));
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// Memory can be used up without pressure. Then the handover of one that the stack parks is refused
+/// while another waits on the fast path all along. The parked one is looked for once, not in every
+/// drive, and whoever sleeps until `next_deadline` doesn't spin.
+#[test]
+fn a_parked_sender_without_memory_is_looked_for_once() {
+    const MEMORY: usize = 256 * 1024;
+    let (mut h, pairs) = pairs(2, 7_614, |_| {}, |cfg| {
+        (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (MEMORY, Some(MEMORY));
+    });
+    let data = make_pattern(30_000, 7, 3);
+    for &(_, s) in &pairs {
+        send(&mut h, s, &data);
+    }
+    let (parked, other) = (core_slot(&h, pairs[0].1), pairs[1].1);
+    // The new charge replaces the one for ICMP.
+    let charged = h.server.endpoint.buffer_bytes() - h.server.icmp_charge;
+    h.server.endpoint.set_embedding_charge(MEMORY - charged);
+    assert_eq!((h.server.endpoint.buffer_bytes(), h.server.endpoint.memory_pressure()), (MEMORY, false));
+    assert!(h.server.endpoint.fast_path_invalidate_slot(parked).is_none());
+    assert_eq!((turns(&h), h.server.next_deadline()), ((0, 2), Some(h.now)));
+    for _ in 0..3 {
+        let now = h.tick(10);
+        let more_work = h.server.drive(now, BUDGET).unwrap().more_work;
+        // Refused before its flight was taken, so it stays parked.
+        assert!(h.server.is_fast_path_handoff_pending(parked) && h.server.endpoint.fast_path_slot_sync_pending(parked));
+        assert!(fast_ok(&h, other) && unsent(&h, other) != 0);
+        assert!(h.server.next_deadline() > Some(now) && !more_work, "{:?} at {now}", h.server.next_deadline());
+    }
+    assert_eq!(turns(&h), (0, 2));
+
+    h.server.endpoint.set_embedding_charge(0);
+    assert_eq!(h.server.next_deadline(), Some(h.now));
+    let now = h.now;
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((turns(&h), unsent(&h, pairs[0].1), fast_ok(&h, other)), ((0, 1), 0, true));
     finish(&mut h, &pairs, &data, vec![]);
 }
 
@@ -443,6 +498,30 @@ fn a_sender_that_keeps_its_pace_keeps_its_turn() {
     h.server.drive_step(now, BUDGET);
     assert_eq!(turns(&h), (1, 0), "the ACKs leave only the pace to wait for");
     finish(&mut h, &pairs, &data, vec![got]);
+}
+
+/// Nor does it keep those behind it from sending.
+#[test]
+fn a_sender_that_keeps_its_pace_holds_up_nobody() {
+    let (mut h, pairs) = pairs(2, 7_641, |_| {}, |cfg| {
+        cfg.tcp.connection.pacing = Some(ntcp::PacingConfig {
+            rate_gain_percent: 100,
+            max_bytes_per_second: Some(10_000_000),
+            max_burst_segments: 4,
+            initial_window_burst: false,
+        });
+    });
+    let data = make_pattern(100_000, 7, 3);
+    send(&mut h, pairs[0].1, &data);
+    let on_the_way = std::mem::take(&mut *h.to_client.borrow_mut());
+    h.server.write_whole(pairs[1].1, &data, WriteOptions::default());
+    let (now, second) = (h.now, client_port(&h, pairs[1].0));
+    assert_eq!(turns(&h), (2, 0));
+    h.server.drive_step(now, BUDGET);
+    let sent = receivers(&h);
+    assert!(!sent.is_empty() && sent.iter().all(|&port| port == second), "{sent:?}");
+    h.to_client.borrow_mut().extend(on_the_way);
+    finish(&mut h, &pairs, &data, vec![]);
 }
 
 /// After an RTO without a transmission the next one needs a new cwnd (RFC 5681, section 4.1), and
