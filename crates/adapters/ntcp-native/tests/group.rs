@@ -215,7 +215,7 @@ fn a_place_an_aborted_connection_leaves_is_taken_by_the_next_packet() {
         write_ok(&mut pair.client, id, data);
         pair.client.drive_step(pair.now, BUDGET);
     }
-    let mut drive = |pair: &mut Pair, times: usize| {
+    let drive = |pair: &mut Pair, times: usize| {
         for _ in 0..times { pair.now += MS; pair.server.drive_step(pair.now, BUDGET); }
         (pair.to_server.len(), pair.server.stack_counters().drops[DropReason::SocketBacklog])
     };
@@ -243,6 +243,94 @@ fn a_connection_gets_all_its_retained_packets_at_once() {
     pair.server.drive_step(pair.now, WorkBudget::new(0, 32, 32, 32));
     pair.server.drive_step(pair.now, BUDGET);
     assert_eq!((read_all(&mut pair.server, server), pair.server.stack_counters().retained_input), (b"1234".to_vec(), 0));
+}
+
+/// Three packets are retained for each of three connections, and the link still blocks one of these.
+/// The other two take turns, so that none waits until all packets of the other one are through. The
+/// blocked one is tried once in a drive: with a budget of 7 the other six packets go on.
+#[test]
+fn connections_with_retained_packets_take_turns_beside_a_blocked_one() {
+    for (receive, each) in [(3, "1"), (5, "12"), (7, "123")] {
+        let mut pair = Pair::build(false, false, |_| {}, |c| c.retained_receive_packets = Some(16), |w| w, |w| w);
+        let ends = [(); 3].map(|()| pair.connect_drained(true));
+        pair.server_ctrl.set_blocked(true);
+        for (_, server) in ends { write_ok(&mut pair.server, server, b"held"); }
+        pair.server.drive_step(pair.now, BUDGET);
+        for data in [b"1", b"2", b"3"] {
+            for (client, _) in ends { write_ok(&mut pair.client, client, data); pair.client.drive_step(pair.now, BUDGET); }
+        }
+        pair.server.drive_step(pair.now, BUDGET);
+        assert_eq!(pair.server.stack_counters().retained_input, 9);
+        // Two of the three frames go out.
+        pair.server_ctrl.set_blocked(false);
+        pair.server.drive_step(pair.now, WorkBudget::new(0, 2, 32, 32));
+        pair.server_ctrl.set_blocked(true);
+        assert_eq!(pair.to_client.len(), 2);
+
+        pair.server.drive_step(pair.now, WorkBudget::new(receive, 0, 32, 32));
+        let mut got = ends.map(|(_, server)| String::from_utf8(read_all(&mut pair.server, server)).unwrap());
+        got.sort();
+        assert_eq!(got, ["", each, each], "a budget of {receive}");
+    }
+}
+
+/// A bulk transfer to a server whose link takes nothing for 300 us in every millisecond, so that far
+/// more segments are retained than a drive may receive. Hosts that answer no ARP have a packet
+/// retained all the time. Their tries in vain may not use up the turns of the transfer: segments
+/// received while older ones stay retained would look like a loss to the sender.
+#[test]
+fn retained_packets_are_not_overtaken_beside_a_host_that_answers_no_arp() {
+    for silent in [0, 1, 5] {
+        let ([ip_s, ip_p], [mac_s, mac_p]) = ([1, 2].map(|i| Ipv4Addr::new(10, 0, 0, i)), [1, 2].map(|i| [2, 0, 0, 0, 0, i]));
+        let station = |ip, mac, other| {
+            let mut c = eth_arp_config(ip, mac, None);
+            (c.tcp.max_connections, c.neighbor_entries, c.retained_receive_packets) = (16, 16, Some(5_000));
+            (c.tcp.connection.receive_capacity, c.tcp.connection.send_capacity) = (1 << 20, 1 << 20);
+            c.static_neighbors = vec![other];
+            Station::build(PacketLayer::Ethernet, |w| Network::new(c, w, [ip.octets()[3]; 32], 0)).unwrap()
+        };
+        let (mut server, mut peer) = (station(ip_s, mac_s, (ip_p, mac_p)), station(ip_p, mac_p, (ip_s, mac_s)));
+        let listener = server.network.listen(80, 8).unwrap();
+        let client = peer.network.connect(SocketAddr::new(ip_s.into(), 80)).unwrap();
+        // The first SYN of each opens a connection, whose SYN-ACK is held. The second one is retained.
+        for now in [1, 2] {
+            for i in 0..silent {
+                let from = Ipv4Addr::new(10, 0, 0, 100 + i);
+                server.incoming.push(eth_frame(mac_s, [2, 0, 0, 0, 1, i], 0x0800, &tcp_packet(from.into(), ip_s.into(), 5_000, 80, 1, 0, SYN, &[])));
+            }
+            server.step(now);
+        }
+        server.sent();
+        assert_eq!(server.network.stack_counters().retained_input, usize::from(silent));
+
+        // 50 us from one end to the other.
+        let mut under_way = std::collections::VecDeque::new();
+        let data = pattern(8 << 20);
+        let (mut now, mut id, mut sent, mut got, mut most) = (0, None, 0, Vec::new(), 0);
+        while got.len() < data.len() {
+            now += 10;
+            assert!(now < SECOND, "{silent} silent hosts: {} octets", got.len());
+            server.ctrl.set_blocked(id.is_some() && now % MS < 300);
+            under_way.push_back((peer.sent(), server.sent()));
+            if under_way.len() > 5 {
+                let (to_server, to_peer) = under_way.pop_front().unwrap();
+                server.deliver(&to_server);
+                peer.deliver(&to_peer.into_iter().filter(|f| f[..6] == mac_p).collect::<Vec<_>>());
+            }
+            if id.is_some() { sent += write_all(&mut peer.network, client, &data[sent..]); }
+            peer.step(now);
+            server.step(now);
+            most = most.max(server.network.stack_counters().retained_input);
+            match id {
+                None => id = server.network.accept(listener).ok(),
+                Some(id) => got.extend(read_all(&mut server.network, id)),
+            }
+        }
+        assert!(got == data, "{silent} silent hosts");
+        assert!(most > 5 * BUDGET.receive, "{most} retained at most");
+        assert_eq!(peer.network.transport_info(client).unwrap().total_retrans, 0, "{silent} silent hosts");
+        assert_eq!(server.network.stack_counters().drops[DropReason::SocketBacklog], 0);
+    }
 }
 
 /// With a receive budget of 1 and drives 5 ms apart, the link stands still before every blocked

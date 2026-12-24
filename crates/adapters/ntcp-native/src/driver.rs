@@ -462,7 +462,11 @@ pub(crate) struct RetainedQueue {
     total: usize,
     nodes: Vec<Option<RetainedNode>>,
     free: Vec<u32>,
+    /// The owners in the order of their turns.
     order: VecDeque<ntcp::ConnectionId>,
+    /// Those that had their turn in vain in the replay under way, in that
+    /// order. Empty outside of a replay.
+    tried: VecDeque<ntcp::ConnectionId>,
     chains: HashMap<ntcp::ConnectionId, OwnerChain>,
 }
 
@@ -479,11 +483,13 @@ impl RetainedQueue {
         free.extend((0..cap as u32).rev());
         let mut order = VecDeque::new();
         order.try_reserve_exact(cap).map_err(|_| Error::Capacity)?;
+        let mut tried = VecDeque::new();
+        tried.try_reserve_exact(cap).map_err(|_| Error::Capacity)?;
         let mut chains = HashMap::new();
         chains
             .try_reserve(cap.checked_mul(2).ok_or(Error::Capacity)?)
             .map_err(|_| Error::Capacity)?;
-        Ok(Self { nodes, free, order, chains, total: 0 })
+        Ok(Self { nodes, free, order, tried, chains, total: 0 })
     }
 
     #[inline(always)]
@@ -497,11 +503,6 @@ impl RetainedQueue {
     }
 
     #[inline]
-    fn owner_count(&self) -> usize {
-        self.order.len()
-    }
-
-    #[inline]
     fn has_owner(&self, owner: ntcp::ConnectionId) -> bool {
         self.chains.contains_key(&owner)
     }
@@ -509,6 +510,7 @@ impl RetainedQueue {
     #[cfg(debug_assertions)]
     pub(crate) fn clear(&mut self) {
         self.order.clear();
+        self.tried.clear();
         self.chains.clear();
         for slot in &mut self.nodes {
             *slot = None;
@@ -585,6 +587,22 @@ impl RetainedQueue {
             chain.in_order = true;
             self.order.push_back(owner);
         }
+    }
+
+    /// The turn of `owner`, which `pop_front_owner` gave, was in vain. It gets
+    /// no other before `end_replay`, whatever is retained for it until then.
+    fn turn_in_vain(&mut self, owner: ntcp::ConnectionId) {
+        if let Some(chain) = self.chains.get_mut(&owner)
+            && !chain.in_order
+        {
+            chain.in_order = true;
+            self.tried.push_back(owner);
+        }
+    }
+
+    /// Puts the owners whose turn was in vain behind all others.
+    fn end_replay(&mut self) {
+        self.order.append(&mut self.tried);
     }
 
     fn pop_front_for_owner(&mut self, owner: ntcp::ConnectionId) -> Option<RetainedInput> {
@@ -1691,12 +1709,16 @@ impl<P: PacketIo> Network<P> {
     /// Replay up to `limit` packets retained while their owning connection's
     /// output was reserved. A try that finds it reserved still counts as well,
     /// but for `free_tries` of them; one that is in vain for another reason
-    /// doesn't, such as a refused handoff. An owner has at most one try in vain.
-    /// Returns the count. Only syncs each
-    /// replayed item's own connection if needed, never perturbing unrelated
-    /// `FAST_PATH_OK` connections. Per-owner FIFO chains rotate blocked
-    /// multi-packet owners in strictly O(1) while preserving per-owner FIFO
-    /// and avoiding cross-connection starvation even when `limit == 1`.
+    /// doesn't, such as a refused handoff. Returns the count.
+    ///
+    /// An owner with more packets after a delivery gets its next turn after
+    /// those that had none yet, and one whose try was in vain gets no other. So
+    /// if this ends below `limit`, each owner that is left had its last turn in
+    /// vain. With each turn all that wait for theirs move up, over several
+    /// calls, too: none starves, even when `limit == 1`.
+    ///
+    /// Only syncs each replayed item's own connection if needed, never
+    /// perturbing unrelated `FAST_PATH_OK` connections.
     #[cold]
     #[inline(never)]
     fn replay_retained_inputs(&mut self, now: Instant, limit: usize, free_tries: usize) -> usize {
@@ -1709,20 +1731,17 @@ impl<P: PacketIo> Network<P> {
                     == ntcp::wire::SYN
         }
 
-        let mut owners_left = self.retained.owner_count();
         let mut reserved = 0usize;
         let mut delivered = 0usize;
         let counted = |reserved: usize, delivered: usize| {
             delivered + reserved.saturating_sub(free_tries)
         };
-        while counted(reserved, delivered) < limit && owners_left != 0 {
-            let Some(owner) = self.retained.pop_front_owner() else {
-                break;
-            };
-            owners_left -= 1;
+        while counted(reserved, delivered) < limit
+            && let Some(owner) = self.retained.pop_front_owner()
+        {
             if self.endpoint.is_output_reserved(owner) {
                 reserved += 1;
-                self.retained.push_back_owner(owner);
+                self.retained.turn_in_vain(owner);
                 continue;
             }
             // A handoff that waits only for send buffer room may wait for the
@@ -1737,10 +1756,9 @@ impl<P: PacketIo> Network<P> {
                 {
                     self.drop_retained(item);
                 }
-                self.retained.push_back_owner(owner);
+                self.retained.turn_in_vain(owner);
                 continue;
             }
-            let owners_before = self.retained.owner_count();
             let Some(mut item) = self.retained.pop_front_for_owner(owner) else {
                 continue;
             };
@@ -1838,21 +1856,19 @@ impl<P: PacketIo> Network<P> {
             }
             delivered += 1;
             self.receive_free.push(item.bytes);
-            if self.retained.has_owner(owner) {
-                self.retained.push_back_owner(owner);
-            }
-            owners_left = owners_left
-                .saturating_add(self.retained.owner_count().saturating_sub(owners_before));
+            self.retained.push_back_owner(owner);
         }
+        self.retained.end_replay();
         counted(reserved, delivered)
     }
 
     /// Replays retained packets. Returns how much of the receive budget that
     /// used up, and whether the link stands still (`LinkWatch`). Tries in vain
     /// use up nothing if it does, nor do as many of them as frames wait for a
-    /// neighbour's address. While any budget is left every owner had its try: a
-    /// packet received for an owner whose turn didn't come could overtake its
-    /// retained ones. So the tries have no limit of their own.
+    /// neighbour's address. While any budget is left, each owner that still has
+    /// packets here had its last turn in vain: a packet received for one that
+    /// waits for its turn could overtake these. So the tries have no limit of
+    /// their own.
     #[cold]
     #[inline(never)]
     fn replay_and_watch_link(&mut self, now: Instant, budget: WorkBudget) -> (usize, bool) {
@@ -5751,28 +5767,64 @@ mod tests {
     use super::*;
     use crate::test_support::FastPathHarness;
 
+    fn owners(count: usize) -> Vec<ntcp::ConnectionId> {
+        let mut h = FastPathHarness::builder().connect(false).port(9126).build();
+        let pairs = h.connect_n(count, false);
+        pairs.into_iter().map(|(_, s)| h.server.connections[s.slot()].value.as_ref().unwrap().core).collect()
+    }
+
+    fn push(queue: &mut RetainedQueue, owner: ntcp::ConnectionId) {
+        let metadata = ntcp::RxPacketMetadata::default();
+        let item = RetainedInput { bytes: Vec::new(), len: 0, frame: None, owner, envelope: None, icmp: None, metadata };
+        assert!(queue.push(owner, item).is_none());
+    }
+
     /// An owner that lost its last packet has no turn left, and one again with its next packet.
     /// Otherwise its turns would add up for as long as packets are dropped.
     #[test]
     fn a_retained_packet_that_is_removed_takes_its_owners_turn_along() {
-        let mut h = FastPathHarness::builder().connect(false).port(9126).build();
-        let owners = h.connect_n(2, false).into_iter().map(|(_, s)| h.server.connections[s.slot()].value.as_ref().unwrap().core);
-        let owners: Vec<_> = owners.collect();
+        let owners = owners(2);
         let mut queue = RetainedQueue::with_capacity(3).unwrap();
-        let mut push = |queue: &mut RetainedQueue, owner| {
-            let metadata = ntcp::RxPacketMetadata::default();
-            let item = RetainedInput { bytes: Vec::new(), len: 0, frame: None, owner, envelope: None, icmp: None, metadata };
-            assert!(queue.push(owner, item).is_none());
-        };
         push(&mut queue, owners[1]);
         for _ in 0..3 {
             push(&mut queue, owners[0]);
             push(&mut queue, owners[0]);
             assert!(queue.remove_front(owners[0]).is_some());
-            assert_eq!((queue.len(), queue.owner_count()), (2, 2));
+            assert_eq!((queue.len(), queue.order.len()), (2, 2));
             assert!(queue.remove_front(owners[0]).is_some() && queue.remove_front(owners[0]).is_none());
-            assert_eq!((queue.len(), queue.owner_count()), (1, 1));
+            assert_eq!((queue.len(), queue.order.len()), (1, 1));
         }
         assert_eq!((queue.pop_front_owner(), queue.pop_front_owner()), (Some(owners[1]), None));
+    }
+
+    /// During a replay every owner that a delivery adds has its turn, after those that had none yet: the
+    /// one with more packets, a new one, and one that takes over the packets of another, which is gone
+    /// then. One whose turn was in vain has no other, even with a new packet. It keeps its place among
+    /// its like, behind all others.
+    #[test]
+    fn owners_that_deliveries_add_have_their_turn_before_those_tried_in_vain() {
+        let owners = owners(6);
+        let [a, b, c, d, new, successor] = owners[..] else { unreachable!() };
+        let mut queue = RetainedQueue::with_capacity(12).unwrap();
+        for owner in [a, b, c, c, d, d, d] { push(&mut queue, owner); }
+        for owner in [a, b] {
+            assert_eq!(queue.pop_front_owner(), Some(owner));
+            queue.turn_in_vain(owner);
+        }
+        push(&mut queue, a);
+        // One packet of `c` is delivered, and with it come a packet for `new` and the end of `c`.
+        assert_eq!(queue.pop_front_owner(), Some(c));
+        assert!(queue.pop_front_for_owner(c).is_some());
+        push(&mut queue, new);
+        queue.rekey_non_icmp(c, successor);
+        queue.push_back_owner(c);
+        for owner in [d, new, successor, d] {
+            assert_eq!(queue.pop_front_owner(), Some(owner));
+            assert!(queue.pop_front_for_owner(owner).is_some());
+            queue.push_back_owner(owner);
+        }
+        queue.end_replay();
+        let left: Vec<_> = std::iter::from_fn(|| queue.pop_front_owner()).collect();
+        assert_eq!((left, queue.len()), (vec![d, a, b], 4));
     }
 }
