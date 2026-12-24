@@ -10368,8 +10368,12 @@ impl Connection {
             self.receive_capacity = self.receive_capacity.max(held);
         }
         if self.receive_tuned && self.receive.rmem() > self.receive_limit() {
+            // Whole units of the window field, which rounds down: with less than two segments to
+            // offer, a read that empties the queue may not free the one segment an update needs.
+            let shift = if self.scaling { self.local_scale } else { 0 };
+            let segments = 2 * u32::from(self.advertised_payload_mss());
             self.rcv_ssthresh = (self.receive_capacity.min(u32::MAX as usize) as u32)
-                .min(2 * u32::from(self.advertised_payload_mss()));
+                .min(segments.next_multiple_of(1 << shift));
         }
         self.refresh_read_window_cutoff();
     }

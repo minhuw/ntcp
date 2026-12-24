@@ -6429,6 +6429,66 @@ fn read_credit_unscaled_scaled_and_coalesced_window_updates() {
     }
 }
 
+/// A connection whose peer filled the window down to `left` octets and then sent payloads of one octet
+/// until their memory passed the limit. The buffer may not grow, so the prune cuts the window ceiling.
+fn pruned(capacity: usize, scale: u8, left: u32) -> Connection {
+    let cfg = ConnectionConfig { delayed_ack_us: 0, timestamps: false, receive_capacity_max: 65_535 << scale, ..config(capacity, 1_460) };
+    let (_, mut b) = pair(cfg, 100);
+    assert_eq!((b.scaling, b.local_scale, b.receive_tuned), (true, scale, true));
+    b.receive_memory_low = false;
+    while b.receive_window() > left { take(&mut b, 500); }
+    while b.cold.receive_events.prune_called == 0 { take(&mut b, 1); }
+    b
+}
+fn take(b: &mut Connection, len: usize) {
+    let (next, ack) = (b.receive.next(), b.snd_una);
+    assert!(b.receive_window() as usize >= len);
+    inject(b, 40, next, ack, ACK, 20_000, &vec![1; len]);
+}
+
+/// After a prune the window ceiling is two segments. The peer has less than one left and waits, so the
+/// read that empties the queue has to offer it a whole one, whatever the window scale rounds away.
+#[test]
+fn a_read_after_a_prune_opens_the_window_for_a_whole_segment() {
+    for scale in 0..=14 {
+        for left in [0, 1_024, 1_459] {
+            let mut b = pruned(32_768, scale, 1_800);
+            assert!(b.receive_window() >= left);
+            while b.receive_window() > left { take(&mut b, 1); }
+            drain_pkts(&mut b, 40);
+            assert!(b.receive_window() < 1_460, "scale {scale}, {left} left: {}", b.receive_window());
+            let unread = b.receive.readable();
+            assert_eq!(b.read(&mut vec![0; unread]), Ok(unread));
+            assert!(b.ack_pending, "scale {scale}: {left} octets left, all is read, and no update");
+            let window = u32::from(tx(&mut b, 41).h.window) << scale;
+            assert!((1_460..2 * 1_460 + (1 << scale)).contains(&window), "scale {scale}, {left} left: {window}");
+        }
+    }
+    // What the window field can say in whole units is never more than the buffer.
+    assert_eq!(pruned(4_096, 14, u32::MAX).rcv_ssthresh, 4_096);
+}
+
+/// The ceiling a prune sets is far below what the peer was offered. What it was offered stays, up to
+/// the unit of the window field (RFC 7323, 2.4), while it is used and while the queue is read.
+#[test]
+fn a_prune_does_not_move_the_right_edge_back() {
+    for scale in 0..=14 {
+        let mut b = pruned(32_768, scale, u32::MAX);
+        let (mut edge, unit) = (b.advertised_edge, 1 << scale);
+        assert!(b.receive_window() > b.rcv_ssthresh);
+        for step in 0..400 {
+            if step % 9 == 8 { let unread = b.receive.readable(); assert_eq!(b.read(&mut vec![0; unread.max(1)]).unwrap_or(0), unread); }
+            else if b.receive_window() >= 1_460 { take(&mut b, 1_460); }
+            for p in drain_pkts(&mut b, 40) {
+                let new = Seq(p.h.acknowledgment).wrapping_add(u32::from(p.h.window) << scale);
+                assert!(new.at_or_after(edge) || edge.distance_from(new) < unit, "scale {scale}, step {step}: back by {}", edge.distance_from(new));
+                if new.after(edge) { edge = new; }
+            }
+        }
+        assert!(edge.distance_from(b.advertised_edge) < unit);
+    }
+}
+
 #[test]
 fn read_credit_ack_triggers_fin_and_eof_silence() {
     for iss in [100, u32::MAX - 32] {
