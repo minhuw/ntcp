@@ -5731,6 +5731,39 @@ mod tests {
 
     fn frames(parts: &[&[u8]]) -> Vec<Option<crate::RxFrame>> { parts.iter().map(|p| Some(crate::RxFrame::copy_from_slice(p))).collect() }
 
+    /// A heap frame may hold many payloads or be a smaller copy, and of the first frame a part may
+    /// have been read, so neither is measured.
+    #[test]
+    fn unread_data_is_measured_by_segments_as_they_came() {
+        static LEAKED: ntcp_buffer::RxFrameVtable = ntcp_buffer::RxFrameVtable { release: |_, _| {} };
+        let device = |len: usize| {
+            let bytes = vec![7u8; len].leak();
+            // SAFETY: the bytes are leaked, and nobody else knows of them.
+            unsafe { crate::RxFrame::from_raw_parts(core::ptr::NonNull::from(&mut *bytes).cast(), len as u32, 2_048, &LEAKED, core::ptr::null_mut(), 0) }
+        };
+        let heap = |len: usize| crate::RxFrame::from_vec(vec![7u8; len]);
+        let entry = crate::rx_queue::RX_ENTRY_TRUESIZE as u32;
+        type Case = (&'static str, Vec<crate::RxFrame>, Option<(u16, (u32, u32))>);
+        let cases: [Case; 4] = [
+            ("heap frames", vec![heap(40), heap(1_200), heap(1_200)], None),
+            ("a first frame", vec![device(900)], None),
+            ("a device's frame", vec![heap(1_200), device(1_000), heap(1_200)], Some((1_000, (1_000, 2_048 + entry)))),
+            ("the largest one", vec![device(1_200), device(900), device(1_100), device(700)], Some((1_100, (1_100, 2_048 + entry)))),
+        ];
+        for (case, unread, expected) in cases {
+            let mut fx = Fx::armed(true, false);
+            for frame in &unread {
+                fx.t += 100;
+                assert!(matches!(fx.rx_data(frame), FastPathPipeRxOutcome::FastData { .. }), "{case}");
+            }
+            let before = fx.conn().fast_path_test_measured();
+            assert_eq!(before.0, 536, "{case}");
+            let mut unread: Vec<_> = unread.into_iter().map(Some).collect();
+            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t), Done, "{case}");
+            assert_eq!(fx.conn().fast_path_test_measured(), expected.unwrap_or(before), "{case}");
+        }
+    }
+
     #[test]
     fn unread_data_from_both_places_leaves_in_order() {
         for parked in [false, true] {

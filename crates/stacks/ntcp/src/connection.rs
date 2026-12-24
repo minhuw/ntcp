@@ -23293,9 +23293,13 @@ impl Connection {
         self.receive_used += total;
         self.received_read -= total as u64;
         self.cold.rcvq_seq = self.cold.rcvq_seq.min(self.received_read);
+        // Only a segment as it came tells the peer's segment size and the memory one takes. A heap
+        // frame may hold several payloads, or be a copy that takes less than what the device filled,
+        // and of the first frame a part may have been read.
         let offer = self.receive_mss();
-        for i in first..first + frames.len() {
-            if let Some((len, truesize)) = self.receive.inorder_meta(i) {
+        for i in first + 1..first + frames.len() {
+            if let Some(frame) = self.receive.inorder_frame(i).filter(|frame| !frame.is_heap()) {
+                let (len, truesize) = (frame.len(), frame.truesize());
                 self.measure_receive_scaling(len, len, truesize);
                 self.received_mss.observe(len, true, offer);
             }
@@ -23480,6 +23484,9 @@ impl Connection {
 
     #[cfg(test)]
     pub(crate) fn fast_path_test_received_counts(&self) -> (u64, u64) { (self.received_read, self.received_total) }
+    /// The peer's segment size, and the payload and the memory of a segment, as measured.
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_measured(&self) -> (u16, (u32, u32)) { (self.received_mss.value(self.receive_mss()), self.rcv_scaling) }
     #[cfg(test)]
     pub(crate) fn fast_path_test_loss_deadlines(&self) -> (Option<Instant>, Option<Instant>) { (self.tlp_deadline, self.rto_deadline) }
     #[cfg(test)]

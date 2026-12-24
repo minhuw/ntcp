@@ -205,13 +205,12 @@ impl RxQueue {
 
     pub(crate) fn inorder_len(&self) -> usize { self.inorder.len() }
 
-    pub(crate) fn inorder_meta(&self, idx: usize) -> Option<(usize, usize)> {
-        let frame = match &self.inorder.first {
-            Some(first) if idx == 0 => first,
-            Some(_) => self.inorder.rest.get(idx - 1)?,
-            None => self.inorder.rest.get(idx)?,
-        };
-        Some((frame.len(), frame.truesize()))
+    pub(crate) fn inorder_frame(&self, idx: usize) -> Option<&RxFrame> {
+        match &self.inorder.first {
+            Some(first) if idx == 0 => Some(first),
+            Some(_) => self.inorder.rest.get(idx - 1),
+            None => self.inorder.rest.get(idx),
+        }
     }
 
     pub(crate) fn rmem(&self) -> usize { self.frames + self.entries * RX_ENTRY_TRUESIZE }

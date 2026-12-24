@@ -1130,8 +1130,11 @@ fn an_exit_or_an_end_with_payloads_in_chunks() {
         let base = h.server.endpoint.buffer_bytes();
         match way {
             "exit" | "return" => {
+                let segment_size = |h: &FastPathHarness| h.server.transport_info(h.s).unwrap().received_mss;
+                let before = segment_size(&h);
                 leave(&mut h);
                 assert_eq!(unread_in(&h), (3_900, 0));
+                assert_eq!(segment_size(&h), before, "a chunk was taken for a segment");
                 assert!(h.server.endpoint.buffer_bytes() >= base + 3_900, "not charged by the stack");
                 if way == "return" {
                     reply(&mut h, b"back");
