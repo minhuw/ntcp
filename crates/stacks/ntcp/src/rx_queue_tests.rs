@@ -186,7 +186,7 @@ fn sack_rfc2018_examples_repeat_recent_blocks_and_merge() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc2883#section-4
 //= type=test
-//= reason=Connection input clears prior D-SACK after clock validation and before all protocol drops; Endpoint rejects checksum-invalid packets before this boundary. Only SACK-negotiated, validated duplicate text records a new interval; FIN/control is not duplicate data. Packet batching tests cover ACK-only, rejected ACK/sequence, missing TS and PAWS-stale supersession across wrap, while output failure without new arrival preserves the report.
+//= reason=Connection input with data or FIN clears prior D-SACK after clock validation and before all protocol drops; Endpoint rejects checksum-invalid packets before this boundary. A pure ACK takes no sequence space and leaves the report to the next ACK, as in Linux. Only SACK-negotiated, validated duplicate text records a new interval; FIN/control is not duplicate data. Packet batching tests cover rejected ACK/sequence, missing TS and PAWS-stale supersession across wrap, while a pure ACK and output failure without new arrival preserve the report.
 //# (1) A D-SACK block is only used to report a duplicate contiguous
 //# sequence of data received by the receiver in the most recent packet.
 //= https://www.rfc-editor.org/rfc/rfc2883#section-4

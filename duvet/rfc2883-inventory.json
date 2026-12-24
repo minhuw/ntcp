@@ -155,7 +155,7 @@
       "section": "4",
       "quote": "(1) A D-SACK block is only used to report a duplicate contiguous sequence of data received by the receiver in the most recent packet.",
       "status": "covered",
-      "reason": "Connection::input_authorized / input_gro_run clear self.receive.clear_dsack() at checked arrival before all protocol drops (while Endpoint drops checksum-invalid frames beforehand), and RxQueue::record_duplicate records only a duplicate contiguous byte sequence from that packet (ignoring empty payloads and FIN); verified in connection_tests.rs::dsack_latest_checked_arrival_supersedes_pending_report (plus endpoint_tests.rs::dsack_rfc5961_restart_and_challenge_budget and rx_queue_tests.rs::dsack_raw_prefix_after_read_latest_packet_and_commit).",
+      "reason": "Connection::input_authorized / input_gro_run clear self.receive.clear_dsack() at checked arrival of data or FIN before all protocol drops, while a pure ACK takes no sequence space and leaves the report to the next ACK (Endpoint drops checksum-invalid frames beforehand), and RxQueue::record_duplicate records only a duplicate contiguous byte sequence from that packet (ignoring empty payloads and FIN); verified in connection_tests.rs::dsack_latest_checked_arrival_supersedes_pending_report (plus endpoint_tests.rs::dsack_rfc5961_restart_and_challenge_budget and rx_queue_tests.rs::dsack_raw_prefix_after_read_latest_packet_and_commit).",
       "target": "https://www.rfc-editor.org/rfc/rfc2883#section-4",
       "evidence": [
         "crates/stacks/ntcp/src/rx_queue.rs::pub(crate) fn record_duplicate(",

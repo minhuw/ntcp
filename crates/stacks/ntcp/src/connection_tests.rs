@@ -2839,6 +2839,33 @@ fn tlp_retransmit_ack_equality_dsack_dupack_and_single_loss_response() {
 }
 
 #[test]
+//= https://www.rfc-editor.org/rfc/rfc8985#section-7.4.2
+//= type=test
+//= reason=The originals were only late: the receiver takes them, the probe's copy and a pure ACK in one batch. Its one ACK still reports the copy, so the sender counts no repaired loss and reduces nothing.
+//# If the TLP retransmission is spurious, a receiver that uses DSACK
+//# would return an ACK that covers TLP.end_seq with a DSACK option (Case
+//# 1).
+fn tlp_copy_of_late_originals_with_a_pure_ack_behind_it_is_no_loss() {
+    for iss in [0, u32::MAX - 1999] {
+        let (mut a, mut b) = tlp_baseline_pair(iss); let base = a.send_base;
+        a.write(&[0x55; 4000]).unwrap(); let mut batch = tx_n(&mut a, 100_000, 4);
+        let (cwnd, ssthresh) = (a.congestion.cwnd(), a.congestion.ssthresh());
+        let pto = fire_pto(&mut a); batch.push(packet(&mut a, pto));
+        // An octet from the receiver, which the sender acknowledges behind the probe.
+        let octet = send_w(&mut b, pto, b"x"); in_pkt(&mut a, pto, &octet); a.immediate_ack(); batch.push(packet(&mut a, pto));
+        assert_eq!([4, 5].map(|i| (seg_a(&batch[i]).header.sequence, seg_a(&batch[i]).payload.len())), [(s_u(base, 3000), 1000), (s_u(base, 4000), 0)]);
+
+        let now = pto + 1_000; for p in &batch { b.input(now, &seg_a(p)).unwrap(); }
+        let ack = del_p(&mut b, &mut a, now); no_tx(&mut b, now);
+        assert_eq!((ack.ack(), ack.o.sack_blocks[0], a.tlp_end), (s_u(base, 4000), Some((s_u(base, 3000), s_u(base, 4000))), None));
+        // Newer data that is acknowledged is what would show a loss that the probe repaired.
+        a.write(&[0x66; 1000]).unwrap(); del_p(&mut a, &mut b, now); b.immediate_ack(); del_p(&mut b, &mut a, now + 100_000);
+        assert_eq!((a.snd_una, a.cold.loss_events.loss_probe_recoveries, a.congestion.ssthresh()), (s_add(base, 5000), 0, ssthresh));
+        assert!(a.congestion.cwnd() >= cwnd, "{} of {cwnd}", a.congestion.cwnd());
+    }
+}
+
+#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-1
 //= type=test
 //= reason=Opt-in packet-level feedback enters RACK recovery and retransmits earlier losses.
@@ -8913,7 +8940,7 @@ fn keepalive_garbage_is_initialized_atomic_and_outside_stream_accounting() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc2883#section-4
 //= type=test
-//= reason=Latest checked arrival supersedes D-SACK before ACK-only, sequence/ACK rejection, missing TS and PAWS drops; failed output without new input preserves it. Cumulative and queued duplicates are exercised across wrap.
+//= reason=Latest checked arrival with data supersedes D-SACK before sequence/ACK rejection, missing TS and PAWS drops; a pure ACK and failed output without new input preserve it. Cumulative and queued duplicates are exercised across wrap.
 //# (1) A D-SACK block is only used to report a duplicate contiguous
 //# sequence of data received by the receiver in the most recent packet.
 fn dsack_latest_checked_arrival_supersedes_pending_report() {
@@ -8935,7 +8962,7 @@ fn dsack_latest_checked_arrival_supersedes_pending_report() {
                 Some(4) => timestamp_input(&mut b, 4_000, nx, ak, ACK, Some((u32::MAX, 0)), b"stale"), _ => unreachable!(),
             }
             small_tx(&mut b, 4_000, 19); let r = tx(&mut b, 4_000);
-            assert_eq!((r.o.sack_blocks[0], r.o.sack_blocks[1]), if newer.is_none() { (Some(dup), q.then_some(dup)) } else { (q.then_some(dup), None) });
+            assert_eq!((r.o.sack_blocks[0], r.o.sack_blocks[1]), if matches!(newer, None | Some(0)) { (Some(dup), q.then_some(dup)) } else { (q.then_some(dup), None) });
             b.immediate_ack(); assert_eq!(tx(&mut b, 5_000).o.sack_blocks[1], None);
         }
     }

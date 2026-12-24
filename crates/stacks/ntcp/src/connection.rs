@@ -11021,7 +11021,10 @@ impl Connection {
     ) -> Result<(), Error> {
         self.accepted_metadata = false;
         self.update_time(now)?;
-        self.receive.clear_dsack();
+        // A pure ACK behind a duplicate in the same batch leaves it to be reported.
+        if !segment.payload.is_empty() || segment.header.flags & (SYN | FIN) != 0 {
+            self.receive.clear_dsack();
+        }
         self.clear_retransmit_burst();
 
         let h = segment.header;
