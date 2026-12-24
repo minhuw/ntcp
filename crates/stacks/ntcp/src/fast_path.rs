@@ -5854,6 +5854,102 @@ mod tests {
         }
     }
 
+    /// What an unread segment keeps of a device's memory in the two tests below.
+    const UNREAD_FRAME: u32 = 2_048;
+
+    /// Sends a reply while `unread` segments wait, and the peer acknowledges it. Gives the window the
+    /// reply offers, and its right edge.
+    fn reply_over_unread(fx: &mut Fx, unread: u16) -> (u32, u32) {
+        let mut hdr = [0u8; 32];
+        fx.t += 100;
+        let sent = fx.srv.fast_path_tx_reply_pipelined(
+            fx.slot, fx.t as u32, (fx.t / 1000) as u32, 64, u32::from(unread) * UNREAD_FRAME, unread, &mut hdr,
+        );
+        let FastPathPipeTxOutcome::Fast { seq_end, .. } = sent else { panic!("{sent:?}") };
+        let shift = (fx.hot().hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
+        let window = u32::from(u16::from_be_bytes([hdr[14], hdr[15]])) << shift;
+        fx.t += 100;
+        assert!(matches!(fx.rx_ack(seq_end), FastPathPipeRxOutcome::FastPureAck { .. }));
+        (window, be_u32(&hdr, 8).wrapping_add(window))
+    }
+
+    /// The stack receives a segment that takes `UNREAD_FRAME` octets, and the application reads it.
+    fn receive_on_the_general_path(fx: &mut Fx, payload: &[u8]) {
+        fx.t += 100;
+        let packet = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, None, payload);
+        let frame = make_mbuf(&packet, UNREAD_FRAME as usize);
+        fx.srv.input_frame(fx.t, c2s_ip(), 0, Default::default(), frame, Default::default()).unwrap();
+        assert_eq!(fx.srv.read(fx.sid, &mut [0; 2_048]).unwrap(), payload.len());
+        let _ = drain_tx(&mut fx.srv, fx.t);
+    }
+
+    /// The receive tuning raises the capacity for an application that reads fast, but small segments
+    /// do not raise `rcv_ssthresh`. The window over unread data stays within that, though the memory
+    /// has room for more: without unread data no more is offered either, so the right edge would move
+    /// back with the first reply after all is read.
+    #[test]
+    fn a_fast_window_over_unread_data_stays_within_rcv_ssthresh() {
+        const SSTHRESH: usize = 20_000;
+        let mut cfg = fp_cfg(false, false);
+        (cfg.connection.receive_capacity, cfg.connection.receive_capacity_max) = (SSTHRESH, 4 << 20);
+        let mut fx = Fx::new(fp_cfg(false, false), cfg);
+        // Uses up what the handshake offered beyond the last whole unit of the window field.
+        receive_on_the_general_path(&mut fx, &[7; 100]);
+        fx.arm(1, 1480);
+        // A unit is 128 octets.
+        assert_eq!((fx.hot().hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF, 7);
+        let offered = SSTHRESH as u32 / 128 * 128;
+        let (mut edge, mut back, mut above) = (None::<u32>, 0, 0);
+        // `segments` arrive, and `unread` are left when the reply leaves. Gives its window.
+        let mut turn = |fx: &mut Fx, segments: usize, unread: u16| {
+            for _ in 0..segments {
+                fx.t += 100;
+                assert!(matches!(fx.rx_data(&[7; 100]), FastPathPipeRxOutcome::FastData { .. }));
+            }
+            let (window, right) = reply_over_unread(fx, unread);
+            back += usize::from(edge.is_some_and(|old| right.wrapping_sub(old) >= 1 << 31));
+            above += usize::from(window > offered);
+            edge = Some(right);
+            window
+        };
+        let capacity = |fx: &Fx| fx.conn().fast_path_test_window_state().2;
+        for _ in 0..200 {
+            if capacity(&fx) != SSTHRESH { break; }
+            turn(&mut fx, 10, 0);
+        }
+        // Even with the most that waits below, by its memory, twice as much would be free.
+        let most = 21 * (UNREAD_FRAME as usize + crate::rx_queue::RX_ENTRY_TRUESIZE);
+        assert!(capacity(&fx) >= most + 2 * SSTHRESH, "{}", capacity(&fx));
+
+        // 20 segments are enough for a new edge, which then is as far as it may be.
+        let windows = [(20, 20), (1, 21), (20, 5), (1, 0), (20, 20), (20, 0), (1, 1), (1, 0)]
+            .map(|(segments, unread)| (segments, turn(&mut fx, segments, unread)));
+        assert!(fx.hot().fast_ok() && fx.conn().receive_ssthresh() as usize == SSTHRESH);
+        assert_eq!((above, back), (0, 0), "replies above rcv_ssthresh, and with the right edge moved back: {windows:?}");
+        assert!(windows.iter().all(|&(segments, window)| segments == 1 || window == offered), "{windows:?}");
+    }
+
+    /// Unread segments like the one measured take from the window what they carry, not the memory they
+    /// keep, which is more than twice that. So each read gives the peer its octets back.
+    #[test]
+    fn a_fast_window_counts_unread_data_by_the_measured_ratio() {
+        const WINDOW: u32 = 65_536;
+        let segment = [7u8; 1_000];
+        let mut fx = Fx::new(fp_cfg(false, false), fp_cfg(false, false));
+        receive_on_the_general_path(&mut fx, &segment);
+        let memory = UNREAD_FRAME + crate::rx_queue::RX_ENTRY_TRUESIZE as u32;
+        assert_eq!(fx.conn().fast_path_test_measured(), (1_000, (1_000, memory)));
+        fx.arm(1, 1480);
+        // Where reads open the window, it is by more than one segment: less would be held back.
+        for (segments, unread) in [(2, 0), (40, 40), (0, 10), (5, 15), (30, 45), (0, 20), (0, 0)] {
+            for _ in 0..segments {
+                fx.t += 100;
+                assert!(matches!(fx.rx_data(&segment), FastPathPipeRxOutcome::FastData { .. }));
+            }
+            assert_eq!(reply_over_unread(&mut fx, unread).0, WINDOW - u32::from(unread) * 1_000, "{unread} unread");
+        }
+    }
+
     #[test]
     fn unread_data_from_both_places_leaves_in_order() {
         for parked in [false, true] {
