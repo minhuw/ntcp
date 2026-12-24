@@ -2359,8 +2359,8 @@ pub(crate) fn fast_path_writable_override_parts(
 ) -> Option<bool> {
     let core_slot = core.index() as u32;
     // Writes are refused until the handoff is through, and the cold stream does not know the
-    // bytes it still has to take over.
-    if fast_path.is_handoff_pending(core_slot) {
+    // bytes it still has to take over. The stack parks a connection before there is a handoff.
+    if fast_path.is_handoff_pending(core_slot) || endpoint.fast_path_slot_sync_pending(core_slot) {
         return Some(false);
     }
     let hot = endpoint.fast_path_slot_hot(core_slot)?;
@@ -9198,7 +9198,8 @@ impl<P: PacketIo> Network<P> {
         }
         let core_slot = meta.core_slot;
         let hot = self.endpoint.fast_path_slot_hot(core_slot)?;
-        if !hot.fast_ok() {
+        // The stack may put a connection back by itself while its handoff is still blocked.
+        if !hot.fast_ok() || fast_path.is_handoff_pending(core_slot) {
             return None;
         }
         let space = fast_path.conn_send_cap[core_slot as usize] as usize;

@@ -1878,13 +1878,24 @@ impl<P: PacketIo> Network<P> {
         {
             return Ok(r);
         }
+        // A write would hand over what the stack has parked, so try that first. Only once: a refusal
+        // has walked all flights, and the next drive after there is memory tries again.
+        let core_slot = core.index() as u32;
+        if self.endpoint.fast_path_slot_sync_pending(core_slot) && !self.is_fast_path_handoff_pending(core_slot) {
+            core::hint::cold_path();
+            let _ = self.sync_fast_path_conn_to_cold(core);
+        }
         let stream = self.endpoint.stream_state(core)?;
         let state = stream.state();
         let read_closed = read_closed(state);
         let closed = matches!(state, State::Closing | State::LastAck | State::TimeWait | State::Closed);
         let core_readable = read_closed || stream.readable_bytes() != 0;
         let open = matches!(state, State::Established | State::CloseWait);
-        let writable = open && !shut && stream.writable(None, TxTimestampRequest::default());
+        let writable = open
+            && !shut
+            && self
+                .fast_path_writable_override(id.slot, core)
+                .unwrap_or_else(|| stream.writable(None, TxTimestampRequest::default()));
         let readable = core_readable || (self.fast_path_active_flag && self.has_fast_path_rx_slot(id.slot));
         let c = self.connections[id.slot].value.as_mut().unwrap();
         if !readable {
@@ -2999,7 +3010,8 @@ impl<P: PacketIo> Network<P> {
         {
             return false;
         }
-        if self.has_active_fast_path_flows()
+        // Also with nobody on the fast path: a connection that has left it may not be handed over yet.
+        if self.fast_path_active_flag
             && phases == 0
             && let Some(fp) = self.fast_path.as_deref()
             && let Some(w) = fast_path::fast_path_writable_override_parts(

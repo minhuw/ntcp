@@ -1,7 +1,7 @@
 // Senders on the fast path that can't send what they have: they wait outside
 // `FastPathState::unsent_tx_conns`, where nobody looks at them, until something lets them send.
 use super::*;
-use crate::test_support::{BUDGET, FastPathHarness, Stepped, drain_all_events, make_pattern, read_all_len, tight_buffer_memory};
+use crate::test_support::{BUDGET, FastPathHarness, Stepped, drain_all_events, make_pattern, read_all_len, tight_buffer_memory, us_to_ticks};
 
 type Pairs = Vec<(ConnId, ConnId)>;
 
@@ -814,4 +814,275 @@ fn nobody_waits_who_could_send() {
         assert_eq!(got, sent, "seed {seed}");
     }
     assert!(waited > 1_000 && came_back > 100 && handoffs > 100, "{waited} {came_back} {handoffs}");
+}
+
+/// An application that has much to send: it writes until the send buffer is full, and then again
+/// only after it has heard `Writable`.
+struct Writer<'a> {
+    s: ConnId,
+    data: &'a [u8],
+    written: usize,
+    waits: bool,
+}
+
+impl<'a> Writer<'a> {
+    fn new(h: &mut FastPathHarness, s: ConnId, data: &'a [u8]) -> Self {
+        let mut writer = Self { s, data, written: 0, waits: false };
+        writer.write(h);
+        assert!(writer.waits, "the send buffer takes everything");
+        writer
+    }
+
+    #[track_caller]
+    fn write(&mut self, h: &mut FastPathHarness) {
+        while !self.waits && self.written < self.data.len() {
+            match h.server.try_write(self.s, &self.data[self.written..], WriteOptions::default()) {
+                Ok(receipt) => {
+                    self.written += receipt.accepted;
+                    let progress = h.server.send_progress(self.s).unwrap();
+                    let queued = (progress.queued_end - progress.acknowledged) as usize;
+                    let capacity = h.server.transport_info(self.s).unwrap().send_capacity;
+                    assert!(queued <= capacity, "{queued} of {capacity}");
+                }
+                Err(Error::WouldBlock(_)) => self.waits = true,
+                Err(err) => panic!("{err:?}"),
+            }
+        }
+        let now = h.now;
+        h.server.push_step(self.s, now);
+    }
+}
+
+/// Takes the events of the server. Whoever of `writers` hears `Writable` writes on.
+#[track_caller]
+fn hear(h: &mut FastPathHarness, writers: &mut [Writer<'_>]) {
+    let events = drain_all_events(&mut h.server);
+    for writer in writers {
+        if events.iter().any(|e| matches!(e, Event::Writable(id) if *id == writer.s)) {
+            writer.waits = false;
+            writer.write(h);
+        }
+    }
+}
+
+/// A round trip: the client takes and acknowledges what is on its way, then the server drives and
+/// its application has its turn.
+#[track_caller]
+fn round(h: &mut FastPathHarness, writer: &mut Writer<'_>, got: &mut Vec<u8>) {
+    let now = h.tick(100);
+    h.client.drive_step(now, BUDGET);
+    got.extend(h.read_client_str());
+    let now = h.tick(100);
+    h.client.drive_step(now, BUDGET);
+    h.server.drive_step(now, BUDGET);
+    hear(h, std::slice::from_mut(writer));
+    turns(h);
+}
+
+/// The stack parks a connection for want of memory before anybody hands it over. Until then it knows
+/// nothing of the unsent data, so its empty queue is no reason to tell the writer to go on.
+#[test]
+fn a_writer_waits_while_the_stack_has_its_connection_parked() {
+    const MEMORY: usize = 1 << 20;
+    let (mut h, _) = pairs(1, 7_806, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = MEMORY);
+    let (c, s, data) = (h.c, h.s, make_pattern(1_000_000, 7, 3));
+    let mut writer = Writer::new(&mut h, s, &data);
+    // Something to read, so that the connection has an event in any case.
+    let now = h.now;
+    h.client.write_whole(c, b"x", WriteOptions::default());
+    h.client.push_step(c, now);
+    h.server.drive_step(now, BUDGET);
+    h.server.endpoint.set_embedding_charge(MEMORY);
+    assert!(!fast_ok(&h, s) && unsent(&h, s) != 0);
+    let events = drain_all_events(&mut h.server);
+    assert!(matches!(events[..], [Event::Readable(_)]), "{events:?}");
+    assert!(!h.server.readiness(s).unwrap().writable);
+
+    h.server.endpoint.set_embedding_charge(0);
+    let mut got = Vec::new();
+    while got.len() < data.len() {
+        round(&mut h, &mut writer, &mut got);
+        assert!(h.now < us_to_ticks(&h.server, 10_000_000), "stands still at {}", got.len());
+    }
+    assert!(got == data);
+}
+
+/// While memory is too short for a handoff every write is refused. The stack's queue has room then, but
+/// only because the adapter still has what belongs there. So nobody may hear of room, neither a writer
+/// that waits nor an application that only asks, and both hear `Writable` when the handoff is through.
+#[test]
+fn nobody_hears_of_room_while_a_handoff_is_blocked() {
+    const MEMORY: usize = 1 << 20;
+    let data = make_pattern(600_000, 7, 3);
+    // Without any room the connection stays parked, beside another one on the fast path or alone. With
+    // some the stack takes over what is in flight and a part of the rest, so that nobody is parked or
+    // on the fast path.
+    let cases = [(2, 0), (1, 0), (1, 100_000)].into_iter().flat_map(|case| [(case, false), (case, true)]);
+    for (i, ((n, room), only_asks)) in cases.enumerate() {
+        let case = format!("{n} connections, room for {room}, only asks {only_asks}");
+        let (mut h, pairs) = pairs(n, 7_880 + i as u16, |_| {}, |cfg| {
+            (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (MEMORY, Some(MEMORY));
+            cfg.tcp.connection.send_capacity_max = 0;
+        });
+        let (s, core) = (h.s, h.server_core());
+        // The one that only asks has had all of its writes taken.
+        let mut writer = (!only_asks).then(|| Writer::new(&mut h, s, &data));
+        if only_asks {
+            send(&mut h, s, &data[..100_000]);
+        }
+        let charged = h.server.endpoint.buffer_bytes();
+        h.server.endpoint.set_embedding_charge(MEMORY - charged - room);
+        assert!(!h.server.sync_fast_path_conn_to_cold(core), "{case}");
+        let slot = core_slot(&h, s);
+        assert_eq!(h.server.endpoint.fast_path_slot_sync_pending(slot), room == 0, "{case}");
+        assert_eq!(pairs.iter().filter(|&&(_, s)| fast_ok(&h, s)).count(), n - 1, "{case}");
+
+        for _ in 0..3 {
+            assert!(!h.server.readiness(s).unwrap().writable, "{case}");
+            if !only_asks {
+                let write = h.server.try_write(s, b"x", WriteOptions::default());
+                assert!(matches!(write, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{case}: {write:?}");
+            }
+            let now = h.tick(20_000);
+            h.server.drive_step(now, BUDGET);
+            let events = drain_all_events(&mut h.server);
+            assert!(h.server.is_fast_path_handoff_pending(slot) && !events.contains(&Event::Writable(s)), "{case}: {events:?}");
+        }
+        // The memory is back, but the handoff is not through before the next turn.
+        h.server.endpoint.set_embedding_charge(0);
+        let events = drain_all_events(&mut h.server);
+        assert!(h.server.is_fast_path_handoff_pending(slot) && !events.contains(&Event::Writable(s)), "{case}: {events:?}");
+        assert!(!h.server.readiness(s).unwrap().writable, "{case}");
+
+        if let Some(writer) = &mut writer {
+            let mut got = Vec::new();
+            while got.len() < data.len() {
+                round(&mut h, writer, &mut got);
+                assert!(h.now < us_to_ticks(&h.server, 10_000_000), "{case}: stands still at {}", got.len());
+            }
+            assert!(got == data, "{case}");
+        } else {
+            let now = h.tick(20_000);
+            h.server.drive_step(now, BUDGET);
+            let events = drain_all_events(&mut h.server);
+            assert!(!h.server.is_fast_path_handoff_pending(slot) && events.contains(&Event::Writable(s)), "{case}: {events:?}");
+            h.server.write_whole(s, &data[100_000..110_000], WriteOptions::default());
+            finish(&mut h, &pairs[..1], &data[..110_000], vec![]);
+        }
+    }
+}
+
+/// Memory that comes back between two drives lets the stack put a connection back on the fast path by
+/// itself, while its handoff is blocked and the adapter still has unsent data. If the memory is gone
+/// again before the next drive, every write is refused, so the fast path may not tell of room either.
+#[test]
+fn a_blocked_handoff_leaves_no_room_back_on_the_fast_path() {
+    const MEMORY: usize = 1 << 20;
+    let data = make_pattern(110_000, 7, 3);
+    let (mut h, pairs) = pairs(1, 7_890, |_| {}, |cfg| {
+        (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (MEMORY, Some(MEMORY));
+        cfg.tcp.connection.send_capacity_max = 0;
+    });
+    let (s, core, slot) = (h.s, h.server_core(), core_slot(&h, h.s));
+    send(&mut h, s, &data[..100_000]);
+    // The stack takes over what is in flight and a part of the rest, and all of that is acknowledged.
+    let charged = h.server.endpoint.buffer_bytes();
+    h.server.endpoint.set_embedding_charge(MEMORY - charged - 80_000);
+    assert!(!h.server.sync_fast_path_conn_to_cold(core));
+    h.server.endpoint.set_embedding_charge(2 * MEMORY);
+    let mut got = Vec::new();
+    while h.server.transport_info(s).unwrap().send_used != unsent(&h, s) {
+        h.step(100);
+        got.extend(h.read_client_str());
+        assert!(h.now < us_to_ticks(&h.server, 10_000_000), "stands still at {}", got.len());
+    }
+    h.server.endpoint.set_embedding_charge(0);
+    let charged = h.server.endpoint.buffer_bytes();
+    h.server.endpoint.set_embedding_charge(MEMORY - charged);
+    assert!(fast_ok(&h, s) && h.server.is_fast_path_handoff_pending(slot) && unsent(&h, s) != 0);
+
+    for _ in 0..3 {
+        for _ in 0..2 {
+            assert!(!h.server.readiness(s).unwrap().writable);
+        }
+        let write = h.server.try_write(s, b"x", WriteOptions::default());
+        assert!(matches!(write, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{write:?}");
+        let now = h.tick(20_000);
+        h.server.drive_step(now, BUDGET);
+        let events = drain_all_events(&mut h.server);
+        assert!(h.server.is_fast_path_handoff_pending(slot) && !events.contains(&Event::Writable(s)), "{events:?}");
+    }
+    h.server.endpoint.set_embedding_charge(0);
+    let now = h.tick(20_000);
+    h.server.drive_step(now, BUDGET);
+    let events = drain_all_events(&mut h.server);
+    assert!(!h.server.is_fast_path_handoff_pending(slot) && events.contains(&Event::Writable(s)), "{events:?}");
+    h.server.write_whole(s, &data[100_000..], WriteOptions::default());
+    finish(&mut h, &pairs, &data, vec![got]);
+}
+
+/// For a new route or path MTU the stack parks a connection with data in flight, and without unsent data
+/// the adapter hands it over only at its next ACK or PTO. A write does so at once and is taken, so an
+/// application that asks first need not wait either.
+#[test]
+fn a_parked_connection_that_can_be_handed_over_is_writable() {
+    let data = make_pattern(10_000, 7, 3);
+    let (mut h, pairs) = pairs(1, 7_891, |_| {}, |_| {});
+    let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
+    // Unread data goes along and stays readable.
+    let now = h.now;
+    h.client.write_whole(c, b"request", WriteOptions::default());
+    h.client.push_step(c, now);
+    h.server.drive_step(now, BUDGET);
+    send(&mut h, s, &data[..100]);
+    assert_eq!((h.server.transport_info(s).unwrap().unacked, unsent(&h, s)), (1, 0));
+    h.server.endpoint.fast_path_invalidate_all();
+    assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+
+    let ready = h.server.readiness(s).unwrap();
+    assert!(ready.writable && ready.readable, "{ready:?}");
+    assert!(!h.server.endpoint.fast_path_slot_sync_pending(slot) && !h.server.is_fast_path_handoff_pending(slot));
+    send(&mut h, s, &data[100..]);
+    assert_eq!(h.read_server_str(), b"request");
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// Without memory that handoff is refused, after a walk through all flights. An application that goes on
+/// asking does not repeat it: the next drive after there is memory does, also if no other connection
+/// keeps the fast path going.
+#[test]
+fn asking_for_readiness_starts_a_handoff_only_once() {
+    const MEMORY: usize = 1 << 20;
+    let data = make_pattern(10_000, 7, 3);
+    for n in [1, 2] {
+        let (mut h, pairs) = pairs(n, 7_892 + n as u16, |_| {}, |cfg| {
+            (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (MEMORY, Some(MEMORY));
+        });
+        let (s, slot) = (h.s, core_slot(&h, h.s));
+        send(&mut h, s, &data[..100]);
+        let charged = h.server.endpoint.buffer_bytes();
+        h.server.endpoint.set_embedding_charge(MEMORY - charged);
+        assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot) && !h.server.is_fast_path_handoff_pending(slot));
+
+        for _ in 0..3 {
+            assert!(!h.server.readiness(s).unwrap().writable, "{n}");
+            assert!(h.server.is_fast_path_handoff_pending(slot), "{n}");
+            assert_eq!(pairs.iter().filter(|&&(_, s)| fast_ok(&h, s)).count(), n - 1);
+            let now = h.tick(20_000);
+            h.server.drive_step(now, BUDGET);
+            let events = drain_all_events(&mut h.server);
+            assert!(h.server.is_fast_path_handoff_pending(slot) && !events.contains(&Event::Writable(s)), "{n}: {events:?}");
+        }
+        h.server.endpoint.set_embedding_charge(0);
+        assert!(!h.server.readiness(s).unwrap().writable && h.server.is_fast_path_handoff_pending(slot), "{n}");
+        assert_eq!(h.server.next_deadline(), Some(h.now), "{n}");
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+        let events = drain_all_events(&mut h.server);
+        assert!(!h.server.is_fast_path_handoff_pending(slot) && events.contains(&Event::Writable(s)), "{n}: {events:?}");
+        assert!(h.server.readiness(s).unwrap().writable, "{n}");
+        send(&mut h, s, &data[100..]);
+        finish(&mut h, &pairs[..1], &data, vec![]);
+    }
 }
