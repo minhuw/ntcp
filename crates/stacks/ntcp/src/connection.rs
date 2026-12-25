@@ -10625,7 +10625,7 @@ impl Connection {
     //= reason=ACK-only/text without SYN cannot establish a SYN-SENT connection.
     //# Fifth, if neither of the SYN or RST bits is set, then drop the segment and return.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
-    //= reason=Rejected input leaves receive state unchanged and replies with current ACK; invalid RST is silent. What carries nothing and lies beyond the window is answered once in 500 ms, see section 3.5.2 below.
+    //= reason=Rejected input leaves receive state unchanged and replies with current ACK; invalid RST is silent. What carries nothing and lies beyond the window, or acknowledges what was never sent, is answered once in 500 ms, see section 3.5.2 below.
     //# If an incoming segment is not acceptable, an acknowledgment should be sent in reply
     //# (unless the RST bit is set, if so drop the segment and return):
     //# <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK> o After sending the acknowledgment, drop the
@@ -11822,8 +11822,10 @@ impl Connection {
                     return Ok(());
                 }
                 // What is old gets its answer every time: a probe of a closed window waits for it, and so
-                // does a keepalive.
-                let limited = len == 0 && seq.after(next);
+                // does a keepalive. Neither acknowledges what was never sent. If both ends have got such
+                // octets, all their ACKs do.
+                let never_sent = h.flags & ACK != 0 && !self.snd_nxt.at_or_after(ack);
+                let limited = len == 0 && (seq.after(next) || never_sent);
                 if !self.answer_refused(limited) {
                     self.cold.loss_events.acks_skipped_seq += 1;
                 }
@@ -18084,7 +18086,7 @@ impl Connection {
         let mut startup_room = 0;
         let reset = if STREAM { None } else { self.pending_rst };
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
-        //= reason=Deliberate difference, as in Linux's tcp_oow_rate_limited: of the segments that carry nothing and lie beyond the window or have an old timestamp, one in 500 ms is answered. Two ends that refuse each other's ACKs would answer each other for ever. What carries data, and what is old by its sequence number, is answered every time. The "must" is no RFC 2119 keyword.
+        //= reason=Deliberate difference, as in Linux's tcp_oow_rate_limited: of the segments that carry nothing and lie beyond the window, acknowledge what was never sent or have an old timestamp, one in 500 ms is answered. Two ends that refuse each other's ACKs would answer each other for ever. What carries data, and what else is old by its sequence number, is answered every time. The "must" is no RFC 2119 keyword.
         //# 3. If the connection is in a synchronized state (ESTABLISHED, FIN-WAIT-1,
         //# FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), any unacceptable
         //# segment (out-of-window sequence number or unacceptable acknowledgment

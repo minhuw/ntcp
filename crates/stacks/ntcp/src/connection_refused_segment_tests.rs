@@ -215,6 +215,40 @@ fn ends_past_each_others_window_stay_quiet_and_deliver_all() {
     assert!(got.iter().all(|got| *got == data), "{:?}", got.map(|got| got.len()));
 }
 
+// An attacker has given each end octets that the other never sent. So every ACK is old for the end
+// that gets it, and acknowledges more than that end has sent.
+#[test]
+fn ends_that_got_what_was_never_sent_stay_quiet() {
+    for timestamps in [false, true] {
+        let cfg = ConnectionConfig { timestamps, ..config(8_192, 1_000) };
+        let mut link = Link::new(cfg.clone(), cfg);
+        for end in &mut link.ends {
+            let (next, una) = (end.receive.next(), end.snd_una);
+            let stamp = timestamps.then_some((end.ts_recent, 0));
+            timestamp_input(end, link.now, next, una, ACK, stamp, &[9; 100]);
+        }
+        link.run(1_000_000);
+        assert!(link.sent.len() < 10, "{} frames in a second", link.sent.len());
+    }
+}
+
+// A probe or a keepalive of a sound peer acknowledges at most what was sent, 500 octets here. Without
+// the ACK flag the field says nothing.
+#[test]
+fn an_old_segment_is_answered_each_time_if_it_can_be_a_probe() {
+    for (ack, flags, answered) in [(500, ACK, 3), (501, ACK, 1), (501, 0, 3)] {
+        let mut r = Receiver::new(config(8_192, 1_000));
+        let (old, ack) = (r.next.wrapping_add(u32::MAX), r.una.wrapping_add(ack));
+        let mut sent = 0;
+        for _ in 0..3 {
+            r.input(old, ack, flags, b"");
+            sent += r.answers().len();
+        }
+        assert_eq!(sent, answered);
+        assert_eq!(r.end.cold.loss_events.acks_skipped_seq, 3 - answered as u64);
+    }
+}
+
 // The peer reads and opens its closed window, but the update is lost, and so is the last ACK of this
 // end. What the peer repeats for want of that ACK carries the open window, long before this end's
 // next probe is due.
