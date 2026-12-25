@@ -15360,6 +15360,107 @@ fn syn_received_retransmitted_syn_and_time_wait_retransmitted_fin_update_ts_rece
     assert_eq!(tw_ack.o.timestamps.unwrap().1, new_ts);
 }
 
+/// Several segments that one step takes in are answered together, so the ACKs must come out as if
+/// each had been answered as it arrived, without those that a later segment has made pointless.
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc5681#section-4.2
+//= type=test
+//= reason=Segments beyond a gap that arrive in one step get one duplicate ACK each, with and without SACK, so that three of them make the peer resend; once the gap is filled the new number is told once.
+//# To trigger the fast retransmit algorithm, the receiver SHOULD send an immediate
+//# duplicate ACK when it receives a data segment above a gap in the sequence space.
+fn segments_of_one_step_get_the_acks_they_would_get_one_by_one() {
+    let run = |l, r| vec![(l, r)];
+    for sack in [true, false] {
+        for (segments, order, expected, resent) in [
+            // One per segment while the gap is open, and the peer resends what is missing.
+            (4, &[1usize, 2, 3][..], vec![(0, run(128, 512)); 3], true),
+            // The gap is filled: nothing is left to report.
+            (4, &[1, 2, 3, 0], vec![(512, vec![])], false),
+            (4, &[3, 2, 1, 0], vec![(512, vec![])], false),
+            // Another gap is still open: one ACK tells the new number and what lies beyond it.
+            (4, &[1, 3, 0], vec![(256, run(384, 512))], false),
+            // A gap that opens after the fill has its own duplicate ACK.
+            (4, &[1, 0, 3], vec![(256, run(384, 512)); 2], false),
+            // The last segment carries a FIN.
+            (3, &[1, 2, 0], vec![(385, vec![])], false),
+        ] {
+            let (mut a, mut b) = pair(ConnectionConfig { sack, ..sack_config(128) }, u32::MAX - 200);
+            a.write(&vec![1; segments * 128]).unwrap();
+            if segments == 3 { a.shutdown().unwrap(); }
+            let sent = drain_pkts(&mut a, 40);
+            assert_eq!(sent.len(), segments);
+            let base = Seq(sent[0].seq());
+            for &i in order { in_pkt(&mut b, 50, &sent[i]); }
+            let acks = drain_pkts(&mut b, 51);
+            let told: Vec<_> = acks.iter().map(|x| {
+                let blocks = x.o.sack_blocks.iter().flatten().map(|&(l, r)| (Seq(l).distance_from(base), Seq(r).distance_from(base)));
+                (Seq(x.ack()).distance_from(base), blocks.collect::<Vec<_>>())
+            }).collect();
+            let expected: Vec<_> = expected.into_iter().map(|(ack, blocks)| (ack, if sack { blocks } else { vec![] })).collect();
+            assert_eq!(told, expected, "sack {sack}, segments in the order {order:?}");
+            for x in &acks { in_pkt(&mut a, 52, x); }
+            assert_eq!(drain_pkts(&mut a, 53).iter().any(|x| x.seq() == base.0 && x.len() == 128), resent, "sack {sack}, {order:?}");
+        }
+    }
+    // Six runs are left when the first gap is filled, more than one ACK can hold: each gets its report.
+    let (mut a, _) = pair(sack_config(128), u32::MAX - 100);
+    let (next, una) = (a.receive.next(), a.snd_una);
+    for o in [10, 30, 50, 70, 90, 110, 130, 0] { inject_sack(&mut a, 40, s_add(next, o), una, ACK, 8192, &[1; 10], &[]); }
+    let acks = drain_pkts(&mut a, 41);
+    assert!(acks.iter().all(|x| x.ack() == s_u(next, 20)));
+    let mut firsts: Vec<_> = acks.iter().map(|x| Seq(x.o.sack_blocks[0].unwrap().0).distance_from(next)).collect();
+    firsts.sort_unstable();
+    assert_eq!(firsts, [30, 50, 70, 90, 110, 130]);
+    // A run of several segments needs one report too, and takes none from the others.
+    let (mut a, _) = pair(sack_config(128), u32::MAX - 100);
+    let (next, una) = (a.receive.next(), a.snd_una);
+    for o in [20, 30, 40, 50, 70, 90, 110, 130, 150, 0] { inject_sack(&mut a, 40, s_add(next, o), una, ACK, 8192, &[1; 10], &[]); }
+    let acks = drain_pkts(&mut a, 41);
+    let mut firsts: Vec<_> = acks.iter().map(|x| Seq(x.o.sack_blocks[0].unwrap().0).distance_from(next)).collect();
+    firsts.sort_unstable();
+    assert_eq!(firsts, [20, 70, 90, 110, 130, 150]);
+    // They are told now: with the next gap filled only the run that is new is reported, by the ACK of the number.
+    for (o, len) in [(170, 10), (10, 10)] { inject_sack(&mut a, 42, s_add(next, o), una, ACK, 8192, &[1; 10][..len], &[]); }
+    let acks = drain_pkts(&mut a, 43);
+    assert_eq!(acks.iter().map(|x| (x.ack(), x.o.sack_blocks[0])).collect::<Vec<_>>(), [(s_u(next, 60), Some((s_u(next, 170), s_u(next, 180))))]);
+}
 
-
-
+/// Both ends have a gap, their windows may be full, and nobody reads: duplicate ACKs answer data only,
+/// so what one step owes is sent once and the ends fall silent.
+#[test]
+fn duplicate_acks_beyond_a_gap_start_no_exchange_of_acks() {
+    for (sack, full) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut cfg = ConnectionConfig { sack, ..sack_config(128) };
+        if full { cfg.receive_capacity = 512; }
+        let (mut a, mut b) = pair(cfg, u32::MAX - 300);
+        // Behind a full window more data waits, for which the ends probe.
+        let len = if full { 640 } else { 512 };
+        a.write(&vec![1; len]).unwrap(); b.write(&vec![2; len]).unwrap();
+        let (from_a, from_b) = (drain_pkts(&mut a, 40), drain_pkts(&mut b, 40));
+        assert!(from_a.len() == 4 && from_b.len() == 4);
+        for i in 1..4 { in_pkt(&mut b, 50, &from_a[i]); in_pkt(&mut a, 50, &from_b[i]); }
+        // At one instant, so that no timer helps to end it.
+        let (mut data, mut acks, mut quiet) = (0, 0, false);
+        for _ in 0..50 {
+            let (x, y) = (drain_pkts(&mut a, 51), drain_pkts(&mut b, 51));
+            quiet = x.is_empty() && y.is_empty();
+            for p in x.iter().chain(&y) { if p.p.is_empty() { acks += 1; } else { data += 1; } }
+            for p in &x { in_pkt(&mut b, 51, p); }
+            for p in &y { in_pkt(&mut a, 51, p); }
+            if quiet { break; }
+        }
+        assert!(quiet && data >= 2 && acks <= 6 + data, "sack {sack}, full {full}: {data} data segments, {acks} ACKs, quiet {quiet}");
+        assert!((a.receive_window() == 0) == full && (b.receive_window() == 0) == full);
+        // A minute with timers: nothing, or probes of the full windows and their answers.
+        let mut later = 0;
+        for ms in 1..60_000u64 {
+            let now = 51 + ms * 1_000;
+            for c in [&mut a, &mut b] { if c.next_deadline().is_some_and(|d| d <= now) { c.timeout(now).unwrap(); } }
+            let (x, y) = (drain_pkts(&mut a, now), drain_pkts(&mut b, now));
+            later += x.len() + y.len();
+            for p in &x { in_pkt(&mut b, now, p); }
+            for p in &y { in_pkt(&mut a, now, p); }
+        }
+        assert!(if full { (1..=40).contains(&later) } else { later == 0 }, "sack {sack}, full {full}: {later} packets in a minute");
+    }
+}

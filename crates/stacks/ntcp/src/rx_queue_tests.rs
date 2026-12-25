@@ -286,6 +286,41 @@ fn dsack_first_duplicate_region_and_containing_full_range() {
     }
 }
 
+// An output that never left gives back what it took, but not a report of what was pruned while it waited.
+#[test]
+fn an_output_taken_back_reports_only_what_is_still_held() {
+    for start in [Seq(1000), Seq(u32::MAX - 12)] {
+        // What came last: a segment, a second copy of it, or the end of it again; `held` octets survive.
+        for (again, held) in [(None, 0), (Some((20, 4)), 0), (Some((20, 4)), 2), (Some((22, 2)), 2), (Some((10, 4)), 0), (Some((0, 4)), 0)] {
+            let mut r = Window::new(start, 64);
+            let at = |o: u32| start.wrapping_add(o);
+            for (o, len) in [(0, 4), (10, 4), (20, 2), (22, 2)] { r.insert(at(o), &[b'x'; 4][..len], false); }
+            if let Some((o, len)) = again { r.record_duplicate(at(o), len); }
+            let before = (r.sack_blocks(4), r.reported, r.dsack, r.report_debt, r.pending_first, r.anchors.clone());
+            let undo = r.output_undo();
+            let send = |r: &mut Window| { let first = r.sack_blocks(4)[0].unwrap(); r.commit_sack(first); r.commit_report(); };
+            send(&mut r);
+            r.restore_output(undo);
+            r.debug_check();
+            assert_eq!((r.sack_blocks(4), r.reported, r.dsack, r.report_debt, r.pending_first, r.anchors.clone()), before);
+
+            send(&mut r);
+            assert_eq!(r.prune_ofo_device(0).0.frames, 0);
+            for _ in 0..if held == 2 { 1 } else { 2 } { let mut p = Pruned::default(); r.prune_ofo_last(&mut p); r.finish_prune(p); }
+            r.restore_output(undo);
+            r.debug_check();
+            let has = |o: u32| o < 4 || (10..14).contains(&o) || (20..20 + held).contains(&o);
+            for (l, u) in r.sack_blocks(4).into_iter().flatten() {
+                let (l, u) = (Seq(l).distance_from(start), Seq(u).distance_from(start));
+                assert!((l..u).all(has), "{again:?}, {held} octets left: {l}..{u} is not held");
+            }
+            // All that is left is told, and then the ACKs end.
+            for _ in 0..8 { r.commit_report(); r.debug_check(); }
+            assert!(!r.has_pending_report() && r.pending_first.is_none());
+        }
+    }
+}
+
 #[test]
 fn report_debt_random_insertion_alternating_gaps_and_bounded_recency() {
     let mut r = Window::new(Seq(u32::MAX - 7), 17);
@@ -294,11 +329,23 @@ fn report_debt_random_insertion_alternating_gaps_and_bounded_recency() {
         for o in (1..17).step_by(2) { assert_eq!(r.insert(s.wrapping_add(o), b"a", false).new_bytes, 1); }
         r.insert(s, &[b'b'; 17], false);
         assert!(r.read(&mut out) == 17 && out.iter().enumerate().all(|(i, &b)| b == if i % 2 == 0 { b'b' } else { b'a' }));
-        assert!(r.reported == [None; 4] && r.report_debt <= 17 && r.sack_blocks(4) == [None; 4]);
+        assert!(r.reported == [None; 4] && r.report_debt == 1 && r.sack_blocks(4) == [None; 4]);
     }
-    assert_eq!(r.report_debt, 17);
-    for _ in 0..17 { r.commit_report(); }
+    r.commit_report();
     assert!(!r.has_pending_report() && r.storage_less_spare() == 0);
+    // The ACK that tells the new number leaves nothing behind of the segments below it, read or not.
+    let s = r.next();
+    for o in [2, 4, 6, 0] { r.insert(s.wrapping_add(o), b"cc", false); }
+    r.commit_report();
+    assert!(!r.has_pending_report() && r.anchors.is_empty() && !r.rooted && r.readable() == 8);
+    r.read(&mut [0; 8]);
+    // Nor does it when what lay beyond another gap is dropped for lack of memory before it leaves.
+    let s = r.next();
+    for o in [2, 4, 8, 0] { r.insert(s.wrapping_add(o), b"dd", false); }
+    assert_eq!(r.prune_ofo(s, 0, true).frames, 1);
+    r.commit_report();
+    assert!(!r.has_pending_report() && r.anchors.is_empty() && !r.rooted && r.pending_first.is_none());
+    r.read(&mut [0; 6]);
 
     for cap in [61, 64, 256] {
         let (start, mut r) = (Seq(u32::MAX - 40), Window::new(Seq(u32::MAX - 40), cap));

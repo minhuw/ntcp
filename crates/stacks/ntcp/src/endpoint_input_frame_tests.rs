@@ -207,6 +207,37 @@ fn device_frames_collapse_cannot_copy_are_pruned_from_the_top_and_resent() {
     assert_eq!((&out[..read], LIVE.get()), (&data[..], 0));
 }
 
+// The FIN waits in the adapter with the report of the segment beyond the gap, the device's frames run
+// short, and the FIN is given back unsent. What it reported is gone then, and nothing may ask for it.
+#[test]
+fn an_output_given_back_after_a_prune_brings_no_report_of_what_was_pruned() {
+    let mode = Mode::Frame(2000);
+    for sack in [true, false] {
+        let cfg = EndpointConfig { max_connections: 8, max_listeners: 2, connection: ConnectionConfig { mss: 64, sack, send_capacity: 1024, receive_capacity: 16 * 2304, nagle: false, ..Default::default() }, ..Default::default() };
+        let (mut a, mut b) = (make_endpoint(cfg.clone(), 1, 0), make_endpoint(cfg, 2, 0));
+        b.enable_output_reservations_with_packet_bytes(8, 1480, None).unwrap();
+        let (l, c) = (b.listen(addr4(2, 8080), 4).unwrap(), a.connect(0, addr4(1, 40000), addr4(2, 8080)).unwrap());
+        pump(&mut a, &mut b, mode, 0); let s = b.accept(l).unwrap();
+        let data: Vec<u8> = (0..640).map(|i| (i % 251) as u8).collect(); a.write(c, &data).unwrap();
+        let segs = packets(&mut a, 0);
+        input(&mut b, mode, 0, segs[2].0, &segs[2].1).unwrap();
+        b.shutdown(s).unwrap();
+        let mut header = [0; 256];
+        let fin = loop { match b.poll_transmit_attempt(1, &mut header, 16, None).unwrap() { (_, Some(attempt)) => break attempt, (true, None) => {}, _ => panic!("no FIN") } };
+        assert_eq!((header[13] & 1, b.prune_device_frames(1), LIVE.get()), (1, 1, 0));
+        assert!(b.discard_unsubmitted(1, fin, None, DropReason::NeighFailed).unwrap());
+        b.slot(s).unwrap().connection.receive_queue().debug_check();
+        for i in [3, 0] { input(&mut b, mode, 2, segs[i].0, &segs[i].1).unwrap(); }
+        let mut now = 0;
+        while a.acknowledged(c).unwrap() < data.len() as u64 || a.state(c).unwrap() != State::CloseWait {
+            now += 10_000; a.on_timeout(now, 32).unwrap(); b.on_timeout(now, 32).unwrap(); pump(&mut a, &mut b, mode, now);
+            assert!(now < 100_000_000, "the exchange doesn't go on, SACK {sack}");
+        }
+        let (mut out, mut read) = ([0; 640], 0); while read < 640 { read += b.read(s, &mut out[read..]).unwrap(); }
+        assert_eq!((&out[..], LIVE.get()), (&data[..], 0));
+    }
+}
+
 struct ManagedPair { a: Endpoint, b: Endpoint, paths: SimpleProvider, l: ListenerId, client: ConnectionId, mode: Mode }
 impl ManagedPair {
     fn new(mode: Mode, reuse_tw: bool) -> Self {

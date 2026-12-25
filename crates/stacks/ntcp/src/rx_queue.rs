@@ -567,10 +567,18 @@ impl RxQueue {
         }
     }
 
+    /// Gives back what an output took that never left. While it waited a prune can have dropped what it
+    /// reports, so a note or a D-SACK comes back only if the queue still holds what it tells of.
     pub(crate) fn restore_output(&mut self, undo: RxOutputUndo) -> bool {
-        (self.reported, self.dsack, self.report_debt, self.pending_first) =
-            (undo.reported, undo.dsack, undo.report_debt, undo.pending_first);
-        undo.anchor.is_some_and(|a| { self.rooted = true; self.anchors.insert(a) })
+        (self.reported, self.report_debt) = (undo.reported, undo.report_debt);
+        let edge = self.read + self.readable as u64;
+        self.dsack = undo.dsack.filter(|&(left, right)| {
+            self.offset(left).is_none_or(|o| o < edge) || self.block_at(left).is_some_and(|(_, end)| !right.after(end))
+        });
+        let noted = undo.anchor.filter(|&a| self.run_at(a).is_some())
+            .is_some_and(|a| { self.rooted = true; self.anchors.insert(a) });
+        self.pending_first = undo.pending_first.filter(|&s| self.pending(s)).or_else(|| self.find_pending(self.read));
+        noted
     }
 
     pub(crate) fn commit_sack(&mut self, first: (u32, u32)) {
@@ -607,15 +615,44 @@ impl RxQueue {
     #[inline(never)]
     fn commit_anchored_report(&mut self) -> bool {
         self.report_debt = self.report_debt.saturating_sub(1);
-        let Some(anchor) = self.report_anchor() else { return false };
-        let Some(offset) = self.offset(anchor) else { return false };
-        if !self.anchors.remove(&offset) { return false; }
-        if self.pending_first == Some(anchor) { self.pending_first = self.find_pending(offset + 1); }
+        let (edge, before) = (self.read + self.readable as u64, self.anchors.len());
+        // The number of this ACK answers every segment below it.
+        while self.anchors.first().is_some_and(|&anchor| anchor < edge) { self.anchors.pop_first(); }
+        if let Some(anchor) = self.report_anchor()
+            && let Some(offset) = self.offset(anchor)
+            && self.anchors.remove(&offset)
+            && self.pending_first == Some(anchor)
+        {
+            self.pending_first = self.find_pending(offset + 1);
+        }
         self.shed();
-        true
+        self.anchors.len() != before
     }
 
+    /// The cumulative ACK moves: it answers the segments below it, and of what lies beyond the gaps that
+    /// are left each run needs one report if it has a segment without one. A block tells a whole run, so
+    /// more would repeat an ACK that has nothing new to say, or take the report of another run.
+    fn settle_reports(&mut self) {
+        let edge = self.read + self.readable as u64;
+        let (runs, mut told, mut owed) = (&self.runs, edge, 0usize);
+        self.anchors.retain(|&anchor| {
+            if anchor < edge { return true; }
+            if anchor < told { return false; }
+            let end = runs.range(..=anchor).next_back().map(|(_, &end)| end).filter(|&end| end > anchor);
+            debug_assert!(end.is_some(), "a note without its segment");
+            // Without its segment a note has nothing to tell.
+            let Some(end) = end else { return false };
+            told = end;
+            owed += 1;
+            true
+        });
+        self.report_debt = self.report_debt.min(owed.max(1));
+        self.pending_first = self.find_pending(self.read);
+    }
+
+    /// The first report that is still to be made from `offset` on. What the number answers needs none.
     fn find_pending(&self, offset: u64) -> Option<Seq> {
+        let offset = offset.max(self.read + self.readable as u64);
         if self.occupied() == 0 || self.report_debt == 0 { return None; }
         Some(self.seq(*self.anchors.range(offset..).next()?))
     }
@@ -977,6 +1014,7 @@ impl RxQueue {
         //# one and only one copy of the control will be acted upon
         if self.fin_sequence == Some(self.next()) { self.eof = true; outcome.fin = true; }
         outcome.advanced = self.next() != previous_next;
+        if outcome.advanced { self.settle_reports(); }
         self.latest = None;
         if !outcome.advanced && len != 0 {
             let offset = u64::from(sequence.distance_from(self.read_base));
@@ -1244,6 +1282,7 @@ impl RxQueue {
         let held = runs.last().map_or(edge, |r| r.1);
         for &a in &self.anchors { assert!(a >= self.read && a < held && (a < edge || self.run_at(a).is_some())); }
         assert!(self.rooted || (self.ofo.is_empty() && self.runs.is_empty() && self.anchors.is_empty()));
+        assert!(self.pending_first.is_none_or(|first| self.pending(first)));
     }
 
     pub(crate) fn byte_at(&self, seq: Seq) -> Option<u8> {

@@ -5967,7 +5967,6 @@ impl Connection {
         if undo.restored_eof_ack
             && self.last_ack_sent == self.receive.next()
             && self.unacked_segments == 0
-            && !(self.sack_send && self.receive.has_pending_report())
         {
             self.ack_pending = false;
             self.ack_deadline = None;
@@ -21054,7 +21053,7 @@ impl Connection {
         //# <ACK>s have been delayed.
         self.last_ack_sent = self.receive.next();
         self.ack_nomem = false;
-        self.ack_pending = self.sack_send && (sack_limited || self.receive.has_pending_report());
+        self.ack_pending = self.receive.has_pending_report() || self.sack_send && sack_limited;
         self.ack_deadline = None;
         self.unacked_segments = 0;
         self.unacked_bytes = 0;
