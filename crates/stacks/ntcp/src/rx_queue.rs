@@ -1034,9 +1034,9 @@ const COLLAPSE_CHUNK: usize = 4096;
 type Collapsed = alloc::vec::Vec<(u64, RxFrame, bool)>;
 
 fn collapse_frames(sources: Collapsed) -> Result<(Collapsed, u32), Collapsed> {
-    let total: usize = sources.iter().map(|(_, f, _)| f.len()).sum();
+    let mut left: usize = sources.iter().map(|(_, f, _)| f.len()).sum();
     let mut out = Collapsed::new();
-    if out.try_reserve_exact(total.div_ceil(COLLAPSE_CHUNK) + sources.len()).is_err() { return Err(sources); }
+    if out.try_reserve_exact(left.div_ceil(COLLAPSE_CHUNK) + sources.len()).is_err() { return Err(sources); }
     let (mut freed, mut chunk): (u32, Option<(u64, alloc::vec::Vec<u8>, bool)>) = (0, None);
     let mut sources = sources.into_iter();
     while let Some((mut start, mut frame, push)) = sources.next() {
@@ -1044,8 +1044,7 @@ fn collapse_frames(sources: Collapsed) -> Result<(Collapsed, u32), Collapsed> {
             if chunk.as_ref().is_none_or(|(_, b, _)| b.len() == COLLAPSE_CHUNK) {
                 if let Some((at, b, p)) = chunk.take() { out.push((at, RxFrame::from_vec(b), p)); }
                 let mut bytes = alloc::vec::Vec::new();
-                let size = COLLAPSE_CHUNK.min(frame.len() + sources.as_slice().iter().map(|s| s.1.len()).sum::<usize>());
-                if bytes.try_reserve_exact(size).is_err() {
+                if bytes.try_reserve_exact(COLLAPSE_CHUNK.min(left)).is_err() {
                     out.push((start, frame, push));
                     out.extend(sources);
                     return Ok((out, freed));
@@ -1057,6 +1056,7 @@ fn collapse_frames(sources: Collapsed) -> Result<(Collapsed, u32), Collapsed> {
             bytes.extend_from_slice(&frame[..take]);
             *marked |= push;
             frame.advance(take);
+            left -= take;
             start += take as u64;
         }
         freed += 1;
@@ -1334,6 +1334,29 @@ mod tests {
             let q = &self.queue; q.debug_check();
             let live = usize::try_from(self.live).unwrap();
             assert!(live >= q.frames + q.inorder.capacity() * size_of::<RxFrame>() && live <= q.storage(), "{live}");
+        }
+    }
+
+    /// Each chunk is as large as what is left allows, wherever in a frame it begins, and no larger.
+    #[test]
+    fn collapsed_chunks_are_full_and_the_last_one_fits_the_rest() {
+        let mut s = 0x51ed_270b_u32;
+        let mut next = |b: usize| { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s as usize % b };
+        for round in 0..200 {
+            let largest = [100, 1_448, 4_096, 9_000][round % 4];
+            let (mut sources, mut bytes) = (Collapsed::new(), Vec::new());
+            for _ in 0..1 + next(40) {
+                let part: Vec<u8> = (0..1 + next(largest)).map(|_| next(256) as u8).collect();
+                sources.push((7 + bytes.len() as u64, heap_frame(&part, next(200)), false));
+                bytes.extend(part);
+            }
+            let count = sources.len() as u32;
+            let (chunks, freed) = collapse_frames(sources).unwrap();
+            assert_eq!((chunks.len(), freed), (bytes.len().div_ceil(COLLAPSE_CHUNK), count));
+            for (i, ((at, frame, _), expected)) in chunks.iter().zip(bytes.chunks(COLLAPSE_CHUNK)).enumerate() {
+                assert_eq!((*at, frame.truesize()), (7 + (i * COLLAPSE_CHUNK) as u64, expected.len()));
+                assert!(frame[..] == *expected);
+            }
         }
     }
 
