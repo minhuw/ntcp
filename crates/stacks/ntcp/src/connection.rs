@@ -14754,12 +14754,38 @@ impl Connection {
         //= reason=Initial SYN window is unscaled; accepted updates are scaled and monotonically maxed. Scaled growth/shrink/zero history and ACK lower bounds across wrap are asserted.
         //# A new state variable MAX.SND.WND is defined as the largest window that the local sender has ever received from its peer. This window may be scaled to a value larger than 65,535 bytes ([RFC1323]).
         self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
-        self.wl1 = seq;
-        self.wl2 = ack;
-        self.clear_shrink_unanswered();
         if blocked_before_or_after {
             self.progress_at = self.now;
             self.persist_unanswered_since = None;
+            if self.persist_interval != 0 {
+                self.end_persist_wait(ack);
+            }
+        }
+        self.wl1 = seq;
+        self.wl2 = ack;
+        self.clear_shrink_unanswered();
+    }
+
+    /// Probes of a zero window have doubled `persist_interval`, up to 60 s, and the wait for the next one
+    /// is in `rto_deadline` if data is in flight. If the window is open now, or the peer has taken data
+    /// with it still closed, the next segment is due one RTO from now at the latest.
+    #[cold]
+    #[inline(never)]
+    fn end_persist_wait(&mut self, ack: Seq) {
+        let rto = self.rto();
+        if self.snd_wnd == 0 {
+            if !ack.after(self.wl2) { return; }
+            self.persist_interval = rto;
+        }
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
+        //= reason=Once the window is open, what is in flight waits for a retransmission timeout at most, and no longer for the interval of the probes.
+        //# If this happens, the sender SHOULD NOT send new data
+        //# (SHLD-15), but SHOULD retransmit normally the old unacknowledged data
+        //# between SND.UNA and SND.UNA+SND.WND (SHLD-16).
+        let due = self.now.saturating_add(rto);
+        let due = self.ecn_pause.map_or(due, |pause| due.max(pause));
+        for at in [&mut self.rto_deadline, &mut self.persist_deadline].into_iter().flatten() {
+            *at = due.min(*at);
         }
     }
 

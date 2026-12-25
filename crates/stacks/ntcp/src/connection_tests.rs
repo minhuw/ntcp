@@ -7083,6 +7083,70 @@ fn persist_uses_updated_rto_once_per_episode() {
     ack_nxt(&mut a, s2 + 2, 0); assert_eq!((a.persist_interval, a.persist_deadline), (a.rto(), Some(s2 + 2 + a.rto())));
 }
 
+// The first eight octets are in flight when the window closes, and six probes find it closed. The next one is 60 s away.
+fn probed_six_times_with_data_in_flight(data: &[u8]) -> (Connection, Seq, u64) {
+    let (mut a, _) = pair(config(64, 8), 100); assert_eq!(&send_w(&mut a, 40, data).p[..], b"abcdefgh");
+    let una = a.snd_una; ack_a(&mut a, 50, una, 0);
+    let (rto, mut at) = (a.rto(), 0);
+    for n in 1..=6 {
+        at = fire_rto(&mut a); assert_eq!(&tx(&mut a, at).p[..], b"a"); ack_a(&mut a, at + 1, una, 0);
+        let wait = (rto << n).min(60_000_000);
+        assert_eq!((a.rto(), a.persist_interval, a.rto_deadline), (rto, wait, Some(at + wait)));
+    }
+    (a, una, at + 1)
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
+//= type=test
+//= reason=When a zero window opens, data in flight is sent again after one RTO, however long the wait for the next probe still is. An earlier deadline stays, and so does a longer pause for ECN.
+//# If this happens, the sender SHOULD NOT send new data
+//# (SHLD-15), but SHOULD retransmit normally the old unacknowledged data
+//# between SND.UNA and SND.UNA+SND.WND (SHLD-16).
+#[test]
+fn a_lost_segment_waits_one_rto_when_a_zero_window_opens() {
+    let (mut a, una, now) = probed_six_times_with_data_in_flight(b"abcdefgh"); let rto = a.rto();
+    ack_a(&mut a, now, una, 64);
+    assert_eq!((a.persist_interval, a.loss_timer), (0, Some((LossTimer::Rto, now + rto))));
+    let at = fire_rto(&mut a); assert_eq!(&tx(&mut a, at).p[..], b"a");
+    ack_a(&mut a, at + 1, s_add(una, 1), 64); assert_eq!(&tx(&mut a, at + 1).p[..], b"bcdefgh");
+
+    let (mut a, una, _) = probed_six_times_with_data_in_flight(b"abcdefgh"); let probe = a.rto_deadline.unwrap();
+    ack_a(&mut a, probe - 1, una, 64); assert_eq!(a.rto_deadline, Some(probe));
+
+    let (mut a, una, now) = probed_six_times_with_data_in_flight(b"abcdefgh");
+    a.ecn_pause = Some(now + 3 * rto); ack_a(&mut a, now, una, 64); assert_eq!(a.rto_deadline, Some(now + 3 * rto));
+}
+
+//= https://www.rfc-editor.org/rfc/rfc6298#section-5
+//= type=test
+//= reason=An octet of a probe that is acknowledged while more is in flight restarts the timer, and the interval of the probes with it. An ACK of nothing new leaves both.
+//# (5.3) When an ACK is received that acknowledges new data, restart the
+//# retransmission timer so that it will expire after RTO seconds
+//# (for the current value of RTO).
+#[test]
+fn a_probe_that_is_taken_starts_the_interval_again() {
+    let (mut a, una, _) = probed_six_times_with_data_in_flight(b"abcdefgh");
+    let at = fire_rto(&mut a); assert_eq!(&tx(&mut a, at).p[..], b"a");
+    ack_a(&mut a, at + 1, s_add(una, 1), 0); let rto = a.rto();
+    assert_eq!((a.persist_interval, a.rto_deadline), (rto, Some(at + 1 + rto)));
+    for n in 1..=3 {
+        let at = fire_rto(&mut a); assert_eq!(&tx(&mut a, at).p[..], b"b"); ack_a(&mut a, at + 1, s_add(una, 1), 0);
+        assert_eq!((a.persist_interval, a.rto_deadline), (rto << n, Some(at + (rto << n))));
+    }
+}
+
+// All that was in flight is acknowledged with the window still closed, and more is queued.
+#[test]
+fn the_next_probe_is_one_rto_away_when_the_peer_has_taken_all() {
+    for early in [false, true] {
+        let (mut a, una, now) = probed_six_times_with_data_in_flight(b"abcdefghijkl"); let probe = a.rto_deadline.unwrap();
+        let now = if early { probe - 1 } else { now };
+        ack_a(&mut a, now, s_add(una, 8), 0); let rto = a.rto();
+        let due = if early { probe } else { now + rto };
+        assert_eq!((a.flight(), a.persist_interval, a.rto_deadline, a.persist_deadline), (0, rto, None, Some(due)));
+    }
+}
+
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4.2
 //= type=test

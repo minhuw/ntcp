@@ -2693,7 +2693,7 @@
       "section": "3.8.6",
       "quote": "If this happens, the sender SHOULD NOT send new data (SHLD-15), but SHOULD retransmit normally the old unacknowledged data between SND.UNA and SND.UNA+SND.WND (SHLD-16).",
       "status": "covered",
-      "reason": "Preserved existing SHLD-15/SHLD-16 obligation and source/test annotations. When peer shrinks window below flight, fresh-data usable credit saturates to 0 while RTO retransmission repairs old unacknowledged bytes inside [SND.UNA, SND.UNA + SND.WND).",
+      "reason": "Preserved existing SHLD-15/SHLD-16 obligation and source/test annotations. When peer shrinks window below flight, fresh-data usable credit saturates to 0 while RTO retransmission repairs old unacknowledged bytes inside [SND.UNA, SND.UNA + SND.WND). When a zero window opens, end_persist_wait brings the resend forward to one RTO from then; before, it kept the deadline of the next probe (a_lost_segment_waits_one_rto_when_a_zero_window_opens).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::let boundary = if self.consecutive_timeouts != 0 {",
@@ -2811,7 +2811,7 @@
       "section": "3.8.6.1",
       "quote": "The transmitting host SHOULD send the first zero-window probe when a zero window has existed for the retransmission timeout period (SHLD-29) (Section 3.8.1), and SHOULD increase exponentially the interval between successive probes (SHLD-30).",
       "status": "covered",
-      "reason": "Preserved existing SHLD-29/SHLD-30 obligation and source/test annotations. Initial persist_interval starts at current RTO and doubles after each committed probe up to the 60 s cap.",
+      "reason": "Preserved existing SHLD-29/SHLD-30 obligation and source/test annotations. Initial persist_interval starts at current RTO and doubles after each committed probe up to the 60 s cap. When the peer takes data and its window stays zero, the interval starts again at one RTO, and the next probe is due one RTO later at the latest (a_probe_that_is_taken_starts_the_interval_again, the_next_probe_is_one_rto_away_when_the_peer_has_taken_all).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::self.persist_interval = self",
