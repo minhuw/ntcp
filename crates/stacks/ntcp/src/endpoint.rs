@@ -5251,11 +5251,12 @@ impl Endpoint {
         debug_assert_eq!(reserved, self.is_output_reserved(self.id(index)));
         let slot = self.slots[index].as_mut().unwrap();
         self.timer_turn.refresh(&mut self.deadlines, index, slot, reserved, finish);
-        if reserved {
-            return;
-        }
         if slot.application_events_pending() {
             self.events.push(index);
+        }
+        // Only its output waits for the reservation's end, not what it has to tell.
+        if reserved {
+            return;
         }
         slot.queue_output(&mut self.output, index);
         if self.fast_path_egress_armed != 0 {
@@ -5268,6 +5269,10 @@ impl Endpoint {
         self.refresh_walk(index, finish);
         if let Some(slot) = self.slots[index].as_mut() {
             slot.connection.settle_refresh_work();
+            // Here and not in the walk, which ends early if the output is reserved.
+            if slot.application_events_pending() {
+                self.events.push(index);
+            }
             if self.fast_path_egress_armed != 0 {
                 self.fast_path_try_arm_slot_if_armed(index, false);
             }
@@ -5478,9 +5483,6 @@ impl Endpoint {
         }
         let slot = self.slots[index].as_ref().unwrap();
         self.timer_turn.refresh(&mut self.deadlines, index, slot, false, finish);
-        if slot.application_events_pending() {
-            self.events.push(index);
-        }
         if (slot.mapped && state != State::Closed && !slot.connection.output_idle())
             || (state == State::Closed && !slot.closed_output_drained)
         {

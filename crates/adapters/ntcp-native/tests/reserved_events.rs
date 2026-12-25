@@ -188,3 +188,21 @@ fn shutdown_close_abort_listener_close_and_child_accept_respect_reservation() {
     for _ in 0..3 { pair.step(); events.extend(drain_events(&mut pair.server)); }
     assert_eq!((count_event(&events, Event::Acceptable(pair.listener)), count_event(&events, Event::Connected(server))), (0, 1));
 }
+
+/// A write is refused for room while the connection's frame waits for the device. Room is told at once, not when the
+/// device takes the frame.
+#[test]
+fn room_for_a_writer_is_told_while_its_frame_waits_for_the_device() {
+    for mode in [TxMode::Block, TxMode::Down] {
+        let mut pair = Pair::new();
+        let (client, _) = pair.connect_drained(true);
+        pair.client.set_send_buffer(client, 8_192).unwrap();
+        pair.client_ctrl.set_tx_mode(mode);
+        write_all(&mut pair.client, client, &[3; 65_536]);
+        pair.client.drive_step(pair.now, BUDGET);
+        assert!(drain_events(&mut pair.client).is_empty() && pair.to_server.is_empty());
+        pair.client.set_send_buffer(client, 65_536).unwrap();
+        assert_eq!(drain_events(&mut pair.client), [Event::Writable(client)], "{mode:?}");
+        assert!(write_ok(&mut pair.client, client, &[4; 8_192]) > 0);
+    }
+}

@@ -121,6 +121,26 @@ fn push_triggers_arp_resolution_and_delay_deadline() {
     assert_eq!(a.network.next_deadline(), Some(now + 5 * SECOND));
 }
 
+/// The neighbor has gone silent, so a connection's frame waits for its address, a second for each question. A refused
+/// writer that has room meanwhile is due at once, and not only when the frame is off.
+#[test]
+fn room_for_a_writer_is_told_while_its_frame_waits_for_an_address() {
+    let (mut a, mut b, client, _, mut now) = connected_pair(eth_arp_config(IP_A, MAC_A, None));
+    run(&mut a, &mut b, &mut now, 50, SECOND);
+    while a.network.try_write(client, &[1; 1_000], WriteOptions::default()).is_ok() {}
+    let asked = loop {
+        a.step(now);
+        if arps(&a.sent()).iter().any(|(to, _)| *to == ntcp_ethernet::BROADCAST) { break now; }
+        now = a.network.next_deadline().unwrap();
+    };
+    drain_events(&mut a.network);
+    a.network.set_send_buffer(client, 65_536).unwrap();
+    assert_eq!(a.network.next_deadline(), Some(now));
+    let report = a.drive(now);
+    assert!(report.events_pending && !report.more_work && a.network.next_deadline() == Some(now + SECOND), "{report:?}");
+    assert_eq!(drain_events(&mut a.network), [Event::Writable(client)]);
+}
+
 #[test]
 fn silent_peer_fails_resolution_and_aborted_held_records_drain() {
     let silent = Ipv4Addr::new(10, 0, 0, 9);

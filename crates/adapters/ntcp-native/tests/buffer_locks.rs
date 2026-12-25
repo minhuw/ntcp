@@ -135,7 +135,7 @@ fn buffer_getters_validation_and_receive_limit_vs_budget() {
 
 // 2. Memory throttling & Writable wakeups.
 
-struct MemSetup { server: Network<Wire>, client: Network<Wire>, dialers: Vec<ConnId>, accepted: Vec<ConnId>, now: u64 }
+struct MemSetup { server: Network<Wire>, client: Network<Wire>, server_ctrl: WireControl, dialers: Vec<ConnId>, accepted: Vec<ConnId>, now: u64 }
 impl MemSetup {
     fn open(server_cap: Option<usize>, headroom: Option<(usize, usize)>, count: usize) -> Self {
         let (sip, cip): (IpAddr, IpAddr) = ([198, 18, 0, 1].into(), [198, 18, 0, 2].into());
@@ -153,10 +153,11 @@ impl MemSetup {
         };
         let s_cap = server_cap.unwrap_or_else(|| { let (o, e) = headroom.unwrap_or((4, 4 * 70 * 65536)); bcap(sip, &near, o, e) });
         let c_cap = bcap(cip, &far, 4, 4 * 70 * 65536);
+        let server_ctrl = near.ctrl();
         let (mut server, mut client) = (make(sip, near, s_cap), make(cip, far, c_cap));
         let listener = server.listen(7000, 4).unwrap();
         let dialers = (0..count).map(|_| client.connect(SocketAddr::new(sip, 7000)).unwrap()).collect();
-        let mut s = Self { server, client, dialers, accepted: Vec::new(), now: 0 };
+        let mut s = Self { server, client, server_ctrl, dialers, accepted: Vec::new(), now: 0 };
         while s.accepted.len() < count {
             s.drive_server(BUDGET64, 20_000); s.drive_client(BUDGET64, 20_000);
             match s.server.accept(listener) { Ok(id) => s.accepted.push(id), Err(e) => assert!(e.is_would_block(), "{e:?}") }
@@ -277,6 +278,34 @@ fn a_read_after_the_drain_is_due_when_it_lets_a_writer_go_on() {
     for (stamps, own) in [(false, false), (true, false), (false, true), (true, true)] {
         assert_eq!(run(Some(charge + 1_000), stamps, own), charge);
     }
+}
+
+/// The same read, and the writer's own frame waits for a full device. The writer hears of the memory at once.
+#[test]
+fn a_writer_whose_frame_waits_for_the_device_hears_of_returned_memory() {
+    let data = pattern(32_768);
+    let run = |cap: Option<usize>| -> usize {
+        let mut s = MemSetup::open(cap, None, 2);
+        let (reader, writer) = (s.accepted[0], s.accepted[1]);
+        s.server.set_receive_buffer(reader, 1 << 20).unwrap();
+        s.server.set_send_buffer(writer, 131_072).unwrap();
+        assert_eq!(write_ok(&mut s.client, s.dialers[0], &data), data.len());
+        for _ in 0..64 { s.drive_client(BUDGET64, 20_000); s.drive_server(BUDGET64, 20_000); }
+        s.server_ctrl.set_blocked(true);
+        write_ok(&mut s.server, writer, b"held");
+        s.drive_server(BUDGET64, 20_000);
+        let charge = s.server.stack_counters().buffer_bytes;
+        if cap.is_none() { return charge; }
+        while s.server.try_write(writer, &data, WriteOptions::default()).is_ok() {}
+        assert!(s.server.stack_counters().memory_throttled_writes != 0 && drain_events(&mut s.server).is_empty());
+
+        assert_eq!(read_all(&mut s.server, reader).len(), data.len());
+        assert_eq!(drain_events(&mut s.server), [Event::Writable(writer)]);
+        assert!(write_ok(&mut s.server, writer, &data) > 0);
+        charge
+    };
+    let charge = run(None);
+    assert_eq!(run(Some(charge + 1_000)), charge);
 }
 
 // 3. Aborts free send storage immediately while TX is blocked and send RSTs later.

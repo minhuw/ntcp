@@ -2547,6 +2547,24 @@ fn buffer_quotas_inheritance_cork_lowat_admission_pmtud_and_autocork() {
     assert_eq!(a.write(client, &[1; 10]), Ok(10)); packets(&mut a, 0); assert!(a.write(client, &[2; 10]) == Ok(10) && !a.should_autocork(client, 0, 0).unwrap());
 }
 
+// The device reports a timestamp while it doesn't take the connection's next frame.
+#[test]
+fn a_connection_whose_output_is_reserved_reports_its_events_at_once() {
+    let (mut a, mut b, _, client, _) = est();
+    a.set_tx_timestamp_capacity(client, 1).unwrap();
+    let request = TxTimestampRequest { cookie: 1, hardware_transmit: true, ..Default::default() };
+    a.write_with_timestamp(client, b"x", false, false, None, request).unwrap();
+    let (sent, bytes) = poll_one(&mut a, 1).unwrap();
+    b.input(1, sent.ip, &bytes).unwrap();
+    pump(&mut a, &mut b, 2);
+    a.write(client, b"y").unwrap();
+    a.enable_output_reservations().unwrap();
+    assert!(a.poll_reserved_transmit(4, &mut [0; 2048], 64).unwrap().1.is_some() && a.is_output_reserved(client));
+    drain_ev(&mut a);
+    a.report_tx_timestamp(sent.tx_timestamp.unwrap(), TxTimestampSource::Hardware, 7, TxTimestampClock::RealtimeNanoseconds).unwrap();
+    assert!(has_ev(&mut a, |ev| matches!(ev, Event::Connection(id, e) if *id == client && e.tx_timestamps)));
+}
+
 #[test]
 fn tx_and_rx_timestamp_lifecycle_validation_and_listener_inheritance() {
     use {TxTimestampClock as Clk, TxTimestampOutcome as Out, TxTimestampSource as Src, TxTimestampStage as Stg};

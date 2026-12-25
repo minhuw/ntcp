@@ -76,6 +76,19 @@ fn cookie_less_authorization_matrix_ipv4_ipv6() {
     assert_eq!(cells, 112);
 }
 
+// An early accept has the data of the SYN to tell of, also while the SYN-ACK waits for the device. Until the handshake is
+// complete a refresh of the connection takes the longer way, unlike in
+// `a_connection_whose_output_is_reserved_reports_its_events_at_once`.
+#[test]
+fn an_early_accept_reports_its_data_while_the_syn_ack_is_reserved() {
+    let (mut ep, l, local, remote) = prot_ep(false, 1, true);
+    let id = inject(&mut ep, local, remote, "absent", b"early");
+    assert!(ep.poll_reserved_transmit(0, &mut [0; 2048], 64).unwrap().1.is_some() && ep.is_output_reserved(id));
+    while ep.next_event().is_some() {}
+    assert_eq!(ep.accept(l), Ok(id));
+    assert!(matches!(ep.next_event(), Some(Event::Connection(of, e)) if of == id && e.readable));
+}
+
 //= https://www.rfc-editor.org/rfc/rfc7413#section-4.2
 //= type=test
 //= reason=Application-protected admissions reuse pending plus reset-debt quota; accepting/reading and a reset do not create new admission credit.
