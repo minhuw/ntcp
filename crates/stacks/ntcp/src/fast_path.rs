@@ -7182,6 +7182,41 @@ mod tests {
         }
     }
 
+    // One batch brings two segments on the fast path, before any ACK goes out, and then the first of
+    // them once more with a new ACK. It counts as on the general path. Without timestamps the fast path
+    // does not keep which ACK it sent last, so the connection takes RCV.NXT - 1 for it when it leaves.
+    // That is too high, and until the next ACK goes out the first segment is only old.
+    #[test]
+    fn a_repeated_segment_counts_after_the_fast_path_if_the_last_ack_sent_is_known() {
+        for ts in [false, true] {
+            let mut fx = Fx::armed(ts, false);
+            fx.t += 10_000;
+            let (sent, (una, end, _)) = (fx.t, fx.tx(64));
+            fx.t += 100;
+            let first = fx.c_seq;
+            for _ in 0..2 {
+                assert!(matches!(fx.rx_data(&[0x11; 64]), FastPathPipeRxOutcome::FastData { payload_len: 64, .. }));
+            }
+            let stamp = fx.ts_opt();
+            let again = build_cli_seg(first, end, ACK | PSH, fx.peer_wnd, stamp, &[0x11; 64]);
+            assert_eq!(
+                fx.srv.fast_path_rx_accept_pipelined(fx.slot, fx.t as u32, fx.key, &again),
+                FastPathPipeRxOutcome::SlowPath(FastPathRxFallbackReason::SeqOutOfOrder)
+            );
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(una, end, sent, &[0x22; 64], 0)]) == Done);
+            fx.srv.input(fx.t, c2s_ip(), &again).unwrap();
+            let snd_una = |fx: &Fx| fx.conn().fast_path_test_seq_state().1;
+            assert_eq!(snd_una(&fx), Seq(if ts { end } else { una }));
+            assert_eq!(drain_tx(&mut fx.srv, fx.t).len(), 1);
+
+            // The second one ends at RCV.NXT, which the ACK just sent names, so it counts either way.
+            let stamp = fx.ts_opt();
+            let again = build_cli_seg(first.wrapping_add(64), end, ACK | PSH, fx.peer_wnd, stamp, &[0x11; 64]);
+            fx.srv.input(fx.t, c2s_ip(), &again).unwrap();
+            assert_eq!(snd_una(&fx), Seq(end));
+        }
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc7323#section-5.4
     //= type=test
     //= reason=Exercises per-tick timestamp byte budget enforcement across fast_path_tx_reply_prepare_pipelined, fast_path_tx_reply_with, and fast_path_tx_multi_prepare_pipelined plus cold-sync accounting and next-tick reset.

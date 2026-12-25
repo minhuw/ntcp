@@ -117,3 +117,34 @@ fn refused_acks_without_an_answer_are_counted() {
     let counts = p.b.loss_counters();
     assert_eq!((counts.acks_skipped_seq, counts.acks_skipped_paws), (2, 1));
 }
+
+// The client's FIN comes once more and acknowledges the server's. In LAST-ACK that ends the
+// connection: the segment has been used, nothing is sent, and neither work nor a timer is left. In
+// CLOSING it is refused as before, and its answer goes out from TIME-WAIT.
+#[test]
+fn a_repeated_fin_closes_silently_and_is_answered_from_time_wait() {
+    for closing in [false, true] {
+        let mut p = Pair::new(); packets(&mut p.b, 3_000);
+        let first = p.next.acknowledgment;
+        if closing { p.b.shutdown(p.server).unwrap(); assert_eq!(packets(&mut p.b, 3_000).len(), 1); }
+        assert_eq!(p.with(|h| h.flags |= wire::FIN, &[]), []);
+        if !closing { p.b.shutdown(p.server).unwrap(); }
+        packets(&mut p.b, 3_000);
+        assert_eq!(p.b.state(p.server), Ok(if closing { State::Closing } else { State::LastAck }));
+
+        let again = |h: &mut wire::Header| { h.flags |= wire::FIN; h.acknowledgment = first.wrapping_add(1); };
+        let dropped = p.with(again, &[]);
+        let sent: Vec<_> = packets(&mut p.b, 3_000).iter().map(|b| seg(b).header).collect();
+        if closing {
+            assert_eq!((p.b.state(p.server), dropped), (Ok(State::TimeWait), vec![DropReason::TcpOldSequence]));
+            assert_eq!(sent.len(), 1);
+            assert_eq!((sent[0].flags, sent[0].sequence), (wire::ACK, first.wrapping_add(1)));
+            assert_eq!(sent[0].acknowledgment, p.next.sequence.wrapping_add(1));
+        } else {
+            assert_eq!((p.b.state(p.server), dropped), (Ok(State::Closed), vec![]));
+            assert_eq!((sent.len(), p.b.next_deadline()), (0, None));
+            let polled = p.b.poll_transmit(3_000, &mut [0; 2_048], 64).unwrap();
+            assert!(polled.packet.is_none() && !polled.more_work);
+        }
+    }
+}

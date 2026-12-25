@@ -5741,7 +5741,7 @@
       "section": "3.10.7.4",
       "quote": "If an incoming segment is not acceptable, an acknowledgment should be sent in reply (unless the RST bit is set, if so drop the segment and return): <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK> o After sending the acknowledgment, drop the unacceptable segment and return.",
       "status": "covered",
-      "reason": "Rejected input leaves receive state unchanged and replies with current ACK; invalid RST is silent. Deliberate difference, as in Linux (tcp_oow_rate_limited): of the refused segments that carry nothing and lie beyond the window or have an old timestamp, one in 500 ms is answered (refused_acks_are_answered_twice_a_second).",
+      "reason": "Rejected input leaves receive state unchanged and replies with current ACK; invalid RST is silent. Deliberate difference, as in Linux (tcp_sequence): the ACK, window and SACK blocks of a refused segment count if it has data or a FIN, begins before RCV.NXT and ends at or after the last ACK sent; its text does not (the_ack_of_a_refused_segment_counts_if_it_repeats_the_last_data). Deliberate difference, as in Linux (tcp_oow_rate_limited): of the refused segments that carry nothing and lie beyond the window or have an old timestamp, one in 500 ms is answered (refused_acks_are_answered_twice_a_second).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class(",
@@ -6733,7 +6733,7 @@
       "section": "A.2",
       "quote": "There are cases where the TCP sequence number validation rules can prevent ACK fields from being processed. This can result in connection issues, as described in [64], which includes descriptions of potential problems in conditions of simultaneous open, self-connects, simultaneous close, and simultaneous window probes. The document also describes potential changes to the TCP specification to mitigate the issue by expanding the acceptable sequence numbers. In Internet usage of TCP, these conditions rarely occur. Common operating systems include different alternative mitigations, and the standard has not been updated yet to codify one of them, but implementers should consider the problems described in [64].",
       "status": "context",
-      "reason": "Informational pointer to expired draft [64] on rare sequence-number validation corner cases (simultaneous open, self-connect, simultaneous close, simultaneous window probes); explicitly states the standard has not been updated to codify a mitigation."
+      "reason": "Informational pointer to expired draft [64] on rare sequence-number validation corner cases (simultaneous open, self-connect, simultaneous close, simultaneous window probes); explicitly states the standard has not been updated to codify a mitigation. ntcp takes that of Linux: the ACK of a segment that repeats the last data counts (Connection::input_refused_ack)."
     },
     {
       "id": "9293-A.3-context-1",

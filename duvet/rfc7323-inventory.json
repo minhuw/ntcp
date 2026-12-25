@@ -1067,7 +1067,7 @@
       "section": "5.3",
       "quote": "R2) If the segment is outside the window, reject it (normal TCP processing).",
       "status": "covered",
-      "reason": "After PAWS, Connection::input_slow (connection.rs:11052-11209) and time_wait::Record::input (time_wait.rs:121-126) perform normal RFC 793/9293 receive-window acceptability checks and reject out-of-window segments with an ACK (silent for RST) and drop. Verified in connection_tests.rs::receive_acceptability_edges_trim_duplicates_and_wrap and timestamp_credit_staleness_and_paws_expiry_matrix (line 9321).",
+      "reason": "After PAWS, Connection::input_slow (connection.rs:11052-11209) and time_wait::Record::input (time_wait.rs:121-126) perform normal RFC 793/9293 receive-window acceptability checks and reject out-of-window segments with an ACK (silent for RST) and drop. A refused segment that repeats the last data updates TS.Recent all the same, as in Linux and in Appendix D, so that the answer echoes the repetition (the_answer_to_a_repeated_segment_echoes_its_time). Verified in connection_tests.rs::receive_acceptability_edges_trim_duplicates_and_wrap and timestamp_credit_staleness_and_paws_expiry_matrix (line 9321).",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-5.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if !acceptable {",

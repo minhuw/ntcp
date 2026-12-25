@@ -11636,22 +11636,7 @@ impl Connection {
                 });
                 return Ok(());
             }
-            if self.timestamps
-                && let Some((value, _)) = segment.options.timestamps
-            {
-                if !recent_valid || Seq(value).after(Seq(self.ts_latest)) {
-                    self.ts_latest = value;
-                }
-                if self.last_ack_sent.at_or_after(seq)
-                    && (!recent_valid || Seq(value).at_or_after(Seq(self.ts_recent)))
-                {
-                    if !recent_valid && self.accecn {
-                        self.cold.accecn.set_last_feedback_tsval(None);
-                    }
-                    self.ts_recent = value;
-                    self.ts_recent_at = now;
-                }
-            }
+            self.record_timestamp(now, segment, recent_valid);
             self.immediate_ack();
             self.cold.time_wait_deadline = Some(
                 now.saturating_add(self.config.timebase.ticks_from_us(self.config.time_wait_us)),
@@ -11785,6 +11770,22 @@ impl Connection {
         //# R2)  If the segment is outside the window, reject it (normal TCP
         //# processing).
         if !acceptable {
+            //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+            //= reason=Deliberate difference from Tables 5 and 6, as in Linux's tcp_sequence: a segment with data or a FIN that begins before RCV.NXT and ends at or after Last.ACK.sent is refused and answered, but its ACK, window and SACK blocks count. A peer that has not heard from this side repeats such a segment, and nothing else may bring its newest ACK. Appendix A.2 asks implementers to consider this problem and points to draft-gont-tcpm-tcp-seq-validation-04.
+            //# After sending the acknowledgment, drop the unacceptable
+            //# segment and return.
+            if len != 0
+                && h.flags & (ACK | RST | SYN) == ACK
+                && next.after(seq)
+                && seq.wrapping_add(len as u32).at_or_after(self.last_ack_sent)
+                && self.synchronized()
+            {
+                self.input_refused_ack(pool, now, segment, recent_valid);
+                // In LAST-ACK that ends the connection, and nobody is left to answer.
+                if self.state == State::Closed {
+                    return Ok(());
+                }
+            }
             if self.sack_send
                 && self.synchronized()
                 && h.flags & (ACK | RST | SYN) == ACK
@@ -12584,6 +12585,64 @@ impl Connection {
         );
     }
 
+    /// The ACK processing for a segment whose text is refused as old. It gets the whole segment,
+    /// because one without its text would count as a duplicate ACK.
+    #[cold]
+    #[inline(never)]
+    fn input_refused_ack(
+        &mut self,
+        pool: &mut TxPool,
+        now: Instant,
+        segment: &Segment<'_>,
+        recent_valid: bool,
+    ) {
+        let h = segment.header;
+        let ack = Seq(h.acknowledgment);
+        // The segment is answered in any case, so that a wrong number needs no challenge ACK.
+        if !self.snd_nxt.at_or_after(ack) || !ack.at_or_after(self.ack_min()) {
+            return;
+        }
+        self.record_timestamp(now, segment, recent_valid);
+        self.last_received = now;
+        if self.keepalive_active() && self.cold.keepalive.is_some() {
+            self.cold.keepalive_probes = 0;
+            self.keepalive_pending = false;
+            self.keepalive_deadline = None;
+        }
+        let ece = if self.accecn {
+            self.input_accecn_feedback(segment)
+        } else {
+            self.classic_ecn_feedback() && h.flags & ECE != 0 && ack.at_or_after(self.snd_una)
+        };
+        let advancing = ack.after(self.snd_una);
+        if !self.process_ack::<false>(pool, segment, ece, false, advancing) {
+            return;
+        }
+        if advancing && self.more && !self.cork && (!self.nagle || !self.minshall_check()) {
+            self.release_corked();
+        }
+        self.arm_work_with_probe(advancing);
+    }
+
+    fn record_timestamp(&mut self, now: Instant, segment: &Segment<'_>, recent_valid: bool) {
+        if self.timestamps
+            && let Some((value, _)) = segment.options.timestamps
+        {
+            if !recent_valid || Seq(value).after(Seq(self.ts_latest)) {
+                self.ts_latest = value;
+            }
+            if self.last_ack_sent.at_or_after(Seq(segment.header.sequence))
+                && (!recent_valid || Seq(value).at_or_after(Seq(self.ts_recent)))
+            {
+                if !recent_valid && self.accecn {
+                    self.cold.accecn.set_last_feedback_tsval(None);
+                }
+                self.ts_recent = value;
+                self.ts_recent_at = now;
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -12845,11 +12904,20 @@ impl Connection {
                 );
             }
         }
-        // Sender side (§3.2.2–§3.2.3 & Appendix A.1–A.2): ignore superseded/reordered
-        // ACKs, then decode 3-bit ACE delta & optional AccECN byte counters.
         let ece = if accecn_third_leg {
             accecn_synack_ce
-        } else if self.cold.accecn.sim_open_synack_ack_pending()
+        } else {
+            self.input_accecn_feedback(segment)
+        };
+        (ece, deferred_accecn_gro_tc)
+    }
+
+    /// Sender side (§3.2.2–§3.2.3 & Appendix A.1–A.2): ignore superseded/reordered
+    /// ACKs, then decode 3-bit ACE delta & optional AccECN byte counters.
+    fn input_accecn_feedback(&mut self, segment: &Segment<'_>) -> bool {
+        let h = segment.header;
+        let ack = Seq(h.acknowledgment);
+        if self.cold.accecn.sim_open_synack_ack_pending()
             && ack.at_or_after(self.snd_una)
         {
             self.cold.accecn.set_sim_open_synack_ack_pending(false);
@@ -12927,8 +12995,7 @@ impl Connection {
             !out.ignored && out.ecn_signal
         } else {
             false
-        };
-        (ece, deferred_accecn_gro_tc)
+        }
     }
 
     /// Build lean RFC 9768 sender feedback input against `snd_una`, `scoreboard`, and
