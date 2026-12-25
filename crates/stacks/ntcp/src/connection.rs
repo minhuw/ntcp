@@ -1305,6 +1305,9 @@ pub(crate) struct ConnectionCold {
     pub(crate) loss_events: crate::LossCounters,
     total_retrans: u64,
     pub(crate) receive_events: crate::memory::ReceiveMemoryEvents,
+    /// If the last stay on the fast path ended with all its places taken, the stream offset up to which
+    /// the peer has to acknowledge before the next one; else 0.
+    pub(crate) fast_path_full_until: u64,
     send_min: usize,
     send_max: usize,
     receive_min: usize,
@@ -2163,6 +2166,7 @@ impl Connection {
                 receive_ip_payload_limit, initial_window, pmtud_policy, route_advice_pending: false,
                 send_ptb_charged: 0, loss_events: crate::LossCounters::default(), total_retrans: 0,
                 receive_events: crate::memory::ReceiveMemoryEvents::default(),
+                fast_path_full_until: 0,
                 send_min: send_sizes.min, send_max: send_sizes.max,
                 receive_min: receive_sizes.min, receive_max: receive_sizes.max,
                 rcvq_space: 0, rcvq_seq: 0,
@@ -21975,16 +21979,6 @@ impl Connection {
             return Err(R::OutputReserved);
         }
         let eff_mss = self.fast_path_eff_mss(path_mtu_payload);
-        let max_fast_window =
-            crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
-        let eff_send_window = self
-            .congestion
-            .cwnd()
-            .min(self.snd_wnd)
-            .min(self.send.capacity().min(u32::MAX as usize) as u32);
-        if eff_mss != 0 && eff_send_window > max_fast_window {
-            return Err(R::WindowExceedsFastCap);
-        }
         if self.sack_recovery.is_some()
             || self.sack_post_rto.is_some()
             || self.prr.is_some()
@@ -22042,6 +22036,20 @@ impl Connection {
             || (self.slow_path && (self.cold.zone.is_some() || self.cold.rcv_up.is_some()))
         {
             return Err(R::SocketOrFeatureIneligible);
+        }
+        // A window above the cap alone keeps nobody off: a connection that never has that much in the
+        // air never misses the room. One that ran out of it may do so again, and each time the exit
+        // copies all that is in the air. So it first sends as much again on the general path, and at
+        // most every second octet is copied.
+        if self.acknowledged < self.cold.fast_path_full_until {
+            let window = self
+                .congestion
+                .cwnd()
+                .min(self.snd_wnd)
+                .min(self.send.capacity().min(u32::MAX as usize) as u32);
+            if window > crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight) {
+                return Err(R::WindowExceedsFastCap);
+            }
         }
         Ok((peer_v4, eff_mss))
     }

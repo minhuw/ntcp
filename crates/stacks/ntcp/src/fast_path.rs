@@ -2322,6 +2322,14 @@ impl Endpoint {
         self.fast_path_live = (self.fast_path_active + self.fast_path_sync_pending) as u32;
         let meta = &mut self.fast_path_cold_meta[index];
         let reason = meta.pending_exit_reason.take().unwrap_or(default_reason);
+        let hot = &self.hot_fast_path[index];
+        if let Some(s) = self.slots[index].as_mut() {
+            s.connection.cold.fast_path_full_until = if pipe_slot_in_flight(hot) >= FAST_PATH_MAX_PIPE_FLIGHT {
+                s.connection.acknowledged() + meta.tx_acked_delta(hot.snd_una) + 2 * u64::from(hot.flight_bytes())
+            } else {
+                0
+            };
+        }
         meta.exits = meta.exits.saturating_add(1);
         meta.last_exit_reason = Some(reason);
         self.fast_path_diag.exits[reason.index()] += 1;
@@ -5516,6 +5524,148 @@ mod tests {
         assert_eq!((fx.srv.transport_info(fx.sid).unwrap().unacked, fx.srv.transport_info(fx.sid).unwrap().ledger_valid), (0, true));
     }
 
+    /// Without TSO 1,024 flights are 1,482,752 octets. A larger window alone keeps nobody off the fast
+    /// path: one repeated segment takes the connection off, and it is back once that is answered. Only
+    /// if it left with all 1,024 in the air does it stay off, until as much again is acknowledged or
+    /// its window fits.
+    #[test]
+    fn a_window_above_the_cap_keeps_only_a_connection_off_that_ran_out_of_flights() {
+        fn repeat_a_segment(fx: &mut Fx) {
+            let data = [0x5a; 1448];
+            fx.t += 50;
+            assert!(matches!(fx.rx_data(&data), FastPathPipeRxOutcome::FastData { .. }));
+            let ts = fx.ts_opt();
+            let old = build_cli_seg(fx.c_seq.wrapping_sub(1448), fx.c_ack, ACK | PSH, fx.peer_wnd, ts, &data);
+            let exits = fx.srv.fast_path_exits()[FastPathExitReason::EndpointColdInput.index()];
+            fx.srv.input(fx.t, c2s_ip(), &old).unwrap();
+            assert_eq!(fx.srv.fast_path_exits()[FastPathExitReason::EndpointColdInput.index()], exits + 1);
+            let _ = drain_tx(&mut fx.srv, fx.t);
+        }
+
+        for (flights, returns, shrinks) in [(1_023usize, true, false), (1_024, false, false), (1_024, false, true)] {
+            let mut fx = Fx::cubic(false, 4 << 20);
+            // Only so that the window opens quickly.
+            fx.srv.fast_path_set_max_flight_payload(u16::MAX);
+            fx.t += 5_000;
+            fx.grow_cwnd_to(2 << 20);
+            fx.srv.fast_path_set_max_flight_payload(0);
+            assert_eq!(fast_path_max_window(fx.hot().mss, fx.srv.fast_path_max_flight_payload()), 1_482_752);
+            repeat_a_segment(&mut fx);
+            assert!(fx.hot().fast_ok());
+            // What this stay has had acknowledged before it fills up doesn't count.
+            fx.tx_ack_round(1448, 100);
+
+            let payload = [0x77; 1448];
+            let sent: Vec<_> = (0..flights).map(|_| fx.tx(1448)).collect();
+            let slices: Vec<_> = sent.iter().map(|&(start, end, _)| flight(start, end, fx.t, &payload, 0)).collect();
+            // A stay may also end first and hand its flights over later.
+            if !shrinks { assert!(fx.srv.fast_path_sync_to_cold_slot_with_reason(fx.slot as usize, FastPathExitReason::ApiControl).is_none()); }
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done);
+            let (end, exits) = (sent[flights - 1].1, fx.srv.fast_path_exits().iter().sum::<u64>());
+            fx.t += 100;
+            fx.cold_ack(end);
+            fx.c_ack = end;
+            assert!(fx.srv.transport_info(fx.sid).unwrap().cwnd > 1_482_752);
+            assert_eq!(fx.hot().fast_ok(), returns, "{flights} flights");
+            if returns { continue; }
+            assert!(!fx.srv.fast_path_candidate_quick(fx.sid) && !fx.srv.fast_path_candidate_with_flights_quick(fx.sid, 16, 16 * 1460));
+            assert_eq!(fx.srv.fast_path_diagnose_graduate_reject(fx.sid, 16, 1460, 16 * 1460, true), FastPathGraduateRejectReason::WindowExceedsFastCap);
+            // It hides no other reason.
+            fx.srv.set_cork(fx.sid, true).unwrap();
+            assert_eq!(fx.srv.fast_path_diagnose_graduate_reject(fx.sid, 16, 1460, 16 * 1460, true), FastPathGraduateRejectReason::SocketOrFeatureIneligible);
+            fx.srv.set_cork(fx.sid, false).unwrap();
+
+            let wide = fx.peer_wnd;
+            if shrinks {
+                fx.peer_wnd = (1_482_752u32 >> ((fx.hot().hot_flags & FAST_PATH_PEER_SCALE_MASK) >> FAST_PATH_PEER_SCALE_SHIFT)) as u16;
+                fx.t += 100;
+                fx.cold_ack(end);
+            } else {
+                for octets in [1_482_751usize, 1] {
+                    assert!(!fx.hot().fast_ok());
+                    fx.t += 100;
+                    fx.srv.on_timeout(fx.t, 16).unwrap();
+                    assert_eq!(fx.srv.write(fx.sid, &vec![0x33; octets]).unwrap(), octets);
+                    while !drain_tx(&mut fx.srv, fx.t).is_empty() {}
+                    fx.c_ack = fx.c_ack.wrapping_add(octets as u32);
+                    fx.t += 100;
+                    fx.cold_ack(fx.c_ack);
+                    assert_eq!(fx.conn().fast_path_test_rack_shape().0, 0);
+                }
+            }
+            assert!(fx.hot().fast_ok());
+            // The next stay ends with room left, so the window may be as large as it likes.
+            fx.peer_wnd = wide;
+            fx.t += 100;
+            assert!(matches!(fx.rx_data(&[1]), FastPathPipeRxOutcome::FastData { .. }));
+            repeat_a_segment(&mut fx);
+            assert!(fx.srv.transport_info(fx.sid).unwrap().cwnd > 1_482_752 && fx.hot().fast_ok());
+            assert_eq!(fx.srv.fast_path_exits().iter().sum::<u64>(), exits + 1);
+        }
+    }
+
+    /// 1,024 flights less those in the air, as they are handed over.
+    fn fill_up(fx: &mut Fx, in_air: usize) -> Vec<(u32, u32, Vec<u8>)> {
+        (in_air..1_024).map(|_| { let (start, end, _) = fx.tx(1448); (start, end, vec![0x77; 1448]) }).collect()
+    }
+
+    /// What a full stay has to be paid for with counts stream octets: with the sequence numbers wrapped
+    /// before it filled up, or within the flights it leaves. It is settled as the stay ends, however
+    /// often the hand-over finds no memory.
+    #[test]
+    fn a_full_stay_is_paid_for_to_the_octet_across_a_wrap_and_a_late_hand_over() {
+        for before_wrap in [0u32, 1, 700 * 1448] {
+            let mut fx = Fx::cubic(false, 4 << 20);
+            fx.srv.fast_path_set_max_flight_payload(u16::MAX);
+            fx.t += 5_000;
+            fx.grow_cwnd_to(2 << 20);
+            loop {
+                let len = 0u32.wrapping_sub(fx.hot().snd_nxt).wrapping_sub(before_wrap).min(45 * 1448);
+                if len == 0 { break; }
+                let (_, end, _) = fx.tx_multi(len, 1448, true, len > 1448, 0);
+                fx.t += 1_000;
+                assert!(matches!(fx.rx_ack(end), FastPathPipeRxOutcome::FastPureAck { .. }));
+            }
+            fx.srv.fast_path_set_max_flight_payload(0);
+            let until = fx.srv.acknowledged(fx.sid).unwrap() + 2 * 1_024 * 1448;
+            let sent = fill_up(&mut fx, 0);
+            assert_eq!(fx.hot().snd_nxt < fx.hot().snd_una, before_wrap != 0);
+            assert!(fx.srv.fast_path_sync_to_cold_slot(fx.slot as usize).is_none());
+            let slices: Vec<_> = sent.iter().map(|(start, end, data)| flight(*start, *end, fx.t, data, 0)).collect();
+            for memory in [false, false, true] {
+                assert_eq!((fx.conn().cold.fast_path_full_until, fx.meta().exits), (until, 1), "{before_wrap} octets before the wrap");
+                if memory { assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done); }
+                else { assert!(crate::allocation_tests::fail_after(0, || fx.srv.fast_path_inject_flights(fx.slot, &slices) == NoMemory)); }
+            }
+            assert_eq!((fx.conn().cold.fast_path_full_until, fx.meta().exits), (until, 1));
+        }
+    }
+
+    /// Flights that a return took along count like those of the stay itself.
+    #[test]
+    fn a_full_stay_that_began_with_flights_in_the_air_is_paid_for_to_the_octet() {
+        let mut fx = Fx::cubic(false, 4 << 20);
+        fx.srv.fast_path_set_max_flight_payload(u16::MAX);
+        fx.t += 5_000;
+        fx.grow_cwnd_to(2 << 20);
+        fx.srv.fast_path_set_max_flight_payload(0);
+        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_some());
+        let acknowledged = fx.srv.acknowledged(fx.sid).unwrap();
+        fx.t += 100;
+        fx.srv.on_timeout(fx.t, 16).unwrap();
+        assert_eq!(fx.srv.write(fx.sid, &[0x11; 8 * 1448]).unwrap(), 8 * 1448);
+        while !drain_tx(&mut fx.srv, fx.t).is_empty() {}
+        let (mut ext, mut buf) = ([FastPathExtractedFlight::default(); 8], vec![0u8; 8 * 1460]);
+        assert_eq!(fx.srv.fast_path_graduate_with_cold_flights(fx.sid, 1, 1480, 1460, &mut ext, &mut buf), Some(8));
+        fx.t += 50;
+        assert!(matches!(fx.rx_ack(ext[1].seq_end), FastPathPipeRxOutcome::FastPureAck { .. }));
+        let mut sent: Vec<_> = ext[2..].iter().map(|f| (f.seq_start, f.seq_end, vec![0x11; 1448])).collect();
+        sent.extend(fill_up(&mut fx, 6));
+        let slices: Vec<_> = sent.iter().map(|(start, end, data)| flight(*start, *end, fx.t, data, 0)).collect();
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done);
+        assert_eq!(fx.conn().cold.fast_path_full_until, acknowledged + 2 * 1448 + 2 * 1_024 * 1448);
+    }
+
     #[test]
     fn jumbo_9000_mtu_large_bdp_and_cubic_ca_fractional_gso() {
         // 1. Jumbo 9000 MTU scalar/GSO TX, Rack handoff, and re-graduation.
@@ -5572,13 +5722,18 @@ mod tests {
         fx.arm(1, mtu_p);
         fx.t += 5_000;
         fx.grow_cwnd_to(5 << 20);
-        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_some() && !fx.srv.fast_path_candidate_bounded_quick(fx.sid, 1460));
+        // After a stay that ended for want of flights the window has to fit them. With TSO they hold more.
+        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_some() && fx.srv.fast_path_candidate_bounded_quick(fx.sid, 1460));
+        fx.srv.slots[fx.sid.index()].as_mut().unwrap().connection.cold.fast_path_full_until = u64::MAX;
+        assert!(!fx.srv.fast_path_candidate_bounded_quick(fx.sid, 1460));
         assert_eq!(fx.srv.fast_path_diagnose_graduate_reject(fx.sid, 1024, 1460, 4 << 20, true), FastPathGraduateRejectReason::WindowExceedsFastCap);
         assert!(fx.srv.fast_path_candidate_bounded_quick(fx.sid, u16::MAX));
         assert_eq!(fx.srv.fast_path_graduate_with_cold_flights(fx.sid, 1, mtu_p, 1460, &mut ext[..8], &mut pbuf[..4096]), None);
         assert_eq!(fx.srv.fast_path_graduate_with_cold_flights(fx.sid, 1, mtu_p, u16::MAX, &mut ext[..8], &mut pbuf[..4096]), Some(0));
         fx.grow_cwnd_to(win_16m as u32);
-        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_some() && !fx.srv.fast_path_candidate_bounded_quick(fx.sid, 1460) && fx.srv.fast_path_candidate_bounded_quick(fx.sid, u16::MAX));
+        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_some());
+        fx.srv.slots[fx.sid.index()].as_mut().unwrap().connection.cold.fast_path_full_until = u64::MAX;
+        assert!(!fx.srv.fast_path_candidate_bounded_quick(fx.sid, 1460) && fx.srv.fast_path_candidate_bounded_quick(fx.sid, u16::MAX));
         fx.arm(1, mtu_p);
         let gso_len = 7 * u32::from(mss);
         let mut ends: Vec<u32> = (0..180u16).map(|i| fx.tx_multi(gso_len, mss, i == 179, true, 0).1).collect();
