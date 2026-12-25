@@ -421,6 +421,7 @@ struct AckInput<'a> {
     echo: Option<u32>,
     timestamps: Option<TimestampGranularity>,
     mss: u32,
+    probe: Option<(Seq, Seq)>,
 }
 
 struct AckWalk {
@@ -2337,7 +2338,7 @@ impl Rack {
     //# cumulatively ACKed or SACKed is marked as delivered in the
     //# scoreboard.
     //= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
-    //= reason=Ambiguous original pieces cannot qualify; retransmitted range requires full coverage, RTT >= minimum and matching normalized local-tick TSecr when timestamps negotiated. Equality check is stricter than merely rejecting old echoes.
+    //= reason=Ambiguous original pieces cannot qualify; retransmitted range requires full coverage, RTT >= minimum and matching normalized local-tick TSecr when timestamps negotiated, except a SACKed tail loss probe, whose ACK echoes an older segment and so indicates nothing. Equality check is stricter than merely rejecting old echoes.
     //# To avoid spurious inferences, ignore a segment as invalid if any of
     //# its sequence range has been retransmitted before and if either of two
     //# conditions is true:
@@ -2392,9 +2393,12 @@ impl Rack {
     //# 1323 [JBB92] suggests that TCP connections utilizing large congestion windows should
     //# take many RTT samples per window of data to avoid aliasing effects in the estimated
     //# RTT.
+    /// `probe`: the range of a tail loss probe that resent old data, until its fate is known.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn acknowledge_within(
         &mut self, ack: Seq, high: Seq, scoreboard: &mut Scoreboard, now: u64,
         echo: Option<u32>, timestamps: Option<TimestampGranularity>, mss: u32, dsack: bool, bound: SplitBound,
+        probe: Option<(Seq, Seq)>,
     ) -> u32 {
         self.settle();
         if scoreboard.is_empty() && self.valid() {
@@ -2459,7 +2463,7 @@ impl Rack {
             self.sack_split(right, ack, bound);
         }
         let mut walk = AckWalk { delivered: 0, newest: None, prior_fack: self.fack, sack_reordered: false, cumulative_reordered: false };
-        let input = AckInput { ack, scoreboard, now, echo, timestamps, mss };
+        let input = AckInput { ack, scoreboard, now, echo, timestamps, mss, probe };
         let (ranges, len) = self.index_ranges(&spans[..count]);
         self.acknowledge_units(ack, Some(scoreboard), &ranges[..len]);
         for &(a, b) in &ranges[..len] {
@@ -2702,7 +2706,7 @@ impl Rack {
                 return delivered;
             }
         }
-        let input = AckInput { ack, scoreboard, now, echo, timestamps, mss };
+        let input = AckInput { ack, scoreboard, now, echo, timestamps, mss, probe: None };
         let mut walk = AckWalk { delivered: 0, newest: None, prior_fack: self.fack, sack_reordered: false, cumulative_reordered: false };
         let (mut committed, mut newly) = (true, false);
         for i in 0..count {
@@ -2777,7 +2781,7 @@ impl Rack {
         &mut self, ack: Seq, high: Seq, scoreboard: &mut Scoreboard, now: u64,
         echo: Option<u32>, timestamps: Option<TimestampGranularity>, mss: u32, dsack: bool,
     ) -> u32 {
-        self.acknowledge_within(ack, high, scoreboard, now, echo, timestamps, mss, dsack, SplitBound::NONE)
+        self.acknowledge_within(ack, high, scoreboard, now, echo, timestamps, mss, dsack, SplitBound::NONE, None)
     }
 
     fn sack_split(&mut self, edge: Seq, ack: Seq, bound: SplitBound) {
@@ -2865,12 +2869,19 @@ impl Rack {
         }
         if self.fack.is_none_or(|old| r.end.after(old)) { self.fack = Some(r.end); }
         let rtt = input.now.saturating_sub(r.sent);
+        // An ACK that only SACKs the segment can't echo it: the receiver keeps the older
+        // timestamp while it has a hole (RFC 7323, 4.3). For a tail loss probe the minimum RTT
+        // decides alone, or a wholly lost window waits for the RTO although the probe has
+        // arrived. The probe went out after two round trips of silence, so an original that is
+        // merely late is unlikely. Linux drops the echo test for every resend; with reordering
+        // that takes late originals for resends and repeats much more in vain.
+        let sacked_probe = !cumulative && input.probe.is_some_and(|(start, end)| r.start.at_or_after(start) && end.at_or_after(r.end));
         let eligible = packet_complete
             && r.sent >= self.sample_floor
             && (r.retransmitted || !r.original_retransmitted())
             && (!r.retransmitted
                 || (rtt >= self.min_rtt.unwrap_or(u64::MAX)
-                    && input.timestamps.is_none_or(|g| r.timestamp_eligible() && input.echo == Some(g.tick_in(r.sent, self.timebase) as u32))));
+                    && input.timestamps.is_none_or(|g| sacked_probe || r.timestamp_eligible() && input.echo == Some(g.tick_in(r.sent, self.timebase) as u32))));
         if eligible && walk.newest.is_none_or(|old| sent_after((r.sent, r.transmission_end), (old.0, old.1))) {
             walk.newest = Some((r.sent, r.transmission_end, rtt, r.retransmitted));
         }

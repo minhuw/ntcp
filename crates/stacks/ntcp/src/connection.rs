@@ -3747,6 +3747,11 @@ impl Connection {
     //# TLP_init():
     //# TLP.end_seq = None
     //# TLP.is_retrans = false
+    /// The range of a tail loss probe that resent old data and is still in question.
+    fn resent_probe(&self) -> Option<(Seq, Seq)> {
+        self.cold.tlp_end.and_then(|(start, end, resent)| resent.then_some((start, end)))
+    }
+
     fn reset_tlp(&mut self) {
         self.tlp_deadline = None;
         self.tlp_pending = false;
@@ -14179,6 +14184,7 @@ impl Connection {
             }
             let bound = self.split_bound();
             let ts_granularity = self.timestamps.then_some(self.timestamp_granularity_active());
+            let probe = self.resent_probe();
             self.rack.acknowledge_within(
                 live_ack,
                 self.data_high(),
@@ -14192,6 +14198,7 @@ impl Connection {
                 self.mss as u32,
                 update.dsack,
                 bound,
+                probe,
             );
             self.refresh_work |= self.rack.split_refusals != 0;
             reo_grew = self.rack.reo_grew;
@@ -15183,6 +15190,7 @@ impl Connection {
                 self.mss as u32,
                 false,
                 bound,
+                None,
             );
             self.refresh_work |= self.rack.split_refusals != 0;
         }

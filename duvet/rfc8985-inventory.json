@@ -447,7 +447,7 @@
       "section": "6.2",
       "quote": "To avoid spurious inferences, ignore a segment as invalid if any of its sequence range has been retransmitted before and if either of two conditions is true: 1. The Timestamp Echo Reply field (TSecr) of the ACK's timestamp option [RFC7323], if available, indicates the ACK was not acknowledging the last retransmission of the segment. 2. The segment was last retransmitted less than RACK.min_rtt ago.",
       "status": "covered",
-      "reason": "Rack::deliver ignores retransmitted ranges (and untouched pieces of partially retransmitted originals) unless RTT >= min_rtt and (when timestamps are negotiated) the normalized TSecr matches the last retransmission tick; verified by rack_tests::retransmitted_ack_requires_min_rtt_and_matching_timestamp and clipped_retransmit_makes_untouched_original_prefix_rtt_ambiguous.",
+      "reason": "Rack::deliver ignores retransmitted ranges (and untouched pieces of partially retransmitted originals) unless RTT >= min_rtt and (when timestamps are negotiated) the normalized TSecr matches the last retransmission tick. A tail loss probe that is only SACKed needs the minimum RTT alone: its ACK echoes an older segment (RFC 7323 section 4.3) and so indicates nothing about the probe. Verified by rack_tests::a_sacked_tail_probe_counts_without_its_echo, retransmitted_ack_requires_min_rtt_and_matching_timestamp and clipped_retransmit_makes_untouched_original_prefix_rtt_ambiguous.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-6.2",
       "evidence": [
         "crates/stacks/ntcp/src/rack.rs::pub(crate) fn acknowledge_within(",
@@ -497,7 +497,7 @@
       "section": "6.2",
       "quote": "RACK_update(): For each Segment newly acknowledged, cumulatively or selectively, in ascending order of Segment.xmit_ts: rtt = Now() - Segment.xmit_ts If Segment.retransmitted is TRUE: If ACK.ts_option.echo_reply < Segment.xmit_ts: Continue If rtt < RACK.min_rtt: Continue RACK.rtt = rtt If RACK_sent_after(Segment.xmit_ts, Segment.end_seq RACK.xmit_ts, RACK.end_seq): RACK.xmit_ts = Segment.xmit_ts RACK.end_seq = Segment.end_seq",
       "status": "covered",
-      "reason": "Rack::deliver + record_delivery implement RACK_update(): compute rtt = now - sent, reject retransmitted segments failing min_rtt or timestamp-echo verification (using a conservative exact-tick TSecr match consistent with prose condition 1), update RACK.rtt, and advance RACK.latest via sent_after; verified by rack_tests::retransmitted_ack_requires_min_rtt_and_matching_timestamp and equal_timestamp_tie_breaks_in_serial_sequence_space.",
+      "reason": "Rack::deliver + record_delivery implement RACK_update(): compute rtt = now - sent, reject retransmitted segments failing min_rtt or timestamp-echo verification (using a conservative exact-tick TSecr match consistent with prose condition 1; no echo test for a tail loss probe that is only SACKed, whose ACK cannot echo it), update RACK.rtt, and advance RACK.latest via sent_after; verified by rack_tests::retransmitted_ack_requires_min_rtt_and_matching_timestamp and equal_timestamp_tie_breaks_in_serial_sequence_space.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-6.2",
       "evidence": [
         "crates/stacks/ntcp/src/rack.rs::fn deliver<const RETIRED: bool>(&mut self, i: usize, input: &AckInput, walk: &mut AckWalk) {",

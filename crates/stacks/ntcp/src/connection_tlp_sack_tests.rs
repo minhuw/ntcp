@@ -309,12 +309,11 @@ fn sack_peer_short_tail_multi_segment_loss_repaired_by_tlp_in_two_and_half_ms() 
 
     // Matches TLP-REARM.md §4 (c62_tail_test): 10-segment burst ending in a
     // 472 B short segment (vs full-MSS control), losing its last 1 or 2 segments
-    // against a SACK-sending peer (`timestamps = false` so RFC 7323 §4.3
-    // receiver TSecr freezing on OOO segments does not suppress RACK §6.2
-    // retransmission validation).
-    for (short, tail_len) in [(false, 1448usize), (true, 472usize)] {
+    // against a SACK-sending peer. With timestamps the peer's ACK for the probe still
+    // echoes a segment from before the hole (RFC 7323 §4.3).
+    for (short, tail_len, timestamps) in [(false, 1448usize, false), (true, 472, false), (false, 1448, true), (true, 472, true)] {
         for drop_last in [1usize, 2usize] {
-            let (mut a, mut b) = tlp_pair(OWD, 0, false);
+            let (mut a, mut b) = tlp_pair(OWD, 0, timestamps);
             a.set_nagle(false);
             let mss = a.mss;
             assert_eq!(mss, 1448);

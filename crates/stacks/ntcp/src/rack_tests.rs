@@ -33,7 +33,7 @@ fn sack_within(rack: &mut Rack, sb: &mut Scoreboard, ack: u32, high: u32, blocks
     let mut wire = [None; 4];
     for (slot, &b) in wire.iter_mut().zip(blocks) { *slot = Some(b); }
     let upd = sb.update(Seq(ack), Seq(high), &wire);
-    rack.acknowledge_within(Seq(ack), Seq(high), sb, 100, None, None, 1000, upd.dsack, bound);
+    rack.acknowledge_within(Seq(ack), Seq(high), sb, 100, None, None, 1000, upd.dsack, bound, None);
 }
 
 fn segments(rack: &mut Rack, count: u32) {
@@ -761,6 +761,42 @@ fn retransmitted_ack_requires_min_rtt_and_matching_timestamp() {
         r.sample(100_000, 0); r.transmit(Seq(0), Seq(1000), 100_000, false); r.transmit(Seq(0), Seq(1000), 300_000, true);
         assert_eq!(r.acknowledge(Seq(1000), Seq(1000), &mut Scoreboard::new(), now, Some(echo), Some(TimestampGranularity::Milliseconds), 1000, false), 1000);
         assert_eq!((r.latest, r.ack_sample, r.min_rtt), (valid.then_some((300_000, Seq(1000))), None, Some(100_000)));
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc8985#section-6.2
+//= type=test
+//= reason=A SACKed tail loss probe needs only the minimum RTT, since its ACK echoes an older segment; any other resend, a part outside the probe, a probe back too soon and a cumulative ACK with an old echo stay ignored.
+//# To avoid spurious inferences, ignore a segment as invalid if any of
+//# its sequence range has been retransmitted before and if either of two
+//# conditions is true:
+//#
+//# 1.  The Timestamp Echo Reply field (TSecr) of the ACK's timestamp
+//# option [RFC7323], if available, indicates the ACK was not
+//# acknowledging the last retransmission of the segment.
+//#
+//# 2.  The segment was last retransmitted less than RACK.min_rtt ago.
+#[test]
+fn a_sacked_tail_probe_counts_without_its_echo() {
+    let probe = Some((Seq(2000), Seq(3000)));
+    for (range, now, cumulative, valid) in [
+        (probe, 400_000, false, true),
+        (None, 400_000, false, false),
+        (Some((Seq(2001), Seq(3000))), 400_000, false, false),
+        (Some((Seq(2000), Seq(2999))), 400_000, false, false),
+        (probe, 399_999, false, false),
+        (probe, 400_000, true, false),
+    ] {
+        let mut r = Rack::new().unwrap();
+        r.sample(100_000, 0);
+        for i in 0..4 { r.transmit(Seq(i * 1000), Seq((i + 1) * 1000), 100_000, false); }
+        r.transmit(Seq(2000), Seq(3000), 300_000, true);
+        let mut sb = Scoreboard::new();
+        let (ack, sacked) = if cumulative { (Seq(3000), (3000, 4000)) } else { (Seq(0), (2000, 3000)) };
+        sb.update(ack, Seq(4000), &[Some(sacked), None, None, None]);
+        r.acknowledge_within(ack, Seq(4000), &mut sb, now, Some(100), Some(TimestampGranularity::Milliseconds), 1000, false, SplitBound::NONE, range);
+        assert_eq!(r.latest == Some((300_000, Seq(3000))), valid, "{range:?} at {now}, cumulative {cumulative}");
+        if !cumulative { r.detect(now, true, Some(100_000)); assert_eq!(r.lowest_lost(1000).is_some(), valid); }
     }
 }
 
