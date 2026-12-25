@@ -1622,6 +1622,28 @@ fn explicit_abort_of_responsive_zero_window_connection() {
     }
 }
 
+/// The application has written more than its peer reads, and closed. The peer lives and answers every probe,
+/// but it never reads. The connection ends and gives back all of its memory.
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
+//= type=test
+//= reason=Only a connection that its application has closed ends although the peer answers.
+//# The behavior
+//# is subject to the implementation's resource management concerns, as
+//# noted in [41].
+#[test]
+fn an_orphan_behind_a_full_receiver_gives_its_memory_back() {
+    let (mut a, mut b, _, client, server) = est(); a.write(client, &[7; 1024]).unwrap(); tick(&mut a, &mut b, 200_000);
+    a.write(client, b"blocked response").unwrap(); a.close(client).unwrap(); assert_eq!(b.readable_bytes(server), Ok(1024));
+    let end = loop {
+        let when = a.next_deadline().unwrap(); assert!(when < 400_000_000); a.on_timeout(when, 64).unwrap();
+        if a.state(client) == Ok(State::Closed) { break when; }
+        assert!(a.buffer_bytes() > 16); let probes = packets(&mut a, when); assert_eq!(probes.len(), 1); deliver(&mut b, when, probes);
+        let rep = packets(&mut b, when); assert_eq!((rep.len(), hdr(&rep[0]).window), (1, 0)); deliver(&mut a, when, rep);
+    };
+    assert!(end > 300_000_000 && has_ev(&mut a, |e| matches!(e, Event::Connection(id, ev) if *id == client && ev.closed == Some(CloseReason::TimedOut))));
+    a.release(client).unwrap(); assert_eq!((packets(&mut a, end).len(), a.buffer_bytes(), a.next_deadline()), (0, 0, None));
+}
+
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.6.1
 //= type=test
 //# This algorithm for reducing TIME-WAIT is a Best

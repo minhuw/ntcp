@@ -103,6 +103,7 @@ impl From<CloseReason> for ObsCloseReason {
     }
 }
 
+// Without the stack's `orphan_waits` and `orphan_asked`: they matter from the second deadline on, and a trace goes to one.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct OwnerCloseDscpSnapshot {
     profile: AddressProfile,

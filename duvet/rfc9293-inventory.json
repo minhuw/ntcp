@@ -2236,7 +2236,7 @@
       "section": "3.8.3",
       "quote": "(c) When the number of transmissions of the same segment reaches a threshold R2 greater than R1, close the connection.",
       "status": "covered",
-      "reason": "Default R2 (user_timeout_us = 300 s) exceeds R1 (3 RTOs); when terminal_deadline (user_deadline) expires in Connection::timeout, the connection transitions to State::Closed with CloseReason::TimedOut, verified in syn_and_data_failures_warn_before_default_r2_expires.",
+      "reason": "Default R2 (user_timeout_us = 300 s) exceeds R1 (3 RTOs); when terminal_deadline (user_deadline) expires in Connection::timeout, the connection transitions to State::Closed with CloseReason::TimedOut, verified in syn_and_data_failures_warn_before_default_r2_expires. Once the application has closed the connection, R2 is 102 s if nobody has set one, but never before the timeout after R1, which matters at an RTO of 21 s or more (end_orphan, an_orphan_ends_if_its_peer_takes_nothing).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if due(terminal_deadline, now) {",
@@ -2248,7 +2248,7 @@
       "section": "3.8.3",
       "quote": "(d) An application MUST (MUST-21) be able to set the value for R2 for a particular connection.",
       "status": "covered",
-      "reason": "Preserved existing MUST-21 obligation and source/test annotations. Connection::set_user_timeout and Endpoint::set_user_timeout configure per-connection R2 (rejecting 0 as InvalidArgument).",
+      "reason": "Preserved existing MUST-21 obligation and source/test annotations. Connection::set_user_timeout and Endpoint::set_user_timeout configure per-connection R2 (rejecting 0 as InvalidArgument). That holds once the application has closed the connection, too: what somebody has set, with set_user_timeout, as user_timeout_us in the configuration or with set_application_timeout, takes the place of the 102 s of end_orphan (what_moves_the_end_of_an_orphan).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::pub(crate) fn set_user_timeout(",
@@ -2298,7 +2298,7 @@
       "section": "3.8.3",
       "quote": "The value of R2 SHOULD correspond to at least 100 seconds (SHLD-11).",
       "status": "covered",
-      "reason": "Preserved existing SHLD-11 obligation. ConnectionConfig::default().user_timeout_us is 300_000_000 us (300 s >= 100 s), asserted in syn_and_data_failures_warn_before_default_r2_expires.",
+      "reason": "Preserved existing SHLD-11 obligation. ConnectionConfig::default().user_timeout_us is 300_000_000 us (300 s >= 100 s), asserted in syn_and_data_failures_warn_before_default_r2_expires. Once the application has closed the connection, R2 is 102 s if nobody has set one (ORPHAN_FLIGHT_US). They count from the first retransmission timeout, so the 100 s hold at any RTO (an_orphan_is_kept_for_100_s).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::user_timeout_us: 300_000_000,",
@@ -2341,7 +2341,7 @@
       "section": "3.8.3",
       "quote": "In particular, R2 for a SYN segment MUST be set large enough to provide retransmission of the segment for at least 3 minutes (MUST-23).",
       "status": "covered",
-      "reason": "Preserved existing MUST-23 obligation and source/test annotations. Connection::user_timeout floors handshake R2 at 180_000_000 us (3 minutes) even when user_timeout_us is configured smaller.",
+      "reason": "Preserved existing MUST-23 obligation and source/test annotations. Connection::user_timeout floors handshake R2 at 180_000_000 us (3 minutes) even when user_timeout_us is configured smaller. The shorter R2 of a connection that its application has closed doesn't hold before the handshake is complete (an_orphan_is_kept_for_100_s).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn user_timeout(&self) -> u64 {",
@@ -2705,7 +2705,7 @@
       "section": "3.8.6",
       "quote": "The sender MAY also retransmit old data beyond SND.UNA+SND.WND (MAY-7), but SHOULD NOT time out the connection if data beyond the right window edge is not acknowledged (SHLD-17).",
       "status": "covered",
-      "reason": "Preserved existing MAY-7/SHLD-17 obligation and source/test annotations. ConnectionConfig::retransmit_beyond_window optionally allows bounded old-flight retransmission beyond SND.WND, and user_deadline excludes responsive window-shrink stalls from R2 failure timeout.",
+      "reason": "Preserved existing MAY-7/SHLD-17 obligation and source/test annotations. ConnectionConfig::retransmit_beyond_window optionally allows bounded old-flight retransmission beyond SND.WND, and user_deadline excludes responsive window-shrink stalls from R2 failure timeout. The exception is a connection that its application has closed (9293-3.8.6.1-resource-management).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::let boundary = if self.consecutive_timeouts != 0 {",
@@ -2768,7 +2768,7 @@
       "section": "3.8.6.1",
       "quote": "As long as the receiving TCP peer continues to send acknowledgments in response to the probe segments, the sending TCP peer MUST allow the connection to stay open (MUST-37).",
       "status": "covered",
-      "reason": "Preserved existing MUST-37 obligation and source/test annotations. user_deadline clears persist_unanswered_since whenever the peer answers probes with valid ACKs so responsive zero-window peers do not hit R2 timeout.",
+      "reason": "Preserved existing MUST-37 obligation and source/test annotations. user_deadline clears persist_unanswered_since whenever the peer answers probes with valid ACKs so responsive zero-window peers do not hit R2 timeout. Only a connection that its application has closed ends all the same, by the limit of 9293-3.8.6.1-resource-management. shutdown() alone sets no limit (an_orphan_ends_if_its_peer_takes_nothing).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn user_deadline(&self) -> Option<Instant> {",
@@ -2787,11 +2787,11 @@
       "section": "3.8.6.1",
       "quote": "The behavior is subject to the implementation's resource management concerns, as noted in [41].",
       "status": "covered",
-      "reason": "Preserved existing RFC 6429 resource-management obligation and source/test annotations. Applications can explicitly abort responsive zero-window connections (Endpoint::abort) or bound them with Connection::set_application_timeout.",
+      "reason": "An orphan, a connection that its application has closed, ends although the peer answers, by Linux's rule for such a socket (tcp_orphan_retries). RFC 6429 [41] describes the case in section 3. end_orphan is asked at every retransmission timeout and every due probe, whatever the window is. It ends the connection if the peer has taken nothing for 102 s, or for 300 s with nothing in flight, unless somebody has set another limit. That time counts from the first timeout or probe since the peer has taken something, as in Linux also if that was before the close (what_moves_the_end_of_an_orphan). A connection that the application still holds has no such limit. The application can abort it (Endpoint::abort, explicit_abort_of_responsive_zero_window_connection) or bound it (Connection::set_application_timeout, application_stall_bounds_responsive_persist_and_window_shrink).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1",
       "evidence": [
-        "crates/stacks/ntcp/src/endpoint.rs::pub fn abort(&mut self, id: ConnectionId) -> Result<(), EndpointError> {",
-        "crates/stacks/ntcp/src/connection_tests.rs::fn application_stall_bounds_responsive_persist_and_window_shrink()"
+        "crates/stacks/ntcp/src/connection.rs::fn end_orphan(&mut self) -> bool {",
+        "crates/stacks/ntcp/src/connection_persist_reopen_tests.rs::fn an_orphan_ends_if_its_peer_takes_nothing()"
       ]
     },
     {

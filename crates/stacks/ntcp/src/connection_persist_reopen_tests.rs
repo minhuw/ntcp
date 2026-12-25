@@ -216,9 +216,11 @@ fn a_fin_alone_probes_a_closed_window() {
     // For how long the window is closed, and whether the peer takes a FIN into it all the same. That the
     // window is open again reaches us only with the answer to a probe.
     for (closed_for, takes) in [(u64::MAX, true), (user_timeout + 100_000_000, false), (0, false)] {
-        for (peer_closed, reserved) in [(false, false), (false, true), (true, false), (true, true)] {
+        // The peer's own FIN comes not at all, before ours leaves (LAST-ACK), or after it (CLOSING).
+        for (peer_fin, reserved) in [(0, false), (0, true), (35, false), (35, true), (45, false), (45, true)] {
             let (mut a, _) = pair(config(1_000, 1_000), 100);
-            if peer_closed { inject(&mut a, 35, Seq(901), Seq(101), ACK | FIN, 1_000, &[]); packet(&mut a, 35); }
+            let close_peer = |a: &mut Connection, now| if peer_fin == now { inject(a, now, Seq(901), Seq(101), ACK | FIN, 1_000, &[]); packet(a, now); };
+            close_peer(&mut a, 35);
             let send = |a: &mut Connection, now| {
                 let mut out = [0; 100];
                 let n = crate::connection::test_support::select_and_commit(a, now, &mut out, reserved).unwrap();
@@ -226,7 +228,8 @@ fn a_fin_alone_probes_a_closed_window() {
             };
             a.shutdown().unwrap();
             let fin = (ACK | FIN, Seq(101), 0);
-            assert_eq!(send(&mut a, 40), fin);
+            assert_eq!(send(&mut a, 40), fin); close_peer(&mut a, 45);
+            assert_eq!(a.state(), match peer_fin { 0 => State::FinWait1, 35 => State::LastAck, _ => State::Closing });
             ack_a(&mut a, 50, fin.1, 0); no_tx(&mut a, 50);
             let (mut now, mut wait) = (40, a.rto());
             loop {
@@ -240,7 +243,7 @@ fn a_fin_alone_probes_a_closed_window() {
                 ack_a(&mut a, now + 10, fin.1, 0); no_tx(&mut a, now + 10);
             }
             ack_a(&mut a, now + 10, fin.1.wrapping_add(1), if takes { 0 } else { 1_000 });
-            assert_eq!((a.state(), a.loss_timer), (if peer_closed { State::Closed } else { State::FinWait2 }, None));
+            assert_eq!((a.state(), a.loss_timer), (match peer_fin { 0 => State::FinWait2, 35 => State::Closed, _ => State::TimeWait }, None));
             no_tx(&mut a, now + 10);
         }
     }
@@ -251,4 +254,238 @@ fn a_fin_alone_probes_a_closed_window() {
     let (h, p) = emit_hdr(&mut a, now); assert_eq!((h.flags & FIN, h.sequence, p.as_slice()), (0, 101, &b"x"[..]));
     ack_a(&mut a, now + 10, Seq(102), 0); let now = fire_loss(&mut a);
     let (h, p) = emit_hdr(&mut a, now); assert_eq!((h.flags, h.sequence, p.len()), (ACK | FIN, 102, 0));
+}
+
+/// The peer of a connection that its application has left, played by hand. It answers every segment that
+/// reaches it with what it has taken so far.
+#[derive(Clone, Copy, Debug)]
+enum Peer {
+    /// Takes nothing and says this window.
+    Says(u16),
+    /// Nothing reaches it, and nothing comes back.
+    Vanished,
+    /// Takes nothing and says 0, but every so often its window is open for a moment. What leaves then is lost.
+    OpensEvery(Instant),
+    /// Takes nothing and says 0, but its window is open whenever a timeout is due.
+    OpenWhenDue,
+    /// An honest one, whose application reads so much every so often. That is its window.
+    Reads(Instant, u16),
+}
+use Peer::*;
+
+/// A connection that has given up writing (`leave`: close or shutdown) with a FIN left behind `octets`, and
+/// what the peer has taken. With `sent` all of it may leave. Else the window was full before.
+fn left_behind(octets: usize, sent: bool, rto_min_us: u64, leave: fn(&mut Connection) -> Result<(), Error>) -> (Connection, Seq) {
+    left_behind_by(ConnectionConfig { rto_min_us, ..config(1_000, 1_000) }, octets, sent, leave)
+}
+fn left_behind_by(config: ConnectionConfig, octets: usize, sent: bool, leave: fn(&mut Connection) -> Result<(), Error>) -> (Connection, Seq) {
+    let (mut a, _) = pair(config, 100);
+    let mut una = Seq(101); a.update_time(40).unwrap();
+    if !sent { a.write(&[1; 100]).unwrap(); packet(&mut a, 40); una = una.wrapping_add(100); ack_a(&mut a, 40, una, 0); }
+    if octets != 0 { a.write(&vec![2; octets]).unwrap(); }
+    leave(&mut a).unwrap();
+    (a, una)
+}
+/// Plays the peer until the connection has ended, the peer has everything, or nothing is due up to `until`.
+/// Gives what the peer has taken.
+fn play(a: &mut Connection, mut una: Seq, peer: Peer, until: Instant) -> Seq {
+    let (mut now, mut room, mut out) = (a.now, 0, [0; 2_000]);
+    let mut own = match peer { OpensEvery(every) | Reads(every, _) => now + every, _ => u64::MAX };
+    loop {
+        while let Some(n) = a.transmit(now, &mut out).unwrap() {
+            let s = seg_of(a, &out[..n]);
+            if let (Reads(..), true) = (peer, Seq(s.header.sequence) == una) {
+                let took = s.payload.len().min(room as usize); room -= took as u16; una = una.wrapping_add(took as u32);
+                if s.header.flags & FIN != 0 && took == s.payload.len() { una = una.wrapping_add(1); ack_a(a, now, una, room); return una; }
+            }
+            match peer { Vanished => {} Says(window) => ack_a(a, now, una, window), _ => ack_a(a, now, una, room) }
+        }
+        if a.state() == State::Closed { return una; }
+        let due = a.next_deadline().unwrap(); assert!(due > now, "still due at {now}");
+        if due.min(own) > until { return una; }
+        now = due.min(own);
+        match peer {
+            OpensEvery(every) if now == own => { own += every; ack_a(a, now, una, 1_000); while a.transmit(now, &mut out).unwrap().is_some() {} ack_a(a, now, una, 0); }
+            Reads(every, octets) if now == own => { own += every; room += octets; ack_a(a, now, una, room); }
+            _ => {
+                if let OpenWhenDue = peer { ack_a(a, now - 10, una, 1_000); no_tx(a, now - 10); assert_eq!(a.next_deadline(), Some(now)); }
+                a.timeout(now).unwrap();
+            }
+        }
+    }
+}
+
+/// The application has closed the connection, and its peer takes nothing of what is left. The connection ends
+/// at the first timeout that comes 102 s or more after the first one, or 300 s if nothing is in flight,
+/// whatever the peer says about its window. If the application has only shut down its sending side, there is
+/// no such limit, only the user timeout of 300 s: for a peer that doesn't answer, or that doesn't acknowledge
+/// what fits into its window.
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
+//= type=test
+//= reason=Only a connection that its application has closed ends although the peer answers.
+//# The behavior
+//# is subject to the implementation's resource management concerns, as
+//# noted in [41].
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
+//= type=test
+//= reason=With shutdown() alone the application still holds the connection, and no limit applies.
+//# As long as the receiving TCP peer continues to send acknowledgments in response
+//# to the probe segments, the sending TCP peer MUST allow the connection to stay
+//# open (MUST-37).
+fn an_orphan_ends_if_its_peer_takes_nothing() {
+    // The timeouts are 0.2, 0.4, 0.8 s and so on apart, or 1, 2, 4 s, up to 60 s.
+    for (peer, sent, rto, end) in [
+        (Says(0), true, 200_000, 102_200_000), (Says(0), true, 1_000_000, 123_000_000),
+        (Says(0), false, 200_000, 342_200_000), (Says(0), false, 1_000_000, 303_000_000),
+        (Vanished, true, 200_000, 102_200_000), (Vanished, true, 1_000_000, 123_000_000),
+        // The third timeout, R1, comes 120 s after the first one. The end waits for the next.
+        (Vanished, true, 30_000_000, 210_000_000),
+        // It had offered 1,000 octets and has taken back all but one.
+        (Says(1), true, 200_000, 102_200_000),
+        // An open window brings the next timeout forward. What it lets out for the first time gets its own 102 s.
+        (OpensEvery(100_000_000), true, 200_000, 103_000_000), (OpensEvery(100_000_000), false, 200_000, 203_000_000),
+        (OpenWhenDue, true, 200_000, 102_200_000),
+    ] {
+        for octets in [0, 500] {
+            let (mut a, una) = left_behind(octets, sent, rto, Connection::close);
+            assert_eq!(play(&mut a, una, peer, 2_000_000_000), una);
+            assert_eq!((a.now, a.state(), a.close_reason(), a.next_deadline()), (40 + end, State::Closed, Some(CloseReason::TimedOut), None), "{peer:?}, {octets} octets, sent {sent}, RTO {rto}");
+            if let Vanished = peer { assert!(a.take_events().retransmission_warning, "R2 before R1, RTO {rto}"); }
+            let (mut a, una) = left_behind(octets, sent, rto, Connection::shutdown);
+            play(&mut a, una, peer, 2_000_000_000);
+            let given_up = matches!((peer, octets), (Vanished, _) | (Says(1), 0)).then_some((300_000_040, CloseReason::TimedOut));
+            assert_eq!(a.close_reason().map(|reason| (a.now, reason)), given_up, "{peer:?}, {octets} octets, sent {sent}, RTO {rto}, only shut down");
+        }
+    }
+    // The same if the peer has closed its side as well, before ours (LAST-ACK) or at the same time (CLOSING).
+    for state in [State::LastAck, State::Closing] {
+        let (mut a, _) = pair(ConnectionConfig { rto_min_us: 200_000, ..config(1_000, 1_000) }, 100);
+        if state == State::Closing { a.close().unwrap(); packet(&mut a, 40); }
+        inject(&mut a, 40, Seq(901), Seq(101), ACK | FIN, 0, &[]); packet(&mut a, 40);
+        if state == State::LastAck { a.close().unwrap(); ack_a(&mut a, 40, Seq(101), 1_000); packet(&mut a, 40); ack_a(&mut a, 40, Seq(101), 0); }
+        assert_eq!(a.state(), state); play(&mut a, Seq(101), Says(0), 2_000_000_000);
+        assert_eq!((a.now, a.close_reason()), (102_200_040, Some(CloseReason::TimedOut)), "{state:?}");
+    }
+}
+
+/// A peer that takes something from time to time gets everything, however long that takes.
+#[test]
+fn an_orphan_outlasts_a_slow_peer() {
+    for (every, octets, reads) in [(60_000_000, 1_000, 1), (90_000_000, 100, 5)] {
+        for (sent, rto) in [(true, 200_000), (true, 1_000_000), (false, 200_000), (false, 1_000_000)] {
+            let (mut a, una) = left_behind(500, sent, rto, Connection::close);
+            assert_eq!(play(&mut a, una, Reads(every, octets), 2_000_000_000), una.wrapping_add(501), "{octets} octets every {every}, sent {sent}, RTO {rto}");
+            assert_eq!((a.state(), a.close_reason()), (State::FinWait2, None)); assert!(a.now >= reads * every);
+        }
+    }
+}
+
+/// At any RTO an orphan is still there 100 s after the first time that something was sent again. One that was
+/// closed before its handshake was complete keeps the time of a SYN.
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+//= type=test
+//# The value of R2 SHOULD correspond to at least 100 seconds (SHLD-11).
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+//= type=test
+//# In particular, R2 for a SYN segment MUST be set large enough to provide
+//# retransmission of the segment for at least 3 minutes (MUST-23).
+fn an_orphan_is_kept_for_100_s() {
+    // For each RTO, how many whole seconds after the first timeout the last one before 100 s comes. Where that
+    // is 99, a limit of less than 100 s would show.
+    for (rto, last) in [(1_000, 66), (5_000, 81), (50_000, 51), (200_000, 50), (1_000_000, 62), (1_525, 99), (6_100, 99), (48_800, 99), (196_000, 99), (793_000, 99)] {
+        for (peer, octets) in [(Vanished, 0), (Vanished, 500), (Says(0), 0), (Says(0), 500)] {
+            let (mut a, una) = left_behind(octets, true, rto, Connection::close);
+            play(&mut a, una, peer, 40); let first = a.next_deadline().unwrap();
+            play(&mut a, una, peer, first + 100_000_000);
+            assert_eq!((a.state(), a.close_reason(), (a.now - first) / 1_000_000), (State::FinWait1, None, last), "{peer:?}, {octets} octets, RTO {rto}");
+            play(&mut a, una, peer, 2_000_000_000); assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
+        }
+    }
+    let syn = packet(&mut Connection::active(tuple(), config(1_000, 1_000), 100, 0).unwrap(), 0);
+    let mut b = Connection::passive(reverse(tuple()), config(1_000, 1_000), 900, 10, &seg_a(&syn)).unwrap();
+    b.close().unwrap(); play(&mut b, Seq(900), Vanished, 2_000_000_000);
+    assert_eq!((b.now, b.close_reason()), (300_000_010, Some(CloseReason::TimedOut)));
+}
+
+/// What moves the end of an orphan: the peer takes something, a late close, a flush, and a limit that somebody
+/// has set, the application's own timeout (TCP_USER_TIMEOUT) or R2.
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
+//= type=test
+//= reason=The limit for a connection that its application has closed counts from the first timeout since the peer has taken something, also if that was before the close.
+//# The behavior
+//# is subject to the implementation's resource management concerns, as
+//# noted in [41].
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+//= type=test
+//= reason=After a close, too: R2 takes the place of the 102 s, whether it was set for the connection or in the configuration, and so does the application's own timeout.
+//# (d) An application MUST (MUST-21) be able to set the value for R2 for a
+//# particular connection.
+fn what_moves_the_end_of_an_orphan() {
+    let (rto, end) = (200_000, |a: &Connection| (a.now, a.close_reason()));
+    // Right before the end the peer takes 100 octets and still says 0. All of the time starts again.
+    let (mut a, una) = left_behind(500, true, rto, Connection::close); play(&mut a, una, Says(0), 102_000_000);
+    let una = una.wrapping_add(100); ack_a(&mut a, 102_000_000, una, 0); play(&mut a, una, Says(0), 2_000_000_000);
+    assert_eq!(end(&a), (204_200_000, Some(CloseReason::TimedOut)));
+    // Stuck before the close: that time counts, too. The timeouts come 0.2, 0.6, 1.4 s and so on after the first
+    // segment, up to 51.0 and 102.2 s, and then every 60 s. The first one after the close can be the end, but not
+    // with something in flight behind a window of 0. Then it's the second, as in Linux.
+    for (peer, sent, closed_at, at) in [
+        (Vanished, true, 30_000_000, 102_200_000), (Vanished, true, 120_000_000, 162_200_000),
+        (Says(0), true, 30_000_000, 102_200_000), (Says(0), true, 120_000_000, 222_200_000), (Says(0), true, 400_000_000, 462_200_000),
+        (Says(0), false, 120_000_000, 342_200_000), (Says(0), false, 400_000_000, 402_200_000),
+    ] {
+        let (mut a, una) = left_behind(500, sent, rto, Connection::shutdown);
+        play(&mut a, una, peer, closed_at); a.update_time(closed_at).unwrap(); a.close().unwrap(); play(&mut a, una, peer, 2_000_000_000);
+        assert_eq!(end(&a), (40 + at, Some(CloseReason::TimedOut)), "{peer:?}, sent {sent}, closed at {closed_at}");
+    }
+    // Stuck for a second, then the peer takes exactly 2^32 octets, and after 250 s the next ones are stuck. SND.UNA is
+    // the same in both cases, but none of the time before counts. The lap is set by hand.
+    for peer in [Vanished, Says(0)] {
+        let (mut a, una) = left_behind(500, true, rto, |_| Ok(())); play(&mut a, una, peer, 1_000_000); assert!(a.cold.orphan_waits.is_some());
+        a.acknowledged += 1 << 32; a.update_time(250_000_000).unwrap(); a.progress_at = a.now; a.persist_unanswered_since = None; a.consecutive_timeouts = 0;
+        a.timeout(250_000_000).unwrap(); a.close().unwrap(); play(&mut a, una, peer, 2_000_000_000);
+        assert_eq!(end(&a), (410_800_000, Some(CloseReason::TimedOut)), "{peer:?}, one lap later");
+    }
+    // A flush takes back what has waited for the window for 400 s. What is written an hour later, or a FIN alone, has
+    // all of its time. What is in flight stays, and so does its time.
+    for (sent, later, at) in [(false, 0, 4_342_200_000), (false, 500, 4_342_200_000), (true, 0, 462_200_040)] {
+        let (mut a, una) = left_behind(500, sent, rto, |_| Ok(())); play(&mut a, una, Says(0), 400_000_000); a.update_time(400_000_000).unwrap();
+        if sent { a.write(&[3; 100]).unwrap(); assert_eq!(a.flush(), Ok(100)); } else { assert_eq!((a.flush(), a.next_deadline()), (Ok(500), None)); a.update_time(4_000_000_000).unwrap(); }
+        if later != 0 { a.write(&vec![4; later]).unwrap(); }
+        a.close().unwrap(); play(&mut a, una, Says(0), 9_000_000_000);
+        assert_eq!(end(&a), (at, Some(CloseReason::TimedOut)), "flushed, sent {sent}, {later} octets later");
+    }
+    // The application's own timeout counts if it's shorter, and with something in flight also if it's longer.
+    // A peer that doesn't answer is given up after 300 s at the latest, as without a close.
+    for (peer, sent, timeout, at) in [
+        (Says(0), true, 60_000_000, None), (Says(0), false, 60_000_000, None), (Vanished, true, 60_000_000, None),
+        (Says(0), true, 600_000_000, None), (Says(0), false, 600_000_000, Some(342_200_040)),
+        (Vanished, true, 200_000_000, None), (Vanished, true, 600_000_000, Some(300_000_040)),
+    ] {
+        let (mut a, una) = left_behind(500, sent, rto, Connection::close); a.set_application_timeout(Some(timeout)).unwrap();
+        let own = a.application_deadline().unwrap(); assert!(own - timeout <= 40); play(&mut a, una, peer, 2_000_000_000);
+        assert_eq!(end(&a), (at.unwrap_or(own), Some(CloseReason::TimedOut)), "{peer:?}, sent {sent}, timeout {timeout}");
+    }
+    // R2 counts in the same way if somebody has set it, also to the 300 s of its default, by a call or in the
+    // configuration. A peer that doesn't answer is given up at R2 itself. Of two limits the earlier one counts.
+    for (peer, sent, r2, timeout, at) in [
+        (Says(0), true, 900, None, 942_200_000), (Says(0), true, 300, None, 342_200_000), (Says(0), true, 20, None, 25_400_000),
+        (Says(0), false, 900, None, 342_200_000), (Says(0), false, 20, None, 25_400_000),
+        (Vanished, true, 900, None, 900_000_000), (Vanished, true, 20, None, 20_000_000),
+        (Says(0), true, 900, Some(600), 600_000_000), (Says(0), true, 600, Some(900), 642_200_000),
+        (Vanished, true, 900, Some(600), 600_000_000), (Vanished, true, 600, Some(900), 600_000_000),
+    ] {
+        for configured in [false, true] {
+            let user_timeout_us = r2 * 1_000_000;
+            if configured && r2 == 300 { continue; }
+            let own = ConnectionConfig { rto_min_us: rto, ..config(1_000, 1_000) };
+            let (mut a, una) = left_behind_by(if configured { ConnectionConfig { user_timeout_us, ..own } } else { own }, 500, sent, Connection::close);
+            if !configured { a.set_user_timeout(user_timeout_us).unwrap(); }
+            a.set_application_timeout(timeout.map(|s: u64| s * 1_000_000)).unwrap(); play(&mut a, una, peer, 2_000_000_000);
+            assert_eq!(end(&a), (40 + at, Some(CloseReason::TimedOut)), "{peer:?}, sent {sent}, R2 {r2} s, configured {configured}, timeout {timeout:?}");
+        }
+    }
 }

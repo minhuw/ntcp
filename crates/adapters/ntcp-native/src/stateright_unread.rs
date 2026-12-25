@@ -162,6 +162,7 @@ fn side(net: &Network<TestIo>, id: ConnId, core: ntcp::ConnectionId, now: u64) -
     }
 }
 
+// Without the stack's `orphan_waits` and `orphan_asked`: they count after 102 s, and no trace lasts that long.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct Snapshot {
     /// How often each of `ACTIONS` was taken, and the actions since the initial state: what is left

@@ -48,6 +48,19 @@ pub(crate) const REFUSED_ACK_INTERVAL_US: u64 = 500_000;
 //# The override
 //# timeout should be in the range 0.1 - 1.0 seconds.
 const SWS_OVERRIDE_US: u64 = 500_000;
+/// For how long an orphan's peer may take nothing of what is in flight, data or the FIN, from the first
+/// retransmission timeout on. As in Linux with its 8 retries (tcp_orphan_retries), the ninth timeout ends it
+/// at an RTO of 200 ms. Linux's mark is 102.2 s, but its RTO is always a little longer than 200 ms, ours
+/// often isn't.
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+//= reason=This is R2 once the application has closed the connection, if nobody has set one. It counts from the first retransmission timeout, whatever the RTO is.
+//# The value of R2 SHOULD correspond to at least 100 seconds (SHLD-11).
+const ORPHAN_FLIGHT_US: u64 = 102_000_000;
+/// The same with nothing in flight, for data or a FIN that the window never let out. Linux goes on until its
+/// interval has doubled to 120 s and passed once more: 4 to 6 minutes, depending on the RTO. Our interval
+/// stops at 60 s, and this is the shortest limit with which we never end before Linux's rule does. Only after a
+/// close that comes later than that can our next probe be the earlier one.
+const ORPHAN_UNSENT_US: u64 = 300_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallerTimebase {
@@ -149,6 +162,9 @@ pub struct ConnectionConfig {
     pub timebase: CallerTimebase,
     pub peer_max_ack_delay_us: u64,
     pub delayed_ack_us: u64,
+    /// R2, after which a connection gives up on a peer that doesn't answer. Exactly 300 s, the default, count
+    /// as not set: on a dead path a connection that its application has closed then ends after 102 s. Any other
+    /// value counts as set, also 299 or 301 s, and holds after the close as well.
     pub user_timeout_us: u64,
     pub timestamp_bytes_per_tick: u32,
     pub send_ip_payload_limit: u16,
@@ -1282,6 +1298,13 @@ pub(crate) struct ConnectionCold {
     ecn_backoff: Option<(Seq, u64)>,
     ecn_ce_end: Option<Seq>,
     shrink_unanswered_since: Option<Instant>,
+    /// Since when the peer has taken nothing, with how much it had acknowledged and whether something was in
+    /// flight then. See `end_orphan`.
+    orphan_waits: Option<(Instant, u64, bool)>,
+    /// Whether a timeout has found it an orphan already.
+    orphan_asked: bool,
+    /// Whether somebody has set R2, `user_timeout_us`. Its default gives way to the limits of `end_orphan`.
+    r2_set: bool,
     keepalive_probes: u32,
     keepalive: Option<KeepaliveConfig>,
     challenge_ack_start: Option<Instant>,
@@ -2159,7 +2182,8 @@ impl Connection {
                 iw_started: false, iw_fallback: false, iw_setup_loss: false,
                 iw_setup_loss_pending: false, retransmit_burst: None,
                 growth_dupack_bytes: 0, ecn_backoff: None, ecn_ce_end: None,
-                shrink_unanswered_since: None, keepalive_probes: 0, keepalive: config.keepalive,
+                shrink_unanswered_since: None, orphan_waits: None, orphan_asked: false, keepalive_probes: 0, keepalive: config.keepalive,
+                r2_set: user_timeout_us != ConnectionConfig::default().user_timeout_us,
                 challenge_ack_start: None, challenge_ack_sent: 0, refused_quiet_until: 0, rcv_up: None, local_resource: None,
                 last_pmtu_output: None, last_pmtu_deferred: false, last_discovery: None, reserved_ledger: None,
                 reserved_retransmit_counts: None, user_mss: config.user_mss, config_mss: config.mss,
@@ -4464,6 +4488,7 @@ impl Connection {
         }
         self.send_deadline = None;
         self.user_timeout_us = timeout_us;
+        self.cold.r2_set = true;
         Ok(())
     }
 
@@ -8090,6 +8115,60 @@ impl Connection {
         Some(since.saturating_add(self.user_timeout()))
     }
 
+    /// Ends an orphan, a connection that its application has closed, if its peer has taken nothing for long
+    /// enough, and says whether that was the end. Asked at every retransmission timeout and every due probe,
+    /// whatever window the peer has announced: its answers put off the user timeout, and nobody is left to
+    /// give up. As in Linux, the time starts with the first of these since the peer has taken something, also
+    /// if that was before the close. What its window held back gets a time of its own once it has left.
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
+    //= reason=Only a connection that its application has closed (read_closed, which shutdown() doesn't set) ends although the peer answers. For all others MUST-37 holds without a limit.
+    //# The behavior
+    //# is subject to the implementation's resource management concerns, as
+    //# noted in [41].
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+    //= reason=R2 of an orphan is 102 s, but never before the timeout after R1, the third one. That matters at an RTO of 21 s or more.
+    //# (c)  When the number of transmissions of the same segment reaches a
+    //#      threshold R2 greater than R1, close the connection.
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+    //= reason=The 102 s are a default, too. An R2 that somebody has set takes their place, shorter or longer.
+    //# (d) An application MUST (MUST-21) be able to set the value for R2 for a
+    //# particular connection.
+    #[cold]
+    #[inline(never)]
+    fn end_orphan(&mut self) -> bool {
+        if !self.synchronized() {
+            return false;
+        }
+        let flying = self.flight() != 0;
+        // Not SND.UNA, which is the same again after 2^32 octets.
+        let since = match self.cold.orphan_waits {
+            Some((since, acknowledged, flew)) if acknowledged == self.acknowledged && flew == flying => since,
+            _ => self.now,
+        };
+        self.cold.orphan_waits = Some((since, self.acknowledged, flying));
+        if !self.read_closed {
+            return false;
+        }
+        // As in Linux, whose count of resends stands still while an open connection's window is 0.
+        if !core::mem::replace(&mut self.cold.orphan_asked, true) && flying && self.snd_wnd == 0 {
+            return false;
+        }
+        // What somebody has set counts, with something in flight also if it's longer, as in Linux. If that is
+        // both R2 and the application's own timeout, the earlier one ends the connection.
+        let limit = match self.application_timeout_us {
+            _ if !flying => ORPHAN_UNSENT_US.min(self.user_timeout_us),
+            _ if self.cold.r2_set => self.user_timeout_us,
+            own => own.unwrap_or(ORPHAN_FLIGHT_US),
+        };
+        // R1 counts the timeouts with an open window only.
+        let after_r1 = self.snd_wnd == 0 || self.consecutive_timeouts >= 3;
+        let over = after_r1 && self.now.saturating_sub(since) >= self.config.timebase.ticks_from_us(limit);
+        if over {
+            self.terminal(CloseReason::TimedOut);
+        }
+        over
+    }
+
     fn application_timer_needed(&self) -> bool {
         self.handshake_pending()
             || (self.synchronized()
@@ -9499,6 +9578,10 @@ impl Connection {
         self.cold.tx_timestamps
             .cancel_from(self.acknowledged + retained as u64);
         self.send.truncate(pool, retained);
+        if retained == 0 {
+            // The peer has nothing left to take. What is written later gets a time of its own in `end_orphan`.
+            self.cold.orphan_waits = None;
+        }
         let end = self.send_base.wrapping_add(retained as u32);
         if self.cork_flush.is_some_and(|flush| flush.after(end)) {
             self.cork_flush = Some(end);
@@ -21598,6 +21681,9 @@ impl Connection {
                     .flatten()
             });
         if expired_loss == Some(LossTimer::Rto) && self.synchronized() && self.snd_wnd == 0 {
+            if self.end_orphan() {
+                return Ok(());
+            }
             self.rto_deadline = None;
             self.probe_pending = true;
             if self.persist_interval == 0 {
@@ -21608,6 +21694,9 @@ impl Connection {
         {
             self.rto_deadline = head_sent.map(|sent| sent.saturating_add(self.rto()));
         } else if expired_loss == Some(LossTimer::Rto) {
+            if self.end_orphan() {
+                return Ok(());
+            }
             self.cold.loss_events.timeouts += 1;
             self.refresh_work = true;
             self.cold.growth_dupack_bytes = 0;
@@ -21919,6 +22008,9 @@ impl Connection {
             self.expire_delayed_ack();
         }
         if expired_loss == Some(LossTimer::Zwp) {
+            if self.end_orphan() {
+                return Ok(());
+            }
             self.persist_deadline = None;
             self.probe_pending = true;
         }
