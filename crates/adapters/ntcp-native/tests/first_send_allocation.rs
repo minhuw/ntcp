@@ -8,8 +8,8 @@ use common::*;
 use ntcp_native::*;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const LARGE: usize = 256 * 1024;
@@ -19,23 +19,26 @@ const ROUNDS: usize = 8;
 const REQUEST: [u8; 100] = [7; 100];
 
 struct LargestAlloc;
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
-static REFUSED: AtomicUsize = AtomicUsize::new(usize::MAX);
+// Per thread: in one process the other tests here build their networks at the same time.
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+    static REFUSED: Cell<usize> = const { Cell::new(usize::MAX) };
+}
 
 #[global_allocator]
 static ALLOC: LargestAlloc = LargestAlloc;
 
 fn note(size: usize) {
-    if COUNTING.load(Ordering::Relaxed) {
-        LARGEST.fetch_max(size, Ordering::Relaxed);
+    if COUNTING.get() {
+        LARGEST.set(LARGEST.get().max(size));
     }
 }
 
 unsafe impl GlobalAlloc for LargestAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note(layout.size());
-        if layout.size() >= REFUSED.load(Ordering::Relaxed) {
+        if layout.size() >= REFUSED.get() {
             return std::ptr::null_mut();
         }
         unsafe { System.alloc(layout) }
@@ -102,19 +105,19 @@ fn requests_and_replies(client: &mut Network<BurstWire>, server: &mut Network<Bu
 #[test]
 fn traffic_allocates_nothing_large_after_the_build() {
     let (mut client, mut server) = build();
-    COUNTING.store(true, Ordering::SeqCst);
+    COUNTING.set(true);
     requests_and_replies(&mut client, &mut server);
-    COUNTING.store(false, Ordering::SeqCst);
-    let largest = LARGEST.load(Ordering::SeqCst);
+    COUNTING.set(false);
+    let largest = LARGEST.get();
     assert!(largest < LARGE, "traffic allocated {largest} bytes at once");
 }
 
 #[test]
 fn a_build_without_memory_for_the_retransmit_ring_fails() {
     let wire = BurstWire::new(Queue::default(), Queue::default(), 1500);
-    REFUSED.store(RETRANSMIT_RING, Ordering::SeqCst);
+    REFUSED.set(RETRANSMIT_RING);
     let built = Network::new(config([10, 88, 0, 1], MAC_A, MAC_B), wire, [21; 32], 0);
-    REFUSED.store(usize::MAX, Ordering::SeqCst);
+    REFUSED.set(usize::MAX);
     assert!(matches!(built, Err(Error::Capacity)), "built without its retransmit ring");
 }
 

@@ -1,37 +1,40 @@
 use ntcp_buffer::{HeapChunkSource, TxChunk, TxChunkSource};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    cell::Cell,
 };
 
 struct CountingAlloc;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+// Per thread: libtest's main thread allocates too, while the test runs on its own.
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        if COUNTING.get() {
+            ALLOC_CALLS.set(ALLOC_CALLS.get() + 1);
         }
         // SAFETY: delegates directly to `System`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        if COUNTING.get() {
+            ALLOC_CALLS.set(ALLOC_CALLS.get() + 1);
         }
         // SAFETY: delegates directly to `System`.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        if COUNTING.get() {
+            ALLOC_CALLS.set(ALLOC_CALLS.get() + 1);
         }
         // SAFETY: delegates directly to `System`.
         unsafe { System.realloc(ptr, layout, new_size) }
@@ -50,12 +53,12 @@ fn heap_chunk_source_steady_state_zero_allocs() {
     const STEADY_CYCLES: usize = 200;
 
     // Lazy recycler: constructing a `HeapChunkSource` must do 0 allocations.
-    ALLOC_CALLS.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    ALLOC_CALLS.set(0);
+    COUNTING.set(true);
     let mut source = HeapChunkSource::default();
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING.set(false);
     assert_eq!(
-        ALLOC_CALLS.load(Ordering::SeqCst),
+        ALLOC_CALLS.get(),
         0,
         "HeapChunkSource::default() must not allocate"
     );
@@ -64,8 +67,8 @@ fn heap_chunk_source_steady_state_zero_allocs() {
 
     // Warm up 4 chunks (64 KiB) so the LIFO recycler holds 4 cached chunks,
     // confirming the allocator hook actively observes warmup allocations.
-    ALLOC_CALLS.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    ALLOC_CALLS.set(0);
+    COUNTING.set(true);
     let mut warm: [Option<TxChunk>; CHUNKS_PER_CYCLE] = [None, None, None, None];
     for slot in &mut warm {
         let mut chunk = source.allocate().expect("warmup chunk");
@@ -75,16 +78,16 @@ fn heap_chunk_source_steady_state_zero_allocs() {
     for slot in &mut warm {
         *slot = None;
     }
-    COUNTING.store(false, Ordering::SeqCst);
-    let warmup_allocs = ALLOC_CALLS.load(Ordering::SeqCst);
+    COUNTING.set(false);
+    let warmup_allocs = ALLOC_CALLS.get();
     assert!(
         warmup_allocs >= CHUNKS_PER_CYCLE,
         "expected warmup to allocate at least {CHUNKS_PER_CYCLE} chunks, got {warmup_allocs}"
     );
 
     // Measure 200 consecutive 64 KiB (4 x 16 KiB) steady-state cycles.
-    ALLOC_CALLS.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    ALLOC_CALLS.set(0);
+    COUNTING.set(true);
     for _ in 0..STEADY_CYCLES {
         for slot in &mut warm {
             let mut chunk = source.allocate().expect("recycled chunk");
@@ -97,9 +100,9 @@ fn heap_chunk_source_steady_state_zero_allocs() {
             *slot = None;
         }
     }
-    COUNTING.store(false, Ordering::SeqCst);
+    COUNTING.set(false);
 
-    let steady_allocs = ALLOC_CALLS.load(Ordering::SeqCst);
+    let steady_allocs = ALLOC_CALLS.get();
     assert_eq!(
         steady_allocs, 0,
         "expected 0 global allocations across {STEADY_CYCLES} x 64 KiB steady-state cycles, got {steady_allocs}"
