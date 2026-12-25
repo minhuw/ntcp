@@ -59,6 +59,9 @@ const OFO_PAIR: usize = size_of::<u64>() + size_of::<OfoSeg>();
 const RUN_PAIR: usize = 2 * size_of::<u64>();
 const ANCHOR_PAIR: usize = size_of::<u64>();
 
+/// Set in `anchors` for a note that `settle_reports` has not seen yet: the set keeps those behind all others.
+const UNSETTLED: u64 = 1 << 63;
+
 const _: () = {
     assert!(4 * size_of::<RxFrame>() + node_bytes(ANCHOR_PAIR) <= RxQueue::OFO_ROOT_OVERHEAD);
 };
@@ -125,6 +128,8 @@ pub(crate) struct RxQueue {
     rooted: bool,
     pushed: bool,
     eof: bool,
+    // How many of `anchors` lie below the edge, where the number of the next ACK answers them.
+    answered: u32,
     lend: Lend,
     inorder: FrameQueue,
     ofo_bytes: usize,
@@ -154,7 +159,7 @@ impl RxQueue {
             inorder: FrameQueue::default(), ofo: BTreeMap::new(), runs: BTreeMap::new(),
             anchors: BTreeSet::new(), rooted: false, read_base: start, read: 0, readable: 0,
             ofo_bytes: 0, pushed: false, deferred_syn: None, fin_sequence: None, eof: false,
-            latest: None, reported: [None; 4], report_debt: 0, pending_first: None, dsack: None,
+            latest: None, reported: [None; 4], report_debt: 0, pending_first: None, answered: 0, dsack: None,
             frames: 0, entries: 0, lend: Lend::None,
         }
     }
@@ -575,8 +580,8 @@ impl RxQueue {
         self.dsack = undo.dsack.filter(|&(left, right)| {
             self.offset(left).is_none_or(|o| o < edge) || self.block_at(left).is_some_and(|(_, end)| !right.after(end))
         });
-        let noted = undo.anchor.filter(|&a| self.run_at(a).is_some())
-            .is_some_and(|a| { self.rooted = true; self.anchors.insert(a) });
+        let noted = undo.anchor.filter(|&a| self.run_at(a).is_some() && !self.noted(a))
+            .is_some_and(|a| { self.rooted = true; self.anchors.insert(a | UNSETTLED) });
         self.pending_first = undo.pending_first.filter(|&s| self.pending(s)).or_else(|| self.find_pending(self.read));
         noted
     }
@@ -594,7 +599,8 @@ impl RxQueue {
     }
 
     pub(crate) fn has_pending_report(&self) -> bool { self.report_debt != 0 }
-    fn pending(&self, seq: Seq) -> bool { self.offset(seq).is_some_and(|o| self.anchors.contains(&o)) }
+    fn noted(&self, offset: u64) -> bool { self.anchors.contains(&offset) || self.anchors.contains(&(offset | UNSETTLED)) }
+    fn pending(&self, seq: Seq) -> bool { self.offset(seq).is_some_and(|o| self.noted(o)) }
     fn report_anchor(&self) -> Option<Seq> {
         if let Some(latest) = self.latest && self.pending(latest) { return Some(latest); }
         self.pending_first.or(self.latest)
@@ -618,9 +624,10 @@ impl RxQueue {
         let (edge, before) = (self.read + self.readable as u64, self.anchors.len());
         // The number of this ACK answers every segment below it.
         while self.anchors.first().is_some_and(|&anchor| anchor < edge) { self.anchors.pop_first(); }
+        self.answered = 0;
         if let Some(anchor) = self.report_anchor()
             && let Some(offset) = self.offset(anchor)
-            && self.anchors.remove(&offset)
+            && self.take_note(offset)
             && self.pending_first == Some(anchor)
         {
             self.pending_first = self.find_pending(offset + 1);
@@ -629,23 +636,43 @@ impl RxQueue {
         self.anchors.len() != before
     }
 
-    /// The cumulative ACK moves: it answers the segments below it, and of what lies beyond the gaps that
-    /// are left each run needs one report if it has a segment without one. A block tells a whole run, so
-    /// more would repeat an ACK that has nothing new to say, or take the report of another run.
-    fn settle_reports(&mut self) {
+    /// Takes the note at `offset` away, if there is one. Where a segment joined runs, each of them can have
+    /// left a settled note, and only the note of that segment, which is not settled, shows it. If that one
+    /// goes, the next takes over.
+    fn take_note(&mut self, offset: u64) -> bool {
+        if self.anchors.remove(&offset) { return true; }
+        if !self.anchors.remove(&(offset | UNSETTLED)) { return false; }
+        if let Some((_, end)) = self.run_at(offset) && let Some(&next) = self.anchors.range(offset..end).next() {
+            self.anchors.remove(&next);
+            self.anchors.insert(next | UNSETTLED);
+        }
+        true
+    }
+
+    /// The cumulative ACK moves on from `from`: it answers the segments below it, and of what lies beyond
+    /// the gaps that are left each run needs one report if it has a segment without one. A block tells a
+    /// whole run, so more would repeat an ACK that has nothing new to say, or take the report of another
+    /// run. Only a run with a note that is not settled can have more than one. The others are not looked
+    /// at: a peer can leave thousands of runs, and move the number with every segment.
+    fn settle_reports(&mut self, from: u64) {
         let edge = self.read + self.readable as u64;
-        let (runs, mut told, mut owed) = (&self.runs, edge, 0usize);
-        self.anchors.retain(|&anchor| {
-            if anchor < edge { return true; }
-            if anchor < told { return false; }
-            let end = runs.range(..=anchor).next_back().map(|(_, &end)| end).filter(|&end| end > anchor);
-            debug_assert!(end.is_some(), "a note without its segment");
-            // Without its segment a note has nothing to tell.
-            let Some(end) = end else { return false };
-            told = end;
-            owed += 1;
-            true
-        });
+        while let Some(&note) = self.anchors.last() && note >= UNSETTLED {
+            self.anchors.pop_last();
+            let mut first = note - UNSETTLED;
+            if first >= edge {
+                let run = self.run_at(first);
+                debug_assert!(run.is_some(), "a note without its segment");
+                // Without its segment a note has nothing to tell.
+                let Some((start, end)) = run else { continue };
+                while let Some(&other) = self.anchors.range(start..end).next_back() {
+                    self.anchors.remove(&other);
+                    first = first.min(other);
+                }
+            }
+            self.anchors.insert(first);
+        }
+        self.answered += self.anchors.range(from..edge).count() as u32;
+        let owed = self.anchors.len() - self.answered as usize;
         self.report_debt = self.report_debt.min(owed.max(1));
         self.pending_first = self.find_pending(self.read);
     }
@@ -654,7 +681,9 @@ impl RxQueue {
     fn find_pending(&self, offset: u64) -> Option<Seq> {
         let offset = offset.max(self.read + self.readable as u64);
         if self.occupied() == 0 || self.report_debt == 0 { return None; }
-        Some(self.seq(*self.anchors.range(offset..).next()?))
+        let settled = self.anchors.range(offset..UNSETTLED).next().copied();
+        let other = self.anchors.range(offset | UNSETTLED..).next().map(|note| note - UNSETTLED);
+        Some(self.seq(settled.into_iter().chain(other).min()?))
     }
 
     fn block_at(&self, seq: Seq) -> Option<(Seq, Seq)> {
@@ -688,7 +717,10 @@ impl RxQueue {
             debug_assert!(self.anchors.is_empty() && self.pending_first.is_none());
             return self.storage();
         }
-        while let Some(&anchor) = self.anchors.first() && anchor < self.read { self.anchors.pop_first(); }
+        while let Some(&anchor) = self.anchors.first() && anchor < self.read {
+            self.anchors.pop_first();
+            self.answered -= 1;
+        }
         self.shed();
         if self.pending_first.is_some_and(|s| s.distance_from(self.read_base) >= 1 << 31) {
             self.pending_first = self.find_pending(self.read);
@@ -982,7 +1014,7 @@ impl RxQueue {
         }
         if let Some(anchor) = new_anchor && (outcome.out_of_order || had_holes) {
             self.rooted = true;
-            self.anchors.insert(stored.unwrap().0);
+            self.anchors.insert(stored.unwrap().0 | UNSETTLED);
             if self.pending_first.is_none_or(|old| anchor.distance_from(self.read_base) < old.distance_from(self.read_base)) {
                 self.pending_first = Some(anchor);
             }
@@ -1014,7 +1046,7 @@ impl RxQueue {
         //# one and only one copy of the control will be acted upon
         if self.fin_sequence == Some(self.next()) { self.eof = true; outcome.fin = true; }
         outcome.advanced = self.next() != previous_next;
-        if outcome.advanced { self.settle_reports(); }
+        if outcome.advanced { self.settle_reports(self.read + contiguous as u64); }
         self.latest = None;
         if !outcome.advanced && len != 0 {
             let offset = u64::from(sequence.distance_from(self.read_base));
@@ -1215,7 +1247,8 @@ impl RxQueue {
         self.release(seg.frame);
         let (&run, _) = self.runs.range(..=start).next_back().unwrap();
         if run == start { self.runs.remove(&run); } else { self.rooted = true; self.runs.insert(run, start); }
-        drop(self.anchors.split_off(&start));
+        while let Some(&note) = self.anchors.last() && note >= start | UNSETTLED { self.anchors.pop_last(); }
+        while let Some(&note) = self.anchors.range(start..UNSETTLED).next_back() { self.anchors.remove(&note); }
         heap
     }
 
@@ -1280,7 +1313,18 @@ impl RxQueue {
         assert_eq!((ofo_bytes, frames, entries, self.rmem()), (self.ofo_bytes, self.frames, self.entries, frames + entries * RX_ENTRY_TRUESIZE));
         assert!(runs.iter().copied().eq(self.runs.iter().map(|(&s, &e)| (s, e))));
         let held = runs.last().map_or(edge, |r| r.1);
-        for &a in &self.anchors { assert!(a >= self.read && a < held && (a < edge || self.run_at(a).is_some())); }
+        let (mut below, mut told) = (0, 0);
+        for &note in &self.anchors {
+            let (a, run) = (note & !UNSETTLED, self.run_at(note & !UNSETTLED));
+            assert!(a >= self.read && a < held && (a < edge || run.is_some()));
+            if a < edge { assert_eq!(note, a); below += 1; }
+            // A run has a second settled note only behind one that is not settled.
+            if note == a && let Some((start, end)) = run {
+                assert!(a >= told || self.anchors.range(start | UNSETTLED..a | UNSETTLED).next().is_some());
+                told = end;
+            }
+        }
+        assert_eq!(self.answered, below);
         assert!(self.rooted || (self.ofo.is_empty() && self.runs.is_empty() && self.anchors.is_empty()));
         assert!(self.pending_first.is_none_or(|first| self.pending(first)));
     }

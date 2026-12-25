@@ -321,6 +321,23 @@ fn an_output_taken_back_reports_only_what_is_still_held() {
     }
 }
 
+// A segment joins runs whose reports have waited since the number last moved. An ACK tells of that
+// segment, and then the number moves again: the joined run owes one more report, not one for each part.
+#[test]
+fn a_joined_run_owes_one_report_when_the_number_moves() {
+    for start in [Seq(1000), Seq(u32::MAX - 12)] {
+        let mut r = Window::new(start, 64);
+        let put = |r: &mut Window, o: u32, bytes: &[u8]| { r.insert(start.wrapping_add(o), bytes, false); r.debug_check(); r.report_debt };
+        for o in [4, 8, 12, 20] { put(&mut r, o, b"ee"); }
+        assert_eq!(put(&mut r, 0, b"ee"), 4);
+        assert_eq!(put(&mut r, 6, b"ee"), 5);
+        r.commit_report(); r.debug_check();
+        assert_eq!((put(&mut r, 2, b"e"), r.readable()), (3, 3));
+        for left in [2, 1, 0] { r.commit_report(); r.debug_check(); assert_eq!(r.report_debt, left); }
+        assert!(r.anchors.is_empty());
+    }
+}
+
 #[test]
 fn report_debt_random_insertion_alternating_gaps_and_bounded_recency() {
     let mut r = Window::new(Seq(u32::MAX - 7), 17);
