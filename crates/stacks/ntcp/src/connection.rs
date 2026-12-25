@@ -10119,8 +10119,13 @@ impl Connection {
     /// the window. By the new octets alone a buffer would seem to hold next to nothing. Whether it
     /// measured, and may have changed the scaling.
     fn measure_receive_scaling(&mut self, size: usize, len: usize, truesize: usize) -> bool {
-        let rcv_mss = usize::from(self.received_mss.value(self.receive_mss()));
-        let measures = size > rcv_mss && len != 0 && truesize != 0;
+        let offer = self.receive_mss();
+        // Small segments lower the estimate of the sender's MSS, but not what counts as full-size here.
+        // The memory limit grows as the ratio falls, and a few octets in a device frame would lift it
+        // without bound for all that comes after them, however tightly that is packed.
+        let measures = size > usize::from(self.received_mss.value(offer))
+            && size > usize::from(crate::receive_metadata::ReceiveMss::start(offer))
+            && len != 0 && truesize != 0;
         if measures {
             // An owned frame is counted whole, but a copy has only what was kept: one of all would take `len`.
             let ratio = (len as u32, (truesize.max(len) + RX_ENTRY_TRUESIZE) as u32);

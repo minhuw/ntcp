@@ -173,3 +173,19 @@ fn a_partly_old_segment_leaves_the_window_within_the_buffer() {
         assert!(unread == sent && (CAP / 3..=CAP).contains(&unread), "device frames {device}, {new} octets new: {unread} unread of {CAP}");
     }
 }
+
+// Two small segments of one size lower the estimate of the peer's MSS, so the next is above it with a few
+// octets in a whole device frame. The ratio of that must not hold for what comes packed more tightly.
+#[test]
+fn a_few_octets_in_a_device_frame_open_no_window_beyond_the_buffer() {
+    const CAP: usize = 65536;
+    for (device, small) in [false, true].into_iter().flat_map(|d| [2, 101, 536].map(|n| (d, n))) {
+        let (mut a, mut b, client, server) = pair(CAP, false);
+        let peer = RawPeer::new(&mut a, client);
+        let mut at = 0;
+        for len in [small - 1, small - 1, small] { peer.send(&mut b, at, len, len, true); at += len; }
+        let sent = peer.fill(&mut b, server, at, 1400 / small * small, small, device);
+        let (unread, limit) = (b.readable_bytes(server).unwrap(), b.slot(server).unwrap().connection.receive_limit());
+        assert!(unread == sent && (CAP / 3..=CAP).contains(&unread) && limit == 2 * CAP, "device frames {device}, {small} octets: {unread} unread of {CAP}, limit {limit}");
+    }
+}

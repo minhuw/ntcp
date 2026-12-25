@@ -37,9 +37,11 @@ pub(crate) struct ReceiveMss {
     smaller: Option<u16>,
 }
 impl ReceiveMss {
+    /// The estimate before any segment: the default send MSS (RFC 9293, 3.7.1), or what we offer if less.
+    pub(crate) fn start(offer: u16) -> u16 { offer.min(536) }
     pub(crate) fn new(offer: u16) -> Self {
         Self {
-            value: offer.min(536),
+            value: Self::start(offer),
             smaller: None,
         }
     }
