@@ -1150,12 +1150,14 @@ impl<P: PacketIo> Network<P> {
     /// link is down, work to send is due a millisecond after the last drive.
     ///
     /// Does not replace `more_work` of the last report: input left for want of budget shows only
-    /// there. Holds until the next call on the network.
+    /// there. Holds until the next call on the network, which can leave work for a connection it
+    /// isn't about: a read gives memory back, and a writer that waits for it can go on. The drive
+    /// that is due then tells of it in `events_pending`.
     pub fn next_deadline(&self) -> Option<Instant> {
         if self.stopped {
             return None;
         }
-        let due = if self.work_pending() { Some(self.now) } else { self.timer_deadline() };
+        let due = if self.work_pending() || self.events_uncollected() { Some(self.now) } else { self.timer_deadline() };
         let (refused, retry) = self.tx_retry;
         if refused == self.tx_epoch && !self.teardown_requested {
             // Whatever is due before the retry would only be refused too.
@@ -1173,6 +1175,14 @@ impl<P: PacketIo> Network<P> {
             } else {
                 self.tx_pending != 0 || self.endpoint.has_queued_output()
             }
+    }
+    // Whether the stack has events for the next drive to collect. One raised outside a drive, or by
+    // the maintenance that ends one, may be the last that its connection hears: a writer woken by
+    // returned memory has no retry timer any more. A drive collects all of them, but none while the
+    // network's own queue is full. That takes a drain, and to call it due would keep a caller awake.
+    #[inline]
+    fn events_uncollected(&self) -> bool {
+        self.endpoint.has_events() && self.events.len() < self.event_capacity
     }
     #[inline(always)]
     fn flush_transmit_mode<const FAST_PATH: bool>(&mut self) -> Result<()> {
@@ -1699,7 +1709,7 @@ impl<P: PacketIo> Network<P> {
         }
         if cfg!(debug_assertions) && !report.more_work {
             debug_assert!(!self.work_pending());
-            if !self.shared_neighbors {
+            if !self.shared_neighbors && !self.events_uncollected() {
                 debug_assert_eq!(self.next_deadline(), self.timer_deadline());
             }
         }

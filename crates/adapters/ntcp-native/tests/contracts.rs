@@ -5,6 +5,7 @@ mod common;
 use common::*;
 use ntcp_io::{PacketIo, PacketLayer};
 use ntcp_native::*;
+use std::net::Ipv4Addr;
 
 // A pair without a timer armed: its deadlines are only those of work.
 fn quiet_pair() -> (Pair, ConnId, ConnId) {
@@ -141,6 +142,38 @@ fn a_full_device_is_work_now() {
         let report = pair.client.drive(pair.now, BUDGET).unwrap();
         assert_eq!((report.more_work, report.tx_blocked, pair.client.next_deadline()), (true, true, Some(pair.now)));
     }
+}
+
+/// The network's own queue is full, here of a listener's errors, so that a drive can't collect what the stack raises
+/// next. That keeps no caller awake that doesn't drain. Once a drain has made room, the next drive is due at once.
+#[test]
+fn a_full_event_queue_lets_a_caller_sleep_until_it_drains() {
+    let (peer, local) = (Ipv4Addr::new(10, 75, 0, 1), Ipv4Addr::new(10, 75, 0, 2));
+    // Room for one event per connection, control packet and listener.
+    let mut pair = Pair::with_cfg(|c| (c.tcp.max_connections, c.tcp.max_control_packets, c.tcp.max_listeners) = (2, 1, 1));
+    let (client, server) = pair.connect_drained(true);
+    pair.steps(400);
+    pair.to_server.push(tcp_packet(peer.into(), local.into(), 40_000, PORT, 1, 0, SYN, &[]));
+    pair.server.drive_step(pair.now, BUDGET);
+    let syn_ack = pair.to_client.pop().unwrap();
+    for _ in 0..4 {
+        pair.to_server.push(ipv4(peer, local, 1, &icmp4_msg(3, 1, [0; 4], &syn_ack[..28])));
+        pair.server.drive_step(pair.now, BUDGET);
+    }
+    write_ok(&mut pair.client, client, b"x");
+    pair.client.drive_step(pair.now, BUDGET);
+    pair.server.drive_step(pair.now, BUDGET);
+    let report = pair.server.drive(pair.now, BUDGET).unwrap();
+    assert!(report.events_pending && !report.more_work, "{report:?}");
+    assert!(pair.server.next_deadline().is_none_or(|at| at > pair.now), "{:?}", pair.server.next_deadline());
+
+    let batch = pair.server.drain_events(&mut [Event::NetworkStopped; 1]);
+    assert_eq!((batch.written, batch.more), (1, true));
+    assert_eq!(pair.server.next_deadline(), Some(pair.now));
+    pair.server.drive_step(pair.now, BUDGET);
+    let events = drain_events(&mut pair.server);
+    assert!(events[..3].iter().all(|e| matches!(e, Event::PassiveError { .. })), "{events:?}");
+    assert_eq!(events[3..], [Event::Readable(server)]);
 }
 
 #[test]
