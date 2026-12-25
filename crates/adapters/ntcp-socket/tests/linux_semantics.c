@@ -125,6 +125,19 @@ static void event_bits(void) {
     CHECK(!close(ep) && !close(fd));
 }
 
+// A reset after the peer's FIN takes nothing from a reader, who gets the data and then the end. A writer gets EPIPE.
+static void reset_after_the_end(void) {
+    for (int write_first = 0; write_first < 2; ++write_first) {
+        int fd = connect4(peer_ip, PEER_PORT, 0); char data[2000]; tell("leave %d 1000 100", write_first);
+        struct pollfd p = {.fd = fd}; CHECK(poll(&p, 1, 5000) == 1 && p.revents == (POLLERR | POLLHUP));
+        if (write_first) CHECK_ERRNO(send(fd, "x", 1, MSG_NOSIGNAL), EPIPE);
+        CHECK(recv(fd, data, sizeof(data), 0) == 1000);
+        for (int i = 0; i < 3; ++i) CHECK(recv(fd, data, sizeof(data), 0) == 0);
+        CHECK(get_opt_int(fd, SOL_SOCKET, SO_ERROR) == (write_first ? 0 : EPIPE));
+        CHECK_ERRNO(send(fd, "x", 1, MSG_NOSIGNAL), EPIPE); CHECK(!close(fd));
+    }
+}
+
 static void waits_with_masks(void) {
     int fd = connect4(peer_ip, PEER_PORT, 0), ep = epoll_create1(0); CHECK(ep >= 0); epoll_ctl_u64(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 1);
     handle(SIGUSR1, SA_RESTART); handle(SIGUSR2, SA_RESTART);
@@ -584,6 +597,7 @@ static void storm_of_signals_on_connections(void) {
 static const struct { const char *name; void (*run)(void); } CASES[] = {
     {"errqueue_beside_reader", errqueue_beside_reader},
     {"event_bits", event_bits},
+    {"reset_after_the_end", reset_after_the_end},
     {"waits_with_masks", waits_with_masks},
     {"signal_ends_waits", signal_ends_waits},
     {"listen_again", listen_again},

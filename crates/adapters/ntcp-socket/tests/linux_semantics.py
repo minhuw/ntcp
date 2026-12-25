@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Blocking and readiness semantics: the same C cases on the kernel's TCP and on ntcp."""
-import argparse, random, re, resource, socket, subprocess, sys, tempfile, threading, time
+import argparse, random, re, resource, socket, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from harness import build_adapter, clean_env, compile_c, preload_env, setup_tun, tcp_listener, unshare_run
 
@@ -47,6 +47,11 @@ class Peer:
 
     def do_send(self, index, count, delay):
         time.sleep(delay / 1000); self.conn(index).sendall(bytes(i % 251 for i in range(count)))
+
+    def do_leave(self, index, count, delay):
+        """Sends its data and its FIN, and a reset after them."""
+        self.do_send(index, count, 0); conn = self.conn(index); conn.shutdown(socket.SHUT_WR); time.sleep(delay / 1000)
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); conn.close()
 
     def do_dial(self, port, delay):
         time.sleep(delay / 1000); self.dialled.append(socket.create_connection((self.local, port), timeout=20))
