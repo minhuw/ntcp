@@ -4452,6 +4452,7 @@ impl<P: PacketIo> Network<P> {
         );
 
         let mut graduated = count_opt.is_some();
+        let mut device_error = None;
         if let Some(count) = count_opt
             && count != 0
         {
@@ -4462,20 +4463,25 @@ impl<P: PacketIo> Network<P> {
                     0
                 }
             };
-            let push_chunk_flight = |io: &mut P,
-                                     fast_path: &mut FastPathState,
-                                     f: &FastPathExtractedFlight,
-                                     payload: &[u8],
-                                     allow_heap_fallback: bool|
+            let mut push_chunk_flight = |io: &mut P,
+                                         fast_path: &mut FastPathState,
+                                         f: &FastPathExtractedFlight,
+                                         payload: &[u8],
+                                         allow_heap_fallback: bool|
              -> bool {
                 fast_path.chunk_pool.ensure_source(|| io.tx_chunk_source());
                 let mut reclaim = || io.reclaim_transmit(usize::MAX);
-                let Ok(spans) = fast_path.chunk_pool.alloc_flight_spans_from_slice(
+                let spans = match fast_path.chunk_pool.alloc_flight_spans_from_slice(
                     payload,
                     allow_heap_fallback,
                     &mut reclaim,
-                ) else {
-                    return false;
+                ) {
+                    Ok(spans) => spans,
+                    Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => return false,
+                    Err(ChunkAllocError::Io(error)) => {
+                        device_error = Some(error);
+                        return false;
+                    }
                 };
                 let _ = fast_path.chunk_retx.push_flight(
                     core_slot,
@@ -4636,6 +4642,10 @@ impl<P: PacketIo> Network<P> {
             }
         } else {
             self.disarm_unused_egress_if_inactive(core, idx);
+        }
+        if let Some(error) = device_error {
+            // Nobody here can return it, but `failure` keeps it.
+            let _ = self.stop_with_error(error);
         }
     }
 
@@ -5673,7 +5683,7 @@ impl<P: PacketIo> Network<P> {
                 if let Some((key, fdir_mark, rss_hash)) = pure_ack_grad {
                     let target_core_slot =
                         self.endpoint.fast_path_demux_lookup(fdir_mark, rss_hash, key);
-                    self.maybe_graduate_pure_ack_flow(target_core_slot, Some(key));
+                    self.maybe_graduate_pure_ack_flow(target_core_slot, Some(key))?;
                 }
                 return Ok(consumed);
             }
@@ -5746,7 +5756,7 @@ impl<P: PacketIo> Network<P> {
         self.deliver_promoted_frame(now, &packet, &mut arrival, slot.rss_hash)?;
 
         if is_pure_ack {
-            self.maybe_graduate_pure_ack_flow(target_core_slot, raw_key);
+            self.maybe_graduate_pure_ack_flow(target_core_slot, raw_key)?;
         }
         Ok(())
     }
@@ -5757,7 +5767,7 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         target_core_slot: Option<u32>,
         raw_key: Option<FastPathDemuxKey>,
-    ) {
+    ) -> Result<()> {
         let live_core_at = |idx: usize| -> Option<ntcp::ConnectionId> {
             let cmeta = self
                 .fast_path
@@ -5796,6 +5806,11 @@ impl<P: PacketIo> Network<P> {
         if let Some(core) = grad_core {
             self.clear_conn_reject_logged(core.index());
             self.maybe_graduate_fast_path(core);
+        }
+        // The return may have heard of an error of the device. That ends the drive, like any other.
+        match &self.failure {
+            Some(error) => Err(Error::Backend(io::Error::new(error.kind(), error.to_string()))),
+            None => Ok(()),
         }
     }
 

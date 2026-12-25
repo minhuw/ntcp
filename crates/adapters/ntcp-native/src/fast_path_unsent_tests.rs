@@ -1489,6 +1489,117 @@ fn a_device_error_shows_when_a_write_asks_for_a_chunk() {
     }
 }
 
+/// The device tells of an error only once, and a return that looks for chunks may be the one that hears of it.
+#[test]
+fn a_device_error_shows_whoever_brings_a_connection_back() {
+    type ComeBack = fn(&mut FastPathHarness, ConnId) -> crate::Result<()>;
+    let ways: [(&str, usize, ComeBack); 5] = [
+        ("read", 0, |h, s| h.server.try_read_len(s, &mut [0; 8]).map(|n| assert_eq!(n, 1))),
+        ("push", 0, |h, s| {
+            let now = h.now;
+            h.server.push(s, now).map(drop)
+        }),
+        ("set_nodelay", 0, |h, s| h.server.set_nodelay(s, true)),
+        // It finds a chunk for itself, but what is in flight needs two.
+        ("write", 1, |h, s| WAYS[0](h, s, &[b'y'; 100]).map(drop)),
+        // One that says nothing new. The drive itself doesn't ask the device.
+        ("ACK", 0, |h, _| {
+            let now = h.tick(1);
+            h.server.drive(now, WorkBudget { reclaim: 0, ..BUDGET }).map(drop)
+        }),
+    ];
+    for (i, (way, free, come_back)) in ways.into_iter().enumerate() {
+        let (mut h, pairs, pool) = pairs_with_chunks(2, 8_000 + i as u16, 8_192, |_| {}, |_| {});
+        let (c, s, now) = (h.c, h.s, h.now);
+        h.client.write_whole(c, b"x", WriteOptions::default());
+        h.client.push_step(c, now);
+        send(&mut h, s, b"o");
+        let now = h.tick(10);
+        h.client.drive_step(now, BUDGET);
+        let ack = h.to_server.borrow().back().unwrap().clone();
+        h.server.drive_step(now, BUDGET);
+        send(&mut h, s, &make_pattern(10_000, 7, 3));
+        allow(&pool, 0);
+        let core = h.server_core();
+        assert!(h.server.sync_fast_path_conn_to_cold(core) && !fast_ok(&h, s), "{way}");
+        allow(&pool, pool.live() + free);
+        drain_all_events(&mut h.server);
+        h.to_server.borrow_mut().push_back(ack);
+
+        h.server_stats.fail_reclaim.set(true);
+        let answer = come_back(&mut h, s);
+        let expected = match way {
+            "write" => matches!(answer, Err(Error::Stopped)),
+            "ACK" => matches!(answer, Err(Error::Backend(_))),
+            // These have done what they were asked for.
+            _ => answer.is_ok(),
+        };
+        assert!(expected && h.server.is_stopped(), "{way}: {answer:?}");
+        assert_eq!(h.server.failure().unwrap().to_string(), "injected transmit failure");
+        let events = drain_all_events(&mut h.server);
+        let closed = |s: ConnId| events.iter().any(|e| matches!(e, Event::Closed { connection, .. } if *connection == s));
+        assert!(events.contains(&Event::NetworkStopped) && pairs.iter().all(|&(_, s)| closed(s)), "{way}: {events:?}");
+    }
+}
+
+/// With pacing a write needs a chunk on the fast path, however short it is.
+#[test]
+fn a_paced_write_asks_for_a_chunk_however_short_it_is() {
+    for (i, write) in WAYS.into_iter().enumerate() {
+        for free in [0, 1] {
+            let case = format!("way {i}, {free} chunks");
+            let (mut h, _, pool) = pairs_with_chunks(2, 8_010 + (2 * i + free) as u16, 8_192, |_| {}, |cfg| {
+                cfg.tcp.connection.pacing = Some(ntcp::PacingConfig::default());
+            });
+            let s = h.s;
+            let _ = h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, s));
+            allow(&pool, pool.live() + free);
+            let before = (exits(&h), returns(&h));
+            let written = write(&mut h, s, &[b'x'; 100]);
+            if free == 0 {
+                assert!(matches!(written, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{case}: {written:?}");
+            }
+            assert_eq!((written.unwrap_or(0), fast_ok(&h, s)), (100 * free, free == 1), "{case}");
+            assert_eq!((exits(&h), returns(&h)), (before.0, before.1 + free as u64), "{case}");
+        }
+    }
+}
+
+/// While others have data in flight, the open chunk stays open even if nobody uses it any more. A write that stays off
+/// the fast path can have it.
+#[test]
+fn a_write_that_stays_off_gets_the_open_chunk_that_nobody_uses() {
+    const CHUNK: usize = 8_192;
+    let data = make_pattern(3 * CHUNK + 5_000, 7, 3);
+    for (i, write) in WAYS.into_iter().enumerate() {
+        let (mut h, pairs, pool) = pairs_with_chunks(3, 8_020 + i as u16, CHUNK, |_| {}, |_| {});
+        let kept = |h: &FastPathHarness| h.server.fast_path.as_ref().unwrap().chunk_pool.live();
+        // The second one fills a chunk, and nothing of it arrives. The third one begins another, and all of it arrives.
+        send(&mut h, pairs[1].1, &data[..CHUNK]);
+        let held = std::mem::take(&mut *h.to_client.borrow_mut());
+        send(&mut h, pairs[2].1, &data[..5_000]);
+        let now = h.tick(10);
+        h.client.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+        // The first one can't come back, as it has more than cwnd lets out. The stack's chunks are full.
+        let (s, core) = (h.s, h.server_core());
+        assert!(h.server.sync_fast_path_conn_to_cold(core));
+        assert_eq!(h.server.endpoint.write(core, &data[..3 * CHUNK]), Ok(3 * CHUNK));
+        let now = h.now;
+        h.server.push_step(s, now);
+        allow(&pool, pool.live());
+        assert_eq!(kept(&h), 2, "way {i}");
+        assert_eq!(write(&mut h, s, &data[3 * CHUNK..]).unwrap(), 5_000, "way {i}");
+        assert!(!fast_ok(&h, s) && kept(&h) == 1 && is_dry(&pool), "way {i}");
+
+        allow(&pool, 4_096);
+        h.to_client.borrow_mut().extend(held);
+        h.server.push_step(s, now);
+        finish(&mut h, &pairs[..1], &data, vec![]);
+        finish(&mut h, &pairs[1..2], &data[..CHUNK], vec![]);
+    }
+}
+
 /// Connections share the chunk that the stack fills last. A hand-over can leave room in a new one, and
 /// nobody gave that room back. A writer that waits for room hears of it nevertheless, whether the new
 /// chunk is one of the device's or not, and whether what was in flight leaves the room or what was
