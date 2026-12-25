@@ -133,3 +133,43 @@ fn forced_in_order_schedule_and_small_segments_filling_fresh_window() {
     assert!(sent == promised as usize && b.readable_bytes(server) == Ok(sent) && b.drop_counts().total() == 0 && c.rcv_collapsed > 0 && (c.rcv_queue_drops, c.ofo_drops, c.rcv_pruned) == (0, 0, 0) && rmem(&b, server) <= limit);
     assert!(b.read(server, &mut out) == Ok(sent) && out[..sent].chunks(100).enumerate().all(|(n, ch)| ch.iter().all(|&x| x == n as u8)));
 }
+
+/// A peer that writes its segments itself, each taken in as a device frame or as bytes to copy.
+struct RawPeer { ip: IpMetadata, header: wire::Header }
+impl RawPeer {
+    fn new(a: &mut Endpoint, client: ConnectionId) -> Self {
+        let (ip, bytes) = segments(a, client, 1, 100).remove(0);
+        Self { ip, header: wire::Header { flags: wire::ACK, ..wire::parse(ip, &bytes).unwrap().header } }
+    }
+    fn send(&self, b: &mut Endpoint, at: usize, len: usize, mss: usize, device: bool) {
+        let header = wire::Header { sequence: self.header.sequence.wrapping_add(at as u32), ..self.header };
+        let mut bytes = Vec::with_capacity(2304); bytes.resize(60 + len, 0);
+        let n = wire::encode(self.ip, header, &[], &std::vec![7; len], &mut bytes).unwrap(); bytes.truncate(n);
+        let meta = crate::RxPacketMetadata { tcp_segment_size: core::num::NonZeroU16::new(mss as u16).filter(|_| len > mss), ..Default::default() };
+        if device { b.input_frame(0, self.ip, 0, Default::default(), RxFrame::from_vec(bytes), meta).unwrap(); }
+        else { b.input_with_metadata(0, self.ip, 0, Default::default(), &bytes, meta).unwrap(); }
+        drain_endpoint(b, 0);
+    }
+    /// Sends packets of `len` octets from `at` on as long as the window has room, and returns the end.
+    fn fill(&self, b: &mut Endpoint, s: ConnectionId, mut at: usize, len: usize, mss: usize, device: bool) -> usize {
+        while b.slot(s).unwrap().connection.receive_window() as usize >= len && at < 1 << 20 { self.send(b, at, len, mss, device); at += len; }
+        at
+    }
+}
+
+// A resend that takes more along is partly old. The ratio is that of the whole segment, not of the few
+// octets that are new, or the window would stay open long after the buffer is full.
+#[test]
+fn a_partly_old_segment_leaves_the_window_within_the_buffer() {
+    const CAP: usize = 65536;
+    const FULL: usize = 1460;
+    for (device, new) in [false, true].into_iter().flat_map(|d| [FULL, 100, 1].map(|n| (d, n))) {
+        let (mut a, mut b, client, server) = pair(CAP, false);
+        let peer = RawPeer::new(&mut a, client);
+        if new < FULL { peer.send(&mut b, 0, FULL - new, FULL, device); }
+        peer.send(&mut b, 0, FULL, FULL, device);
+        let sent = peer.fill(&mut b, server, FULL, FULL, FULL, device);
+        let unread = b.readable_bytes(server).unwrap();
+        assert!(unread == sent && (CAP / 3..=CAP).contains(&unread), "device frames {device}, {new} octets new: {unread} unread of {CAP}");
+    }
+}

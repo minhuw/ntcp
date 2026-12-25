@@ -10115,12 +10115,15 @@ impl Connection {
     //= reason=The window the receive memory backs follows the measured payload-to-truesize ratio of full-size in-order segments, as Linux's scaling_ratio, so a window offered is a window the memory can hold. Deliberate deviation from Linux (n0bw Q2): Linux derives both the window and the memory limit (sk_rcvbuf) from scaling_ratio, which starts at 50% (TCP_DEFAULT_SCALING_RATIO = 128/256), so it offers half its buffer until the first measurement. ntcp configures receive sizes in window bytes (n0bw D2): its window ratio starts at 1:1, so the configured window is offered in full, while its memory limit starts at Linux's 50% (twice the window), so the frames of that window, each counting RX_ENTRY_TRUESIZE, have room for their overhead; the first full-size in-order segment sets both to the measured ratio.
     //# Hence, implementers should take care to not open the TCP window
     //# drastically beyond the requirements of the connection.
-    /// Whether it measured, and may have changed the scaling.
+    /// `len` is that of the whole segment, as in Linux, also if a part of it came before or lies beyond
+    /// the window. By the new octets alone a buffer would seem to hold next to nothing. Whether it
+    /// measured, and may have changed the scaling.
     fn measure_receive_scaling(&mut self, size: usize, len: usize, truesize: usize) -> bool {
         let rcv_mss = usize::from(self.received_mss.value(self.receive_mss()));
         let measures = size > rcv_mss && len != 0 && truesize != 0;
         if measures {
-            let ratio = (len as u32, (truesize + RX_ENTRY_TRUESIZE) as u32);
+            // An owned frame is counted whole, but a copy has only what was kept: one of all would take `len`.
+            let ratio = (len as u32, (truesize.max(len) + RX_ENTRY_TRUESIZE) as u32);
             if self.rcv_limit_scaling != ratio {
                 self.rcv_memory_limit.set(RCV_MEMORY_LIMIT_UNSET);
             }
@@ -16020,7 +16023,7 @@ impl Connection {
             self.rcv_rtt_measure();
         }
         if offset == 0 && count != 0 && outcome.advanced {
-            self.measure_receive_scaling(size, outcome.new_bytes, outcome.truesize);
+            self.measure_receive_scaling(size, payload.len(), outcome.truesize);
         }
         if self.receive_tuned
             && outcome.new_bytes != 0
