@@ -466,6 +466,7 @@ pub(crate) struct TestIoStats {
     pub(crate) duplicate_promote_calls: Cell<usize>,
     pub(crate) fail_promote_slot: Cell<Option<u32>>,
     pub(crate) fail_after_receives: Cell<Option<usize>>,
+    pub(crate) fail_reclaim: Cell<bool>,
     pub(crate) scalar_transmits: Cell<usize>,
     pub(crate) tx_staged_calls: Cell<usize>,
     pub(crate) tx_flush_calls: Cell<usize>,
@@ -638,6 +639,9 @@ impl PacketIo for TestIo {
     }
     fn reclaim_transmit(&mut self, budget: usize) -> io::Result<usize> {
         inc(&self.stats.reclaim_calls, 1);
+        if self.stats.fail_reclaim.take() {
+            return Err(io::Error::other("injected transmit failure"));
+        }
         let n = budget.min(self.reclaimable_chunks.len());
         for _ in 0..n {
             drop(self.reclaimable_chunks.pop());

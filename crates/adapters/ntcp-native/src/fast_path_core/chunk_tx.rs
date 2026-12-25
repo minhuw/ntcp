@@ -91,6 +91,14 @@ impl FastPathChunkPool {
                 && self.arena.get(tail).len() as u32 == end
         })
     }
+    /// Sees to room in the open chunk. A new one stays open for whoever writes next, or until
+    /// `release_idle_tail`.
+    pub(crate) fn ensure_tail(
+        &mut self,
+        reclaim: &mut impl FnMut() -> io::Result<usize>,
+    ) -> Result<(), ChunkAllocError> {
+        if self.tail_remaining != 0 { Ok(()) } else { self.allocate_tail(reclaim) }
+    }
     fn allocate_tail(
         &mut self,
         reclaim: &mut impl FnMut() -> io::Result<usize>,

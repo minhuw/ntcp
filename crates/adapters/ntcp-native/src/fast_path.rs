@@ -4230,6 +4230,32 @@ impl<P: PacketIo> Network<P> {
     #[cold]
     #[inline(never)]
     pub(crate) fn maybe_graduate_fast_path(&mut self, core: ntcp::ConnectionId) {
+        self.maybe_graduate_fast_path_for_write(core, false);
+    }
+
+    /// Whether the fast path has a chunk for the next write. No source can tell without giving one, so
+    /// this may open it.
+    fn fast_path_has_chunk(&mut self, core: ntcp::ConnectionId, idx: usize) -> bool {
+        let (io, fast_path) = (&mut self.io, self.fast_path.as_deref_mut().unwrap());
+        fast_path.chunk_pool.ensure_source(|| io.tx_chunk_source());
+        match fast_path.chunk_pool.ensure_tail(&mut || io.reclaim_transmit(usize::MAX)) {
+            Ok(()) => return true,
+            Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => {
+                self.record_graduate_reject(core, idx, FastPathGraduateRejectReason::MemoryPressureOrResource);
+            }
+            // Nobody here can return it, but `failure` keeps it.
+            Err(ChunkAllocError::Io(error)) => {
+                let _ = self.stop_with_error(error);
+            }
+        }
+        false
+    }
+
+    /// `maybe_graduate_fast_path` for a write that `needs_chunk`: only if there is one. That is asked last,
+    /// because it may take the chunk from the device.
+    #[cold]
+    #[inline(never)]
+    fn maybe_graduate_fast_path_for_write(&mut self, core: ntcp::ConnectionId, needs_chunk: bool) {
         let Some(fast_path) = self.fast_path.as_ref() else {
             return;
         };
@@ -4288,6 +4314,9 @@ impl<P: PacketIo> Network<P> {
             .endpoint
             .fast_path_candidate_bounded_quick(core, max_flight_payload)
         {
+            if needs_chunk && !self.fast_path_has_chunk(core, idx) {
+                return;
+            }
             if self.prepare_fast_path_egress_for_grad(core, idx).is_some() {
                 if self
                     .endpoint
@@ -4326,6 +4355,9 @@ impl<P: PacketIo> Network<P> {
                 self.record_graduate_reject(core, idx, FastPathGraduateRejectReason::PendingFastState);
             }
             Ok(()) => {
+                if needs_chunk && !self.fast_path_has_chunk(core, idx) {
+                    return;
+                }
                 self.clear_conn_reject_logged(idx);
                 self.try_graduate_with_cold_flights(core);
             }
@@ -6276,23 +6308,37 @@ impl<P: PacketIo> Network<P> {
         conn_slot: usize,
         generation: u64,
         core_slot: u32,
+        needs_chunk: bool,
     ) -> Option<&ntcp::HotFastPathConn> {
         if self.endpoint.fast_path_slot_hot_if_ok(core_slot).is_none() {
-            self.graduate_fast_path_hot_cold(conn_slot, generation);
+            self.graduate_fast_path_hot_cold(conn_slot, generation, needs_chunk);
         }
         self.endpoint.fast_path_slot_hot_if_ok(core_slot)
     }
 
+    /// A write brings its connection back. If it `needs_chunk` and there is none, it would take the
+    /// connection off again at once, and what is in flight would be copied twice for nothing. That would
+    /// also free chunks and so wake all who wait for one, for the same. So the connection stays where it
+    /// is, and the general path takes what it has room for.
     #[cold]
     #[inline(never)]
-    fn graduate_fast_path_hot_cold(&mut self, conn_slot: usize, generation: u64) {
+    fn graduate_fast_path_hot_cold(&mut self, conn_slot: usize, generation: u64, needs_chunk: bool) {
         let id = ConnId {
             instance: self.instance,
             slot: conn_slot,
             generation,
         };
         if let Ok(core) = self.open_core(id) {
-            self.maybe_graduate_fast_path(core);
+            // Behind data in flight a short one may need a chunk, too: if Nagle holds it back, if it is
+            // more than a segment holds, or if what is in flight goes to chunks itself.
+            let needs_chunk = needs_chunk || self.endpoint.send_progress(core).is_ok_and(|p| p.queued_end != p.acknowledged);
+            self.maybe_graduate_fast_path_for_write(core, needs_chunk);
+            // The general path or another connection may need the chunk if the return failed after all.
+            if needs_chunk && self.endpoint.fast_path_slot_hot_if_ok(core.index() as u32).is_none()
+                && let Some(fast_path) = self.fast_path.as_deref_mut()
+            {
+                fast_path.chunk_pool.release_idle_tail();
+            }
         }
     }
 
@@ -6301,8 +6347,9 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         id: ConnId,
         core_slot: u32,
+        needs_chunk: bool,
     ) -> Option<&ntcp::HotFastPathConn> {
-        self.resolve_or_graduate_fast_path_hot_raw(id.slot, id.generation, core_slot)
+        self.resolve_or_graduate_fast_path_hot_raw(id.slot, id.generation, core_slot, needs_chunk)
     }
 
     #[inline(always)]
@@ -7920,8 +7967,13 @@ impl<P: PacketIo> Network<P> {
                 fast_path.conn_has_unsent_tx(meta.core_slot),
             )
         };
+        // A shorter one gets a slot of its own as long as nothing is in flight.
+        let needs_chunk = data.len() > FAST_PATH_RETX_SLOT_BYTES || self.endpoint.fast_path_has_pacing();
         let (hot_mss, hot_has_flight, hot_flight_bytes) = {
-            let hot = self.resolve_or_graduate_fast_path_hot(id, core_slot)?;
+            let Some(hot) = self.resolve_or_graduate_fast_path_hot(id, core_slot, needs_chunk) else {
+                // The device may have told of an error when it was asked for a chunk.
+                return self.stopped.then_some(Err(Error::Stopped));
+            };
             (hot.mss, hot.has_flight(), hot.flight_bytes())
         };
         self.ensure_fast_path_drive_active();
@@ -8013,7 +8065,9 @@ impl<P: PacketIo> Network<P> {
             meta.core_slot
         };
         let (hot_has_flight, hot_tx_slot, hot_flight_bytes, hot_mss) = {
-            let hot = self.resolve_or_graduate_fast_path_hot(id, core_slot)?;
+            let Some(hot) = self.resolve_or_graduate_fast_path_hot(id, core_slot, true) else {
+                return self.stopped.then_some(Err(Error::Stopped));
+            };
             (hot.has_flight(), hot.tx_slot, hot.flight_bytes(), hot.mss)
         };
         self.ensure_fast_path_drive_active();
@@ -8783,7 +8837,7 @@ impl<P: PacketIo> Network<P> {
         }
         let (hot_flags, hot_neigh_id, hot_mss, hot_tx_slot, hot_peer_wnd_wire, hot_flight_bytes) = {
             let Some(hot) =
-                self.resolve_or_graduate_fast_path_hot_raw(conn_slot, generation, core_slot)
+                self.resolve_or_graduate_fast_path_hot_raw(conn_slot, generation, core_slot, false)
             else {
                 return FastWriteOutcome::FALLBACK;
             };
@@ -9437,7 +9491,7 @@ impl<P: PacketIo> Network<P> {
         };
         let push_short = (slot_and_push & PUSH_SHORT_BIT) != 0;
         let (hot_has_flight, hot_tx_slot, hot_flight_bytes, hot_mss) = {
-            let Some(hot) = self.resolve_or_graduate_fast_path_hot(id, core_slot) else {
+            let Some(hot) = self.resolve_or_graduate_fast_path_hot(id, core_slot, true) else {
                 return FastWriteOutcome::FALLBACK;
             };
             (hot.has_flight(), hot.tx_slot, hot.flight_bytes(), hot.mss)

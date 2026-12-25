@@ -1206,6 +1206,238 @@ fn a_hand_over_does_not_wait_for_a_chunk() {
     }
 }
 
+/// How an application writes, and how much of it is taken.
+type WriteCall = fn(&mut FastPathHarness, ConnId, &[u8]) -> crate::Result<usize>;
+
+/// Everybody of `writers` writes on, `piece` octets at a time, whenever it hears that it can. Gives how many events
+/// they got until nobody heard anything any more.
+#[track_caller]
+fn write_until_quiet(h: &mut FastPathHarness, writers: &mut [Writer<'_>], way: WriteCall, piece: usize) -> usize {
+    let mut heard = 0;
+    loop {
+        for writer in writers.iter_mut().filter(|w| !w.waits && w.written < w.data.len()) {
+            while !writer.waits && writer.written < writer.data.len() {
+                let left = &writer.data[writer.written..];
+                match way(h, writer.s, &left[..piece.min(left.len())]) {
+                    Ok(0) | Err(Error::WouldBlock(_)) => writer.waits = true,
+                    Ok(written) => writer.written += written,
+                    Err(err) => panic!("{err:?}"),
+                }
+            }
+            let now = h.now;
+            h.server.push_step(writer.s, now);
+        }
+        let events = drain_all_events(&mut h.server);
+        if events.is_empty() {
+            return heard;
+        }
+        for writer in writers.iter_mut().filter(|w| events.contains(&Event::Writable(w.s))) {
+            heard += 1;
+            writer.waits = false;
+        }
+        assert!(heard <= 20 * writers.len(), "{heard} events for {} writers, {} exits", writers.len(), exits(h));
+    }
+}
+
+/// `n` writers wait for a chunk, each behind `flight` octets that are on their way. If a write brought its
+/// connection back nevertheless, it would leave again, and the memory that it gave up in between would wake the
+/// next writer. An application that takes events until there are none would never get on. So one wake-up of all is
+/// one event for each, and nobody comes back.
+#[track_caller]
+fn writers_come_to_rest(port: u16, n: usize, nodelay: bool, flight: usize, way: WriteCall, piece: usize) {
+    const CHUNK: usize = 8 * 1_448;
+    let case = format!("{n} writers of {piece}, {flight} in flight, nodelay {nodelay}, port {port}");
+    let data = make_pattern(flight + 60_000, 7, 3);
+    let (mut h, mut pairs, pool) = pairs_with_chunks(
+        n + 1,
+        port,
+        CHUNK,
+        |cfg| {
+            cfg.tcp.max_connections = n + 1;
+            (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (1 << 20, 0);
+        },
+        |cfg| cfg.tcp.max_connections = n + 1,
+    );
+    // It is idle and stays on the fast path.
+    let (_, idle) = pairs.pop().unwrap();
+    let opens = make_pattern(200_000, 5, 1);
+    for &(_, s) in &pairs {
+        // This opens cwnd for what is to be in flight.
+        send(&mut h, s, &opens);
+    }
+    finish(&mut h, &pairs, &opens, vec![]);
+    for &(_, s) in &pairs {
+        if !nodelay {
+            h.server.set_nodelay(s, false).unwrap();
+        }
+        send(&mut h, s, &data[..flight]);
+        assert!(unsent(&h, s) == 0 && fast_ok(&h, s), "{case}");
+    }
+    allow(&pool, 0);
+    let mut writers: Vec<_> = pairs.iter().map(|&(_, s)| Writer { s, data: &data, written: flight, waits: false }).collect();
+    write_until_quiet(&mut h, &mut writers, way, piece);
+    assert!(writers.iter().all(|w| w.waits && w.written < data.len() && !fast_ok(&h, w.s)) && fast_ok(&h, idle), "{case}");
+
+    let before = (exits(&h), returns(&h));
+    // Memory comes back, which wakes all who wait for it.
+    h.server.endpoint.set_embedding_charge(1);
+    h.server.endpoint.set_embedding_charge(0);
+    let heard = write_until_quiet(&mut h, &mut writers, way, piece);
+    assert_eq!((heard, exits(&h), returns(&h)), (n, before.0, before.1), "{case}");
+
+    allow(&pool, 4_096);
+    let mut got = vec![Vec::new(); n];
+    while got.iter().any(|got| got.len() < data.len()) {
+        h.step(100);
+        for (&(c, _), got) in pairs.iter().zip(&mut got) {
+            got.extend(read_all_len(&mut h.client, c));
+        }
+        write_until_quiet(&mut h, &mut writers, way, piece);
+        assert!(h.now < us_to_ticks(&h.server, 1_000_000), "{case}: {:?}", got.iter().map(Vec::len).collect::<Vec<_>>());
+    }
+    assert!(got.iter().all(|got| *got == data), "{case}");
+}
+
+/// What the connections have in flight fills its chunks to the last octet, so that a hand-over leaves no room.
+#[test]
+fn writers_that_wait_for_a_chunk_do_not_keep_each_other_busy() {
+    for (i, n) in [2, 5].into_iter().enumerate() {
+        writers_come_to_rest(7_850 + i as u16, n, true, 8 * 1_448, WAYS[0], usize::MAX);
+    }
+}
+
+/// A short write has a slot of its own on the fast path only if nothing keeps it back. With something in flight it
+/// may need a chunk as well, even if the return itself needs none.
+#[test]
+fn short_writes_that_wait_for_a_chunk_do_not_keep_each_other_busy() {
+    let cases = [
+        // Nagle holds it back.
+        (false, 1_448, 100),
+        // It is more than a segment holds.
+        (true, 1_448, 1_449),
+        (true, 1_448, 1_460),
+        // What is in flight goes to chunks, and it has to follow.
+        (true, 65_536, 100),
+    ];
+    for (i, (nodelay, flight, piece)) in cases.into_iter().enumerate() {
+        for (j, way) in WAYS[..2].iter().enumerate() {
+            writers_come_to_rest(7_970 + (2 * i + j) as u16, 2, nodelay, flight, *way, piece);
+        }
+    }
+}
+
+/// A pair whose server is off the fast path, and beside it one that stays on it. From now on the device has no
+/// chunk. The stack's open chunk has `room` for more if that is not 0.
+fn off_without_a_chunk(port: u16, room: usize) -> (FastPathHarness, Pairs, Arc<TestChunkPool>) {
+    const CHUNK: usize = 8_192;
+    let (mut h, pairs, pool) = pairs_with_chunks(2, port, CHUNK, |_| {}, |_| {});
+    let (s, core) = (h.s, h.server_core());
+    if room != 0 {
+        let first = make_pattern(CHUNK - room, 7, 3);
+        let _ = h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, s));
+        assert_eq!(h.server.endpoint.write(core, &first), Ok(first.len()));
+        finish(&mut h, &pairs[..1], &first, vec![]);
+    }
+    let _ = h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, s));
+    assert!(!fast_ok(&h, s) && fast_ok(&h, pairs[1].1));
+    allow(&pool, pool.live());
+    (h, pairs, pool)
+}
+
+fn returns(h: &FastPathHarness) -> u64 { h.server.endpoint.fast_path_graduations() }
+
+/// The third needs a chunk on the fast path however short it is.
+const WAYS: [WriteCall; 3] = [
+    |h, s, data| h.server.try_write(s, data, WriteOptions::default()).map(|r| r.accepted),
+    |h, s, data| {
+        let now = h.now;
+        h.server.write_turn(s, data, true, || now).map(|(written, _)| written)
+    },
+    |h, s, data| h.server.try_write_vectored(s, &[io::IoSlice::new(&data[..100]), io::IoSlice::new(&data[100..])]).map(|r| r.accepted),
+];
+
+/// A connection stays off the fast path for a write that would find no chunk there, and the general path takes in
+/// the same call what it has room for. Once the device has chunks again, the next write brings it back.
+#[test]
+fn a_write_brings_its_connection_back_once_there_is_a_chunk_for_it() {
+    let data = make_pattern(60_000, 7, 3);
+    for (i, write) in WAYS.into_iter().enumerate() {
+        for (j, room) in [0, 5_000].into_iter().enumerate() {
+            let case = format!("way {i}, room {room}");
+            let (mut h, pairs, pool) = off_without_a_chunk(7_852 + (2 * i + j) as u16, room);
+            let (s, before) = (h.s, (exits(&h), returns(&h)));
+            if room != 0 {
+                assert_eq!(write(&mut h, s, &data).unwrap(), room, "{case}");
+            }
+            let refused = write(&mut h, s, &data[room..]);
+            assert!(matches!(refused, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{case}: {refused:?}");
+            assert!(!fast_ok(&h, s) && (exits(&h), returns(&h)) == before && is_dry(&pool), "{case}");
+
+            allow(&pool, 4_096);
+            let now = h.now;
+            h.server.push_step(s, now);
+            let mut got = Vec::new();
+            while !drain_all_events(&mut h.server).contains(&Event::Writable(s)) {
+                h.step(100);
+                got.extend(h.read_client_str());
+                assert!(h.now < us_to_ticks(&h.server, 1_000_000), "{case}");
+            }
+            assert_eq!((fast_ok(&h, s), returns(&h)), (false, before.1), "{case}");
+            assert_eq!(write(&mut h, s, &data[room..]).unwrap(), data.len() - room, "{case}");
+            assert!(fast_ok(&h, s) && (exits(&h), returns(&h)) == (before.0, before.1 + 1), "{case}");
+            let now = h.now;
+            h.server.push_step(s, now);
+            finish(&mut h, &pairs[..1], &data, vec![got]);
+        }
+    }
+}
+
+/// With nothing in flight a short write goes to a slot of its own on the fast path. So it brings its connection back
+/// also when the device has no chunk. One in pieces goes to a chunk.
+#[test]
+fn a_write_that_needs_no_chunk_brings_its_connection_back() {
+    let data = make_pattern(1_000, 7, 3);
+    let (mut h, pairs, pool) = off_without_a_chunk(7_858, 0);
+    let (s, before) = (h.s, (exits(&h), returns(&h)));
+    send(&mut h, s, &data);
+    assert!(fast_ok(&h, s) && (exits(&h), returns(&h)) == (before.0, before.1 + 1) && is_dry(&pool));
+    finish(&mut h, &pairs[..1], &data, vec![]);
+
+    let (mut h, ..) = off_without_a_chunk(7_859, 0);
+    let (s, before) = (h.s, (exits(&h), returns(&h)));
+    let refused = WAYS[2](&mut h, s, &data);
+    assert!(matches!(refused, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{refused:?}");
+    assert!(!fast_ok(&h, s) && (exits(&h), returns(&h)) == before);
+}
+
+/// Only the device can tell whether there is a chunk, and it tells of an error only once. So that stops the network
+/// here as well.
+#[test]
+fn a_device_error_shows_when_a_write_asks_for_a_chunk() {
+    let data = make_pattern(60_000, 7, 3);
+    for (i, write) in WAYS.into_iter().enumerate() {
+        // A short one asks if something is in flight.
+        for (j, (flight, len)) in [(0, data.len()), (1_000, 200)].into_iter().enumerate() {
+            let case = format!("way {i}, {flight} in flight");
+            let (mut h, pairs, _) = off_without_a_chunk(7_980 + (2 * i + j) as u16, 0);
+            let s = h.s;
+            if flight != 0 {
+                send(&mut h, s, &data[..flight]);
+                let core = h.server_core();
+                assert!(h.server.sync_fast_path_conn_to_cold(core) && !fast_ok(&h, s), "{case}");
+            }
+            drain_all_events(&mut h.server);
+            h.server_stats.fail_reclaim.set(true);
+            let written = write(&mut h, s, &data[..len]);
+            assert!(matches!(written, Err(Error::Stopped)) && h.server.is_stopped(), "{case}: {written:?}");
+            assert_eq!(h.server.failure().unwrap().to_string(), "injected transmit failure");
+            let events = drain_all_events(&mut h.server);
+            let closed = |s: ConnId| events.iter().any(|e| matches!(e, Event::Closed { connection, .. } if *connection == s));
+            assert!(events.contains(&Event::NetworkStopped) && pairs.iter().all(|&(_, s)| closed(s)), "{case}: {events:?}");
+        }
+    }
+}
+
 /// Connections share the chunk that the stack fills last. A hand-over can leave room in a new one, and
 /// nobody gave that room back. A writer that waits for room hears of it nevertheless, whether the new
 /// chunk is one of the device's or not, and whether what was in flight leaves the room or what was
