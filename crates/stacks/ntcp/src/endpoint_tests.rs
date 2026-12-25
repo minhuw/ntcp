@@ -2462,9 +2462,10 @@ fn a_reset_in_time_wait_leaves_the_normal_close_and_what_is_unread() {
         assert_eq!(acks.len(), 2);
         deliver(&mut b, 3_000, acks); let reset = packets(&mut b, 3_000);
         assert_eq!((b.state(s), b.close_reason(s), reset.len(), hdr(&reset[0]).flags), (Ok(State::Closed), Ok(Some(CloseReason::Normal)), 1, wire::RST));
+        assert!(has_ev(&mut a, |e| matches!(e, Event::Connection(id, ev) if *id == c && ev.half_closed && ev.closed == Some(CloseReason::Normal))));
         deliver(&mut a, 4_000, reset);
         assert_eq!((a.state(c), a.close_reason(c), a.time_wait_connections(), a.next_deadline()), (Ok(State::Closed), Ok(Some(CloseReason::Normal)), 0, None));
-        assert!(has_ev(&mut a, |e| matches!(e, Event::Connection(id, ev) if *id == c && ev.half_closed && ev.closed == Some(CloseReason::Normal))));
+        assert!(!has_ev(&mut a, |e| matches!(e, Event::Connection(_, ev) if ev.closed.is_some())), "closed once");
         read_eq(&mut a, c, b"last"); assert_eq!(a.read(c, &mut [0; 16]), Ok(0));
         a.release(c).unwrap(); assert!(packets(&mut a, 4_000).is_empty() && !a.connection_exists(c) && a.buffer_bytes() == 0);
     }
