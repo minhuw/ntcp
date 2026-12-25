@@ -372,7 +372,9 @@ impl WriteSlot<'_> {
             self.slot.connection.grow_send_prefix_in(self.pool, accepted, kind, available);
         WriteGrant {
             approved,
-            refused_total: refused.map(|wanted| before.saturating_add(wanted)),
+            refused_total: refused
+                .filter(|_| approved < accepted)
+                .map(|wanted| before.saturating_add(wanted)),
             wake: self.recharge(old_charge, self.slot.connection.buffer_charge()),
         }
     }
@@ -13483,7 +13485,8 @@ mod memory_wait_tests {
         let room = held(&a, writer);
         assert_eq!(a.write(writer, &data), Ok(room));
         assert!(group.waiting(0) && !writable(&mut a, writer) && !a.poll_shared_memory());
-        b.uncharge(10_000);
+        // Too little for all of the rest. What the abort returns below is needed for that, too.
+        b.uncharge(5_000);
         assert!(b.take_memory_returned() && group.waiting(0) && !writable(&mut a, writer));
         assert!(a.poll_shared_memory() && !group.waiting(0) && !a.poll_shared_memory());
         exchange(&mut a, &mut b, 1);

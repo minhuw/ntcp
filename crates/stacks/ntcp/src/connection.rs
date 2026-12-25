@@ -9021,12 +9021,24 @@ impl Connection {
                 .grow_send_storage_in(pool, candidate, kind, max_additional)
                 .is_ok()
             {
-                approved = candidate;
+                // Growth asks for twice the ledger entries that a write needs, so the search stops
+                // short of what the granted storage holds. The write takes all of that: no event
+                // would tell a writer that waits for memory of room left over.
+                let mut room = self.ledger_room();
+                if kind == SendWriteKind::Copy {
+                    let (tail, chunk) = (pool.tail_remaining(), pool.chunk_size().max(1));
+                    room = room.min(tail + candidate.saturating_sub(tail).next_multiple_of(chunk));
+                }
+                approved = room.clamp(candidate, accepted);
                 break;
             }
             candidate = held + (candidate - held) / 2;
         }
-        self.throttle_send();
+        if approved == accepted {
+            self.memory_released();
+        } else {
+            self.throttle_send();
+        }
         (approved, Some(wanted))
     }
 

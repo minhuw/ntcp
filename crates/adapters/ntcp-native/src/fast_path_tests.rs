@@ -983,6 +983,62 @@ fn send_buffer_growth_in_a_write_wakes_the_waiting_writer() {
     assert_eq!(drain_all_events(&mut h.server), [Event::Writable(h.s)]);
 }
 
+/// Buffer memory grants a write a part of the storage that it needs, in whole chunks and ledgers. The write takes all
+/// that this storage holds, as no event would tell its writer of room left over. It takes no more than the send buffer.
+#[test]
+fn write_cut_short_by_memory_fills_the_storage_it_was_granted() {
+    let block = make_pattern(200_000, 7, 1);
+    // An auto-tuned connection lowers its send buffer to what it takes, but not below the room in an open chunk.
+    for (what, buffer, most, opened, shared) in [
+        ("fixed buffer", 262_144, 0, false, false),
+        ("buffer full before the storage", 100_000, 0, false, false),
+        ("auto-tuned", 262_144, 1 << 22, true, false),
+        ("shared data", 100_000, 0, false, true),
+    ] {
+        let mut cut = 0;
+        for spare in (if shared { 512..=16_384 } else { 4_096..=163_840 }).step_by(if shared { 512 } else { 4_096 }) {
+            let mut h = FastPathHarness::builder().burst(false).server_chunks(65_536, 64).build_with(
+                |cfg| cfg.tcp.connection.receive_capacity = 262_144,
+                |cfg| (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (buffer, most),
+            );
+            if opened {
+                let (_, other) = h.connect_extra();
+                h.server.write_whole(other, b"opens a chunk", WriteOptions::default());
+            }
+            drain_all_events(&mut h.server);
+            let high = h.server.endpoint.buffer_bytes() + spare;
+            h.server.endpoint.share_buffer_memory(&tight_buffer_memory(0, high - 1, high, high), 0).unwrap();
+            let write = |h: &mut FastPathHarness, data: &[u8]| {
+                if !shared { return h.server.try_write(h.s, data, WriteOptions::default()); }
+                h.server.try_write_shared(h.s, &mut Payload::from_vec(data.to_vec()))
+            };
+            let wanted = block.len().min(h.server.transport_info(h.s).unwrap().send_space);
+            let taken = write(&mut h, &block).map_or(0, |receipt| receipt.accepted);
+            let (charged, case) = (h.server.endpoint.buffer_bytes(), format!("{what}, {spare} to spare: {taken} taken"));
+            assert!(taken <= wanted && charged <= high, "{case}");
+            assert_eq!(h.server.endpoint.memory_throttled_writes(), u64::from(taken < wanted), "{case}");
+            cut += usize::from(taken != 0 && taken < wanted);
+            let rest = write(&mut h, &block[taken..]);
+            // New memory is no room left over: a ledger that the first write outgrew is free again.
+            assert!(
+                matches!(rest, Err(Error::WouldBlock(BlockReason::SendBuffer))) || h.server.endpoint.buffer_bytes() > charged,
+                "{case}, then {rest:?}"
+            );
+            assert_eq!(drain_all_events(&mut h.server), [], "{case}");
+            // A writer that got something hears of the room that acknowledgments make, whether memory was short or only its
+            // send buffer. For one of shared data that memory cut short the stack asks whether a chunk fits, too: left out.
+            if taken == 0 || rest.is_ok() || shared && taken < wanted { continue; }
+            let told = (0..20).any(|_| {
+                h.step(100);
+                h.read_client_str();
+                drain_all_events(&mut h.server).contains(&Event::Writable(h.s))
+            });
+            assert!(told, "{case}, and its writer is never told");
+        }
+        assert!(cut > 4, "{what}: memory cut {cut} writes");
+    }
+}
+
 /// A burst is out, in TSO groups or in jumbo segments, when a delayed ACK the device refuses takes
 /// its connection off the fast path, and the next reply, one small segment, brings it back together
 /// with the burst. The reply is then the newer flight, and when the burst is lost both must still
