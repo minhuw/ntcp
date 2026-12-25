@@ -43,7 +43,7 @@ pub(crate) const PEER_TS_RECENT_IDLE_US: u64 = 24 * 86_400 * 1_000_000;
 
 const ACK_TIMEOUT_FLOOR_US: u64 = 40_000;
 /// Between two answers to refused segments without data, as Linux's tcp_invalid_ratelimit by default.
-const REFUSED_ACK_INTERVAL_US: u64 = 500_000;
+pub(crate) const REFUSED_ACK_INTERVAL_US: u64 = 500_000;
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
 //# The override
 //# timeout should be in the range 0.1 - 1.0 seconds.
@@ -3347,6 +3347,7 @@ impl Connection {
             deadline: self.cold.time_wait_deadline?,
             challenge_start: self.cold.challenge_ack_start,
             challenge_sent: self.cold.challenge_ack_sent,
+            refused_quiet_until: self.cold.refused_quiet_until,
             ack_pending: false,
             challenge_pending: false,
             hop_limit,
@@ -18086,7 +18087,7 @@ impl Connection {
         let mut startup_room = 0;
         let reset = if STREAM { None } else { self.pending_rst };
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
-        //= reason=Deliberate difference, as in Linux's tcp_oow_rate_limited: of the segments that carry nothing and lie beyond the window, acknowledge what was never sent or have an old timestamp, one in 500 ms is answered. Two ends that refuse each other's ACKs would answer each other for ever. What carries data, and what else is old by its sequence number, is answered every time. The "must" is no RFC 2119 keyword.
+        //= reason=Deliberate difference, as in Linux's tcp_oow_rate_limited: of the segments that carry nothing and lie beyond the window, acknowledge what was never sent or have an old timestamp, one in 500 ms is answered. Two ends that refuse each other's ACKs would answer each other for ever. What carries data, and what else is old by its sequence number, is answered every time. A TIME-WAIT record answers what is old and what has an unacceptable ACK under that limit too, because only a FIN waits for its answer there. The "must" is no RFC 2119 keyword.
         //# 3. If the connection is in a synchronized state (ESTABLISHED, FIN-WAIT-1,
         //# FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), any unacceptable
         //# segment (out-of-window sequence number or unacceptable acknowledgment

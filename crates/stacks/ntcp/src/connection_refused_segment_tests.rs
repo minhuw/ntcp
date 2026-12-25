@@ -590,3 +590,44 @@ fn the_ack_of_a_refused_segment_does_all_that_an_ack_does() {
         assert_eq!(run(false), run(true), "ack {ack} flags {flags:#x} accecn {accecn}");
     }
 }
+
+// An attacker's octet has taken the place of the FIN of T, and E's ACK for it has acknowledged that
+// FIN. E has closed too, so T is in TIME-WAIT. Now E gets 100 octets more. Its ACK acknowledges what
+// T never sent, and the answer of T is old for E, which answers it each time.
+#[test]
+fn an_end_in_time_wait_does_not_answer_for_ever() {
+    let cfg = ConnectionConfig { delayed_ack_us: 0, ..config(8_192, 1_000) };
+    let (_, mut e) = pair(cfg.clone(), 100);
+    e.shutdown().unwrap();
+    assert_eq!(answers(&mut e, 40).len(), 1);
+    let (next, all) = (e.receive.next(), e.snd_nxt);
+    inject(&mut e, 41, next, all, ACK, 8_192, b"");
+    assert_eq!(e.state(), State::FinWait2);
+    inject(&mut e, 42, next, all, ACK, 8_192, &[9; 100]);
+    let mut t = crate::time_wait::Record {
+        tuple: e.scoped_tuple(), snd_nxt: next, rcv_nxt: all, window: 8_192, ack_floor: next,
+        timestamps: false, timestamp_offset: 0, ts_recent: 0, ts_latest: 0, ts_recent_at: 0,
+        last_timestamp_sent_at: None, deadline: 60_000_000, challenge_start: None, challenge_sent: 0,
+        refused_quiet_until: 0, ack_pending: false, challenge_pending: false, hop_limit: 64, dscp: 0, accecn_ace: 0,
+        mark: 0, reuse_address: false, ipv4_options: Default::default(), reply_header: None,
+        reply_budget: None,
+    };
+    let (mut now, mut frames, mut out) = (42, 0, vec![0; 2_048]);
+    // 10 us each way, for a second.
+    while now < 1_000_042 {
+        let Some(len) = e.transmit(now, &mut out).unwrap() else { break };
+        now += 10;
+        t.input(now, &wire::parse(ip(e.tuple()), &out[..len]).unwrap(), &cfg);
+        frames += 1;
+        if !t.owes_output() {
+            break;
+        }
+        let (answer, _, _) = t.ack(now, &cfg);
+        t.sent(now, &cfg);
+        now += 10;
+        frames += 1;
+        let (remote, local) = (e.tuple().remote.port(), e.tuple().local.port());
+        raw_in(&mut e, now, Header { source_port: remote, destination_port: local, ..answer }, &[], b"");
+    }
+    assert!(frames < 10, "{frames} frames in a second");
+}

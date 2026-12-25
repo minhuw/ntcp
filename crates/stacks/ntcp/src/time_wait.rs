@@ -4,7 +4,10 @@ extern crate alloc;
 use alloc::{boxed::Box, vec::Vec};
 use crate::{
     DropReason, OutgoingIpv4Options,
-    connection::{ConnectionConfig, Instant, PAWS_RECENT_EXPIRY_US, PEER_TS_RECENT_IDLE_US, ScopedTuple},
+    connection::{
+        ConnectionConfig, Instant, PAWS_RECENT_EXPIRY_US, PEER_TS_RECENT_IDLE_US,
+        REFUSED_ACK_INTERVAL_US, ScopedTuple,
+    },
     seq::Seq,
     wheel::{TimerLink, TimerLinks, Wheel},
     wire::{ACK, CWR, ECE, FIN, Header, RST, SYN, Segment, URG},
@@ -31,6 +34,8 @@ pub(crate) struct Record {
     pub(crate) deadline: Instant,
     pub(crate) challenge_start: Option<Instant>,
     pub(crate) challenge_sent: u32,
+    /// Until then no other refused segment that carries nothing is answered.
+    pub(crate) refused_quiet_until: Instant,
     pub(crate) ack_pending: bool,
     pub(crate) challenge_pending: bool,
     pub(crate) hop_limit: u8,
@@ -44,7 +49,13 @@ pub(crate) struct Record {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Input { Kept, Dropped(DropReason), Reset }
+pub(crate) enum Input {
+    Kept,
+    Dropped(DropReason),
+    /// Dropped, and the answer it would get is left out.
+    Unanswered(DropReason),
+    Reset,
+}
 
 impl Record {
     fn timestamp_value(&self, now: Instant, cfg: &ConnectionConfig) -> u32 {
@@ -60,6 +71,28 @@ impl Record {
     fn challenge(&mut self, now: Instant, cfg: &ConnectionConfig) {
         self.refresh_challenge_budget(now, cfg);
         if self.challenge_sent < cfg.challenge_ack_limit { self.challenge_pending = true; }
+    }
+
+    /// Refuses a segment and answers it, but of those without data or FIN only one in
+    /// `REFUSED_ACK_INTERVAL_US`. A peer that refuses the answer answers it in turn, and that would go on
+    /// until TIME-WAIT is over. What is old falls under the limit here too: a peer that waits for the ACK
+    /// of its FIN repeats the FIN, and nobody waits for more.
+    #[cold]
+    #[inline(never)]
+    fn refuse(
+        &mut self,
+        now: Instant,
+        segment: &Segment<'_>,
+        config: &ConnectionConfig,
+        reason: DropReason,
+    ) -> Input {
+        if segment.payload.is_empty() && segment.header.flags & FIN == 0 {
+            if now < self.refused_quiet_until { return Input::Unanswered(reason); }
+            let interval = config.timebase.ticks_from_us(REFUSED_ACK_INTERVAL_US);
+            self.refused_quiet_until = now.saturating_add(interval);
+        }
+        self.ack_pending = true;
+        Input::Dropped(reason)
     }
 
     fn note_ts_latest(&mut self, value: u32, recent_valid: bool) {
@@ -91,8 +124,8 @@ impl Record {
                 return Input::Dropped(DropReason::TcpMissingTimestamp);
             };
             if recent_valid && !Seq(value).at_or_after(Seq(self.ts_recent)) {
-                if h.flags & SYN != 0 { self.challenge(now, config); } else { self.ack_pending = true; }
-                return Input::Dropped(DropReason::TcpRfc7323TwPaws);
+                if h.flags & SYN != 0 { self.challenge(now, config); return Input::Dropped(DropReason::TcpRfc7323TwPaws); }
+                return self.refuse(now, segment, config, DropReason::TcpRfc7323TwPaws);
             }
         }
         //= https://www.rfc-editor.org/rfc/rfc5961#section-4.2
@@ -135,8 +168,7 @@ impl Record {
         let next = self.rcv_nxt;
         if !(seq == next && (h.flags & RST != 0 || len == 0 || h.flags & (ACK | URG) != 0)) {
             if h.flags & RST != 0 { return Input::Dropped(DropReason::TcpReset); }
-            self.ack_pending = true;
-            return Input::Dropped(if next.at_or_after(seq.wrapping_add(len as u32)) { DropReason::TcpOldSequence } else { DropReason::TcpInvalidSequence });
+            return self.refuse(now, segment, config, if next.at_or_after(seq.wrapping_add(len as u32)) { DropReason::TcpOldSequence } else { DropReason::TcpInvalidSequence });
         }
         //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
         //= reason=Selected RST/SYN defenses: existing state/sequence matrix asserts exact reset termination, outside reset silence, nonexact in-window challenge and SYN challenge fields/drop. Matrix exercises sequence wrap and rejects appended text/URG/FIN/ACK effects.
@@ -149,8 +181,7 @@ impl Record {
         //= reason=Inclusive lower/upper bounds, adjacent invalid values and modular wrap are explicitly asserted.
         //# The ACK value is considered acceptable only if it is in the range of ((SND.UNA - MAX.SND.WND) <= SEG.ACK <= SND.NXT).
         if !self.snd_nxt.at_or_after(ack) || !ack.at_or_after(self.ack_floor) {
-            self.ack_pending = true;
-            return Input::Dropped(if self.snd_nxt.at_or_after(ack) { DropReason::TcpTooOldAck } else { DropReason::TcpAckUnsentData });
+            return self.refuse(now, segment, config, if self.snd_nxt.at_or_after(ack) { DropReason::TcpTooOldAck } else { DropReason::TcpAckUnsentData });
         }
         if self.timestamps && let Some((value, _)) = segment.options.timestamps {
             self.note_ts_latest(value, recent_valid);
@@ -469,7 +500,7 @@ mod tests {
             snd_nxt: Seq(1), rcv_nxt: Seq(1), window: 0, ack_floor: Seq(1),
             timestamps: false, timestamp_offset: 0, ts_recent: 0, ts_latest: 0, ts_recent_at: 0,
             last_timestamp_sent_at: None, deadline, challenge_start: None, challenge_sent: 0,
-            ack_pending: false, challenge_pending: false, hop_limit: 64, dscp: 0, accecn_ace: 0,
+            refused_quiet_until: 0, ack_pending: false, challenge_pending: false, hop_limit: 64, dscp: 0, accecn_ace: 0,
             mark: 0, reuse_address: false, ipv4_options: OutgoingIpv4Options::default(), reply_header: None, reply_budget: None,
         }
     }

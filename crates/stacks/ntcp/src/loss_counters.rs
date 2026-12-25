@@ -72,7 +72,8 @@ pub struct LossCounters {
     pub dsack_received: u64,
     /// Segments without data that were refused for their sequence number and not answered, because
     /// another such answer went out less than 500 ms before: Linux's TCPACKSkippedSeq
-    /// (LINUX_MIB_TCPACKSKIPPEDSEQ). Many of them are the sign of an ACK loop.
+    /// (LINUX_MIB_TCPACKSKIPPEDSEQ). Many of them are the sign of an ACK loop. In TIME-WAIT, which
+    /// Linux counts apart (TCPACKSkippedTimeWait), also those refused for their ACK.
     pub acks_skipped_seq: u64,
     /// The same for segments refused for an old timestamp (RFC 7323 PAWS): Linux's TCPACKSkippedPAWS
     /// (LINUX_MIB_TCPACKSKIPPEDPAWS).

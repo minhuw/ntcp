@@ -108,3 +108,55 @@ fn time_wait_record_fin_rst_window_budget_mark_reopen_overflow_and_suspend() {
     let (mut r, now) = (Rec::new(&cfg, false), 3_000 + 2_200_000_000);
     r.e.resume(now, now - 3_000).unwrap(); assert_eq!(r.e.time_wait_connections(), 0);
 }
+
+//= https://www.rfc-editor.org/rfc/rfc5961#section-7
+//= type=test
+//= reason=Of the segments that a TIME-WAIT record refuses, those without data or FIN get two answers in a second. What the peer repeats for want of an answer gets one each time.
+//# An implementation SHOULD include an ACK throttling mechanism to be
+//# conservative.
+#[test]
+fn time_wait_record_answers_refused_acks_twice_a_second_and_a_fin_each_time() {
+    use wire::{ACK, FIN};
+    let cfg = cfg_with(|c| c.connection.timestamps = true);
+    // The number of the segment and of its ACK against what the record expects, its flags, how much newer
+    // its timestamp is, its data; the answers to 1,000 of them in a second, and what counts the others.
+    for (seq, ack, flags, ts, data, answers, by_timestamp) in [
+        (100, 0, ACK, 1, &b""[..], 2, false),
+        (-1, 0, ACK, 1, b"", 2, false),
+        (0, 1, ACK, 1, b"", 2, false),
+        (0, -1_000_000, ACK, 1, b"", 2, false),
+        (0, 0, ACK, -1, b"", 2, true),
+        (-1, 0, FIN | ACK, 1, b"", 1_000, false),
+        (-1, 1, FIN | ACK, 1, b"", 1_000, false),
+        (-1, 0, FIN | ACK, -1, b"", 1_000, false),
+        (100, 0, ACK, 1, b"late", 1_000, false),
+        (0, 1, ACK, 1, b"late", 1_000, false),
+    ] {
+        let mut r = Rec::new(&cfg, false);
+        let at = |base: u32, off: i32| base.wrapping_add_signed(off);
+        let (seq, ack, ts) = (at(r.h.acknowledgment, seq), at(r.h.sequence, ack), at(r.ts, ts));
+        let (before, dropped) = (r.e.loss_counters(), r.e.drop_counts().total());
+        let sent: usize = (0..1_000).map(|ms| r.feed(4_000 + 1_000 * ms, seq, ack, flags, Some(ts), data).len()).sum();
+        let after = r.e.loss_counters();
+        let skipped = (after.acks_skipped_seq - before.acks_skipped_seq, after.acks_skipped_paws - before.acks_skipped_paws);
+        let left_out = 1_000 - answers as u64;
+        assert_eq!((sent, skipped), (answers, if by_timestamp { (0, left_out) } else { (left_out, 0) }), "{flags:#x} {data:?}");
+        if left_out != 0 { assert_eq!(r.e.drop_counts().total() - dropped, 1_000); }
+    }
+}
+
+// The application lets go of a connection that has just answered such a segment.
+#[test]
+fn time_wait_record_goes_on_with_the_limit_of_its_connection() {
+    let (local, remote) = addresses();
+    for (wait, answers) in [(499_999, 0), (500_000, 1)] {
+        let (e, l, rel, ip, h, ts) = time_wait_endpoint_at(config(), false, local, remote, b"");
+        let mut r = Rec { e, rel, l, ip, h, ts };
+        let (beyond, snd) = (r.h.acknowledgment + 100, r.h.sequence);
+        let fresh = Some(r.ts.wrapping_add(1));
+        assert_eq!(r.feed(4_000, beyond, snd, wire::ACK, fresh, b"").len(), 1);
+        r.e.release(rel).unwrap();
+        assert_eq!(r.e.time_wait_connections(), 1);
+        assert_eq!(r.feed(4_000 + wait, beyond, snd, wire::ACK, fresh, b"").len(), answers);
+    }
+}

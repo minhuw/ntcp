@@ -6803,7 +6803,16 @@ impl Endpoint {
                     let restarted = self.time_wait.record(index).deadline != deadline;
                     self.wheel.forward(now);
                     self.time_wait.update(index, restarted, &mut self.wheel);
-                    if let crate::time_wait::Input::Dropped(reason) = input {
+                    if let crate::time_wait::Input::Unanswered(reason) = input {
+                        if reason == DropReason::TcpRfc7323TwPaws {
+                            self.loss_counters.acks_skipped_paws += 1;
+                        } else {
+                            self.loss_counters.acks_skipped_seq += 1;
+                        }
+                    }
+                    if let crate::time_wait::Input::Dropped(reason)
+                    | crate::time_wait::Input::Unanswered(reason) = input
+                    {
                         self.drop_segment(reason, tuple, segment);
                     }
                 }
