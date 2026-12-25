@@ -5859,7 +5859,7 @@ impl<P: PacketIo> Network<P> {
                 if let Some((key, fdir_mark, rss_hash)) = pure_ack_grad {
                     let target_core_slot =
                         self.endpoint.fast_path_demux_lookup(fdir_mark, rss_hash, key);
-                    self.maybe_graduate_pure_ack_flow(target_core_slot, Some(key))?;
+                    self.maybe_graduate_pure_ack_flow(target_core_slot, Some(key));
                 }
                 return Ok(consumed);
             }
@@ -5933,7 +5933,7 @@ impl<P: PacketIo> Network<P> {
         self.deliver_promoted_frame(now, &packet, &mut arrival, slot.rss_hash)?;
 
         if is_pure_ack {
-            self.maybe_graduate_pure_ack_flow(target_core_slot, raw_key)?;
+            self.maybe_graduate_pure_ack_flow(target_core_slot, raw_key);
         }
         Ok(())
     }
@@ -5944,7 +5944,7 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         target_core_slot: Option<u32>,
         raw_key: Option<FastPathDemuxKey>,
-    ) -> Result<()> {
+    ) {
         let live_core_at = |idx: usize| -> Option<ntcp::ConnectionId> {
             let cmeta = self
                 .fast_path
@@ -5983,11 +5983,6 @@ impl<P: PacketIo> Network<P> {
         if let Some(core) = grad_core {
             self.clear_conn_reject_logged(core.index());
             self.maybe_graduate_fast_path(core);
-        }
-        // The return may have heard of an error of the device. That ends the drive, like any other.
-        match &self.failure {
-            Some(error) => Err(Error::Backend(io::Error::new(error.kind(), error.to_string()))),
-            None => Ok(()),
         }
     }
 

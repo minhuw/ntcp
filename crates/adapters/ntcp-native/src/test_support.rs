@@ -467,6 +467,9 @@ pub(crate) struct TestIoStats {
     pub(crate) fail_promote_slot: Cell<Option<u32>>,
     pub(crate) fail_after_receives: Cell<Option<usize>>,
     pub(crate) fail_reclaim: Cell<bool>,
+    pub(crate) fail_transmit: Cell<bool>,
+    /// What happens elsewhere while the device fails.
+    pub(crate) as_it_fails: Cell<Option<Box<dyn FnOnce()>>>,
     pub(crate) scalar_transmits: Cell<usize>,
     pub(crate) tx_staged_calls: Cell<usize>,
     pub(crate) tx_flush_calls: Cell<usize>,
@@ -518,6 +521,9 @@ struct MockFlowRule {
     remote_port: u16,
     mark: u32,
 }
+
+/// ENODEV, the error of `TestIoStats::fail_transmit`.
+pub(crate) const NO_DEVICE: i32 = 19;
 
 pub(crate) struct TestIo {
     pub(crate) layer: PacketLayer,
@@ -683,6 +689,10 @@ impl PacketIo for TestIo {
         BorrowedFrame::Deferred
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+        if self.stats.fail_transmit.take() {
+            if let Some(happens) = self.stats.as_it_fails.take() { happens(); }
+            return Err(io::Error::from_raw_os_error(NO_DEVICE));
+        }
         if self.stats.tx_blocked.get() {
             return Ok(TxOutcome::WouldBlock);
         }
@@ -1018,6 +1028,7 @@ pub(crate) struct HarnessBuilder {
     server_rx_truesize: Option<u32>,
     client_rx_truesize: Option<u32>,
     add_ipv4_nop_options: bool,
+    server_flows: Option<crate::SharedFlows>,
     connect: bool,
     warmup_rpc: bool,
     assert_graduated: bool,
@@ -1047,6 +1058,7 @@ impl Default for HarnessBuilder {
             server_rx_truesize: None,
             client_rx_truesize: None,
             add_ipv4_nop_options: false,
+            server_flows: None,
             connect: true,
             warmup_rpc: false,
             assert_graduated: false,
@@ -1086,6 +1098,8 @@ impl HarnessBuilder {
     pub(crate) fn server_rx_truesize(mut self, ts: u32) -> Self { self.server_rx_truesize = Some(ts); self }
     pub(crate) fn client_rx_truesize(mut self, ts: u32) -> Self { self.client_rx_truesize = Some(ts); self }
     pub(crate) fn add_ipv4_nop_options(mut self, enabled: bool) -> Self { self.add_ipv4_nop_options = enabled; self }
+    /// The server is member 0 of `flows`.
+    pub(crate) fn server_flows(mut self, flows: Option<crate::SharedFlows>) -> Self { self.server_flows = flows; self }
     pub(crate) fn connect(mut self, enabled: bool) -> Self { self.connect = enabled; self }
     pub(crate) fn warmup_rpc(mut self, enabled: bool) -> Self { self.warmup_rpc = enabled; self }
     pub(crate) fn assert_graduated(mut self, enabled: bool) -> Self { self.assert_graduated = enabled; self }
@@ -1168,7 +1182,10 @@ impl HarnessBuilder {
         });
 
         let client = Network::new(client_cfg, client_io, [3; 32], 0).unwrap();
-        let mut server = Network::new(server_cfg, server_io, [4; 32], 0).unwrap();
+        let mut server = match &self.server_flows {
+            Some(flows) => Network::with_shared_flows(server_cfg, server_io, [4; 32], 0, None, flows, 0),
+            None => Network::new(server_cfg, server_io, [4; 32], 0),
+        }.unwrap();
         let listener = if server.config.tcp.max_listeners > 0 {
             server.listen(self.port, server.config.tcp.max_connections.clamp(1, 256)).unwrap()
         } else {

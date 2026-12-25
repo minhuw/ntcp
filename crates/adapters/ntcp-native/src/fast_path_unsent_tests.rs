@@ -2,8 +2,8 @@
 // `FastPathState::unsent_tx_conns`, where nobody looks at them, until something lets them send.
 use super::*;
 use crate::test_support::{
-    BUDGET, FastPathHarness, Stepped, TestChunkPool, default_bulk_tso_caps, drain_all_events, make_pattern, read_all_len,
-    tight_buffer_memory, us_to_ticks,
+    BUDGET, FastPathHarness, NO_DEVICE, Queue, Stepped, TestChunkPool, TestIo, TestIoStats, default_bulk_tso_caps,
+    drain_all_events, make_pattern, read_all_len, tight_buffer_memory, us_to_ticks,
 };
 use std::sync::{Arc, atomic::Ordering};
 
@@ -1525,6 +1525,9 @@ fn a_device_error_shows_whoever_brings_a_connection_back() {
         allow(&pool, pool.live() + free);
         drain_all_events(&mut h.server);
         h.to_server.borrow_mut().push_back(ack);
+        // Data for the other one, which is on the fast path. In the same drive as the ACK it comes after the failure.
+        h.client.write_whole(pairs[1].0, b"y", WriteOptions::default());
+        h.client.push_step(pairs[1].0, now);
 
         h.server_stats.fail_reclaim.set(true);
         let answer = come_back(&mut h, s);
@@ -1539,6 +1542,7 @@ fn a_device_error_shows_whoever_brings_a_connection_back() {
         let events = drain_all_events(&mut h.server);
         let closed = |s: ConnId| events.iter().any(|e| matches!(e, Event::Closed { connection, .. } if *connection == s));
         assert!(events.contains(&Event::NetworkStopped) && pairs.iter().all(|&(_, s)| closed(s)), "{way}: {events:?}");
+        assert_eq!(events.len(), 1 + pairs.len(), "{way}: {events:?}");
     }
 }
 
@@ -1869,6 +1873,78 @@ fn a_sender_without_memory_sends_again_what_was_lost() {
     h.server_stats.tx_blocked.set(false);
     let took = arrive_without_memory(&mut h, &pairs, &data, vec![], 400);
     assert!(took <= 50, "{took} ms");
+}
+
+/// The device fails when a parked connection sends again: because its timer is due, or because an ACK shows the next
+/// hole, whichever way that comes in. The drive in which this happens tells of it, also if another member gives memory
+/// back at that moment, so that the next ACK hands the connection over and nothing waits any more. `failure` has the
+/// error as the device gave it, also if it fails once more, in another way, before the drive ends.
+#[test]
+fn a_device_error_ends_the_drive_that_sends_for_a_parked_connection() {
+    let data = make_pattern(60_000, 7, 3);
+    let mut silent = Vec::new();
+    let ways = ["timer", "ACK", "ACK out of place", "ACK from another member", "ACKs from another member, and memory", "ACK, and it fails again"];
+    for (i, way) in ways.into_iter().enumerate() {
+        let (another, memory) = (way.contains("another member"), way.contains("memory"));
+        let limits = SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64) };
+        let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
+        let mut h = FastPathHarness::builder().connect(false).port(8_040 + i as u16).server_flows(another.then(|| flows.clone())).build_with(
+            |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
+            |cfg| (cfg.tcp.max_buffer_bytes, cfg.tcp.connection.send_capacity) = (FULL, 262_144),
+        );
+        let pairs = h.connect_n(2, true);
+        // With memory only one waits for its hand-over.
+        for &(_, s) in &pairs[..if memory { 1 } else { 2 }] { send(&mut h, s, &data); }
+        if memory {
+            let io = TestIo::new(&Queue::default(), &Queue::default(), TestIoStats::new());
+            let config = NetworkConfig { local_address: [10, 99, 0, 3].into(), ..h.server.config.clone() };
+            let mut other = Network::with_shared_flows(config, io, [5; 32], 0, None, &flows, 1).unwrap();
+            other.endpoint.set_embedding_charge(2 * FULL);
+            h.server_stats.as_it_fails.set(Some(Box::new(move || other.endpoint.set_embedding_charge(0))));
+        } else {
+            h.server.endpoint.set_embedding_charge(FULL);
+        }
+        if way.contains("again") {
+            let stats = h.server_stats.clone();
+            h.server_stats.as_it_fails.set(Some(Box::new(move || stats.fail_reclaim.set(true))));
+        }
+        h.server.io.rx_views = way != "ACK out of place";
+        let mut k = 0;
+        h.to_client.borrow_mut().retain(|_| (k >= 4, k += 1).0);
+        // The first hole takes a timeout, the others show in the ACKs that follow.
+        while way != "timer" && timeouts(&h).1 == 0 { step_padded(&mut h); }
+        assert!(way == "timer" || h.server.fast_path_has_handoff_pending(), "{way}");
+        drain_all_events(&mut h.server);
+        let start = h.now;
+        h.server_stats.fail_transmit.set(true);
+        let answer = loop {
+            let now = h.tick(1_000);
+            h.client.drive_step(now, BUDGET);
+            if another {
+                for frame in h.to_server.borrow_mut().drain(..) {
+                    let handoff = crate::flows::Handoff {
+                        timestamps: Default::default(), tcp_segment_size: None, fragment: false, reassembled: None, syn: false,
+                        ack: true, rst: false, held: false, redirected: false, pending_cookie: false, cookie_hops: 0,
+                    };
+                    for _ in 0..if memory { 2 } else { 1 } {
+                        assert!(h.server.flows.as_ref().unwrap().hand_off(0, &frame[14..], handoff));
+                    }
+                }
+            }
+            let answer = h.server.drive(now, BUDGET);
+            if h.server.is_stopped() { break answer; }
+            assert!(h.now - start < us_to_ticks(&h.server, 300_000), "{way}: the device was not asked");
+        };
+        assert_eq!(h.now - start < us_to_ticks(&h.server, 10_000), way != "timer", "{way}");
+        assert_eq!(h.server.fast_path_has_handoff_pending(), !memory, "{way}");
+        if !matches!(answer, Err(Error::Backend(_))) { silent.push(way); }
+        assert_eq!(h.server.failure().unwrap().raw_os_error(), Some(NO_DEVICE), "{way}");
+        let events = drain_all_events(&mut h.server);
+        let closed = |s: ConnId| events.iter().filter(|e| matches!(e, Event::Closed { connection, .. } if *connection == s)).count();
+        assert!(events.contains(&Event::NetworkStopped) && pairs.iter().all(|&(_, s)| closed(s) == 1), "{way}: {events:?}");
+        assert!(matches!(h.server.drive(h.now, BUDGET), Err(Error::Stopped)), "{way}");
+    }
+    assert!(silent.is_empty(), "nothing said of it: {silent:?}");
 }
 
 /// A peer that aborts ends the connection, whether or not there is memory.

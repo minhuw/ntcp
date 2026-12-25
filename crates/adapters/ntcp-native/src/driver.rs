@@ -804,6 +804,8 @@ impl RetainedInput {
 }
 
 impl<P: PacketIo> Network<P> {
+    /// Stops the network for good. `failure` keeps the first error as the device gave it, with its OS code; what this
+    /// gives back is a copy.
     pub(crate) fn stop_with_error(&mut self, error: io::Error) -> Error {
         self.stopped = true;
         self.stopped_event = true;
@@ -820,8 +822,15 @@ impl<P: PacketIo> Network<P> {
             }
         }
         let returned = io::Error::new(error.kind(), error.to_string());
-        self.failure = Some(error);
+        self.failure.get_or_insert(error);
         Error::Backend(returned)
+    }
+    /// Ends a drive that went on after the network had stopped. A connection raises no event for what came in since.
+    #[cold]
+    #[inline(never)]
+    fn end_stopped_drive(&mut self) -> Error {
+        let error = self.failure.take().unwrap();
+        self.stop_with_error(error)
     }
     // Stops the network for `cause`, an error no drive can get past, and
     // gives `cause` back for the drive to return; `failure` tells it again.
@@ -939,6 +948,11 @@ impl<P: PacketIo> Network<P> {
                     self.stop_with_cause(other)
                 }
             });
+        }
+        // The device may have failed where nobody could return that. The stop is an event, which
+        // `events_pending` would look for next.
+        if self.stopped_event {
+            return Err(self.end_stopped_drive());
         }
         report.events_pending = self.events_pending();
         self.told = self.ready.queued;
