@@ -2147,6 +2147,42 @@ fn a_sender_without_memory_can_be_shut_down_closed_or_aborted() {
     }
 }
 
+/// A sender without memory is on the fast path only to send what the stack has no room for. It takes no write there,
+/// neither while some of that is left nor when all of it is on its way: the budget has no room for more, and after a
+/// shutdown the stream has ended, also if there is memory again and only the next try of the hand-over is missing.
+#[test]
+fn a_sender_without_memory_takes_no_write() {
+    let data = make_pattern(60_000, 7, 3);
+    for (i, write) in WAYS.into_iter().enumerate() {
+        for (j, (shut, memory)) in [(false, false), (true, false), (true, true)].into_iter().enumerate() {
+            let case = format!("way {i}, shut {shut}, memory {memory}");
+            // Without aggregates, so that the last segments lie in the ring, as what a short write sends.
+            let (mut h, _) = senders_without_memory(1, &data, 8_050 + (3 * i + j) as u16, false, |_| {});
+            let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
+            if shut { h.server.shutdown_write(s).unwrap(); }
+            let (mut got, mut tries) = (Vec::new(), [0; 2]);
+            for _ in 0..100 {
+                step_padded(&mut h);
+                got.extend(read_all_len(&mut h.client, c));
+                if !h.server.endpoint.fast_path_stays_with_unsent(slot) { continue; }
+                tries[usize::from(unsent(&h, s) == 0)] += 1;
+                if memory { h.server.endpoint.set_embedding_charge(0); }
+                let answer = write(&mut h, s, &[b'x'; 200]);
+                let refused = match answer {
+                    Err(Error::WouldBlock(BlockReason::SendBuffer)) => !shut,
+                    Err(Error::Tcp(ntcp::EndpointError::Connection(ntcp::Error::InvalidState))) => shut,
+                    _ => false,
+                };
+                assert!(refused, "{case}, tries {tries:?}: {answer:?}");
+            }
+            // With memory the refused write has handed it over.
+            assert!(tries[0] != 0 && (memory || tries[1] != 0) && got == data, "{case}: tries {tries:?}, {} arrived", got.len());
+            let state = h.client.transport_info(c).unwrap().state;
+            assert_eq!(state, if shut { ntcp::State::CloseWait } else { ntcp::State::Established }, "{case}");
+        }
+    }
+}
+
 /// The stack fills one chunk after the other for all connections. A writer that finds the last one full, and no other,
 /// is refused. Later another connection's write takes a new chunk, and nobody tells the writer of the room in it. A
 /// read of its own connection finds it ready, and that is due at once, also if the read only meets the end again.
