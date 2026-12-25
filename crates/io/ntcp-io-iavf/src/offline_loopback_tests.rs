@@ -892,6 +892,37 @@ fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
     assert_eq!((sim.drain_tx(&io).len(), sim.stats.tso_aggregates), (2 + 5, 1));
 }
 
+/// With a chunk free to be copied into, an aggregate waits for room in a full ring, as frames do. The
+/// device makes that room, so it is not refused.
+#[test]
+fn an_aggregate_waits_for_room_in_a_full_ring() {
+    let mut spec = EpSpec::std();
+    (spec.cfg.tcp_segmentation, spec.tx_desc) = (true, 128);
+    let (mut io, mut sim) = (make_iavf(&spec), SimNic::default());
+    let mut heap = ntcp_io::TxChunk::heap(16_384);
+    assert_eq!(heap.append(&pattern(6_000, 5)), 6_000);
+    let checksums = TransmitRequest { ipv4_checksum_offload: true, tcp_checksum_offload: true, ..Default::default() };
+    let mut frame = tcp_header(54 + 1_448, 0x10);
+    let seed = pseudo(&frame, 20 + 1_448);
+    frame[50..52].copy_from_slice(&seed.to_be_bytes());
+    let send = |io: &mut Iavf<_>, header: &[u8], len, request| {
+        let payload = [TxPart::Chunk(ntcp_io::ChunkSlice::new(&heap, 0..len).unwrap())];
+        io.transmit_packet(&TxPacket { header, payload: &payload }, request).unwrap()
+    };
+    // Of the 256 bounce buffers there are some left.
+    let mut frames = 0;
+    while send(&mut io, &frame, 1_448, checksums) == TxOutcome::Submitted {
+        frames += 1;
+    }
+    assert!((64..128).contains(&frames), "{frames}");
+
+    let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_448 }), ..Default::default() };
+    let header = tcp_header(54 + 6_000, 0x10);
+    assert_eq!(send(&mut io, &header, 6_000, tso), TxOutcome::WouldBlock);
+    assert_eq!(sim.drain_tx(&io).len(), frames);
+    assert_eq!(send(&mut io, &header, 6_000, tso), TxOutcome::Submitted);
+}
+
 fn tcp_header(total: usize, flags: u8) -> Vec<u8> {
     let mut h = vec![0u8; 54];
     h[0..6].copy_from_slice(&SERVER_MAC);

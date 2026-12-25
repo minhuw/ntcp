@@ -415,7 +415,7 @@ impl TestChunkPool {
         let limit = self.limit.load(Ordering::Acquire);
         self.live
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < limit).then_some(cur + 1))
-            .inspect_err(|_| drop(self.refusals.fetch_add(1, Ordering::Relaxed)))
+            .inspect_err(|_| { self.refusals.fetch_add(1, Ordering::Relaxed); })
             .ok()?;
         self.allocs.fetch_add(1, Ordering::Relaxed);
         let mut mem = std::mem::ManuallyDrop::new(Vec::<u8>::with_capacity(self.chunk_size));

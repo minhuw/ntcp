@@ -474,6 +474,13 @@ fn end_to_end_tso_zero_copy_chunks_and_mprq_hardware_lro() {
     assert!(s.backend().rx_queue_stats().lro_packets > 0 && s.backend().rx_frames_outstanding() == Some(0));
 }
 
+fn tcp_header(payload_len: u16) -> [u8; 54] {
+    let mut h = [0u8; 54];
+    (h[12], h[14], h[20], h[22], h[23], h[46], h[47]) = (0x08, 0x45, 0x40, 64, 6, 5 << 4, 0x10);
+    h[16..18].copy_from_slice(&(40 + payload_len).to_be_bytes());
+    h
+}
+
 /// An aggregate that has to be copied takes a chunk, and connections may hold all of them until their
 /// peers acknowledge the very bytes that wait here. So it is refused then. Its sender falls back to
 /// frames, and those are copied into buffers of their own.
@@ -488,13 +495,7 @@ fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
     assert_eq!((held.len(), held[0].append(&body), heap.append(&body)), (16, 12_000, 12_000));
 
     let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_448 }), ..Default::default() };
-    let header = |payload_len: u16| {
-        let mut h = [0u8; 54];
-        (h[12], h[14], h[20], h[22], h[23], h[46], h[47]) = (0x08, 0x45, 0x40, 64, 6, 5 << 4, 0x10);
-        h[16..18].copy_from_slice(&(40 + payload_len).to_be_bytes());
-        h
-    };
-    let (header, frame) = (header(6_000), header(1_448));
+    let (header, frame) = (tcp_header(6_000), tcp_header(1_448));
     {
         let part = |chunk, from, len| TxPart::Chunk(ChunkSlice::new(chunk, from..from + len).unwrap());
         // In more pieces than the device takes, and in none of its chunks.
@@ -511,6 +512,31 @@ fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
     assert_eq!(io.transmit_packet(&TxPacket { header: &header, payload: &foreign }, tso).unwrap(), TxOutcome::Submitted);
     io.flush_transmit().unwrap();
     assert_eq!((mem.drain_tx_wqes(&io).len(), io.tx_queue_stats().lso_wqes), (2 + 5, 1));
+}
+
+/// A small aggregate is copied into a bounce buffer, and nobody but the device holds those. So it is not
+/// refused if there is none: it goes out as soon as the device has sent something.
+#[test]
+fn a_small_aggregate_waits_for_a_bounce_buffer() {
+    let cfg = Mlx5Config { tcp_segmentation: true, max_lso_bytes: 65_535, ..Default::default() };
+    let (mut io, mut mem) = SimEndpointMem::create(256, 32, false, cfg, false, 256);
+    let mut heap = TxChunk::heap(4_096);
+    assert_eq!(heap.append(&[7; 2_000]), 2_000);
+    let send = |io: &mut Mlx5, len: u16, request| {
+        let payload = [TxPart::Chunk(ChunkSlice::new(&heap, 0..usize::from(len)).unwrap())];
+        io.transmit_packet(&TxPacket { header: &tcp_header(len), payload: &payload }, request).unwrap()
+    };
+    // Frames take all 64, and the ring has room left.
+    let mut frames = 0;
+    while send(&mut io, 1_448, TransmitRequest::default()) == TxOutcome::Submitted {
+        frames += 1;
+    }
+    assert!(frames == 64 && io.sq().free_wqebbs() > 64, "{frames}, {} left", io.sq().free_wqebbs());
+
+    let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_000 }), ..Default::default() };
+    assert_eq!(send(&mut io, 2_000, tso), TxOutcome::WouldBlock);
+    assert_eq!(mem.drain_tx_wqes(&io).len(), 64);
+    assert_eq!(send(&mut io, 2_000, tso), TxOutcome::Submitted);
 }
 
 #[test]

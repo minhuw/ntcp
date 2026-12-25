@@ -1208,15 +1208,19 @@ fn a_hand_over_does_not_wait_for_a_chunk() {
 
 /// Connections share the chunk that the stack fills last. A hand-over can leave room in a new one, and
 /// nobody gave that room back. A writer that waits for room hears of it nevertheless, whether the new
-/// chunk is one of the device's or not.
+/// chunk is one of the device's or not, and whether what was in flight leaves the room or what was
+/// unsent. It gets that room and no more: only what is handed over goes to the heap.
 #[test]
 fn a_writer_hears_of_room_that_a_hand_over_leaves() {
+    const CHUNK: usize = 5 * 1_448;
     let data = make_pattern(60_000, 7, 3);
-    for dry in [false, true] {
-        let (mut h, pairs, pool) = pairs_with_chunks(2, 7_845 + u16::from(dry), 8_192, |_| {}, |_| {});
+    for (i, (sent, dry)) in [(5_000, false), (5_000, true), (60_000, false), (60_000, true)].into_iter().enumerate() {
+        let (mut h, pairs, pool) = pairs_with_chunks(2, 7_845 + i as u16, CHUNK, |_| {}, |_| {});
         let (sender, writer) = (pairs[0].1, pairs[1].1);
         let _ = h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, writer));
-        send(&mut h, sender, &data);
+        send(&mut h, sender, &data[..sent]);
+        // All is in flight, or as much as fills two chunks to the last octet.
+        assert_eq!(sent - unsent(&h, sender), sent.min(2 * CHUNK));
         allow(&pool, pool.live());
         // The writer fills the stack's chunk, and there is no other.
         let mut written = 0;
@@ -1235,10 +1239,18 @@ fn a_writer_hears_of_room_that_a_hand_over_leaves() {
         }
         h.server.set_nodelay(sender, true).unwrap();
         let events = drain_all_events(&mut h.server);
-        assert!(events.contains(&Event::Writable(writer)), "dry {dry}: {events:?}");
-        written += h.server.try_write(writer, &data[written..], WriteOptions::default()).unwrap().accepted;
+        assert!(events.contains(&Event::Writable(writer)), "sent {sent}, dry {dry}: {events:?}");
+        if dry {
+            // The hand-over has given chunks back. They are taken as well.
+            allow(&pool, pool.live());
+        }
+        let room = CHUNK - sent % CHUNK;
+        let more = h.server.try_write(writer, &data[written..], WriteOptions::default()).unwrap().accepted;
+        assert_eq!(more, if dry { room } else { data.len() - written }, "sent {sent}, dry {dry}");
+        written += more;
         allow(&pool, 4_096);
         send(&mut h, writer, &data[written..]);
+        send(&mut h, sender, &data[sent..]);
         finish(&mut h, &pairs, &data, vec![]);
     }
 }
