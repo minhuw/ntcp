@@ -359,6 +359,47 @@ fn a_read_of_the_end_makes_nothing_due() {
     }
 }
 
+/// A refused writer has room again, and a drive has told of it. An application that leaves its `Writable` undrained may
+/// sleep, although it reads whenever it wakes: each read finds the writer ready, and that is no news.
+#[test]
+fn a_writer_left_undrained_is_due_once_whatever_is_read() {
+    fn read_again<P: PacketIo>(net: &mut Network<P>, id: ConnId, now: u64, end: bool, what: &str) {
+        assert_sleeps(net, now, what);
+        for _ in 0..3 {
+            match net.try_read_len(id, &mut [0; 64]) {
+                Ok(0) => assert!(end, "{what}"),
+                Err(error) if error.is_would_block() => assert!(!end, "{what}"),
+                other => panic!("{what}: {other:?}"),
+            }
+            assert_sleeps(net, now, what);
+        }
+        assert_eq!(drain_events(net).last(), Some(&Event::Writable(id)), "{what}");
+    }
+    let small = |c: &mut NetworkConfig| {
+        (c.tcp.connection.tlp, c.tcp.connection.send_capacity, c.tcp.connection.send_capacity_max) = (false, 16_384, 0);
+    };
+    for end in [false, true] {
+        let mut pair = Pair::with_cfg(small);
+        let (client, server) = pair.connect_drained(true);
+        if end { pair.client.shutdown_write(client).unwrap(); }
+        pair.steps(5);
+        drain_events(&mut pair.server);
+        while pair.server.try_write(server, &[1; 4_096], WriteOptions::default()).is_ok() {}
+        for _ in 0..400 { pair.step(); read_all(&mut pair.client, client); }
+        read_again(&mut pair.server, server, pair.now, end, &format!("general path, the end: {end}"));
+
+        // With the end of the stream the connection leaves the fast path.
+        let mut pair = FastPair::with(small);
+        if end { pair.client.shutdown_write(pair.c).unwrap(); }
+        for _ in 0..5 { pair.step(); }
+        assert_eq!(pair.server.fast_path_active_flows(), usize::from(!end));
+        drain_events(&mut pair.server);
+        while pair.server.try_write(pair.s, &[1; 4_096], WriteOptions::default()).is_ok() {}
+        for _ in 0..400 { pair.step(); read_all(&mut pair.client, pair.c); }
+        read_again(&mut pair.server, pair.s, pair.now, end, &format!("fast path, the end: {end}"));
+    }
+}
+
 /// `drain_timestamps` moves the events that the stack holds into the network's own queues and tells of none.
 #[test]
 fn an_accepted_request_is_due_also_after_a_drain_of_timestamps() {
