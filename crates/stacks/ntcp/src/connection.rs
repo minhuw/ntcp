@@ -19071,23 +19071,21 @@ impl Connection {
             count = self.send.plan_len(offset, limit);
             retransmitted = seq != self.snd_nxt;
             if self.cold.fin_sequence == Some(seq.wrapping_add(count as u32))
-                && !probe
                 && (self.consecutive_timeouts == 0
                     || count == 0
                     || self
                         .rack
                         .head_transmission(seq)
                         .is_some_and(|(_, sent)| self.cold.fin_sent_at.is_some_and(|fin| fin <= sent)))
-                && self.snd_wnd > count as u32
+                // A FIN alone in flight is the probe itself, as in Linux's tcp_retransmit_timer. An empty
+                // segment in its place is an ordinary ACK at the peer's RCV.NXT, which nobody has to answer.
+                && if probe { count == 0 } else { self.snd_wnd > count as u32 }
             {
                 flags |= FIN;
             } else if count == 0 {
-                if probe {
-                    seq = self.snd_nxt.wrapping_add(u32::MAX);
-                } else {
-                    seq = self.snd_nxt;
-                    retransmitted = false;
-                }
+                debug_assert!(!probe, "a probe sends an octet again, or the FIN");
+                seq = self.snd_nxt;
+                retransmitted = false;
             }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4
         //= reason=The default has no payload; send_garbage explicitly selects the initialized compatibility octet.

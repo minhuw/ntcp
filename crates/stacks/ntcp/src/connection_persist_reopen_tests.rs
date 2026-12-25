@@ -195,3 +195,60 @@ fn persist_reopen_real_peer_delivers_scalar_shared_and_shrunk_mtu_without_false_
         assert_eq!((n.rejections, n.accepted_shared, n.delivered, n.last_read, n.a.path_mtu_info(n.aid).unwrap().unwrap().current_mtu), (1, vec![400, 400, 200], vec![0x55; 1000], Some(420_000), 440));
     }
 }
+
+/// Only our FIN is in flight, and the peer closes its window without having taken it. What asks about the
+/// window then is the FIN itself, one RTO after it was sent and twice as far apart each time. An empty
+/// segment at the peer's RCV.NXT is an ordinary ACK: nobody has to answer it, and the FIN never got through.
+/// The peer is played by hand and says no more than section 3.10.7.4 asks of it.
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
+//= type=test
+//# If the window shrinks to zero, the TCP
+//# implementation MUST probe it in the standard way (described below)
+//# (MUST-35).
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
+//= type=test
+//# As long as the receiving TCP peer continues to send acknowledgments in response
+//# to the probe segments, the sending TCP peer MUST allow the connection to stay
+//# open (MUST-37).
+fn a_fin_alone_probes_a_closed_window() {
+    let user_timeout = ConnectionConfig::default().user_timeout_us;
+    // For how long the window is closed, and whether the peer takes a FIN into it all the same. That the
+    // window is open again reaches us only with the answer to a probe.
+    for (closed_for, takes) in [(u64::MAX, true), (user_timeout + 100_000_000, false), (0, false)] {
+        for (peer_closed, reserved) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut a, _) = pair(config(1_000, 1_000), 100);
+            if peer_closed { inject(&mut a, 35, Seq(901), Seq(101), ACK | FIN, 1_000, &[]); packet(&mut a, 35); }
+            let send = |a: &mut Connection, now| {
+                let mut out = [0; 100];
+                let n = crate::connection::test_support::select_and_commit(a, now, &mut out, reserved).unwrap();
+                let s = seg_of(a, &out[..n]); (s.header.flags, Seq(s.header.sequence), s.payload.len())
+            };
+            a.shutdown().unwrap();
+            let fin = (ACK | FIN, Seq(101), 0);
+            assert_eq!(send(&mut a, 40), fin);
+            ack_a(&mut a, 50, fin.1, 0); no_tx(&mut a, 50);
+            let (mut now, mut wait) = (40, a.rto());
+            loop {
+                now += wait; wait = (2 * wait).min(60_000_000);
+                assert_eq!((a.user_deadline(), a.next_deadline()), (None, Some(now)));
+                a.timeout(now).unwrap();
+                assert_eq!(send(&mut a, now), fin, "closed for {closed_for}, {now}");
+                assert_eq!(a.user_deadline(), Some(now + user_timeout)); no_tx(&mut a, now);
+                if takes || now >= closed_for { break; }
+                // A refusal puts off the end, and sends nothing by itself.
+                ack_a(&mut a, now + 10, fin.1, 0); no_tx(&mut a, now + 10);
+            }
+            ack_a(&mut a, now + 10, fin.1.wrapping_add(1), if takes { 0 } else { 1_000 });
+            assert_eq!((a.state(), a.loss_timer), (if peer_closed { State::Closed } else { State::FinWait2 }, None));
+            no_tx(&mut a, now + 10);
+        }
+    }
+    // With an octet before it the probe is that octet. The FIN is one once the octet has been taken.
+    let (mut a, _) = pair(config(1_000, 1_000), 100); a.write(b"x").unwrap(); a.shutdown().unwrap();
+    let (h, p) = emit_hdr(&mut a, 40); assert_eq!((h.flags & FIN, p.as_slice()), (FIN, &b"x"[..]));
+    ack_a(&mut a, 50, Seq(101), 0); let now = fire_loss(&mut a);
+    let (h, p) = emit_hdr(&mut a, now); assert_eq!((h.flags & FIN, h.sequence, p.as_slice()), (0, 101, &b"x"[..]));
+    ack_a(&mut a, now + 10, Seq(102), 0); let now = fire_loss(&mut a);
+    let (h, p) = emit_hdr(&mut a, now); assert_eq!((h.flags, h.sequence, p.len()), (ACK | FIN, 102, 0));
+}

@@ -2717,7 +2717,7 @@
       "section": "3.8.6",
       "quote": "If the window shrinks to zero, the TCP implementation MUST probe it in the standard way (described below) (MUST-35).",
       "status": "covered",
-      "reason": "Preserved existing MUST-35 obligation and source/test annotations. Shrinking snd_wnd to zero with outstanding or pending data arms zero-window probing in arm_work_with_probe and probes with 1 old data octet when bytes are in flight.",
+      "reason": "Preserved existing MUST-35 obligation and source/test annotations. Shrinking snd_wnd to zero with outstanding or pending data arms zero-window probing in arm_work_with_probe and probes with 1 old data octet when bytes are in flight, and with the FIN when it is in flight alone (a_fin_alone_probes_a_closed_window).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if !early_response && self.snd_wnd == 0 && pending {",
@@ -2729,7 +2729,7 @@
       "section": "3.8.6.1",
       "quote": "The sending TCP peer must regularly transmit at least one octet of new data (if available), or retransmit to the receiving TCP peer even if the send window is zero, in order to \"probe\" the window.",
       "status": "exception",
-      "reason": "Explicit user-selected Linux-style empty-flight window discovery: when rwnd=0 with queued data and no stream bytes in flight, send an ACK at SND.UNA-1 with no payload. The receiver's ordinary unacceptable-sequence reply reports RCV.NXT and current window; first-probe RTO, exponential backoff, responsiveness and user-resource bounds remain. This differs from the quoted data-octet description and is recorded as a scoped probe-format policy, not claimed as literal satisfaction. Already-outstanding bytes still use the existing data-octet probe/retransmission path with true ACK bounds and ordinary loss/RTO rules. Real IPv4/IPv6/SACK/ECN peer, lost-update, shared ownership, wrap, caller-clock and deferred-acceptance tests cover the selected policy. No generic early-data-retransmission exemption is granted.",
+      "reason": "Explicit user-selected Linux-style empty-flight window discovery: when rwnd=0 with queued data and no stream bytes in flight, send an ACK at SND.UNA-1 with no payload. The receiver's ordinary unacceptable-sequence reply reports RCV.NXT and current window; first-probe RTO, exponential backoff, responsiveness and user-resource bounds remain. This differs from the quoted data-octet description and is recorded as a scoped probe-format policy, not claimed as literal satisfaction. Already-outstanding bytes still use the existing data-octet probe/retransmission path with true ACK bounds and ordinary loss/RTO rules. A FIN that is outstanding alone is retransmitted as the probe (a_fin_alone_probes_a_closed_window). Real IPv4/IPv6/SACK/ECN peer, lost-update, shared ownership, wrap, caller-clock and deferred-acceptance tests cover the selected policy. No generic early-data-retransmission exemption is granted.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1"
     },
     {
