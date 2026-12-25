@@ -2787,7 +2787,6 @@ impl<P: PacketIo> Network<P> {
         let result = self.endpoint.set_send_buffer(core, bytes);
         if result.is_ok() {
             self.update_fast_path_send_cap(core, bytes);
-            self.clear_conn_high_bdp(core.index(), true);
             self.clear_conn_reject_logged(core.index());
             self.maybe_graduate_fast_path(core);
         }

@@ -2267,10 +2267,6 @@ const FAST_PATH_CONN_FLOW_MARK_TRIED: u16 = 1 << 1;
 const FAST_PATH_CONN_NODELAY: u16 = 1 << 2;
 const FAST_PATH_CONN_NODELAY_PUSH: u16 = 1 << 3;
 const FAST_PATH_CONN_WRITE_WAITING: u16 = 1 << 4;
-/// Connection outgrew the 1,024-flight fast window (`EffectiveWindowTooLarge`).
-/// Suppresses mid-stream bulk write re-graduation oscillation until `set_send_buffer`,
-/// an idle interactive read, or connection close.
-const FAST_PATH_CONN_HIGH_BDP: u16 = 1 << 5;
 /// Connection is currently counted in `Network::fast_path_write_grad_candidates`.
 const FAST_PATH_CONN_WRITE_GRAD_TRACKED: u16 = 1 << 6;
 /// Already ran `fast_path_diagnose_graduate_reject` during the current cold episode
@@ -2533,8 +2529,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Internal: whether `write_turn` / `push` need fast-path dispatch or cold-to-fast
-    /// write-graduation hooks. Drops to `false` once all high-BDP bulk TX flows have
-    /// demoted to cold TCP so bulk TX executes pure `push_turn::<false, _, _>`.
+    /// write-graduation hooks.
     #[inline(always)]
     pub(crate) fn has_fast_path_write_work(&self) -> bool {
         self.fast_path.is_some()
@@ -2618,38 +2613,6 @@ impl<P: PacketIo> Network<P> {
                 *flags &= !FAST_PATH_CONN_WRITE_GRAD_TRACKED;
                 self.fast_path_write_grad_candidates -= 1;
             }
-        }
-    }
-
-    #[inline]
-    fn fast_path_high_bdp_flight_threshold(&self, eff_mss: u16) -> u32 {
-        let max_flight = if self.segmentation.is_some() {
-            u32::from(self.endpoint.fast_path_max_flight_payload())
-        } else {
-            u32::from(eff_mss)
-        };
-        u32::from(FAST_PATH_MAX_PIPE_FLIGHT).saturating_mul(max_flight) / 2
-    }
-
-    #[inline]
-    pub(crate) fn mark_conn_high_bdp(&mut self, core_slot: usize) {
-        if let Some(fp) = self.fast_path.as_deref_mut()
-            && let Some(flags) = fp.conn_fast_path_flags.get_mut(core_slot)
-        {
-            *flags |= FAST_PATH_CONN_HIGH_BDP;
-        }
-        self.set_conn_write_grad_candidate(core_slot, false);
-    }
-
-    #[inline]
-    pub(crate) fn clear_conn_high_bdp(&mut self, core_slot: usize, track_candidate: bool) {
-        if let Some(fp) = self.fast_path.as_deref_mut()
-            && let Some(flags) = fp.conn_fast_path_flags.get_mut(core_slot)
-        {
-            *flags &= !FAST_PATH_CONN_HIGH_BDP;
-        }
-        if track_candidate {
-            self.set_conn_write_grad_candidate(core_slot, true);
         }
     }
 
@@ -4152,18 +4115,8 @@ impl<P: PacketIo> Network<P> {
         core: ntcp::ConnectionId,
         unread: bool,
     ) {
-        let idx = core.index();
         if !unread {
-            self.clear_conn_reject_logged(idx);
-            if self
-                .fast_path
-                .as_ref()
-                .and_then(|fp| fp.conn_fast_path_flags.get(idx))
-                .is_some_and(|&f| (f & FAST_PATH_CONN_HIGH_BDP) != 0)
-                && self.endpoint.fast_path_candidate_quick(core)
-            {
-                self.clear_conn_high_bdp(idx, true);
-            }
+            self.clear_conn_reject_logged(core.index());
         }
         self.maybe_graduate_fast_path(core);
     }
@@ -4194,9 +4147,6 @@ impl<P: PacketIo> Network<P> {
         }
         *flags |= FAST_PATH_CONN_REJECT_LOGGED;
         self.endpoint.fast_path_record_graduate_reject(core, reason);
-        if reason == FastPathGraduateRejectReason::WindowExceedsFastCap {
-            self.mark_conn_high_bdp(idx);
-        }
     }
 
     #[cold]
@@ -4282,9 +4232,6 @@ impl<P: PacketIo> Network<P> {
             {
                 self.maybe_install_fast_path_flow_mark(core, core_slot);
             }
-            return;
-        }
-        if (fast_path.conn_fast_path_flags[idx] & FAST_PATH_CONN_HIGH_BDP) != 0 {
             return;
         }
         let connection = self
@@ -6355,11 +6302,8 @@ impl<P: PacketIo> Network<P> {
     #[inline(always)]
     fn check_fast_path_pipe_flight_room(
         &mut self,
-        core_slot: u32,
         has_flight: bool,
         tx_slot: u16,
-        flight_bytes: u32,
-        mss: u16,
     ) -> bool {
         if !has_flight {
             return true;
@@ -6373,9 +6317,6 @@ impl<P: PacketIo> Network<P> {
             core::hint::cold_path();
             self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                 [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
-            if flight_bytes >= self.fast_path_high_bdp_flight_threshold(mss) {
-                self.mark_conn_high_bdp(core_slot as usize);
-            }
             return false;
         }
         true
@@ -8064,20 +8005,14 @@ impl<P: PacketIo> Network<P> {
             }
             meta.core_slot
         };
-        let (hot_has_flight, hot_tx_slot, hot_flight_bytes, hot_mss) = {
+        let (hot_has_flight, hot_tx_slot) = {
             let Some(hot) = self.resolve_or_graduate_fast_path_hot(id, core_slot, true) else {
                 return self.stopped.then_some(Err(Error::Stopped));
             };
-            (hot.has_flight(), hot.tx_slot, hot.flight_bytes(), hot.mss)
+            (hot.has_flight(), hot.tx_slot)
         };
         self.ensure_fast_path_drive_active();
-        if !self.check_fast_path_pipe_flight_room(
-            core_slot,
-            hot_has_flight,
-            hot_tx_slot,
-            hot_flight_bytes,
-            hot_mss,
-        )
+        if !self.check_fast_path_pipe_flight_room(hot_has_flight, hot_tx_slot)
             || self
                 .fast_path
                 .as_ref()
@@ -9490,19 +9425,13 @@ impl<P: PacketIo> Network<P> {
             generation,
         };
         let push_short = (slot_and_push & PUSH_SHORT_BIT) != 0;
-        let (hot_has_flight, hot_tx_slot, hot_flight_bytes, hot_mss) = {
+        let (hot_has_flight, hot_tx_slot) = {
             let Some(hot) = self.resolve_or_graduate_fast_path_hot(id, core_slot, true) else {
                 return FastWriteOutcome::FALLBACK;
             };
-            (hot.has_flight(), hot.tx_slot, hot.flight_bytes(), hot.mss)
+            (hot.has_flight(), hot.tx_slot)
         };
-        if !self.check_fast_path_pipe_flight_room(
-            core_slot,
-            hot_has_flight,
-            hot_tx_slot,
-            hot_flight_bytes,
-            hot_mss,
-        )
+        if !self.check_fast_path_pipe_flight_room(hot_has_flight, hot_tx_slot)
             || self.fast_path.as_ref().unwrap().is_handoff_pending(core_slot)
         {
             return FastWriteOutcome::FALLBACK;
@@ -10234,9 +10163,6 @@ impl<P: PacketIo> Network<P> {
             if pipe_room == 0 {
                 self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                     [FastPathTxFallbackReason::FlightQueueFull.index()] += 1;
-                if limits.flight_bytes >= self.fast_path_high_bdp_flight_threshold(limits.mss) {
-                    self.mark_conn_high_bdp(core_slot as usize);
-                }
                 out.fallback_to_cold = true;
                 break;
             }
@@ -12326,8 +12252,8 @@ mod tests {
             h.to_server.borrow_mut().clear();
 
             // Unread data alone would not keep it off while it writes the flights.
-            let idx = h.server_core().index();
-            h.server.mark_conn_high_bdp(idx);
+            let core = h.server_core();
+            h.server.endpoint.set_keepalive(core, Some(ntcp::KeepaliveConfig::default())).unwrap();
             let now = h.tick(200);
             h.client.write_turn(h.c, &make_64(b'Q', req_id), true, || now).unwrap();
             h.server.drive_step(now, BUDGET);
@@ -12343,7 +12269,7 @@ mod tests {
                 held.extend(h.to_client.borrow_mut().drain(..));
             }
             assert!(h.server.transport_info(h.s).unwrap().unacked == 16 && !h.server_fast_ok());
-            h.server.clear_conn_high_bdp(idx, true);
+            h.server.endpoint.set_keepalive(core, None).unwrap();
             // The read re-graduates it with 16 live flights.
             assert_eq!(h.read_server_str().len(), 64);
             assert!(h.server_fast_ok() && h.server.fast_path.as_ref().unwrap().retx_ring.live_count() == 16);
@@ -14196,8 +14122,9 @@ mod tests {
         }
 
         // Part C: a sender without TSO that fills all 1,024 flights leaves once (`FlightQueueFull`). It is back when its window
-        // shrinks, or once as much again is acknowledged, and then stays while it doesn't fill them.
-        for shrinks in [true, false] {
+        // shrinks, or once as much again is acknowledged, even if it always has some in the air, and then stays while it doesn't
+        // fill them.
+        for (shrinks, streams) in [(true, false), (false, false), (false, true)] {
             let mut h = FastPathHarness::bulk(
                 |cfg| { cfg.tcp.max_buffer_bytes = 64 * 1024 * 1024; cfg.tcp.connection.receive_capacity = 4 * 1024 * 1024; cfg.tcp.connection.receive_capacity_max = 8 * 1024 * 1024; },
                 |cfg| { cfg.tcp.max_buffer_bytes = 64 * 1024 * 1024; cfg.tcp.connection.send_capacity = 4 * 1024 * 1024; cfg.tcp.connection.send_capacity_max = 4 * 1024 * 1024; cfg.tcp.connection.initial_window = ntcp::InitialWindow::Iw10; },
@@ -14228,6 +14155,25 @@ mod tests {
             assert_eq!((total_recv, fqf, h.server_fast_ok()), (total_sent, 1, false));
             assert_eq!(h.server.endpoint.fast_path_diagnose_graduate_reject(core, 256, 1460, 256 * 1460, true), FastPathGraduateRejectReason::WindowExceedsFastCap);
 
+            if streams {
+                let mut late = std::collections::VecDeque::new();
+                let fast: Vec<bool> = (0..60).map(|_| {
+                    total_sent += h.server.write_turn(h.s, &chunk, true, || h.now).unwrap().0;
+                    late.push_back(h.to_client.borrow_mut().drain(..).collect::<Vec<_>>());
+                    if late.len() > 2 { h.to_client.borrow_mut().extend(late.pop_front().unwrap()); }
+                    h.tick(100);
+                    while !h.to_client.borrow().is_empty() {
+                        h.client.drive_step(h.now, big);
+                        total_recv += h.read_client_str().len();
+                    }
+                    while !h.to_server.borrow().is_empty() { h.server.drive_step(h.now, big); }
+                    assert!(total_recv < total_sent && h.server.transport_info(h.s).unwrap().unacked != 0);
+                    h.server_fast_ok()
+                }).collect();
+                assert!(!fast[0] && fast.is_sorted() && fast[59], "{fast:?}");
+                assert_eq!(h.server.fast_path_stats().tx_fallbacks[FastPathTxFallbackReason::FlightQueueFull.index()], fqf);
+                continue;
+            }
             let mut send_chunk = |h: &mut FastPathHarness| {
                 total_sent += h.server.write_turn(h.s, &chunk, true, || h.now).unwrap().0;
                 for _ in 0..64 {
@@ -14247,7 +14193,7 @@ mod tests {
                 continue;
             }
             assert!(!send_chunk(&mut h));
-            assert!(!h.server.has_fast_path_write_work() && !h.server.has_fast_path_drive_work());
+            assert!(!h.server.has_fast_path_drive_work());
 
             h.server.set_send_buffer(h.s, 512 * 1024).unwrap();
             assert!(h.server_fast_ok());
@@ -14478,7 +14424,7 @@ mod tests {
         }
         let st = h.server.fast_path_stats();
         assert!(total_recv == total_sent && st.tx_fallbacks[FastPathTxFallbackReason::FlightQueueFull.index()] == 0);
-        assert!((h.server.fast_path.as_ref().unwrap().conn_fast_path_flags[cs as usize] & FAST_PATH_CONN_HIGH_BDP) == 0 && (st.retx_ring_live, st.chunk_retx_live) == (0, 0) && h.server_stats.tx_packet_tso_calls.get() >= 100);
+        assert!((st.retx_ring_live, st.chunk_retx_live) == (0, 0) && h.server_stats.tx_packet_tso_calls.get() >= 100);
         drop(h);
         assert_eq!(pool.live(), 0);
     }
