@@ -1144,6 +1144,74 @@ fn ack_output_coalesces_duplex_piggyback_and_timer_races() {
     }
 }
 
+/// Something is to be sent again from `left` on, but `window` forbids it. Then nothing goes out and no
+/// timer is due at once. An ACK that comes due has SND.NXT: a peer that has the octets from `left` on
+/// would refuse it as old. Once the window is open the resend goes out.
+fn ack_in_place_of_the_resend_has_snd_nxt(a: &mut Connection, now: Instant, left: Seq, window: u16) {
+    let (next, una, end) = (a.receive.next(), a.snd_una, a.snd_nxt);
+    assert!(end.after(left) && u32::from(window) <= left.distance_from(una));
+    no_tx(a, now); assert!(a.next_deadline().unwrap() > now);
+    inject(a, now, next, una, ACK, window, b"data");
+    let ack = tx(a, now);
+    assert_eq!((ack.seq(), ack.ack(), ack.h.flags, ack.p.len()), (end.0, s_u(next, 4), ACK, 0));
+    no_tx(a, now);
+    ack_a(a, now, una, 8_000);
+    let again = tx(a, now);
+    assert_eq!((again.seq(), again.p.len()), (left.0, 1_000));
+}
+
+fn resend_cfg(f: impl FnOnce(&mut ConnectionConfig)) -> ConnectionConfig {
+    cfg_with(16_000, 1_000, |c| {
+        (c.initial_window, c.delayed_ack_us, c.nagle) = (InitialWindow::Iw10, 0, false);
+        f(c);
+    })
+}
+
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+//= type=test
+//# Send an acknowledgment of the form:
+//#
+//# <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
+#[test]
+fn an_ack_has_its_own_number_while_the_window_forbids_the_resend_after_an_rto() {
+    for iss in [100, u32::MAX - 1_500] {
+        let (mut a, _) = pair(resend_cfg(|_| {}), iss);
+        let una = a.snd_una; send_n(&mut a, 40, 7, 3_000, 3);
+        let now = fire_rto(&mut a);
+        assert_eq!(tx(&mut a, now).seq(), una.0);
+        ack_off(&mut a, now + 10, una, 1_000, 0);
+        assert!(a.sack_post_rto.is_some());
+        ack_in_place_of_the_resend_has_snd_nxt(&mut a, now + 10, s_add(una, 1_000), 0);
+    }
+}
+
+#[test]
+fn an_ack_has_its_own_number_while_the_window_forbids_the_resend_in_sack_recovery() {
+    for rack in [false, true] {
+        let (mut a, _) = pair(resend_cfg(|c| (c.sack, c.rack) = (true, rack)), 100);
+        let una = a.snd_una; send_n(&mut a, 40, 7, 5_000, 5);
+        let (next, blocks) = (a.receive.next(), [(s_u(una, 1_000), s_u(una, 5_000))]);
+        inject_sack(&mut a, 100_000, next, una, ACK, 8_000, b"", &blocks);
+        if a.sack_recovery.is_none() { let at = a.rack.deadline.unwrap(); a.timeout(at).unwrap(); }
+        assert!(a.sack_recovery.is_some());
+        let now = a.now;
+        inject_sack(&mut a, now, next, una, ACK, 0, b"", &blocks);
+        ack_in_place_of_the_resend_has_snd_nxt(&mut a, now, una, 0);
+    }
+}
+
+// With window scaling a segment may go out once more past a window that got smaller, so it is off here.
+#[test]
+fn an_ack_has_its_own_number_while_the_window_forbids_the_tail_loss_probe() {
+    let (mut a, _) = pair(resend_cfg(|c| (c.sack, c.rack, c.tlp) = (true, true, true)), 100);
+    a.scaling = false;
+    let una = a.snd_una; send_n(&mut a, 40, 7, 2_000, 2);
+    ack_a(&mut a, 50, una, 1_000);
+    let now = fire_pto(&mut a);
+    assert!(a.tlp_pending);
+    ack_in_place_of_the_resend_has_snd_nxt(&mut a, now, s_add(una, 1_000), 1_000);
+}
+
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
 //= type=test

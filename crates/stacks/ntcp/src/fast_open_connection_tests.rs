@@ -349,3 +349,59 @@ fn fast_open_initial_window_respects_congestion_control_matrix() {
         }
     }
 }
+
+/// The peer has taken only a part of the data of the SYN, and its window is full. It takes an ACK only at its
+/// RCV.NXT, which is our SND.UNA, also after a timeout.
+#[test]
+fn an_ack_has_the_number_of_the_missing_syn_data_while_the_window_is_closed() {
+    for rto in [false, true] {
+        for iss in [100, u32::MAX - 100] {
+            let (mut a, mut now) = (client(iss, 496), 0);
+            packet(&mut a, now);
+            let opts = wire::Options { mss: Some(64), timestamps: Some((0, a.timestamp_value(0))), sack_permitted: true, ..Default::default() };
+            a.input(1000, &peer_seg(999, iss.wrapping_add(1), SYN | ACK, 52, opts, &[])).unwrap();
+            now += 2000;
+            while selected_packet(&mut a, &mut now, false).is_some() {}
+            if rto {
+                while a.sack_post_rto.is_none() {
+                    now = a.next_deadline().unwrap(); a.timeout(now).unwrap();
+                    while selected_packet(&mut a, &mut now, false).is_some() {}
+                }
+            }
+            let (seq, ack) = (a.receive.next(), a.snd_una.wrapping_add(52));
+            inject_sack(&mut a, now, seq, ack, ACK, 0, &[], &[]);
+            assert!(selected_packet(&mut a, &mut now, false).is_none());
+            assert!(a.sack_post_rto.is_some() == rto && a.fast_open_retry.is_some() && a.snd_nxt.after(ack));
+            inject_sack(&mut a, now, seq, ack, ACK, 0, b"data", &[]);
+            now = a.ack_deadline.unwrap_or(now).max(now); a.timeout(now).unwrap();
+            let bytes = packet(&mut a, now); let p = cparse(&bytes);
+            assert_eq!((p.header.sequence, p.header.acknowledgment, p.payload.len()), (ack.0, seq.wrapping_add(4).0, 0), "rto {rto}");
+        }
+    }
+}
+
+/// A tail loss probe is due, but the tail lies beyond the window, and what was sent again of the SYN's data fills that.
+/// The peer takes an ACK up to the end of its window, where the data begin that were not sent again.
+#[test]
+fn an_ack_has_the_number_of_the_missing_syn_data_while_the_window_forbids_a_probe() {
+    for iss in [100, u32::MAX - 100] {
+        let (mut cfg, mut now) = (config(8192, 536), 2000);
+        (cfg.timestamps, cfg.sack, cfg.rack, cfg.tlp) = (true, true, true, true);
+        let mut a = Connection::active(tuple(), cfg, iss, 0).unwrap(); assert_eq!(prep_tfo(&mut a, &[7; 8], 536, &[42; 496]), 496);
+        packet(&mut a, 0);
+        let opts = wire::Options { mss: Some(64), timestamps: Some((0, a.timestamp_value(0))), sack_permitted: true, ..Default::default() };
+        a.input(1000, &peer_seg(999, iss.wrapping_add(1), SYN | ACK, 52, opts, &[])).unwrap();
+        while selected_packet(&mut a, &mut now, false).is_some() {}
+        let (seq, ack) = (a.receive.next(), a.snd_una.wrapping_add(52));
+        inject_sack(&mut a, now, seq, ack, ACK, 52, &[], &[]);
+        while selected_packet(&mut a, &mut now, false).is_some() {}
+        now = a.tlp_deadline.unwrap(); a.timeout(now).unwrap();
+        assert!(selected_packet(&mut a, &mut now, false).is_none());
+        inject_sack(&mut a, now, seq, ack, ACK, 52, b"data", &[]);
+        now = a.ack_deadline.unwrap_or(now).max(now); a.timeout(now).unwrap();
+        let end = ack.wrapping_add(52);
+        assert!(a.tlp_pending && a.snd_una == ack && a.snd_nxt.after(end));
+        let bytes = packet(&mut a, now); let p = cparse(&bytes);
+        assert_eq!((p.header.sequence, p.header.acknowledgment, p.payload.len()), (end.0, seq.wrapping_add(4).0, 0));
+    }
+}

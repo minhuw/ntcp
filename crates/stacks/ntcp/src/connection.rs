@@ -18856,18 +18856,22 @@ impl Connection {
         } else if let Some((left, right)) =
             post_rto_segment.or(sack_segment.map(|(left, right, _, _)| (left, right)))
         {
-            seq = left;
-            let credit = self.retry_limit(seq, right.distance_from(left));
+            let credit = self.retry_limit(left, right.distance_from(left));
             let credit = self
                 .prr
                 .map_or(credit, |prr| credit.min(self.prr_bytes(prr)));
             count = self.send.plan_len(
-                seq.distance_from(self.send_base) as usize,
+                left.distance_from(self.send_base) as usize,
                 (right.distance_from(left) as usize)
                     .min(repair_packet_mss)
                     .min(credit as usize),
             );
-            retransmitted = count != 0;
+            // The window can forbid the resend. An ACK that goes out instead has SND.NXT, unless the
+            // peer still lacks data of a Fast Open SYN: then a closed window begins at that data.
+            if count != 0 || self.fast_open_retry.is_some() {
+                seq = left;
+                retransmitted = count != 0;
+            }
         } else if let Some((left, payload, fin)) = ptb_segment {
             seq = left;
             count = self
@@ -18899,21 +18903,28 @@ impl Connection {
                     retransmitted = true;
                 }
             } else if let Some((left, right)) = self.rack.tail_segment(repair_packet_mss as u32) {
-                seq = left;
                 let limit = self.retry_limit(left, right.distance_from(left)) as usize;
                 count = self
                     .send
-                    .plan_len(seq.distance_from(self.send_base) as usize, limit);
-                retransmitted = count != 0;
-                if count != 0
-                    && self.cold.fin_sequence == Some(seq.wrapping_add(count as u32))
-                    && seq.distance_from(self.snd_una).saturating_add(count as u32) < self.snd_wnd
-                {
-                    flags |= FIN;
+                    .plan_len(left.distance_from(self.send_base) as usize, limit);
+                // As above, the window can forbid it.
+                if count != 0 {
+                    seq = left;
+                    retransmitted = true;
+                    if self.cold.fin_sequence == Some(seq.wrapping_add(count as u32))
+                        && seq.distance_from(self.snd_una).saturating_add(count as u32)
+                            < self.snd_wnd
+                    {
+                        flags |= FIN;
+                    }
+                } else if let Some((start, _)) = self.fast_open_retry {
+                    // The tail lies beyond the window. The peer takes an ACK as far as the data have gone.
+                    seq = start;
                 }
             }
         } else if !STREAM && data_live && self.fast_open_retry.is_some() && !retransmit && !probe {
             let (start, end) = self.fast_open_retry.unwrap();
+            // An ACK without data keeps it as well: the peer has refused what lies behind.
             seq = start;
             let limit = end.distance_from(start) as usize;
             let mut credit = self

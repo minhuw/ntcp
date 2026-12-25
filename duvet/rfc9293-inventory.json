@@ -6392,7 +6392,7 @@
       "section": "3.10.7.4",
       "quote": "Send an acknowledgment of the form: <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>",
       "status": "covered",
-      "reason": "plan_output builds ACK segments using SND.NXT as sequence number, RCV.NXT as acknowledgment number, and ACK control flag.",
+      "reason": "plan_output builds ACK segments using SND.NXT as sequence number, RCV.NXT as acknowledgment number, and ACK control flag, also while the peer's window forbids a resend (an_ack_has_its_own_number_while_the_window_forbids_the_resend_after_an_rto). Deliberate difference: while the peer has not taken the data of a Fast Open SYN, an ACK has the number of the first octet of that data that still waits to be sent again. SND.NXT can lie beyond the peer's window, and the peer would refuse the ACK (simultaneous_plain_final_ack_and_zero_window_repair, an_ack_has_the_number_of_the_missing_syn_data_while_the_window_is_closed, an_ack_has_the_number_of_the_missing_syn_data_while_the_window_forbids_a_probe).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn plan_output(",
