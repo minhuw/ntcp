@@ -59,6 +59,61 @@ pub(super) fn pair() -> (Owner, Owner, u64, u64, u64) {
     let srv = b.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
     (a, b, c, srv, l)
 }
+/// The peer's FIN and 1,000 octets are unread when the connection ends. Expected is what Linux 5.15 gives.
+#[test]
+fn after_the_peers_fin_recv_send_so_error_and_poll_are_as_on_linux() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum In { CloseWait, Closing, LastAck, TimeWait }
+    fn move_all(from: &mut Owner, mut to: Option<&mut Owner>) {
+        while let Some(p) = poll_packet(from) { if let Some(to) = to.as_deref_mut() { to.input_ip(&p, Default::default()); } }
+        from.events(); if let Some(to) = to { to.events(); }
+    }
+    let reach = |want: In, ours: bool| {
+        let (mut a, mut b, c, srv, _) = pair();
+        (a.test_now, b.test_now) = (Some(a.now()), Some(b.now()));
+        let close = |a: &mut Owner| { if ours { a.execute(c, Op::Write(vec![7; 500])).unwrap(); } if want != In::CloseWait { a.execute(c, Op::Shutdown(SHUT_WR)).unwrap(); } };
+        if matches!(want, In::Closing | In::TimeWait) { close(&mut a); if want == In::TimeWait { pump(&mut a, &mut b); } else { move_all(&mut a, None); } }
+        b.execute(srv, Op::Write(vec![8; 1_000])).unwrap(); b.execute(srv, Op::Shutdown(SHUT_WR)).unwrap(); move_all(&mut b, Some(&mut a));
+        if want == In::TimeWait { return (a, b, c, srv); }
+        if want != In::Closing { move_all(&mut a, None); close(&mut a); }
+        move_all(&mut a, None);
+        (a, b, c, srv)
+    };
+    let state = |a: &Owner, c| a.endpoint.state(cid_of(a, c)).unwrap();
+    let end = |a: &mut Owner, b: &mut Owner, c, srv, want: In, reset: bool| {
+        assert_eq!(format!("{:?}", state(a, c)), format!("{want:?}"));
+        if want == In::TimeWait {
+            // The peer hears the ACK of its FIN twice and answers the second one with a reset.
+            let ack = poll_packet(a).unwrap(); assert!(poll_packet(a).is_none());
+            for _ in 0..2 { b.input_ip(&ack, Default::default()); }
+            move_all(b, Some(a));
+        } else if reset {
+            b.endpoint.abort(cid_of(b, srv)).unwrap(); move_all(b, Some(a));
+        } else {
+            while state(a, c) != State::Closed { a.test_now = a.endpoint.next_deadline(); a.endpoint.on_timeout(a.now(), BUDGET).unwrap(); move_all(a, None); }
+        }
+        assert_eq!(state(a, c), State::Closed);
+    };
+    let any = EPOLLIN | EPOLLOUT | EPOLLHUP | EPOLLRDHUP;
+    for (want, reset, error) in [
+        (In::CloseWait, true, EPIPE), (In::Closing, true, ECONNRESET), (In::LastAck, true, ECONNRESET), (In::TimeWait, true, 0),
+        (In::CloseWait, false, ETIMEDOUT), (In::Closing, false, ETIMEDOUT), (In::LastAck, false, ETIMEDOUT),
+    ] {
+        for ours in [false, true] {
+            if ours && want == In::TimeWait || !ours && !reset && want == In::CloseWait { continue; }
+            let what = format!("{want:?}, {}, data of ours out: {ours}", if reset { "reset" } else { "timeout" });
+            let recv = |a: &mut Owner, c| a.execute(c, Op::Read(5_000)).map(|r| r.value);
+            let send = |a: &mut Owner, c| a.execute(c, Op::Write(vec![1])).map(|r| r.value);
+            let (mut a, mut b, c, srv) = reach(want, ours); end(&mut a, &mut b, c, srv, want, reset);
+            assert_eq!(a.execute(c, Op::Ready).unwrap().value, if error == 0 { any } else { any | EPOLLERR }, "poll: {what}");
+            assert_eq!([recv(&mut a, c), recv(&mut a, c), recv(&mut a, c)], [Ok(1_000), Ok(0), Ok(0)], "recv: {what}");
+            assert_eq!(a.execute(c, Op::Get(SOL_SOCKET, SO_ERROR)).unwrap().value, error, "SO_ERROR: {what}");
+            let (mut a, mut b, c, srv) = reach(want, ours); end(&mut a, &mut b, c, srv, want, reset);
+            assert_eq!([send(&mut a, c), send(&mut a, c)], [Err(if error == 0 { EPIPE } else { error }), Err(EPIPE)], "send: {what}");
+            assert_eq!([recv(&mut a, c), recv(&mut a, c)], [Ok(1_000), Ok(0)], "recv after send: {what}");
+        }
+    }
+}
 fn pipe_pair() -> ([i32; 2], [i32; 2]) {
     let (mut src, mut stg) = ([-1; 2], [-1; 2]);
     unsafe { assert!(syscall(SYS_pipe2, src.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) == 0 && syscall(SYS_pipe2, stg.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) == 0); }

@@ -235,7 +235,9 @@ pub enum Event<C = ConnId> {
     /// `readiness` said not writable.
     Writable(C),
     /// The connection has ended. What it received can still be read, and its last `Readable` may
-    /// come after this. It keeps its slot until the caller has called `close` or `abort` and
+    /// come after this. Once the peer's FIN has arrived, a read gives the end of the stream after
+    /// the data also if `reason` is a reset or a timeout, so only `reason` and writes tell of
+    /// those. It keeps its slot until the caller has called `close` or `abort` and
     /// drained its events and timestamps.
     Closed {
         connection: C,

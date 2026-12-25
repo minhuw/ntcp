@@ -2444,6 +2444,32 @@ fn pacing_endpoint_budget_case(pacing: Option<crate::PacingConfig>) {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+//= type=test
+//= reason=Both ends have closed, and the peer has forgotten the connection. It answers a second ACK of its FIN with a reset, which ends TIME-WAIT and does not turn the normal close into an abort.
+//# If the RST bit is set, then enter the CLOSED state, delete
+//# the TCB, and return.
+#[test]
+fn a_reset_in_time_wait_leaves_the_normal_close_and_what_is_unread() {
+    for fin_comes_twice in [false, true] {
+        let (mut a, mut b, _, c, s) = est(); a.shutdown(c).unwrap(); pump(&mut a, &mut b, 1_000);
+        b.write(s, b"last").unwrap(); b.shutdown(s).unwrap();
+        let last = packets(&mut b, 2_000); assert_eq!((last.len(), hdr(&last[0]).flags & wire::FIN), (1, wire::FIN));
+        deliver(&mut a, 2_000, last.clone()); let mut acks = packets(&mut a, 2_000);
+        assert_eq!((acks.len(), a.state(c)), (1, Ok(State::TimeWait)));
+        // The network repeats the FIN, which gets an ACK of its own, or the ACK.
+        if fin_comes_twice { deliver(&mut a, 2_100, last); acks.extend(packets(&mut a, 2_100)); } else { acks.extend(acks.clone()); }
+        assert_eq!(acks.len(), 2);
+        deliver(&mut b, 3_000, acks); let reset = packets(&mut b, 3_000);
+        assert_eq!((b.state(s), b.close_reason(s), reset.len(), hdr(&reset[0]).flags), (Ok(State::Closed), Ok(Some(CloseReason::Normal)), 1, wire::RST));
+        deliver(&mut a, 4_000, reset);
+        assert_eq!((a.state(c), a.close_reason(c), a.time_wait_connections(), a.next_deadline()), (Ok(State::Closed), Ok(Some(CloseReason::Normal)), 0, None));
+        assert!(has_ev(&mut a, |e| matches!(e, Event::Connection(id, ev) if *id == c && ev.half_closed && ev.closed == Some(CloseReason::Normal))));
+        read_eq(&mut a, c, b"last"); assert_eq!(a.read(c, &mut [0; 16]), Ok(0));
+        a.release(c).unwrap(); assert!(packets(&mut a, 4_000).is_empty() && !a.connection_exists(c) && a.buffer_bytes() == 0);
+    }
+}
+
 #[test]
 fn buffer_quotas_inheritance_cork_lowat_admission_pmtud_and_autocork() {
     let ((local, remote), (mut a, mut b, _, client, server), payload) = (addresses(), est(), vec![42; 512]);

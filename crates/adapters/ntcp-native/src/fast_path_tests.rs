@@ -4,7 +4,7 @@
 use super::*;
 use crate::test_support::{
     BUDGET, CLIENT_MAC, FastPathHarness, SERVER_MAC, Stepped, TestIo, dpdk_tso_caps, drain_all_events,
-    make_pattern, ones_complement_checksum, read_all_len, tight_buffer_memory, tso_caps,
+    make_pattern, ones_complement_checksum, parse_eth_ipv4_tcp, read_all_len, tight_buffer_memory, tso_caps,
 };
 use ntcp_io::PacketLayer;
 use std::collections::VecDeque;
@@ -309,6 +309,158 @@ fn empty_reader_invalidated_by_close_abort_stop_and_slot_reuse_same_clock() {
         pair.server.write_whole(s, b"x", WriteOptions::default());
         pair.server.push_step(s, pair.now);
         assert_eq!(pair.server.empty_reader, None);
+    }
+}
+
+/// All that a reader gets: the data, and then the end of the stream or an error.
+fn read_out(net: &mut Network<TestIo>, id: ConnId) -> (Vec<u8>, core::result::Result<(), String>) {
+    let (mut got, mut buf) = (vec![], [0; 700]);
+    loop {
+        match net.try_read_len(id, &mut buf) {
+            Ok(0) => return (got, Ok(())),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) => return (got, Err(format!("{e:?}"))),
+        }
+    }
+}
+
+/// A client in `want` that has not read `data` nor the FIN of the peer. The first half came on the fast path if
+/// the client had not closed before. Whatever the client sent since is lost, 500 octets among it.
+fn with_the_peers_fin_unread(want: State, data: &[u8]) -> FastPathHarness {
+    let mut h = FastPathHarness::new();
+    let (c, s, now) = (h.c, h.s, h.now);
+    let ours = |h: &mut FastPathHarness, close: bool| {
+        h.client.write_whole(c, &[9; 500], WriteOptions::default());
+        if close { h.client.shutdown_write(c).unwrap(); }
+        h.client.drive_step(now, BUDGET);
+        h.to_server.borrow_mut().clear();
+    };
+    if want == State::Closing { ours(&mut h, true); }
+    let (first, last) = data.split_at(data.len() / 2);
+    for (part, fin) in [(first, false), (last, true)] {
+        h.server.write_whole(s, part, WriteOptions::default());
+        if fin { h.server.shutdown_write(s).unwrap(); } else { h.server.push_step(s, now); }
+        h.server.drive_step(now, BUDGET);
+        h.client.drive_step(now, BUDGET);
+        h.to_server.borrow_mut().clear();
+    }
+    if want != State::Closing { ours(&mut h, want == State::LastAck); }
+    assert_eq!(h.client.connection_info(c).unwrap().state, want);
+    h
+}
+
+/// The peer resets the connection, or never answers again.
+fn end_by(h: &mut FastPathHarness, reason: CloseReason) {
+    if reason == CloseReason::Reset {
+        h.server.abort(h.s).unwrap();
+        for _ in 0..4 { h.now += 1; h.server.drive_step(h.now, BUDGET); h.client.drive_step(h.now, BUDGET); }
+    } else {
+        while h.client.connection_info(h.c).unwrap().state != State::Closed {
+            h.now = h.client.next_deadline().unwrap().max(h.now + 1);
+            h.client.drive_step(h.now, BUDGET);
+            h.to_server.borrow_mut().clear();
+        }
+    }
+    let info = h.client.connection_info(h.c).unwrap();
+    assert_eq!((info.state, info.reason), (State::Closed, Some(reason)));
+}
+
+/// Once the FIN of the peer is here, a reader gets the data and the end of the stream, whatever ends the
+/// connection then. The reason, the event and every write tell of the reset or the timeout.
+#[test]
+fn after_the_peers_fin_a_reader_gets_the_end_whatever_ends_the_connection() {
+    for want in [State::CloseWait, State::Closing, State::LastAck] {
+        for reason in [CloseReason::Reset, CloseReason::TimedOut] {
+            let data = make_pattern(2_000, 7, 1);
+            let mut h = with_the_peers_fin_unread(want, &data);
+            let c = h.c;
+            end_by(&mut h, reason);
+            let events = drain_all_events(&mut h.client);
+            assert!(events.contains(&Event::Closed { connection: c, reason: Some(reason) }), "{events:?}");
+            assert!(events.contains(&Event::Readable(c)), "{events:?}");
+            assert_eq!(read_out(&mut h.client, c), (data, Ok(())), "{want:?}, {reason:?}");
+            assert!(matches!(h.client.try_read(c, &mut [0; 8]), Ok(ReadOutcome::Eof)));
+            assert!(matches!(h.client.try_read_frames(c, &mut [None]), Ok(ReadFramesOutcome::Eof)));
+            assert!(matches!(h.client.try_write(c, b"x", WriteOptions::default()), Err(Error::ConnectionClosed(Some(r))) if r == reason));
+        }
+    }
+}
+
+/// Without the FIN of the peer, or with a gap before it, the stream was cut: a reader gets what is there, and
+/// then the error.
+#[test]
+fn a_stream_that_was_cut_ends_with_an_error() {
+    for fin_beyond_a_gap in [false, true] {
+        for reason in [CloseReason::Reset, CloseReason::TimedOut] {
+            let mut h = FastPathHarness::new();
+            let (c, s, data) = (h.c, h.s, make_pattern(3_500, 7, 1));
+            h.server.write_whole(s, &data, WriteOptions::default());
+            if fin_beyond_a_gap { h.server.shutdown_write(s).unwrap(); } else { h.server.push_step(s, h.now); }
+            h.server.drive_step(h.now, BUDGET);
+            let there = {
+                let mut sent = h.to_client.borrow_mut();
+                let last = parse_eth_ipv4_tcp(sent.back().unwrap()).unwrap().1;
+                assert_eq!((sent.len(), last & 1 != 0), (3, fin_beyond_a_gap));
+                if fin_beyond_a_gap { drop(sent.remove(1)); parse_eth_ipv4_tcp(&sent[0]).unwrap().2.len() } else { data.len() }
+            };
+            h.client.drive_step(h.now, BUDGET);
+            h.client.write_whole(c, &[9; 500], WriteOptions::default());
+            h.client.push_step(c, h.now);
+            h.to_server.borrow_mut().clear();
+            assert_eq!(h.client.connection_info(c).unwrap().state, State::Established);
+            end_by(&mut h, reason);
+            let error = format!("{:?}", Error::ConnectionClosed(Some(reason)));
+            assert_eq!(read_out(&mut h.client, c), (data[..there].to_vec(), Err(error)), "{fin_beyond_a_gap}, {reason:?}");
+        }
+    }
+}
+
+/// An abort of our own may drop what is unread. So it is an error for a reader, also after the peer's FIN.
+#[test]
+fn an_abort_of_our_own_is_not_the_end_of_the_stream() {
+    let data = make_pattern(2_000, 7, 1);
+    // By the application, which has no connection to read from any more.
+    let mut h = with_the_peers_fin_unread(State::CloseWait, &data);
+    h.client.abort(h.c).unwrap();
+    assert_eq!(read_out(&mut h.client, h.c), (vec![], Err("InvalidHandle".into())));
+    // By the network itself, as when it runs out of memory in a hand-over.
+    let mut h = with_the_peers_fin_unread(State::CloseWait, &data);
+    let core = h.client.connections[h.c.slot()].value.as_ref().unwrap().core;
+    h.client.endpoint.abort(core).unwrap();
+    assert_eq!(read_out(&mut h.client, h.c), (data, Err("ConnectionClosed(Some(Aborted))".into())));
+}
+
+/// Both applications have closed in order, and the peer has forgotten the connection. It answers a second ACK
+/// of its FIN with a reset. Whoever reads only after that still gets the data and the end of the stream, and
+/// hears of a normal close.
+#[test]
+fn a_reset_in_time_wait_is_nothing_to_a_late_reader() {
+    for repeated in ["nothing", "the FIN", "its ACK"] {
+        let mut h = FastPathHarness::new();
+        let (c, s, data) = (h.c, h.s, make_pattern(2_000, 7, 1));
+        h.client.shutdown_write(c).unwrap();
+        for _ in 0..4 { h.step(1_000); }
+        h.server.write_whole(s, &data, WriteOptions::default());
+        h.server.shutdown_write(s).unwrap();
+        h.server.drive_step(h.now, BUDGET);
+        let fin = h.to_client.borrow().back().unwrap().clone();
+        h.client.drive_step(h.now, BUDGET);
+        if repeated == "the FIN" {
+            h.to_client.borrow_mut().push_back(fin);
+            h.now += 1;
+            h.client.drive_step(h.now, BUDGET);
+        }
+        let ack = h.to_server.borrow().back().unwrap().clone();
+        if repeated == "its ACK" { h.to_server.borrow_mut().push_back(ack); }
+        assert_eq!(h.client.connection_info(c).unwrap().state, State::TimeWait);
+        h.server.drive_step(h.now, BUDGET);
+        let resets = h.to_client.borrow().iter().filter(|f| parse_eth_ipv4_tcp(f).unwrap().1 & 4 != 0).count();
+        assert_eq!((h.server.connection_info(s).unwrap().reason, resets), (Some(CloseReason::Normal), usize::from(repeated != "nothing")));
+        h.client.drive_step(h.now, BUDGET);
+        let info = h.client.connection_info(c).unwrap();
+        assert_eq!((info.state, info.reason), (if resets == 0 { State::TimeWait } else { State::Closed }, Some(CloseReason::Normal)));
+        assert!(drain_all_events(&mut h.client).contains(&Event::Closed { connection: c, reason: Some(CloseReason::Normal) }));
+        assert_eq!(read_out(&mut h.client, c), (data, Ok(())), "repeated: {repeated}");
     }
 }
 

@@ -2621,7 +2621,8 @@ impl<P: PacketIo> Network<P> {
                         self.empty_reader = Some(id);
                     }
                     c.read_cursor += len as u64;
-                    let closed = len == 0 && terminal && reason != Some(CloseReason::Normal);
+                    let closed = len == 0 && terminal && reason != Some(CloseReason::Normal)
+                        && !self.endpoint.stream_state(c.core).is_ok_and(|s| s.ended_by_fin());
                     (frames, len, closed.then_some(Error::ConnectionClosed(reason)))
                 }
                 Err(EndpointError::Connection(ntcp::Error::WouldBlock)) => {

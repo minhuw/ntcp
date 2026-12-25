@@ -1180,7 +1180,7 @@
       "section": "3.5",
       "quote": "If the TCP peer is in one of the synchronized states (ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), it aborts the connection and informs its user.",
       "status": "covered",
-      "reason": "In all seven synchronized states (ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), an acceptable RST (exact SEG.SEQ == RCV.NXT under selected RFC 5961 Section 3.2) calls terminal(CloseReason::Reset), transitioning to CLOSED, clearing timers/queues, and raising Signal::Closed(CloseReason::Reset) (a released TIME-WAIT record is removed via Input::Reset). Verified across all seven states by rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack, remote_fin_and_reset_have_distinct_close_notifications, and time_wait_record_fin_rst_window_budget_mark_reopen_overflow_and_suspend.",
+      "reason": "In all seven synchronized states (ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), an acceptable RST (exact SEG.SEQ == RCV.NXT under selected RFC 5961 Section 3.2) calls terminal(CloseReason::Reset), transitioning to CLOSED, clearing timers/queues, and raising Signal::Closed(CloseReason::Reset). In TIME-WAIT the user already knows of the normal close, so there the RST only ends the wait and the reason stays Normal, as section 3.10.7.4 asks for no signal in that state (a released TIME-WAIT record is removed via Input::Reset). Verified across all seven states by rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack, remote_fin_and_reset_have_distinct_close_notifications, and time_wait_record_fin_rst_window_budget_mark_reopen_overflow_and_suspend.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.5",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if h.flags & RST != 0 {",
@@ -1365,7 +1365,7 @@
       "section": "3.5.3",
       "quote": "If the receiver was in any other state, it aborts the connection and advises the user and goes to the CLOSED state.",
       "status": "covered",
-      "reason": "In SYN-SENT (connection.rs:10152) and all synchronized states ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, and TIME-WAIT (connection.rs:10679-10685), a valid RST invokes terminal(CloseReason::Reset), transitioning to CLOSED, flushing send/timer state, and advising the user via Signal::Closed(CloseReason::Reset) (a released TIME-WAIT record is removed via time_wait.rs:132 / endpoint.rs:6511). Verified in rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack, remote_fin_and_reset_have_distinct_close_notifications, syn_sent_resets_require_ack_and_abort_outputs_once, and time_wait_record_fin_rst_window_budget_mark_reopen_overflow_and_suspend.",
+      "reason": "In SYN-SENT (connection.rs:10152) and all synchronized states ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, and TIME-WAIT (connection.rs:10679-10685), a valid RST invokes terminal(CloseReason::Reset), transitioning to CLOSED, flushing send/timer state, and advising the user via Signal::Closed(CloseReason::Reset). TIME-WAIT is the exception: the user knows of the normal close by then, so the RST only ends the wait (end_time_wait) and the reason stays Normal (a released TIME-WAIT record is removed via time_wait.rs:132 / endpoint.rs:6511). Verified in rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack, remote_fin_and_reset_have_distinct_close_notifications, syn_sent_resets_require_ack_and_abort_outputs_once, and time_wait_record_fin_rst_window_budget_mark_reopen_overflow_and_suspend.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.5.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::self.terminal(CloseReason::Reset);",
@@ -5882,7 +5882,7 @@
       "section": "3.10.7.4",
       "quote": "If the RST bit is set, then any outstanding RECEIVEs and SEND should receive \"reset\" responses. All segment queues should be flushed. Users should also receive an unsolicited general \"connection reset\" signal. Enter the CLOSED state, delete the TCB, and return.",
       "status": "covered",
-      "reason": "Exact-sequence inbound reset terminates, cancels all protocol output/deadlines, reports Reset and frees the send queue; received data and the terminal handle go at explicit release.",
+      "reason": "Exact-sequence inbound reset terminates, cancels all protocol output/deadlines, reports Reset and frees the send queue; received data and the terminal handle go at explicit release. After the peer's FIN no RECEIVE is outstanding, and later ones get the data and the end of the stream (ended_by_fin), as on Linux.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn terminal(&mut self, reason: CloseReason) {",
@@ -5901,10 +5901,10 @@
       "section": "3.10.7.4",
       "quote": "If the RST bit is set, then enter the CLOSED state, delete the TCB, and return.",
       "status": "covered",
-      "reason": "Exact-RCV.NXT RST in CLOSING, LAST-ACK, or TIME-WAIT immediately terminates the connection to State::Closed and deletes TCB/TIME-WAIT state (also tested for compact TIME-WAIT records in time_wait_record_fin_rst_window_budget_mark_reopen_overflow_and_suspend).",
+      "reason": "Exact-RCV.NXT RST in CLOSING, LAST-ACK, or TIME-WAIT immediately terminates the connection to State::Closed. In TIME-WAIT it only ends the wait and the reason stays Normal; in CLOSING and LAST-ACK the reason is Reset, but a reader gets the data and the end of the stream (ended_by_fin), as on Linux (also tested in a_reset_in_time_wait_leaves_the_normal_close_and_what_is_unread and, for compact TIME-WAIT records, in time_wait_record_fin_rst_window_budget_mark_reopen_overflow_and_suspend).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::fn input_slow(",
+        "crates/stacks/ntcp/src/connection.rs::if self.state == State::TimeWait {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack() {"
       ]
     },

@@ -1480,6 +1480,8 @@ impl Owner {
                             s.soft_error = 0;
                             s.error = match reason {
                                 CloseReason::Reset if !s.connected => ECONNREFUSED,
+                                // In CLOSE-WAIT, as Linux's tcp_reset has it.
+                                CloseReason::Reset if s.peer_fin && !s.write_shutdown => EPIPE,
                                 CloseReason::Reset => ECONNRESET,
                                 CloseReason::TimedOut => ETIMEDOUT,
                                 CloseReason::Aborted => ECONNABORTED,
@@ -2185,7 +2187,8 @@ impl Owner {
                 let terminal = state == State::Closed;
                 let completed_failure = terminal && !s.connected && !s.connect_pending;
                 let available = self.readable_bytes_for(cid, state)?;
-                if available == 0 && s.error != 0 {
+                // After the peer's FIN the error is for a send, for SO_ERROR and for poll, as on Linux.
+                if available == 0 && s.error != 0 && !self.endpoint.stream_state(cid).is_ok_and(|s| s.ended_by_fin()) {
                     return Err(core::mem::take(&mut self.sockets.get_mut(&id).unwrap().error));
                 }
                 if terminal && !s.connected && available == 0 { return Err(ENOTCONN); }

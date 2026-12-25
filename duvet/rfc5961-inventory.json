@@ -139,7 +139,7 @@
       "section": "3.2",
       "quote": "2) If the RST bit is set and the sequence number exactly matches the next expected sequence number (RCV.NXT), then TCP MUST reset the connection.",
       "status": "covered",
-      "reason": "Connection::input_slow resets the connection with CloseReason::Reset when h.flags & RST != 0 and seq == next (and time_wait::Record::input returns Input::Reset on exact rcv_nxt); rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack asserts State::Closed, CloseReason::Reset, and cleared deadlines across all 8 non-SYN-SENT states.",
+      "reason": "Connection::input_slow resets the connection with CloseReason::Reset when h.flags & RST != 0 and seq == next; in TIME-WAIT, where the connection has closed normally, it ends the wait and the reason stays CloseReason::Normal (and time_wait::Record::input returns Input::Reset on exact rcv_nxt); rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack asserts State::Closed, that reason, and cleared deadlines across all 8 non-SYN-SENT states.",
       "target": "https://www.rfc-editor.org/rfc/rfc5961#section-3.2",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::seq == next || seq.in_window(next, window) == Some(true)",

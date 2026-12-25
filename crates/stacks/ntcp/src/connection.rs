@@ -4260,6 +4260,13 @@ impl Connection {
     pub(crate) fn close_reason(&self) -> Option<CloseReason> {
         self.reason
     }
+    /// Whether all of the peer's stream is here: its FIN has arrived, and everything before it. A reader then gets
+    /// the data and the end of the stream, whatever has closed the connection since, and `close_reason` is for
+    /// whoever writes. So does Linux's recv (tcp_recvmsg_locked looks at SOCK_DONE before sk_err). An abort of our
+    /// own is different: it may have dropped what was unread.
+    pub(crate) fn ended_by_fin(&self) -> bool {
+        self.receive.eof() && self.reason != Some(CloseReason::Aborted)
+    }
     pub(crate) fn unacknowledged(&self) -> u32 {
         self.snd_una.0
     }
@@ -7875,7 +7882,7 @@ impl Connection {
     //# received from the remote side, then the local application MUST be informed
     //# whether it closed normally or was aborted (MUST-12).
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
-    //= reason=Exact-sequence inbound reset terminates, cancels all protocol output/deadlines, reports Reset and frees the send queue; received data and the terminal handle go at explicit release.
+    //= reason=Exact-sequence inbound reset terminates, cancels all protocol output/deadlines, reports Reset and frees the send queue; received data and the terminal handle go at explicit release. After the peer's FIN no RECEIVE is outstanding, and later ones get the data and the end of the stream (ended_by_fin), as on Linux.
     //# If the RST bit is set, then any outstanding RECEIVEs and SEND should receive "reset"
     //# responses. All segment queues should be flushed. Users should also receive an
     //# unsolicited general "connection reset" signal. Enter the CLOSED state, delete the TCB,
@@ -11145,10 +11152,6 @@ impl Connection {
     //#     the current receive window, silently drop the segment.
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
-    //# If the RST bit is set, then enter the CLOSED state, delete
-    //# the TCB, and return.
-
-    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
     //# If the connection was initiated with a passive OPEN, then
     //# return this connection to the LISTEN state and return.
     //# Otherwise, handle per the directions for synchronized states
@@ -11870,6 +11873,11 @@ impl Connection {
         //# receiver was in any other state, it aborts the connection and advises
         //# the user and goes to the CLOSED state.
 
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+        //= reason=In TIME-WAIT the connection has closed normally and the user knows, so the reset only ends the wait. In CLOSING and LAST-ACK the user is told of it as section 3.5.3 has it, like on Linux, because our FIN and the data before it may not have arrived; a reader still gets the end of the stream (ended_by_fin).
+        //# If the RST bit is set, then enter the CLOSED state, delete
+        //# the TCB, and return.
+
         //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
         //= reason=After dropping a non-exact in-window RST and scheduling a challenge ACK, Connection::input_slow leaves TCB state, receive frontier, send queue, and timers intact for normal subsequent segment processing.
         //# Further
@@ -11885,6 +11893,11 @@ impl Connection {
         //# then the receiver should generate an ACK.
         if h.flags & RST != 0 {
             if seq == next {
+                // A peer that has forgotten the connection answers each further ACK of its FIN with a reset.
+                if self.state == State::TimeWait {
+                    self.end_time_wait();
+                    return Ok(());
+                }
                 self.cold.fast_open_peer_reset = self.handshake_pending() && self.cold.fast_open_early;
                 self.refresh_work |= self.cold.fast_open_peer_reset;
                 let passive =

@@ -7617,10 +7617,12 @@ fn rfc5961_reset_and_syn_state_matrix_drops_text_urgent_fin_and_ack() {
         for ctl in [RST, SYN] {
             for off in [0, 1, 64, u32::MAX] {
                 let (mut a, _) = pair(config(64, 8), u32::MAX - 4); send_w(&mut a, 40, b"retained");
+                // Only a normal close leads to TIME-WAIT, and a reset there leaves it at that.
+                let reason = if st == State::TimeWait { a.terminal(CloseReason::Normal); CloseReason::Normal } else { CloseReason::Reset };
                 (a.state, a.receive, a.advertised_edge) = (st, RxQueue::new(Seq(u32::MAX)), Seq(63));
                 let (nx, high, bef) = (a.receive.next(), a.snd_nxt, (a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received));
                 inject(&mut a, 50, s_add(nx, off), high, ctl | ACK | URG | FIN, 0, b"bad");
-                if ctl == RST && off == 0 { assert_eq!((a.state(), a.close_reason(), a.next_deadline()), (State::Closed, Some(CloseReason::Reset), None)); }
+                if ctl == RST && off == 0 { assert_eq!((a.state(), a.close_reason(), a.next_deadline()), (State::Closed, Some(reason), None)); }
                 else {
                     assert_eq!((a.state(), (a.snd_una, a.snd_wnd, a.wl1, a.wl2, a.progress_at, a.last_received), a.ack_pending || a.challenge_ack_pending), (st, bef, ctl == SYN || off == 1 && st != State::TimeWait));
                     if a.ack_pending || a.challenge_ack_pending { let r = tx(&mut a, 50); assert_eq!((r.flags(), r.seq(), r.ack()), (ACK, high.0, nx.0)); }

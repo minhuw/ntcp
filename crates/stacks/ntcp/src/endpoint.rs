@@ -107,6 +107,9 @@ pub struct StreamState<'a> {
 impl StreamState<'_> {
     pub fn state(self) -> State { self.connection.state() }
     pub fn close_reason(self) -> Option<crate::CloseReason> { self.connection.close_reason() }
+    /// Whether a reader gets the end of the stream after the data, also if `close_reason` is a reset or a
+    /// timeout: the peer's FIN and everything before it had arrived by then.
+    pub fn ended_by_fin(self) -> bool { self.connection.ended_by_fin() }
     pub fn readable_bytes(self) -> usize {
         if self.state() == State::Closed {
             self.connection.terminal_readable_bytes()
