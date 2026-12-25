@@ -2042,3 +2042,57 @@ fn a_sender_without_memory_can_be_shut_down_closed_or_aborted() {
         }
     }
 }
+
+/// The stack fills one chunk after the other for all connections. A writer that finds the last one full, and no other,
+/// is refused. Later another connection's write takes a new chunk, and nobody tells the writer of the room in it. A
+/// read of its own connection finds it ready, and that is due at once, also if the read only meets the end again.
+#[test]
+fn a_read_that_finds_its_own_writer_ready_is_due() {
+    const CHUNKS: usize = 4_096;
+    let data = make_pattern(60_000, 7, 3);
+    for end in [false, true] {
+        let mut h = FastPathHarness::builder()
+            .connect(false)
+            .port(7_896)
+            .server_tso(Some(default_bulk_tso_caps(true)))
+            .server_chunks(8_192, CHUNKS)
+            .build_with(
+                |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
+                |cfg| (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (262_144, 0),
+            );
+        let pairs = h.connect_n(2, true);
+        let ((client, writer), (_, busy)) = (pairs[0], pairs[1]);
+        if end {
+            h.client.shutdown_write(client).unwrap();
+        } else {
+            h.client.write_whole(client, b"unread", WriteOptions::default());
+        }
+        h.step(100);
+        if end {
+            assert_eq!(h.server.try_read_len(writer, &mut [0; 64]).unwrap(), 0);
+        }
+        // Both leave the fast path, and the busy one stays off it because it has more to send than it may.
+        send(&mut h, busy, &data);
+        h.server.set_nodelay(busy, true).unwrap();
+        let core = h.server.connections[writer.slot()].value.as_ref().unwrap().core;
+        assert!(h.server.sync_fast_path_conn_to_cold(core));
+
+        let pool = h.server_pool.clone().unwrap();
+        pool.limit.store(pool.live(), Ordering::Release);
+        while h.server.try_write(writer, &data, WriteOptions::default()).is_ok() {}
+        let now = h.now;
+        while h.server.drive(now, BUDGET).unwrap().more_work {}
+        drain_all_events(&mut h.server);
+
+        // Both `send` and the read come without a drive.
+        pool.limit.store(CHUNKS, Ordering::Release);
+        send(&mut h, busy, b"short");
+        assert_eq!(h.server.try_read_len(writer, &mut [0; 64]).unwrap(), if end { 0 } else { 6 });
+        assert_eq!(h.server.next_deadline(), Some(now), "end: {end}");
+        let report = h.server.drive(now, BUDGET).unwrap();
+        assert!(report.events_pending && !report.more_work && h.server.next_deadline().is_none_or(|at| at > now), "{report:?}");
+        let events = drain_all_events(&mut h.server);
+        assert!(events.contains(&Event::Writable(writer)), "end: {end}, {events:?}");
+        assert_ne!(h.server.try_write(writer, &data, WriteOptions::default()).unwrap().accepted, 0);
+    }
+}

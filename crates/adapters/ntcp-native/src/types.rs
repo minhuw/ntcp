@@ -229,7 +229,8 @@ pub enum Event<C = ConnId> {
     /// `Closed` instead.
     Connected(C),
     /// Data, the end of the stream or an error is there to read. Comes when it arrives, and again
-    /// after a read that left some, but not again while nothing is read or arrives.
+    /// after a read that left some, but not again while nothing is read or arrives. After a read of
+    /// the end or of the error it comes again too, but makes no drive due.
     Readable(C),
     /// There is room again after a write that was refused for room or took only a part, or after
     /// `readiness` said not writable.

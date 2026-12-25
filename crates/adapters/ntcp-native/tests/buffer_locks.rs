@@ -243,14 +243,14 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
 }
 
 /// A caller that sleeps until `next_deadline` reads after its drain, and that gives a writer of another
-/// connection the memory it waits for. The writer is due at once, and one drive has looked at it: a caller that
-/// doesn't drain may sleep again.
+/// connection, or of the same one, the memory it waits for. The writer is due at once, also if `drain_timestamps` has
+/// moved its event since, and one drive has looked at it: a caller that doesn't drain may sleep again.
 #[test]
-fn a_read_after_the_drain_is_due_when_it_lets_another_writer_go_on() {
+fn a_read_after_the_drain_is_due_when_it_lets_a_writer_go_on() {
     let data = pattern(32_768);
-    let run = |cap: Option<usize>| -> usize {
+    let run = |cap: Option<usize>, stamps: bool, own: bool| -> usize {
         let mut s = MemSetup::open(cap, None, 2);
-        let (reader, writer) = (s.accepted[0], s.accepted[1]);
+        let (reader, writer) = (s.accepted[0], s.accepted[usize::from(!own)]);
         // So much that the read owes the peer no window update, which would be due by itself.
         s.server.set_receive_buffer(reader, 1 << 20).unwrap();
         for _ in 0..8 { s.drive_server(BUDGET64, 20_000); s.drive_client(BUDGET64, 20_000); }
@@ -262,7 +262,9 @@ fn a_read_after_the_drain_is_due_when_it_lets_another_writer_go_on() {
         for _ in 0..64 { s.drive_server(BUDGET64, 20_000); s.drive_client(BUDGET64, 20_000); }
         assert!(s.server.next_deadline().unwrap() > s.now, "only the retry of the writer");
 
-        assert_eq!(read_all(&mut s.server, reader).len(), data.len());
+        // In one read: one that leaves some would be due by itself.
+        assert_eq!(s.server.try_read_len(reader, &mut vec![0; data.len()]).unwrap(), data.len());
+        if stamps { assert_eq!(s.server.drain_timestamps(&mut []), DrainReport { written: 0, more: false }); }
         assert!(s.server.next_deadline().is_some_and(|at| at <= s.now), "{:?}", s.server.next_deadline());
         let report = s.server.drive(s.now, BUDGET64).unwrap();
         assert!(report.events_pending && !report.more_work && report.transmitted == 0, "{report:?}");
@@ -271,8 +273,10 @@ fn a_read_after_the_drain_is_due_when_it_lets_another_writer_go_on() {
         assert!(write_ok(&mut s.server, writer, &data) > 0);
         charge
     };
-    let charge = run(None);
-    assert_eq!(run(Some(charge + 1_000)), charge);
+    let charge = run(None, false, false);
+    for (stamps, own) in [(false, false), (true, false), (false, true), (true, true)] {
+        assert_eq!(run(Some(charge + 1_000), stamps, own), charge);
+    }
 }
 
 // 3. Aborts free send storage immediately while TX is blocked and send RSTs later.

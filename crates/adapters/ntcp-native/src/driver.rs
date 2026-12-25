@@ -941,6 +941,7 @@ impl<P: PacketIo> Network<P> {
             });
         }
         report.events_pending = self.events_pending();
+        self.told = self.ready.queued;
         Ok(report)
     }
 
@@ -1150,14 +1151,16 @@ impl<P: PacketIo> Network<P> {
     /// link is down, work to send is due a millisecond after the last drive.
     ///
     /// Does not replace `more_work` of the last report: input left for want of budget shows only
-    /// there. Holds until the next call on the network, which can leave work for a connection it
-    /// isn't about: a read gives memory back, and a writer that waits for it can go on. The drive
-    /// that is due then tells of it in `events_pending`.
+    /// there. Holds until the next call on the network. If that raises an event, also for another
+    /// connection, a drive is due at once and tells of it in `events_pending`: `Readable` after a
+    /// read that left some, or `Writable` for a writer that the memory it gave back lets go on.
+    /// It is due once: a caller that leaves it undrained after that drive, or after a drain that
+    /// said `more`, may sleep.
     pub fn next_deadline(&self) -> Option<Instant> {
         if self.stopped {
             return None;
         }
-        let due = if self.work_pending() || self.events_uncollected() { Some(self.now) } else { self.timer_deadline() };
+        let due = if self.work_pending() || self.events_untold() { Some(self.now) } else { self.timer_deadline() };
         let (refused, retry) = self.tx_retry;
         if refused == self.tx_epoch && !self.teardown_requested {
             // Whatever is due before the retry would only be refused too.
@@ -1175,6 +1178,13 @@ impl<P: PacketIo> Network<P> {
             } else {
                 self.tx_pending != 0 || self.endpoint.has_queued_output()
             }
+    }
+    // Whether an event waits that no drive or drain has told of, in the network's own queues or in
+    // the stack. One that joins others of its connection counts, too: the caller may know of none of
+    // them, as a read of the end queues `Readable` again and tells nobody.
+    #[inline]
+    fn events_untold(&self) -> bool {
+        self.ready.queued != self.told && self.event_queued() || self.events_uncollected()
     }
     // Whether the stack has events for the next drive to collect. One raised outside a drive, or by
     // the maintenance that ends one, may be the last that its connection hears: a writer woken by
@@ -1709,7 +1719,7 @@ impl<P: PacketIo> Network<P> {
         }
         if cfg!(debug_assertions) && !report.more_work {
             debug_assert!(!self.work_pending());
-            if !self.shared_neighbors && !self.events_uncollected() {
+            if !self.shared_neighbors && !self.events_untold() {
                 debug_assert_eq!(self.next_deadline(), self.timer_deadline());
             }
         }

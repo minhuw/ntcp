@@ -3785,11 +3785,7 @@ impl<P: PacketIo> Network<P> {
                             .as_deref_mut()
                             .unwrap()
                             .mark_handoff_pending(core_slot, false, false);
-                        if let Some(conn) = self.connections[conn_slot].value.as_mut() {
-                            conn.pending_events |= READABLE;
-                            self.ready.push(conn_slot);
-                        }
-                        self.clear_empty_reader_slot(conn_slot);
+                        self.requeue_reader(conn_slot);
                         if pending_len != 0 {
                             self.spill_pending_fast_path_tx(pending_id, core_slot, pending_slice)?;
                         }
@@ -3859,11 +3855,7 @@ impl<P: PacketIo> Network<P> {
                     self.fast_path.as_deref_mut().unwrap().mark_long_read(conn_slot);
                 }
                 if had_live_pending_rx && let Some(conn_slot) = rx_conn_slot {
-                    if let Some(conn) = self.connections[conn_slot].value.as_mut() {
-                        conn.pending_events |= READABLE;
-                        self.ready.push(conn_slot);
-                    }
-                    self.clear_empty_reader_slot(conn_slot);
+                    self.requeue_reader(conn_slot);
                 }
                 if pending_len != 0 {
                     self.spill_pending_fast_path_tx(pending_id, core_slot, pending_slice)?;
@@ -3903,11 +3895,7 @@ impl<P: PacketIo> Network<P> {
                 }
                 if rx_injected && let Some(conn_slot) = rx_conn_slot {
                     self.collect_core_events();
-                    if let Some(conn) = self.connections[conn_slot].value.as_mut() {
-                        conn.pending_events |= READABLE;
-                        self.ready.push(conn_slot);
-                    }
-                    self.clear_empty_reader_slot(conn_slot);
+                    self.requeue_reader(conn_slot);
                 } else if let Some(conn_slot) = conn_slot_opt {
                     self.collect_core_events();
                     let wake = self.connections[conn_slot].value.as_ref().is_some_and(|conn| {
@@ -3916,11 +3904,7 @@ impl<P: PacketIo> Network<P> {
                             .is_ok_and(|s| s.readable_bytes() != 0 || crate::read_closed(s.state()))
                     });
                     if wake {
-                        if let Some(conn) = self.connections[conn_slot].value.as_mut() {
-                            conn.pending_events |= READABLE;
-                            self.ready.push(conn_slot);
-                        }
-                        self.clear_empty_reader_slot(conn_slot);
+                        self.requeue_reader(conn_slot);
                     }
                 }
                 pto_promoted || delack_promoted
@@ -4013,6 +3997,18 @@ impl<P: PacketIo> Network<P> {
         }
         self.record_handoff_blocked(now);
         true
+    }
+
+    /// `Readable` for data that a hand-over has moved, or can't for now. The caller was told of it
+    /// when it came, or by the read that left it. To count it again would keep one awake that writes
+    /// and leaves the data: the hand-over is tried again with every write.
+    #[cold]
+    fn requeue_reader(&mut self, conn_slot: usize) {
+        if let Some(conn) = self.connections[conn_slot].value.as_mut() {
+            conn.pending_events |= READABLE;
+            self.ready.push_as(conn_slot, false);
+        }
+        self.clear_empty_reader_slot(conn_slot);
     }
 
     /// Stream chunk-backed `conn_unsent_tx[core_slot]` spans directly into cold
@@ -5791,7 +5787,8 @@ impl<P: PacketIo> Network<P> {
                                         if let Some(conn) = self.connections[conn_slot].value.as_mut()
                                         {
                                             conn.pending_events |= READABLE;
-                                            self.ready.push(conn_slot);
+                                            // The drive's report tells of it, so a packet costs no count.
+                                            self.ready.push_as(conn_slot, false);
                                         }
                                         if empty_reader_slot == conn_slot {
                                             empty_reader_slot = usize::MAX;

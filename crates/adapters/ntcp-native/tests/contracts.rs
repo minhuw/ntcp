@@ -90,46 +90,59 @@ fn a_sleeping_caller_sleeps_while_the_link_is_down_and_goes_on_after_it() {
     assert_eq!(arps(&a.sent()).len(), 1);
 }
 
+// Two networks with a connection that is on the fast path on both sides.
+struct FastPair { client: Network<BurstWire>, server: Network<BurstWire>, ctrl: WireControl, listener: ListenerId, c: ConnId, s: ConnId, now: u64 }
+impl FastPair {
+    fn new() -> Self { Self::with(|_| {}) }
+    fn with(of_server: impl FnOnce(&mut NetworkConfig)) -> Self {
+        let (to_client, to_server) = (Queue::default(), Queue::default());
+        let config = |ip: [u8; 4], local_mac, peer| {
+            let mut c = base_config(ip.into());
+            c.tcp.connection.tlp = false;
+            c.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer) };
+            c
+        };
+        let wire = BurstWire::new(to_client.clone(), to_server.clone(), 1500);
+        let ctrl = wire.ctrl();
+        let mut client = Network::new(config([10, 93, 0, 1], MAC_A, MAC_B), wire, [1; 32], 0).unwrap();
+        let mut config = config([10, 93, 0, 2], MAC_B, MAC_A);
+        of_server(&mut config);
+        let mut server = Network::new(config, BurstWire::new(to_server, to_client, 1500), [2; 32], 0).unwrap();
+        let listener = server.listen(PORT, 4).unwrap();
+        let c = client.connect(([10, 93, 0, 2], PORT).into()).unwrap();
+        for now in 1..=5 { client.drive_step(now * MS, BUDGET); server.drive_step(now * MS, BUDGET); }
+        let s = server.accept(listener).unwrap();
+        let mut pair = Self { client, server, ctrl, listener, c, s, now: 5 * MS };
+        for i in 0..20u8 {
+            write_ok(&mut pair.client, c, &[i; 64]);
+            pair.client.push_step(c, pair.now);
+            pair.step();
+            assert_eq!(read_all(&mut pair.server, s), [i; 64]);
+            write_ok(&mut pair.server, s, &[i; 64]);
+            pair.server.push_step(s, pair.now);
+            pair.step();
+            assert_eq!(read_all(&mut pair.client, c), [i; 64]);
+        }
+        assert!(pair.client.fast_path_active_flows() == 1 && pair.server.fast_path_active_flows() == 1);
+        pair
+    }
+    fn step(&mut self) {
+        self.now += MS;
+        self.client.drive_step(self.now, BUDGET);
+        self.server.drive_step(self.now, BUDGET);
+    }
+}
+
 #[test]
 fn a_sleeping_caller_sleeps_while_the_driver_keeps_staged_frames() {
-    let (to_client, to_server) = (Queue::default(), Queue::default());
-    let config = |ip: [u8; 4], local_mac, peer| {
-        let mut c = base_config(ip.into());
-        c.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer) };
-        c
-    };
-    let wire = BurstWire::new(to_client.clone(), to_server.clone(), 1500);
-    let ctrl = wire.ctrl();
-    let mut client = Network::new(config([10, 93, 0, 1], MAC_A, MAC_B), wire, [1; 32], 0).unwrap();
-    let mut server = Network::new(config([10, 93, 0, 2], MAC_B, MAC_A), BurstWire::new(to_server, to_client, 1500), [2; 32], 0).unwrap();
-    let listener = server.listen(PORT, 4).unwrap();
-    let c = client.connect(([10, 93, 0, 2], PORT).into()).unwrap();
-    let mut now = 0;
-    let mut step = |client: &mut Network<BurstWire>, server: &mut Network<BurstWire>, now: &mut u64| {
-        *now += MS;
-        client.drive_step(*now, BUDGET);
-        server.drive_step(*now, BUDGET);
-    };
-    for _ in 0..5 { step(&mut client, &mut server, &mut now); }
-    let s = server.accept(listener).unwrap();
-    for i in 0..20u8 {
-        write_ok(&mut client, c, &[i; 64]);
-        client.push_step(c, now);
-        step(&mut client, &mut server, &mut now);
-        assert_eq!(read_all(&mut server, s), [i; 64]);
-        write_ok(&mut server, s, &[i; 64]);
-        server.push_step(s, now);
-        step(&mut client, &mut server, &mut now);
-        assert_eq!(read_all(&mut client, c), [i; 64]);
-    }
-    assert!(client.fast_path_active_flows() == 1);
-    ctrl.set_tx_mode(TxMode::Down);
-    write_ok(&mut client, c, b"staged");
-    client.push_step(c, now);
-    assert_slept(sleep_through(&mut client, &mut now), "staged");
-    ctrl.set_tx_mode(TxMode::Submit);
+    let mut pair = FastPair::new();
+    pair.ctrl.set_tx_mode(TxMode::Down);
+    write_ok(&mut pair.client, pair.c, b"staged");
+    pair.client.push_step(pair.c, pair.now);
+    assert_slept(sleep_through(&mut pair.client, &mut pair.now), "staged");
+    pair.ctrl.set_tx_mode(TxMode::Submit);
     let mut got = Vec::new();
-    for _ in 0..2_000 { step(&mut client, &mut server, &mut now); got.extend(read_all(&mut server, s)); }
+    for _ in 0..2_000 { pair.step(); got.extend(read_all(&mut pair.server, pair.s)); }
     assert_eq!(got, b"staged");
 }
 
@@ -144,22 +157,31 @@ fn a_full_device_is_work_now() {
     }
 }
 
-/// The network's own queue is full, here of a listener's errors, so that a drive can't collect what the stack raises
-/// next. That keeps no caller awake that doesn't drain. Once a drain has made room, the next drive is due at once.
-#[test]
-fn a_full_event_queue_lets_a_caller_sleep_until_it_drains() {
+// An open connection, and `errors` of the server's listener. The server's own queue has room for four: one event per
+// connection, control packet and listener. What the stack raises after them stays there. Last the ACK that completes
+// the handshake the errors belong to.
+fn listener_errors(errors: usize) -> (Pair, ConnId, ConnId, Vec<u8>) {
     let (peer, local) = (Ipv4Addr::new(10, 75, 0, 1), Ipv4Addr::new(10, 75, 0, 2));
-    // Room for one event per connection, control packet and listener.
     let mut pair = Pair::with_cfg(|c| (c.tcp.max_connections, c.tcp.max_control_packets, c.tcp.max_listeners) = (2, 1, 1));
     let (client, server) = pair.connect_drained(true);
     pair.steps(400);
     pair.to_server.push(tcp_packet(peer.into(), local.into(), 40_000, PORT, 1, 0, SYN, &[]));
     pair.server.drive_step(pair.now, BUDGET);
     let syn_ack = pair.to_client.pop().unwrap();
-    for _ in 0..4 {
+    for _ in 0..errors {
         pair.to_server.push(ipv4(peer, local, 1, &icmp4_msg(3, 1, [0; 4], &syn_ack[..28])));
         pair.server.drive_step(pair.now, BUDGET);
     }
+    let seq = u32::from_be_bytes(tcp_slice(&syn_ack)[4..8].try_into().unwrap());
+    (pair, client, server, tcp_packet(peer.into(), local.into(), 40_000, PORT, 2, seq.wrapping_add(1), ACK, &[]))
+}
+
+/// The network's own queue is full, here of a listener's errors, so that a drive can't collect what the stack raises
+/// next. That keeps no caller awake that doesn't drain. Once a drain has made room, the next drive is due at once, also
+/// if `drain_timestamps` has moved what was left to that room.
+#[test]
+fn a_full_event_queue_lets_a_caller_sleep_until_it_drains() {
+    let (mut pair, client, server, _) = listener_errors(4);
     write_ok(&mut pair.client, client, b"x");
     pair.client.drive_step(pair.now, BUDGET);
     pair.server.drive_step(pair.now, BUDGET);
@@ -174,6 +196,260 @@ fn a_full_event_queue_lets_a_caller_sleep_until_it_drains() {
     let events = drain_events(&mut pair.server);
     assert!(events[..3].iter().all(|e| matches!(e, Event::PassiveError { .. })), "{events:?}");
     assert_eq!(events[3..], [Event::Readable(server)]);
+
+    for stamps in [false, true] {
+        let (mut pair, ..) = listener_errors(5);
+        assert_sleeps(&pair.server, pair.now, "full");
+        assert_eq!(pair.server.drain_events(&mut [Event::NetworkStopped; 1]), DrainReport { written: 1, more: true });
+        if stamps { assert_eq!(pair.server.drain_timestamps(&mut []), DrainReport { written: 0, more: false }); }
+        assert_due_once(&mut pair.server, pair.now, &format!("the fifth, drain_timestamps: {stamps}"));
+        assert_eq!(drain_events(&mut pair.server).len(), 4);
+
+        let (mut pair, .., ack) = listener_errors(4);
+        pair.to_server.push(ack);
+        pair.server.drive_step(pair.now, BUDGET);
+        assert_eq!(pair.server.drain_events(&mut [Event::NetworkStopped; 4]).written, 4);
+        if stamps { assert_eq!(pair.server.drain_timestamps(&mut []), DrainReport { written: 0, more: false }); }
+        assert_due_once(&mut pair.server, pair.now, &format!("one to accept, drain_timestamps: {stamps}"));
+        assert_eq!(drain_events(&mut pair.server), [Event::Acceptable(pair.listener)]);
+    }
+}
+
+// Something was raised since the last report: it is due, and one drive tells of it. After that a caller sleeps that
+// doesn't drain.
+#[track_caller]
+fn assert_due_once<P: PacketIo>(net: &mut Network<P>, now: u64, what: &str) {
+    assert_eq!(net.next_deadline(), Some(now), "{what}: nobody says so");
+    let report = net.drive(now, BUDGET).unwrap();
+    assert!(report.events_pending && !report.more_work, "{what}: {report:?}");
+    assert_sleeps(net, now, what);
+}
+#[track_caller]
+fn assert_sleeps<P: PacketIo>(net: &Network<P>, now: u64, what: &str) {
+    assert!(net.next_deadline().is_none_or(|at| at > now), "{what}: {:?} at {now}", net.next_deadline());
+}
+#[track_caller]
+fn read_some(net: &mut Network<impl PacketIo>, id: ConnId, room: usize) -> usize { net.try_read_len(id, &mut vec![0; room]).unwrap() }
+
+/// A request that is larger than the read buffer. The rest is due at once, and for one who leaves it on purpose only
+/// once after each read, whether it drains or not. When all is read nothing is due.
+#[test]
+fn a_read_that_leaves_some_is_due_once() {
+    // 1,000 octets are there, and a drive has told of them.
+    fn read_in_parts<P: PacketIo>(net: &mut Network<P>, id: ConnId, now: u64, drains: bool, what: &str) {
+        for _ in 0..3 {
+            if drains { assert!(drain_events(net).contains(&Event::Readable(id)), "{what}"); }
+            assert_sleeps(net, now, what);
+            assert_eq!(read_some(net, id, 100), 100);
+            assert_due_once(net, now, what);
+        }
+        if drains { assert_eq!(drain_events(net), [Event::Readable(id)], "{what}"); }
+        assert_eq!(read_some(net, id, 1_000), 700);
+        assert_sleeps(net, now, what);
+    }
+    for drains in [true, false] {
+        let mut pair = Pair::with_cfg(|c| c.tcp.connection.tlp = false);
+        let (client, server) = pair.connect();
+        write_ok(&mut pair.client, client, &[1; 1_000]);
+        pair.steps(400);
+        read_in_parts(&mut pair.server, server, pair.now, drains, &format!("general path, drains: {drains}"));
+
+        let mut pair = FastPair::new();
+        write_ok(&mut pair.client, pair.c, &[1; 1_000]);
+        pair.client.push_step(pair.c, pair.now);
+        for _ in 0..400 { pair.step(); }
+        read_in_parts(&mut pair.server, pair.s, pair.now, drains, &format!("fast path, drains: {drains}"));
+        assert_eq!(pair.server.fast_path_active_flows(), 1);
+    }
+
+    // The second read takes the rest before anybody asks.
+    let (mut pair, client, server) = quiet_pair();
+    write_ok(&mut pair.client, client, &[2; 1_000]);
+    pair.steps(400);
+    drain_events(&mut pair.server);
+    assert_eq!((read_some(&mut pair.server, server, 900), read_some(&mut pair.server, server, 900)), (900, 100));
+    assert_sleeps(&pair.server, pair.now, "all is read");
+}
+
+/// While the link is down a drive before the next retry would only be refused, so what a read leaves is due with that.
+#[test]
+fn what_a_read_leaves_is_due_with_the_next_retry_while_the_link_is_down() {
+    let (mut pair, client, server) = quiet_pair();
+    write_ok(&mut pair.client, client, &[1; 1_000]);
+    pair.steps(400);
+    pair.server_ctrl.set_tx_mode(TxMode::Down);
+    write_ok(&mut pair.server, server, b"later");
+    for drains in [true, false] {
+        pair.server.drive_step(pair.now, BUDGET);
+        if drains { drain_events(&mut pair.server); }
+        assert_eq!(read_some(&mut pair.server, server, 100), 100);
+        assert_eq!(pair.server.next_deadline(), Some(pair.now + MS), "drains: {drains}");
+        pair.now += MS;
+        assert!(pair.server.drive(pair.now, BUDGET).unwrap().events_pending, "drains: {drains}");
+        assert_slept(sleep_through(&mut pair.server, &mut pair.now), "unread data");
+    }
+}
+
+/// The end of the stream is left after the last octets, and that is due. A read of the end, or of the error after a
+/// reset, took nothing: `Readable` comes again, but one who reads it again and again may sleep.
+#[test]
+fn a_read_of_the_end_makes_nothing_due() {
+    let (mut pair, client, server) = quiet_pair();
+    write_ok(&mut pair.client, client, b"last");
+    pair.client.shutdown_write(client).unwrap();
+    pair.steps(400);
+    drain_events(&mut pair.server);
+    assert_eq!(read_some(&mut pair.server, server, 64), 4);
+    assert_due_once(&mut pair.server, pair.now, "the end is left");
+    for drains in [false, true, true, false] {
+        assert_eq!(read_some(&mut pair.server, server, 64), 0);
+        assert_sleeps(&pair.server, pair.now, "the end was read");
+        if drains { assert_eq!(drain_events(&mut pair.server), [Event::Readable(server)]); }
+    }
+
+    let (mut pair, client, server) = quiet_pair();
+    pair.client.abort(client).unwrap();
+    pair.steps(400);
+    drain_events(&mut pair.server);
+    for _ in 0..3 {
+        assert!(matches!(pair.server.try_read(server, &mut [0; 64]), Err(Error::ConnectionClosed(Some(CloseReason::Reset)))));
+        assert_sleeps(&pair.server, pair.now, "the error was read");
+        assert_eq!(drain_events(&mut pair.server), [Event::Readable(server)]);
+    }
+}
+
+/// `drain_timestamps` moves the events that the stack holds into the network's own queues and tells of none.
+#[test]
+fn an_accepted_request_is_due_also_after_a_drain_of_timestamps() {
+    for stamps in [false, true] {
+        let mut pair = Pair::with_cfg(|c| c.tcp.connection.tlp = false);
+        let client = pair.client.connect(pair.server_addr).unwrap();
+        pair.steps(2);
+        write_ok(&mut pair.client, client, b"request");
+        pair.steps(400);
+        assert_eq!(drain_events(&mut pair.server), [Event::Acceptable(pair.listener)]);
+        assert_sleeps(&pair.server, pair.now, "before the accept");
+        let server = pair.server.accept(pair.listener).unwrap();
+        if stamps { assert_eq!(pair.server.drain_timestamps(&mut []), DrainReport { written: 0, more: false }); }
+        assert_due_once(&mut pair.server, pair.now, &format!("accepted, drain_timestamps: {stamps}"));
+        assert_eq!(drain_events(&mut pair.server), [Event::Connected(server), Event::Readable(server)]);
+    }
+}
+
+/// The same for `set_nodelay` on a connection that is on the fast path, another one or the accepted one. It leaves the
+/// fast path for the call and is back when that returns.
+#[test]
+fn an_accepted_request_is_due_also_after_a_connection_left_the_fast_path() {
+    for own in [false, true] {
+        let mut pair = FastPair::new();
+        let client = pair.client.connect(([10, 93, 0, 2], PORT).into()).unwrap();
+        for _ in 0..2 { pair.step(); }
+        write_ok(&mut pair.client, client, b"request");
+        for _ in 0..400 { pair.step(); }
+        assert!(drain_events(&mut pair.server).contains(&Event::Acceptable(pair.listener)));
+        assert_sleeps(&pair.server, pair.now, "before the accept");
+        let server = pair.server.accept(pair.listener).unwrap();
+        let exits = pair.server.fast_path_stats().total_exits();
+        pair.server.set_nodelay(if own { server } else { pair.s }, true).unwrap();
+        assert_eq!(pair.server.fast_path_stats().total_exits(), exits + 1, "own: {own}");
+        assert_due_once(&mut pair.server, pair.now, &format!("accepted, own: {own}"));
+        assert_eq!(drain_events(&mut pair.server), [Event::Connected(server), Event::Readable(server)]);
+    }
+}
+
+/// A connection can't leave the fast path, because another one's unread data fills the memory. Each write tries it
+/// again. That is no news to a reader who was told of the data and leaves it, so one who writes in every turn sleeps
+/// until the network itself tries again. That is at once if a read gives memory back.
+#[test]
+fn a_blocked_way_off_the_fast_path_makes_unread_data_due_no_second_time() {
+    let run = |cap: Option<usize>| -> usize {
+        let mut pair = FastPair::with(|c| if let Some(cap) = cap {
+            (c.tcp.max_buffer_bytes, c.tcp.buffer_pressure_bytes, c.tcp.buffer_low_bytes) = (cap, Some(cap), Some(cap - 1));
+        });
+        let other = pair.client.connect(([10, 93, 0, 2], PORT).into()).unwrap();
+        for _ in 0..5 { pair.step(); }
+        let holder = pair.server.accept(pair.listener).unwrap();
+        assert_eq!(write_ok(&mut pair.client, other, &[1; 32_768]), 32_768);
+        for _ in 0..100 { pair.step(); }
+        write_ok(&mut pair.client, pair.c, b"unread");
+        pair.client.push_step(pair.c, pair.now);
+        for _ in 0..400 { pair.step(); }
+        assert!(drain_events(&mut pair.server).contains(&Event::Readable(pair.s)));
+        let held = pair.server.stack_counters().buffer_bytes;
+        if cap.is_none() { return held; }
+
+        for _ in 0..2 { assert_eq!(write_ok(&mut pair.server, pair.s, &[2; 1_448]), 1_448); }
+        assert!(matches!(pair.server.set_nodelay(pair.s, true), Err(Error::NoMemory)));
+        for turn in 0..3 {
+            pair.server.drive_step(pair.now, BUDGET);
+            drain_events(&mut pair.server);
+            assert!(pair.server.try_write(pair.s, &[3; 1_448], WriteOptions::default()).unwrap_err().is_would_block());
+            assert_sleeps(&pair.server, pair.now, &format!("turn {turn}"));
+        }
+        assert_eq!(read_all(&mut pair.server, pair.s), b"unread");
+        assert_sleeps(&pair.server, pair.now, "its own data takes no memory of the stack");
+        assert_eq!(read_all(&mut pair.server, holder).len(), 32_768);
+        assert_eq!(pair.server.next_deadline(), Some(pair.now));
+        held
+    };
+    let held = run(None);
+    assert_eq!(run(Some(held + 512)), held);
+}
+
+/// A write is refused for want of room for its timestamps, and `drain_timestamps` makes room. That is due whatever
+/// waits for this connection already: nothing, an event that a drive has told of, or one after a read of the end,
+/// of which nobody was told.
+#[test]
+fn room_for_timestamps_is_due_also_beside_another_event() {
+    let options = WriteOptions { timestamps: TxTimestampRequest { cookie: 7, scheduled: true, acknowledged: true, ..Default::default() } };
+    for what in ["nothing waits", "told and not drained", "the end was read"] {
+        let mut pair = Pair::with_cfg(|c| (c.tcp.connection.tlp, c.tx_timestamp_phases) = (false, 2));
+        let (client, server) = pair.connect_drained(true);
+        pair.server.write_whole(server, b"stamped", options);
+        assert!(matches!(pair.server.try_write(server, b"next", options), Err(Error::WouldBlock(BlockReason::TimestampCapacity))));
+        match what {
+            "told and not drained" => { write_ok(&mut pair.client, client, b"x"); }
+            "the end was read" => pair.client.shutdown_write(client).unwrap(),
+            _ => {}
+        }
+        pair.steps(400);
+        if what != "told and not drained" { drain_events(&mut pair.server); }
+        if what == "the end was read" { assert_eq!(read_some(&mut pair.server, server, 64), 0); }
+        assert_sleeps(&pair.server, pair.now, what);
+        assert_eq!(drain_timestamps(&mut pair.server, server).len(), 2);
+        assert_due_once(&mut pair.server, pair.now, what);
+        let events = drain_events(&mut pair.server);
+        assert_eq!(events.last(), Some(&Event::Writable(server)), "{what}: {events:?}");
+        assert_eq!(events.len(), if what == "nothing waits" { 1 } else { 2 }, "{what}: {events:?}");
+    }
+}
+
+/// `more` tells of what is left, so a caller that sleeps after it in spite of that isn't woken for the same again.
+#[test]
+fn what_a_partial_drain_leaves_is_not_due_again() {
+    let mut pair = Pair::with_cfg(|c| c.tcp.connection.tlp = false);
+    let conns = [pair.connect_drained(true), pair.connect_drained(true)];
+    for (client, _) in conns { write_ok(&mut pair.client, client, &[1; 1_000]); }
+    pair.steps(400);
+    drain_events(&mut pair.server);
+    for (_, server) in conns { assert_eq!(read_some(&mut pair.server, server, 100), 100); }
+    assert_eq!(pair.server.next_deadline(), Some(pair.now));
+    assert_eq!(pair.server.drain_events(&mut [Event::NetworkStopped; 1]), DrainReport { written: 1, more: true });
+    assert_sleeps(&pair.server, pair.now, "told by `more`");
+    assert_eq!(read_some(&mut pair.server, conns[0].1, 100), 100);
+    assert_due_once(&mut pair.server, pair.now, "read since");
+    assert_eq!(drain_events(&mut pair.server).len(), 2);
+
+    // The second event of the same connection.
+    let client = pair.client.connect(pair.server_addr).unwrap();
+    pair.steps(2);
+    write_ok(&mut pair.client, client, b"request");
+    pair.steps(400);
+    drain_events(&mut pair.server);
+    let server = pair.server.accept(pair.listener).unwrap();
+    assert_eq!(pair.server.drain_events(&mut [Event::NetworkStopped; 1]), DrainReport { written: 1, more: true });
+    assert_sleeps(&pair.server, pair.now, "its second event");
+    assert_eq!(drain_events(&mut pair.server), [Event::Readable(server)]);
 }
 
 #[test]

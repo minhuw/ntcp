@@ -462,6 +462,9 @@ pub struct Network<P: PacketIo> {
     event_capacity: usize,
     empty_reader: Option<ConnId>,
     ready: SlotQueue,
+    // `ready.queued` when a drive or a drain last told the caller of what waits: an event queued
+    // since makes a drive due. Counted, and not a place in the queue, as drains take from it.
+    told: u64,
     maintain: SlotQueue,
     // The caller asked for a teardown no drive has looked at yet: work for
     // one now. `maintain` itself doesn't tell, as what waits for a
@@ -654,15 +657,21 @@ struct SlotQueue {
     head: usize,
     tail: usize,
     len: usize,
+    // How often a slot was queued with news, also one that waited here already. See `Network::told`.
+    queued: u64,
     next: Vec<usize>,
 }
 const END: usize = usize::MAX;
 impl SlotQueue {
     fn new(slots: usize) -> Result<Self> {
-        Ok(Self { head: END, tail: END, len: 0, next: try_vec_fill(slots, END)? })
+        Ok(Self { head: END, tail: END, len: 0, queued: 0, next: try_vec_fill(slots, END)? })
     }
     #[inline]
-    fn push(&mut self, slot: usize) {
+    fn push(&mut self, slot: usize) { self.push_as(slot, true); }
+    // `news` is false if the call that queues the slot tells its caller of the event itself.
+    #[inline]
+    fn push_as(&mut self, slot: usize, news: bool) {
+        self.queued += u64::from(news);
         let next = &self.next[slot];
         if self.tail < self.next.len() {
             if slot == self.tail || *next != END {
@@ -693,6 +702,11 @@ impl SlotQueue {
     }
     fn len(&self) -> usize { self.len }
     fn is_empty(&self) -> bool { self.head == END }
+    fn contains(&self, slot: usize) -> bool { slot == self.tail || self.next[slot] != END }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let slot = |at: usize| (at != END).then_some(at);
+        std::iter::successors(slot(self.head), move |&at| slot(self.next[at]))
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Binding {
@@ -1100,6 +1114,7 @@ impl<P: PacketIo> Network<P> {
             event_capacity,
             empty_reader: None,
             ready,
+            told: 0,
             maintain,
             teardown_requested: false,
             stamped,
@@ -2456,7 +2471,7 @@ impl<P: PacketIo> Network<P> {
             c.pending_events = (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
             let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
             if has_pending || (has_writer && self.slot_write_waiting_ready(slot)) {
-                self.ready.push(slot);
+                self.queue_after_read(slot, total);
             }
             return match fast_path::FastReadOutcome::fast_frames(frames, total, cursor) {
                 Some(outcome) => outcome,
@@ -2534,7 +2549,7 @@ impl<P: PacketIo> Network<P> {
         }
         let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
         if has_pending || (has_writer && self.slot_write_waiting_ready(id.slot)) {
-            self.ready.push(id.slot);
+            self.queue_after_read(id.slot, total);
         }
         if core_read && self.flows.is_some() {
             self.wake_members_for_memory();
@@ -2608,7 +2623,7 @@ impl<P: PacketIo> Network<P> {
                     }
                     Err(EndpointError::InvalidHandle) => {
                         if c.pending_events != 0 {
-                            self.ready.push(id.slot);
+                            self.queue_after_read(id.slot, 0);
                         }
                         return Err(EndpointError::InvalidHandle.into());
                     }
@@ -2646,7 +2661,7 @@ impl<P: PacketIo> Network<P> {
             let (cursor, core) = (c.read_cursor, c.core);
             let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
             if has_pending || (has_writer && self.slot_write_waiting_ready(id.slot)) {
-                self.ready.push(id.slot);
+                self.queue_after_read(id.slot, len);
             }
             if error.is_none() && len > 0 && self.flows.is_some() {
                 self.wake_members_for_memory();
@@ -2673,9 +2688,21 @@ impl<P: PacketIo> Network<P> {
         let c = self.connections[id.slot].value.as_mut().unwrap();
         let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
         if has_pending || (has_writer && self.slot_write_waiting_ready_with_stream(id.slot, false, stream)) {
-            self.ready.push(id.slot);
+            self.queue_after_read(id.slot, 0);
         }
         Err(error.into())
+    }
+    // Queues a connection that has an event after a read of `len` octets. News is what the read
+    // left. A read of nothing leaves none: its caller knows of the end or the error it met, and one
+    // who asks for it again and again may sleep. News is also a writer that is ready while its
+    // connection isn't queued: the stack may have told of none, as when another one's write took a
+    // chunk that has room for both.
+    fn queue_after_read(&mut self, slot: usize, len: usize) {
+        let c = self.connections[slot].value.as_ref().unwrap();
+        let left = len != 0 && c.pending_events & READABLE != 0;
+        let news = left
+            || c.write_waiting.is_some() && !self.ready.contains(slot) && self.slot_write_waiting_ready(slot);
+        self.ready.push_as(slot, news);
     }
     #[cold]
     #[inline(never)]
@@ -2923,6 +2950,12 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
+    // A network-wide event, counted with those of the slots.
+    fn queue_event(&mut self, event: QueuedEvent) {
+        self.events.push_back(event);
+        self.ready.queued += 1;
+    }
+
     #[inline(never)]
     fn collect_events_pass<const FAST_PATH: bool, const GRADUATE: bool>(&mut self) {
         while self.events.len() < self.event_capacity {
@@ -2970,7 +3003,7 @@ impl<P: PacketIo> Network<P> {
                 }
                 Some(ntcp::Event::PassiveError { listener, tuple, error }) => {
                     if let Some(&slot) = self.listener_map.get(&listener) {
-                        self.events.push_back(QueuedEvent::PassiveError {
+                        self.queue_event(QueuedEvent::PassiveError {
                             listener: ListenerId {
                                 instance: self.instance,
                                 slot,
@@ -2982,7 +3015,7 @@ impl<P: PacketIo> Network<P> {
                     }
                 }
                 Some(ntcp::Event::RouteAdvice(tuple)) => {
-                    self.events.push_back(QueuedEvent::RouteAdvice { local: tuple.local, peer: tuple.remote });
+                    self.queue_event(QueuedEvent::RouteAdvice { local: tuple.local, peer: tuple.remote });
                 }
                 None => break,
             }
@@ -3070,6 +3103,21 @@ impl<P: PacketIo> Network<P> {
         false
     }
 
+    // Whether the network's own queues hold an event. A slot can wait there without one, such as
+    // a connection of which a read left some and the next one took the rest.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn event_queued(&self) -> bool {
+        !self.events.is_empty()
+            || self.ready.iter().any(|slot| match slot.checked_sub(self.connections.len()) {
+                Some(listener) => self.listeners[listener].value.as_ref().is_some_and(|l| l.acceptable && !l.closing),
+                None => {
+                    self.connections[slot].value.as_ref().is_some_and(|c| c.pending_events != 0)
+                        || self.slot_write_waiting_ready(slot)
+                }
+            })
+    }
+
     // The connection's next event, from what the change that queued it
     // left: every change that queues a connection refreshed it.
     fn next_connection_event<C>(
@@ -3094,7 +3142,7 @@ impl<P: PacketIo> Network<P> {
                 c.read_waiting = false;
             }
             if next_pending != 0 || (write_waiting && self.writer_ready_or_marked(slot)) {
-                self.ready.push(slot);
+                self.ready.push_as(slot, false);
             }
             let target = project(
                 record,
@@ -3155,6 +3203,8 @@ impl<P: PacketIo> Network<P> {
     ) -> DrainReport {
         self.collect_core_events();
         self.check_live();
+        // All that is queued now is given, or `more` tells of it.
+        self.told = self.ready.queued;
         // Network-wide events precede the ready slots. Their count cannot
         // change while delivering a slot, so settle this prefix once.
         let network_events = self.events.len() + usize::from(self.stopped_event);
