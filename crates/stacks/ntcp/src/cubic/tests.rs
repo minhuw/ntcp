@@ -291,6 +291,24 @@ fn short_application_suffix_pauses_clock_not_historical_ack_credit() {
     }
 }
 
+/// The clock of congestion avoidance stands from a send that leaves the flight below cwnd until
+/// one that fills cwnd again, although no ACK comes in between.
+#[test]
+fn a_send_that_ends_below_cwnd_stops_the_clock() {
+    let mut c = Cubic::new(CallerTimebase::default());
+    c.congestion(10_000); c.sent(0, 7000, 7000, Seq(7000), false, false);
+    c.prepare_ack(100_000, Some(100_000), Seq(1000), 1000, true); c.grow(7000, 1000);
+    assert!(c.flag(FLAG_EPOCH) && c.elapsed == 0);
+    c.sent(200_000, 7000, 7000, Seq(8000), false, false);
+    let start = c.elapsed;
+    c.sent(300_000, 7100, 8000, Seq(8100), false, false);
+    assert_eq!(c.elapsed, start + 100_000);
+    c.sent(900_000, 8000, 8000, Seq(9000), false, false);
+    assert_eq!(c.elapsed, start + 100_000);
+    c.sent(950_000, 8000, 8000, Seq(9000), false, false);
+    assert_eq!(c.elapsed, start + 150_000);
+}
+
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc9438#section-4.1.2
 //= type=test
@@ -440,7 +458,7 @@ fn idle_mss_rebase_overflow_srtt_and_target_cache() {
         assert_eq!((c.slow_start_acked(), c.limited_end, c.grow(10_000, 1000)), (10_000, None, exp));
     }
     let mut c = state(7000, 1000);
-    c.sent(0, 7000, 7000, Seq(7000), false, false); c.receiver_limited(100_000);
+    c.sent(0, 7000, 7000, Seq(7000), false, false); c.prepare_ack(100_000, Some(100_000), Seq(0), 0, false);
     c.prepare_ack(100_000_000, Some(100_000), Seq(1000), 1000, false); assert!(!c.can_grow() && c.elapsed == 100_000);
     c.sent(100_100_000, 7000, 7000, Seq(8000), false, false);
     c.prepare_ack(100_200_000, Some(100_000), Seq(2000), 1000, true); assert!(c.can_grow() && c.elapsed == 200_000);
@@ -456,7 +474,7 @@ fn idle_mss_rebase_overflow_srtt_and_target_cache() {
         c.acked = 1000; let _ = c.grow(500_000, 1000); assert!(c.flag(FLAG_CACHE_VALID));
         match edge {
             0 => { c.limited_end = Some(Seq(100_000)); c.prepare_ack(2_000_000, Some(100_001), Seq(1000), 1000, true); }
-            1 => c.receiver_limited(2_000_100),
+            1 => c.prepare_ack(2_000_100, Some(100_001), Seq(1000), 0, false),
             2 => { c.limited_end = Some(Seq(100_000)); c.prepare_ack(2_000_200, Some(100_001), Seq(2000), 1000, false); }
             3 => c.congestion(500_000), 4 => c.timeout(), 5 => c.mss_changed(1000, 500), 6 => c.restart(),
             _ => c.startup_exit(500_000, 1000),
@@ -472,7 +490,7 @@ fn idle_mss_rebase_overflow_srtt_and_target_cache() {
     let (mut cwnd_c, mut cwnd_u, mut now, mut rtt, mut seq, mut hits) = (1_400_000u32, 1_400_000u32, 1_000_000u64, 25_000u64, Seq(10_000), 0usize);
     for step in 0..600u32 {
         if step > 0 && step % 150 == 0 { rtt = [40_000, 12_000, 30_000][(step / 150 - 1) as usize]; }
-        if step == 250 { cached.receiver_limited(now); uncached.receiver_limited(now); assert!(!cached.flag(FLAG_CACHE_VALID)); now += 200_000; }
+        if step == 250 { cached.prepare_ack(now, Some(rtt), seq, 0, false); uncached.prepare_ack(now, Some(rtt), seq, 0, false); assert!(!cached.flag(FLAG_CACHE_VALID)); now += 200_000; }
         now += if step % 20 == 0 { 5_000 } else { 200 };
         let end = seq.wrapping_add(mss);
         cached.sent(now, cwnd_c, cwnd_c, end, false, true); uncached.sent(now, cwnd_u, cwnd_u, end, false, true);

@@ -142,8 +142,9 @@ fn cubic_ecn_prr_lifecycle_limits_loss_exit_pacing_and_pmtu() {
     }
     for mode in 0..3 {
         let mut a = ecn_sender(true, true, 0, if mode == 0 { 1000 } else { 10_000 });
-        if mode == 2 { eack_nxt(&mut a, 100_000, false); assert!(a.congestion.cwnd() > 10_000); }
-        else { let (n, nxt) = (a.receive.next(), a.snd_nxt); inject(&mut a, 100_000, n, nxt, ACK, if mode == 1 { 1000 } else { 32_000 }, &[]); assert_eq!(a.congestion.cwnd(), 10_000); }
+        // A flight as large as cwnd grows it, even if the ACK announces less than cwnd (mode 1).
+        let (n, nxt) = (a.receive.next(), a.snd_nxt); inject(&mut a, 100_000, n, nxt, ACK, if mode == 1 { 1000 } else { 32_000 }, &[]);
+        assert_eq!(a.congestion.cwnd() > 10_000, mode != 0);
         a.write(&[2; 1000]).unwrap(); let idle = 100_000 + a.rto(); packet(&mut a, idle); assert_eq!(a.congestion.cwnd(), 10_000); eack_nxt(&mut a, idle + 100, true); assert_eq!(a.congestion.cwnd(), 7000);
     }
     for (sack, rb) in [(false, false), (true, false), (false, true), (true, true)] {

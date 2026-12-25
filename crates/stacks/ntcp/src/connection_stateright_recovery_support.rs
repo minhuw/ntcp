@@ -573,7 +573,6 @@ impl RealRecoveryConnHarness {
             Some(50_000),
             ack,
             mss,
-            0x7fff_ffff,
         );
         let _ = c.on_ack_with_ecn(ack, mss, cwnd, false, None);
         c.cwnd()

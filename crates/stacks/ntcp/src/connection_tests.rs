@@ -707,7 +707,7 @@ fn buffer_resize_pre_syn_live_and_scaled_credit() {
     assert_eq!((a.buffer_capacities(), a.send.len(), a.scoreboard.ranges(), alloc::format!("{:?}", a.rack)), ((256, 256), 26, before_sack.as_slice(), before_rack));
     a.set_buffer_capacities(4, 4, usize::MAX).unwrap(); assert_eq!((a.write(b"!"), a.take_events().writable), (Err(Error::WouldBlock), false));
     for (adv, len, w) in [(10, 16, false), (13, 3, true)] {
-        a.with_local_tx(|a, pool| a.accept_ack(pool, s_add(a.send_base, adv), false, None, a.snd_wnd, false, 0));
+        a.with_local_tx(|a, pool| a.accept_ack(pool, s_add(a.send_base, adv), false, None, false, 0));
         assert_eq!((a.send.len(), a.take_events().writable), (len, w));
     }
     b.set_buffer_capacities(4, 4, usize::MAX).unwrap(); assert_eq!((b.advertised_edge, b.receive.next(), b.receive_window()), (promised, next, promised.distance_from(next)));
@@ -10460,9 +10460,56 @@ fn cubic_sack_rack_prr_and_receiver_limited_flight() {
         }
         let (mut a, _) = pair(ConnectionConfig { congestion_algorithm: alg, initial_window: InitialWindow::Iw10, nagle: false, ..config(32_000, 1000) }, 100);
         let base = a.snd_una; send_n(&mut a, 100_000, 0x55, 10_000, 10);
-        ack_off(&mut a, 200_000, base, 1000, 2000); assert_eq!(a.congestion.cwnd(), if alg == CongestionAlgorithm::Cubic { 10_000 } else { 11_000 });
+        // The flight was as large as cwnd, so its ACKs grow cwnd, whatever window they announce.
+        ack_off(&mut a, 200_000, base, 1000, 2000); assert_eq!(a.congestion.cwnd(), 11_000);
         ack_off(&mut a, 300_000, base, 10_000, 2000);
-        if alg == CongestionAlgorithm::Cubic { assert_eq!(a.congestion.cwnd(), 10_000); send_n(&mut a, 300_000, 0x66, 20_000, 2); ack_off(&mut a, 400_000, base, 12_000, 2000); assert_eq!(a.congestion.cwnd(), 10_000); }
+        // The next one ends at the window.
+        if alg == CongestionAlgorithm::Cubic { assert_eq!(a.congestion.cwnd(), 20_000); send_n(&mut a, 300_000, 0x66, 20_000, 2); ack_off(&mut a, 400_000, base, 12_000, 2000); assert_eq!(a.congestion.cwnd(), 20_000); }
+    }
+}
+
+/// A peer that ACKs before its application reads, as Linux does: the ACK of a flight announces a
+/// window smaller by that flight, and the read announces all of it again. One ACK may be for two
+/// segments or, behind receive offload, for the whole flight. cwnd reaches the window
+/// all the same, for the flights are as large as cwnd until then. From there on the window is the
+/// limit and cwnd stays: at most two windows after slow start; in congestion avoidance above the
+/// window by what the last flight that filled cwnd adds. That is less than two segments with
+/// this short round trip, and more with a long one.
+#[test]
+fn cwnd_reaches_a_window_that_the_acks_announce_smaller() {
+    const FULL: u32 = 40_000;
+    fn rounds(a: &mut Connection, now: &mut Instant, (ack_first, per_ack): (bool, u32), count: u32) {
+        for _ in 0..count {
+            let _ = a.write(&[7; 100_000]);
+            let (base, sent) = (a.snd_una, drain_pkts(a, *now).len() as u32);
+            assert!(sent != 0 && a.flight() <= FULL);
+            *now += 200;
+            let mut acked = 0;
+            while acked < sent {
+                acked = sent.min(acked + per_ack);
+                let unread = if ack_first { acked * 1000 } else { 0 };
+                ack_off(a, *now, base, acked * 1000, (FULL.saturating_sub(unread) >> a.peer_scale) as u16);
+            }
+            if ack_first { ack_una(a, *now, (FULL >> a.peer_scale) as u16); }
+        }
+    }
+    for alg in [CongestionAlgorithm::Reno, CongestionAlgorithm::Cubic] {
+        for (cubic_hystart, acks) in [false, true].into_iter().flat_map(|h| [(h, (true, 1000)), (h, (true, 2)), (h, (false, 1000)), (h, (false, 2))]) {
+            let what = (alg, cubic_hystart, acks);
+            let (mut a, _) = pair(ConnectionConfig { congestion_algorithm: alg, cubic_hystart, ratelimited_increase: true, initial_window: InitialWindow::Iw10, nagle: false, ..config(1 << 20, 1000) }, u32::MAX - 100_000);
+            let mut now = 1_000;
+            rounds(&mut a, &mut now, acks, 80);
+            let cwnd = a.congestion.cwnd();
+            rounds(&mut a, &mut now, acks, 80);
+            assert!((FULL..=2 * FULL).contains(&cwnd) && a.congestion.cwnd() == cwnd, "{what:?}: cwnd {cwnd}, then {}", a.congestion.cwnd());
+
+            // A timeout with the whole window in flight, so ssthresh is below the window.
+            let _ = drain_pkts(&mut a, now);
+            now = fire_rto(&mut a);
+            rounds(&mut a, &mut now, acks, 150);
+            let (cwnd, ssthresh) = (a.congestion.cwnd(), a.congestion.ssthresh());
+            assert!(ssthresh < FULL && (FULL + 1000..FULL + 2000).contains(&cwnd), "{what:?}: after a timeout cwnd {cwnd}, ssthresh {ssthresh}");
+        }
     }
 }
 
@@ -13572,7 +13619,7 @@ fn cubic_lower_mss_during_rto_recovery_rescales_undo_snapshot() {
     let base = a.snd_una;
     let pre_end = Seq(base.0.wrapping_sub(1));
     let _ = a.congestion.on_ecn(pre_end, 10_000, pre_end);
-    a.congestion.prepare_ack(100_000, Some(50_000), base, 0, 0x7fff_ffff);
+    a.congestion.prepare_ack(100_000, Some(50_000), base, 0);
     let _ = a.congestion.on_ack_with_ecn(base, 1000, 0, false, None);
     let pre_ss = a.congestion.ssthresh();
     let pre_wmax = a.congestion.cubic_w_max().expect("CUBIC active");

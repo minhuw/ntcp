@@ -1159,10 +1159,12 @@ impl Endpoint {
         if has_ts && !prev_ack_delayed { hot.ts_recent = ts_val; }
 
         let (mut tx_wrapped, mut cold_rtt_us, mut spill_prev_rtt, mut store_cold_rx_rtt) = (false, 0u32, None::<u16>, false);
-        let (mut new_in_flight, mut notify_window_update) = (prev_in_flight, false);
+        let mut new_in_flight = prev_in_flight;
         let (mut acked_segs, mut retired_flights, mut partial_trimmed_bytes) = (0u32, 0u16, 0u32);
 
-        if acked_bytes != 0 && !use_pipe_ack {
+        if use_pipe_ack {
+            // Retired below, once the received data is accounted for.
+        } else if acked_bytes != 0 {
             // Pure 1-CL single-flight retirement: zero cold meta touches.
             updated_flags &= !FAST_PATH_FLAG_HAS_FLIGHT;
             (new_in_flight, acked_segs, retired_flights) = (0, 1, 1);
@@ -1198,7 +1200,7 @@ impl Endpoint {
                 updated_flags |= FAST_PATH_FLAG_LAST_RTT_IN_META | FAST_PATH_FLAG_RX_TIME_IN_META;
                 store_cold_rx_rtt = true;
             }
-        } else if !use_pipe_ack && req_len != 0 {
+        } else if req_len != 0 {
             if !had_flight && (hot_flags & (FAST_PATH_FLAG_RTT_SAMPLED | FAST_PATH_FLAG_LAST_RTT_IN_META)) == FAST_PATH_FLAG_RTT_SAMPLED {
                 spill_prev_rtt = Some(hot.last_rx_delta_us);
                 updated_flags |= FAST_PATH_FLAG_LAST_RTT_IN_META;
@@ -1211,9 +1213,6 @@ impl Endpoint {
                 updated_flags |= FAST_PATH_FLAG_RX_TIME_IN_META;
                 store_cold_rx_rtt = true;
             }
-            notify_window_update = cc_active;
-        } else if !use_pipe_ack && cc_active {
-            notify_window_update = true;
         }
 
         let (mut rx_wrapped, mut rcv_autotune_check, mut need_immediate_ack) = (false, false, false);
@@ -1336,13 +1335,11 @@ impl Endpoint {
 
         if use_pipe_ack {
             let (rem_f, wrapped, p_cold_rtt, p_segs, p_ret, p_trim) = self.fast_path_pipe_retire_ack(
-                idx, cc_active, burst_now_us, ack, acked_bytes, pkt_snd_wnd, req_len != 0, mark_multi_rx,
+                idx, cc_active, burst_now_us, ack, acked_bytes, req_len != 0, mark_multi_rx,
             );
             (new_in_flight, tx_wrapped, acked_segs, retired_flights, partial_trimmed_bytes) =
                 (rem_f, wrapped, p_segs, p_ret, p_trim);
             if p_cold_rtt != 0 { cold_rtt_us = p_cold_rtt; }
-        } else if notify_window_update && pkt_snd_wnd < self.fast_path_cold_meta[idx].cwnd {
-            self.fast_path_pipe_notify_window_update(idx, burst_now_us, pkt_snd_wnd);
         }
 
         if tx_wrapped | rx_wrapped | (cold_rtt_us != 0) | store_cold_rx_rtt | spill_prev_rtt.is_some() | drs_grow_needed | rcv_autotune_check {
@@ -1925,7 +1922,7 @@ impl Endpoint {
         if new_flight > snd_wnd || new_flight > meta.cwnd || new_flight > meta.send_capacity {
             return Err(FastPathTxFallbackReason::CwndOrWindowLimited);
         }
-        let cwnd_limited = unsent_after != 0 && snd_wnd >= meta.cwnd
+        let cwnd_limited = unsent_after != 0
             && new_flight.saturating_add(unsent_after.min(u32::from(hot.mss))) > meta.cwnd;
         let (initial_burst, pacing_interval) = if self.fast_path_has_pacing && meta.pacing.is_some() {
             if self.fast_path_pacing_deadline_inner(idx, now).is_some() {
@@ -2946,11 +2943,8 @@ impl Endpoint {
 
         let ack = self.fast_path_whole_segments(idx, ack);
         if !has_flight { return Some((una.0, 0)); }
-        if ack == una {
-            self.fast_path_pipe_notify_window_update(idx, self.config.connection.timebase.us_from_ticks(self.now) as u32, snd_wnd);
-            return None;
-        }
-        Some((ack.0, self.fast_path_retire_parked(idx, ack, snd_wnd)))
+        if ack == una { return None; }
+        Some((ack.0, self.fast_path_retire_parked(idx, ack)))
     }
 
     /// Keeps a connection on the fast path, or lets a parked one go on there, whose `unsent` octets the
@@ -3160,7 +3154,7 @@ impl Endpoint {
     }
 
     /// Retires what `ack` covers of a parked connection. Gives how many flights are left.
-    fn fast_path_retire_parked(&mut self, idx: usize, ack: crate::seq::Seq, snd_wnd: u32) -> u16 {
+    fn fast_path_retire_parked(&mut self, idx: usize, ack: crate::seq::Seq) -> u16 {
         let tb = self.config.connection.timebase;
         let hot = self.hot_fast_path[idx];
         let now_us = tb.us_from_ticks(self.now) as u32;
@@ -3173,7 +3167,7 @@ impl Endpoint {
             meta.time_only_after(self.now);
         }
         let (left, wrapped, ..) = self.fast_path_pipe_retire_ack(
-            idx, true, now_us, ack.0, ack.0.wrapping_sub(hot.snd_una), snd_wnd, false, pipe_slot_multi_rx(&hot),
+            idx, true, now_us, ack.0, ack.0.wrapping_sub(hot.snd_una), false, pipe_slot_multi_rx(&hot),
         );
         if wrapped { self.fast_path_record_wrap_hi(idx, true, false); }
         if self.fast_path_has_pacing { self.fast_path_cold_meta[idx].initial_pacing_open = false; }
@@ -3633,7 +3627,6 @@ impl Endpoint {
         burst_now_us: u32,
         ack: u32,
         acked_bytes: u32,
-        pkt_snd_wnd: u32,
         has_rx_data: bool,
         multi_rx: bool,
     ) -> (u16, bool, u32, u32, u16, u32) {
@@ -3724,7 +3717,7 @@ impl Endpoint {
             }
             (meta.cwnd, meta.ssthresh) = s.connection.fast_path_on_pipelined_ack(
                 now_inst, crate::seq::Seq(old_snd_una), ack_seq, acked_bytes, crate::seq::Seq(snd_nxt),
-                pkt_snd_wnd, raw_rtt_ticks, srtt_var, rtt_sample_after, rtt_updated,
+                raw_rtt_ticks, srtt_var, rtt_sample_after, rtt_updated,
             );
             let post_wrap_hi = meta.tx_wrap_hi + if tx_wrapped { 1u64 << 32 } else { 0 };
             meta.cc_synced_tx_delta = (post_wrap_hi + u64::from(ack)).saturating_sub(u64::from(meta.enter_snd_una));
@@ -3751,15 +3744,6 @@ impl Endpoint {
             debug_assert!(self.fast_path_pto_timer_is_in_time(idx), "the PTO timer of slot {idx} is late");
         }
         (rem_flights, tx_wrapped, 0, acked_segs, retired_flights, partial_trimmed)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn fast_path_pipe_notify_window_update(&mut self, idx: usize, burst_now_us: u32, pkt_snd_wnd: u32) {
-        let now_inst = self.fast_path_cold_meta[idx].instant_from_us32(burst_now_us, self.config.connection.timebase);
-        if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) {
-            s.connection.fast_path_on_pipelined_window_update(now_inst, pkt_snd_wnd);
-        }
     }
 
     // Internal lifecycle & cold-sync helpers (called by `endpoint.rs`)
@@ -6659,9 +6643,8 @@ mod tests {
         fx.t += 10_000; fx.c_ts = fx.c_ts.wrapping_add(2210); fx.cold_ack(rto_s.wrapping_add(4000));
         fx.t += 1_000; fx.srv.on_timeout(fx.t, 16).unwrap();
         let seg1_s = fx.cold_send_seq(&vec![0x55u8; usize::from(mss)], 16_384);
-        for &(dt, off, wnd) in &[(10_000u64, 4000u32, fx.peer_wnd), (1_000, u32::from(mss), 1), (1_000, u32::from(mss), fx.peer_wnd)] {
-            fx.t += dt; fx.cold_ack_wnd(seg1_s.wrapping_add(off), wnd);
-        }
+        fx.t += 10_000; fx.cold_ack(seg1_s.wrapping_add(u32::from(mss)));
+        fx.srv.slots[fx.sid.index()].as_mut().unwrap().connection.fast_path_test_set_cwnd(u32::from(mss) + 4000);
         let start_cwnd = fx.srv.transport_info(fx.sid).unwrap().cwnd;
         assert!(start_cwnd > u32::from(mss) && start_cwnd < 2 * u32::from(mss));
         fx.arm(1, mtu_p);
@@ -6672,6 +6655,127 @@ mod tests {
         assert!(pipe_slot_cc_active(&fx.hot()));
         fx.t += 10_000;
         assert!(matches!(fx.rx_ack(seq_end), FastPathPipeRxOutcome::FastPureAck { .. }) && fx.srv.fast_path_tx_limits(fx.slot, fx.t).unwrap().cwnd > start_cwnd);
+    }
+
+    /// Both paths give cwnd the same growth, ACK by ACK, against a peer whose ACKs announce less
+    /// than cwnd because its application has read only half. cwnd reaches the window and stays. It
+    /// grows as well if it starts just above the window and neither has room for one more segment.
+    #[test]
+    fn both_paths_grow_cwnd_alike_when_acks_announce_less_than_cwnd() {
+        use crate::CongestionAlgorithm::{Cubic, Reno};
+        let algorithms = [(Cubic, false), (Cubic, true), (Reno, false)];
+        for (algorithm, near, per_ack) in algorithms.into_iter().flat_map(|a| [(a, false, 1000), (a, false, 2), (a, true, 1000), (a, true, 2)]) {
+            let cap = 1 << 20;
+            let start = |fast: bool| {
+                let mut cc = fp_cfg(true, false);
+                (cc.connection.receive_capacity, cc.connection.send_capacity, cc.max_buffer_bytes) = (cap, cap, 8 * cap);
+                let mut sc = cubic_cfg(true, algorithm.1, cap);
+                (sc.connection.congestion_algorithm, sc.connection.ratelimited_increase) = (algorithm.0, true);
+                let mut fx = Fx::new(cc, sc);
+                let info = fx.srv.transport_info(fx.sid).unwrap();
+                let (mss, shift) = (info.mss, info.send_window_scale);
+                let full = ((40 * mss + mss / 2) >> shift) << shift;
+                fx.peer_wnd = (full >> shift) as u16;
+                let ack = fx.c_ack; fx.cold_ack(ack);
+                if near { fx.srv.slots[fx.sid.index()].as_mut().unwrap().connection.fast_path_test_set_cwnd(full + mss / 4); }
+                if fast { fx.arm(1, 1480); }
+                (fx, mss, shift, full)
+            };
+            let ((mut fast, mss, shift, full), (mut cold, ..)) = (start(true), start(false));
+            let mut trace = [&fast, &cold].map(|fx| vec![fx.srv.transport_info(fx.sid).unwrap().cwnd]);
+            for _ in 0..80 {
+                let mut ends = Vec::new();
+                while let Some(lim) = fast.srv.fast_path_tx_limits(fast.slot, fast.t) {
+                    if lim.flight_bytes + mss > lim.cwnd.min(lim.snd_wnd) { break; }
+                    ends.push(fast.tx_multi(mss, mss as u16, false, false, 65_536).1);
+                }
+                let _ = cold.srv.write(cold.sid, &[0x5A; 100_000]);
+                let sent: Vec<u32> = drain_tx_sized(&mut cold.srv, cold.t, 2048).iter().map(|(ip, b)| {
+                    let p = wire::parse_unchecked(*ip, b).unwrap();
+                    p.header.sequence.wrapping_add(p.payload.len() as u32)
+                }).collect();
+                assert_eq!((ends.len(), sent.len() as u32), (sent.len(), trace[0].last().unwrap().min(&full) / mss));
+                for fx in [&mut fast, &mut cold] { fx.t += 200; }
+                // An ACK for every second segment or for the whole flight, then the window of the read.
+                let last = ends.len() - 1;
+                let acks = (per_ack..last + 1).step_by(per_ack).map(|n| n - 1).chain([last]);
+                for (i, unread) in acks.map(|i| (i, i as u32 + 1)).chain([(last, 0)]) {
+                    for fx in [&mut fast, &mut cold] { fx.peer_wnd = ((full - unread * mss / 2) >> shift) as u16; }
+                    assert!(matches!(fast.rx_ack(ends[i]), FastPathPipeRxOutcome::FastPureAck { .. }));
+                    cold.cold_ack(sent[i]);
+                    trace[0].push(fast.srv.fast_path_tx_limits(fast.slot, fast.t).unwrap().cwnd);
+                    trace[1].push(cold.srv.transport_info(cold.sid).unwrap().cwnd);
+                }
+            }
+            assert!(fast.hot().fast_ok() && !cold.srv.fast_path_slot_hot(cold.slot).is_some_and(HotFastPathConn::fast_ok));
+            assert_eq!(trace[0], trace[1]);
+            let end = *trace[0].last().unwrap();
+            assert!((full..=2 * full).contains(&end) && end > trace[0][0], "{algorithm:?} (HyStart), {per_ack} segments per ACK: cwnd {} -> {end}, window {full}", trace[0][0]);
+        }
+    }
+
+    /// cwnd grows the same, ACK by ACK, in a flow that changes path with segments in flight: it
+    /// leaves the fast path in one round trip and returns to it in the next.
+    #[test]
+    fn cwnd_grows_alike_when_a_flow_changes_path_in_flight() {
+        for hystart in [false, true] {
+            let start = || {
+                let mut fx = Fx::cubic(hystart, 1 << 20);
+                let (mss, shift) = (u32::from(fx.hot().mss), fx.srv.transport_info(fx.sid).unwrap().send_window_scale);
+                let full = ((40 * mss + mss / 2) >> shift) << shift;
+                fx.peer_wnd = (full >> shift) as u16;
+                let ack = fx.c_ack;
+                assert!(matches!(fx.rx_ack(ack), FastPathPipeRxOutcome::FastPureAck { .. }));
+                (fx, mss, shift, full)
+            };
+            let ((mut stays, mss, shift, full), (mut moves, ..)) = (start(), start());
+            let cwnd = |fx: &Fx| fx.srv.transport_info(fx.sid).unwrap().cwnd;
+            let payload = vec![0x5A; mss as usize];
+            let (mut ext, mut pbuf) = ([FastPathExtractedFlight::default(); 64], vec![0u8; 64 * 1460]);
+            for round in 0..40 {
+                let count = cwnd(&stays).min(full) / mss;
+                let leaves = round % 2 == 0;
+                if !leaves { let _ = moves.srv.fast_path_invalidate_slot(moves.slot); }
+                assert_eq!(moves.hot().fast_ok(), leaves);
+                let base = stays.c_ack;
+                assert_eq!(moves.c_ack, base);
+                for _ in 0..count { stays.tx_multi(mss, mss as u16, false, false, 0); }
+                if leaves {
+                    for _ in 0..count { moves.tx_multi(mss, mss as u16, false, false, 0); }
+                } else {
+                    moves.srv.write(moves.sid, &payload.repeat(count as usize)).unwrap();
+                    assert_eq!(drain_tx_sized(&mut moves.srv, moves.t, 2048).len() as u32, count);
+                    assert_eq!(moves.srv.fast_path_graduate_with_cold_flights(moves.sid, 1, 1480, 1460, &mut ext, &mut pbuf), Some(count as usize));
+                }
+                let sent_at = stays.t;
+                for fx in [&mut stays, &mut moves] { fx.t += 200; }
+                for acked in 1..=count {
+                    if leaves && acked == count / 2 {
+                        let rest: Vec<_> = (acked - 1..count).map(|i| flight(base.wrapping_add(i * mss), base.wrapping_add((i + 1) * mss), sent_at, &payload, 0)).collect();
+                        assert!(moves.srv.fast_path_inject_flights(moves.slot, &rest) == Done && !moves.hot().fast_ok());
+                    }
+                    let ack = base.wrapping_add(acked * mss);
+                    for fx in [&mut stays, &mut moves] {
+                        fx.peer_wnd = ((full - acked * mss / 2) >> shift) as u16;
+                        if fx.hot().fast_ok() {
+                            assert!(matches!(fx.rx_ack(ack), FastPathPipeRxOutcome::FastPureAck { .. }));
+                        } else {
+                            fx.cold_ack(ack);
+                            fx.c_ack = ack;
+                        }
+                    }
+                    assert_eq!(cwnd(&stays), cwnd(&moves), "hystart {hystart}, round {round}, ACK {acked} of {count}");
+                }
+                // The next flight ends at the whole window again.
+                for fx in [&mut stays, &mut moves] {
+                    let ack = fx.c_ack;
+                    fx.peer_wnd = (full >> shift) as u16;
+                    if fx.hot().fast_ok() { assert!(matches!(fx.rx_ack(ack), FastPathPipeRxOutcome::FastPureAck { .. })); } else { fx.cold_ack(ack); }
+                }
+                if !moves.hot().fast_ok() { moves.arm(1, 1480); }
+            }
+            assert!((full..=2 * full).contains(&cwnd(&stays)), "cwnd {}, window {full}", cwnd(&stays));
+        }
     }
 
     #[test]

@@ -2553,9 +2553,6 @@ impl Connection {
         connection.max_snd_wnd = scaled_wnd;
         connection.wl1 = Seq(ack.header.sequence);
         connection.wl2 = Seq(ack.header.acknowledgment);
-        connection
-            .congestion
-            .on_window_update(now, connection.snd_wnd);
 
         // Enter ESTABLISHED directly.
         if connection.send_tuned {
@@ -11318,7 +11315,6 @@ impl Connection {
                     ack,
                     syn_ce,
                     segment.options.timestamps.map(|ts| ts.1),
-                    self.snd_wnd,
                     false,
                     0,
                 );
@@ -11599,7 +11595,6 @@ impl Connection {
             self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
             self.wl1 = seq;
             self.wl2 = ack;
-            self.congestion.on_window_update(now, self.snd_wnd);
             let syn_ce =
                 self.cold.accecn.syn_ce_pending() && !self.cold.accecn.syn_ce_responded();
             self.accept_ack(
@@ -11607,7 +11602,6 @@ impl Connection {
                 ack,
                 syn_ce,
                 segment.options.timestamps.map(|ts| ts.1),
-                self.snd_wnd,
                 false,
                 0,
             );
@@ -12155,7 +12149,6 @@ impl Connection {
                 },
                 false,
                 segment.options.timestamps.map(|ts| ts.1),
-                self.snd_wnd,
                 split_response_ack,
                 0,
             );
@@ -13919,7 +13912,6 @@ impl Connection {
         let window_update = self.window_is_newer(seq, ack);
         let was_blocked = old_window == 0 || self.flight() > old_window;
         let new_window = u32::from(h.window) << if self.scaling { self.peer_scale } else { 0 };
-        let send_window = if window_update { new_window } else { old_window };
         if advancing {
             self.tlp_pending = false;
         }
@@ -13952,9 +13944,9 @@ impl Connection {
                     false,
                 );
                 if drained {
-                    self.accept_ack_inner::<true>(pool, ack, false, echo, send_window, false, 0);
+                    self.accept_ack_inner::<true>(pool, ack, false, echo, false, 0);
                 } else {
-                    self.accept_ack(pool, ack, false, echo, send_window, false, 0);
+                    self.accept_ack(pool, ack, false, echo, false, 0);
                 }
             } else {
                 self.congestion.observe_ack(ack);
@@ -14286,7 +14278,6 @@ impl Connection {
                 ack,
                 ece || tlp_reduced,
                 segment.options.timestamps.map(|ts| ts.1),
-                send_window,
                 response_handshake,
                 growth_discount,
             );
@@ -14774,7 +14765,6 @@ impl Connection {
         //# window values locally as 32-bit numbers.
         self.send_deadline = None;
         self.snd_wnd = window;
-        self.congestion.on_window_update(self.now, self.snd_wnd);
         //= https://www.rfc-editor.org/rfc/rfc5961#section-5.2
         //= reason=Initial SYN window is unscaled; accepted updates are scaled and monotonically maxed. Scaled growth/shrink/zero history and ACK lower bounds across wrap are asserted.
         //# A new state variable MAX.SND.WND is defined as the largest window that the local sender has ever received from its peer. This window may be scaled to a value larger than 65,535 bytes ([RFC1323]).
@@ -15072,7 +15062,6 @@ impl Connection {
         ack: Seq,
         ece: bool,
         echo: Option<u32>,
-        send_window: u32,
         response_handshake: bool,
         growth_discount: u32,
     ) {
@@ -15081,7 +15070,6 @@ impl Connection {
             ack,
             ece,
             echo,
-            send_window,
             response_handshake,
             growth_discount,
         );
@@ -15141,7 +15129,6 @@ impl Connection {
         ack: Seq,
         ece: bool,
         echo: Option<u32>,
-        send_window: u32,
         response_handshake: bool,
         growth_discount: u32,
     ) {
@@ -15378,7 +15365,6 @@ impl Connection {
                 self.rtt.srtt(),
                 self.send_base,
                 bytes,
-                send_window,
             );
             if growth_discount != 0 {
                 self.congestion.discount_ack_growth(growth_discount);
@@ -21105,7 +21091,6 @@ impl Connection {
             self.data_flight()
         };
         let cwnd_limited = unsent != 0
-            && self.snd_wnd >= self.congestion.cwnd()
             && flight.saturating_add(unsent.min(self.mss) as u32) > self.congestion.cwnd();
         self.congestion
             .on_data_sent(now, flight, self.data_high(), cwnd_limited);
@@ -22660,7 +22645,6 @@ impl Connection {
         ack: Seq,
         acked_bytes: u32,
         snd_nxt: Seq,
-        send_window: u32,
         raw_rtt_ticks: Option<u64>,
         srtt_var_ticks: Option<(u64, u64)>,
         rtt_sample_after: Instant,
@@ -22677,7 +22661,7 @@ impl Connection {
         }
         self.congestion.observe_ack_advance(old_snd_una, ack);
         self.congestion
-            .prepare_ack(now, self.rtt.srtt(), ack, acked_bytes, send_window);
+            .prepare_ack(now, self.rtt.srtt(), ack, acked_bytes);
         let startup_ack = self
             .congestion
             .has_hystart()
@@ -22704,11 +22688,6 @@ impl Connection {
     #[inline]
     pub(crate) fn fast_path_sample_rack_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
         self.rack.sample(rtt_ticks, now);
-    }
-
-    #[inline]
-    pub(crate) fn fast_path_on_pipelined_window_update(&mut self, now: Instant, send_window: u32) {
-        self.congestion.on_window_update(now, send_window);
     }
 
     #[inline]
@@ -23693,6 +23672,8 @@ impl Connection {
     }
     #[cfg(test)]
     pub(crate) fn fast_path_test_snd_wnd(&self) -> u32 { self.snd_wnd }
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_set_cwnd(&mut self, cwnd: u32) { self.congestion.prr_window(cwnd); }
     #[cfg(test)]
     pub(crate) fn fast_path_test_receive_next(&self) -> Seq { self.receive.next() }
     #[cfg(test)]

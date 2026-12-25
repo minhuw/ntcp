@@ -6,14 +6,14 @@ fn controller(recovery: RecoveryAlgorithm, mss: u32) -> Congestion {
 }
 
 fn ack(c: &mut Congestion, now: u64, rtt: u64, seq: Seq, acked: u32, rem: u32) {
-    c.prepare_ack(now, Some(rtt), seq, acked, MAX_WINDOW);
+    c.prepare_ack(now, Some(rtt), seq, acked);
     c.on_ack(seq, acked, rem);
 }
 
 fn ca(recovery: RecoveryAlgorithm, base: Seq) -> (Congestion, Seq) {
     let (mut c, first) = (controller(recovery, 1000), base.wrapping_add(10_000));
     c.on_data_sent(0, 10_000, first, false); assert!(c.on_ecn(base, 10_000, first));
-    c.prepare_ack(100_000, Some(100_000), first, 10_000, MAX_WINDOW);
+    c.prepare_ack(100_000, Some(100_000), first, 10_000);
     c.on_ack_with_ecn(first, 10_000, 0, true, None);
     let (flight, next) = (c.cwnd(), first.wrapping_add(c.cwnd()));
     c.on_data_sent(200_000, flight, next, false); ack(&mut c, 300_000, 100_000, next, flight, 0);
@@ -104,7 +104,7 @@ fn cubic_ecn_one_mss_floor_no_ece_growth_and_idle_restart() {
         c.on_data_sent(0, fl, end, false);
         assert!(c.on_ecn(a, fl, end) && c.cwnd >= 1000 && c.ssthresh >= 2000);
         let before = c.cwnd;
-        c.prepare_ack(1, Some(1), end, fl, MAX_WINDOW); c.on_ack_with_ecn(end, fl, 0, true, None);
+        c.prepare_ack(1, Some(1), end, fl); c.on_ack_with_ecn(end, fl, 0, true, None);
         assert_eq!(c.cwnd, before);
         (a, fl) = (end.wrapping_add(1), c.cwnd);
     }
@@ -146,7 +146,7 @@ fn hystart_exit_is_authoritative_and_congestion_disables_initial_startup() {
         c.on_data_sent(round * 200_000, c.cwnd(), end, false);
         for n in 1..=10 {
             let a = base.wrapping_add(n * 1000);
-            c.prepare_ack(round * 200_000 + 100_000, Some(100_000), a, 1000, MAX_WINDOW);
+            c.prepare_ack(round * 200_000 + 100_000, Some(100_000), a, 1000);
             c.on_ack_with_ecn(a, 1000, (10 - n) * 1000, false, Some(StartupAck { rtt: Some(if round == 0 { 100_000 } else { 113_000 }), snd_nxt: end, paced: false }));
         }
         base = end;
@@ -219,11 +219,11 @@ fn wire_partial_ack_gap_and_delayed_suffix_keep_historical_growth() {
                 assert!(c.on_ecn(Seq(0), 10_000, Seq(10_000)));
                 c.on_data_sent(0, 7000, Seq(7000), false); ack(&mut c, 100_000 * scale, 100_000 * scale, Seq(1000), 1000, 6000);
                 if suffix != 0 { c.on_data_sent(600_000 * scale, 6000 + suffix, Seq(7000 + suffix), false); }
-                c.prepare_ack(700_000 * scale, Some(100_000 * scale), Seq(2000), 1000, MAX_WINDOW);
+                c.prepare_ack(700_000 * scale, Some(100_000 * scale), Seq(2000), 1000);
                 assert_eq!((c.cwnd(), c.cubic.as_ref().unwrap().slow_start_acked()), (7075, 1000));
                 c.on_ack(Seq(2000), 1000, 5000 + suffix);
                 assert!(c.cwnd() == 7150 && alloc::format!("{:?}", c.cubic.as_ref().unwrap()).contains("elapsed: 0,"));
-                c.prepare_ack(800_000 * scale, Some(100_000 * scale), Seq(7000 + suffix), 5000 + suffix, MAX_WINDOW);
+                c.prepare_ack(800_000 * scale, Some(100_000 * scale), Seq(7000 + suffix), 5000 + suffix);
                 assert_eq!(c.cubic.as_ref().unwrap().slow_start_acked(), 5000);
                 c.on_ack(Seq(7000 + suffix), 5000 + suffix, 0); assert_eq!(c.cwnd(), 7520);
                 c.on_data_sent(900_000 * scale, c.cwnd(), Seq(7000 + suffix + c.cwnd()), false);
@@ -299,22 +299,41 @@ fn cubic_loss_and_ecn_floors_save_pre_event_window() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
 //= type=test
-//= reason=Initial CUBIC window remains10000 after an underfilled4000-byte flight or receiver-window5000 prevents growth on an otherwise eligible ACK. Subsequent real duplicate-ACK entry reduces that guarded window to7000 for Reno/NewReno recovery; the wire-level fr4 regression separately asserts actual byte PRR/repair admission.
+//= reason=The initial CUBIC window stays at 10000 after a flight of 4000 bytes (the application had no more) or 5000 (the receiver window allowed no more), and grows after a full one. Subsequent real duplicate-ACK entry reduces that guarded window to7000 for Reno/NewReno recovery; the wire-level fr4 regression separately asserts actual byte PRR/repair admission.
 //# Implementations
 //# that use _cwnd_ MUST use other measures to prevent _cwnd_ from
 //# growing when the volume of bytes in flight is smaller than
 //# _cwnd_.
 fn cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards() {
     for recovery in [RecoveryAlgorithm::Reno, RecoveryAlgorithm::NewReno] {
-        for rcv_lim in [false, true] {
-            let mut c = controller(recovery, 1000);
-            let (flight, end) = if rcv_lim { (10_000, Seq(10_001)) } else { (4000, Seq(4001)) };
+        for flight in [4000, 5000, 10_000] {
+            let (mut c, end) = (controller(recovery, 1000), Seq(1 + flight));
             c.on_data_sent(100, flight, end, false);
-            c.prepare_ack(200, Some(100), end, flight, if rcv_lim { 5000 } else { MAX_WINDOW });
-            assert!(!c.on_ack_with_ecn(end, flight, 0, false, Some(StartupAck { rtt: Some(100), snd_nxt: end, paced: false })) && c.cwnd() == 10_000);
+            c.prepare_ack(200, Some(100), end, flight);
+            assert!(!c.on_ack_with_ecn(end, flight, 0, false, Some(StartupAck { rtt: Some(100), snd_nxt: end, paced: false })));
+            assert_eq!(c.cwnd(), if flight < 10_000 { 10_000 } else { 20_000 });
+            if flight == 10_000 { continue; }
             for d in 1..=3 { assert_eq!(c.on_duplicate_ack(end, 4000, end.wrapping_add(4000), false), d == 3); }
             assert_eq!((c.ssthresh(), c.recovery_target()), (7000, 7000));
         }
+    }
+}
+
+/// A flight sent during a recovery gives cwnd no growth when its ACK comes after the recovery.
+/// The same flight after the same reduction without a recovery does.
+#[test]
+fn a_flight_sent_in_recovery_gives_no_growth() {
+    for recovering in [false, true] {
+        let (mut c, end, next) = (controller(RecoveryAlgorithm::NewReno, 1000), Seq(10_001), Seq(17_001));
+        c.on_data_sent(100, 10_000, end, false);
+        assert!(if recovering { c.on_sack_recovery(Seq(1), 10_000, end) } else { c.on_tlp_repair(Seq(1), 10_000, end) });
+        assert_eq!((c.cwnd(), c.ssthresh(), c.in_recovery()), (7000, 7000, recovering));
+        c.on_data_sent(200, 7000, next, false);
+        ack(&mut c, 100_000, 100_000, end, 10_000, 7000);
+        assert!(!c.in_recovery());
+        let before = c.cwnd();
+        ack(&mut c, 200_000, 100_000, next, 7000, 0);
+        assert_eq!(c.cwnd() > before, !recovering, "recovering {recovering}: {before} -> {}", c.cwnd());
     }
 }
 
@@ -424,7 +443,7 @@ fn cubic_ecn_and_syn_ce_below_ssthresh_employ_standard_slow_start() {
             assert_eq!((c.cwnd, c.ssthresh, c.congestion_avoidance, c.hystart.is_none()), (1680, 2000, false, true));
 
             c.on_data_sent(100_000, 1680, end, false);
-            c.prepare_ack(200_000, Some(100_000), end, 1680, MAX_WINDOW);
+            c.prepare_ack(200_000, Some(100_000), end, 1680);
             c.on_ack_with_ecn(end, 1680, 0, true, None);
             assert_eq!(c.cwnd, 1680);
 

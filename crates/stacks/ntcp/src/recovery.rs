@@ -1671,7 +1671,6 @@ pub(crate) struct Congestion {
     timeout_retransmitted: bool,
     abe: bool,
     ratelimited_increase: bool,
-    rwnd_limited: bool,
     duplicate_acks: u8,
     limited_end: Option<Seq>,
     recover: Option<Seq>,
@@ -1704,7 +1703,6 @@ impl PartialEq for Congestion {
             && self.timeout_retransmitted == other.timeout_retransmitted
             && self.abe == other.abe
             && self.ratelimited_increase == other.ratelimited_increase
-            && self.rwnd_limited == other.rwnd_limited
             && self.duplicate_acks == other.duplicate_acks
             && self.limited_end == other.limited_end
             && self.recover == other.recover
@@ -1741,7 +1739,6 @@ impl core::hash::Hash for Congestion {
         self.timeout_retransmitted.hash(state);
         self.abe.hash(state);
         self.ratelimited_increase.hash(state);
-        self.rwnd_limited.hash(state);
         self.duplicate_acks.hash(state);
         self.limited_end.map(|s| s.0).hash(state);
         self.recover.map(|s| s.0).hash(state);
@@ -1778,7 +1775,7 @@ impl Congestion {
             initial_recover: Some(iss.wrapping_add(1)), ack_history: None, initial_ack_heuristic: true,
             congestion_avoidance: false, fast_recovery: false, sack_recovery: false, ecn_end: None,
             ecn_prr: None, tlp_reduction_end: None, timeout_retransmitted: false, abe: false,
-            ratelimited_increase: false, rwnd_limited: false, retransmitted_end: None, probe_response: None, abe_ecn_pending: None,
+            ratelimited_increase: false, retransmitted_end: None, probe_response: None, abe_ecn_pending: None,
         }
     }
 
@@ -2037,29 +2034,20 @@ impl Congestion {
     }
 
     #[inline]
-    pub(crate) fn prepare_ack(&mut self, now: u64, rtt: Option<u64>, ack: Seq, acked: u32, send_window: u32) {
+    pub(crate) fn prepare_ack(&mut self, now: u64, rtt: Option<u64>, ack: Seq, acked: u32) {
         if let Some(cubic) = &mut self.cubic {
             if !cubic.has_limited_end() {
                 cubic.prepare_ack_idle(now);
                 return;
             }
-            let growth_allowed = send_window >= self.cwnd;
-            self.rwnd_limited = !growth_allowed;
-            cubic.prepare_ack(now, rtt, ack, acked, growth_allowed);
+            cubic.prepare_ack(now, rtt, ack, acked, true);
             return;
         }
-        let growth_allowed = send_window >= self.cwnd;
-        self.rwnd_limited = !growth_allowed;
         if let Some(end) = self.limited_end {
-            if !growth_allowed {
+            let start = ack.wrapping_add(0u32.wrapping_sub(acked));
+            self.ack_growth_bytes = if end.after(start) { acked.min(end.distance_from(start)) } else { 0 };
+            if ack.at_or_after(end) {
                 self.limited_end = None;
-                self.ack_growth_bytes = 0;
-            } else {
-                let start = ack.wrapping_add(0u32.wrapping_sub(acked));
-                self.ack_growth_bytes = if end.after(start) { acked.min(end.distance_from(start)) } else { 0 };
-                if ack.at_or_after(end) {
-                    self.limited_end = None;
-                }
             }
         } else {
             self.ack_growth_bytes = 0;
@@ -2086,17 +2074,6 @@ impl Congestion {
     pub(crate) fn observe_startup_ack(&mut self, ack: Seq, context: StartupAck) {
         if !self.congestion_avoidance && self.cwnd <= self.ssthresh && let (Some(h), Some(c)) = (&mut self.hystart, &self.cubic) {
             h.ack(ack, context, 0, self.mss, c.timebase());
-        }
-    }
-
-    pub(crate) fn on_window_update(&mut self, now: u64, window: u32) {
-        if window < self.cwnd {
-            self.rwnd_limited = true;
-            self.limited_end = None;
-            self.ack_growth_bytes = 0;
-            if let Some(c) = &mut self.cubic { c.receiver_limited(now); }
-        } else {
-            self.rwnd_limited = false;
         }
     }
 
@@ -2555,8 +2532,6 @@ impl Congestion {
             self.ecn_end = None;
             self.abe_ecn_pending = None;
         }
-        let rwnd_limited = self.rwnd_limited;
-        self.rwnd_limited = false;
         if !DRAINED && (ece || self.ecn_prr.is_some()) {
             self.ack_growth_bytes = 0;
             if let Some(cubic) = &mut self.cubic { cubic.ack_flight(flight_after_ack, self.cwnd); }
@@ -2577,7 +2552,7 @@ impl Congestion {
                         cubic.clear_active();
                         return false;
                     }
-                    let rate_limited = rwnd_limited || (flight_before < self.cwnd && !cubic.can_grow());
+                    let rate_limited = flight_before < self.cwnd && !cubic.can_grow();
                     let cap = self.max_flight_size.saturating_mul(2).min(MAX_WINDOW);
                     let (increase, exit) = hystart.ack(ack, context, cubic.slow_start_acked(), self.mss, cubic.timebase());
                     let cwnd_new = self.cwnd.saturating_add(increase).min(MAX_WINDOW);
@@ -2595,7 +2570,6 @@ impl Congestion {
                         cubic.startup_exit(self.cwnd, self.mss);
                     }
                 } else if cubic.can_grow() {
-                    let rate_limited = rwnd_limited;
                     let cap = self.max_flight_size.saturating_mul(2).min(MAX_WINDOW);
                     // Apply cwnd-limited growth strictly to the cwnd-limited prefix;
                     // any rate-limited remainder beyond limited_end stays capped by 2*maxFS.
@@ -2605,14 +2579,12 @@ impl Congestion {
                     self.cwnd = if flight_before < self.cwnd && uncapped < budget {
                         let rem = budget - uncapped;
                         after_uncapped.max(after_uncapped.saturating_add(rem).min(MAX_WINDOW).min(cap))
-                    } else if rate_limited {
-                        self.cwnd.max(after_uncapped.min(cap))
                     } else {
                         after_uncapped
                     };
                 }
             } else {
-                let rate_limited = rwnd_limited || (flight_before < self.cwnd && !cubic.can_grow());
+                let rate_limited = flight_before < self.cwnd && !cubic.can_grow();
                 self.hystart = None;
                 let cwnd_new = cubic.grow(self.cwnd, self.mss);
                 let cap = self.max_flight_size.saturating_add(self.mss).min(MAX_WINDOW);
@@ -2624,9 +2596,7 @@ impl Congestion {
         let ack_growth_bytes = self.ack_growth_bytes;
         self.ack_growth_bytes = 0;
         let cwnd_limited_bytes = ack_growth_bytes.min(acked);
-        let (unbounded_bytes, limited_bytes) = if rwnd_limited {
-            (0, acked)
-        } else if flight_before >= self.cwnd {
+        let (unbounded_bytes, limited_bytes) = if flight_before >= self.cwnd {
             (acked, 0)
         } else {
             (cwnd_limited_bytes, acked - cwnd_limited_bytes)
@@ -2950,7 +2920,7 @@ impl Congestion {
         }
         if self.ecn_end.is_none() && self.tlp_reduction_end.is_none() {
             //= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
-            //= reason=CUBIC startup/avoidance retain their committed-flight and receiver-window growth guards; cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards tests both gates before this reduction. Normal/deferred PMTU paths share this basis and MSS-scaled commit invariants.
+            //= reason=CUBIC startup/avoidance retain their committed-flight growth guard, for flights that the application or the receiver window ends below cwnd; cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards tests both before this reduction. Normal/deferred PMTU paths share this basis and MSS-scaled commit invariants.
             //# Implementations
             //# that use _cwnd_ MUST use other measures to prevent _cwnd_ from
             //# growing when the volume of bytes in flight is smaller than

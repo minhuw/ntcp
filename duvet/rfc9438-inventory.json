@@ -322,7 +322,7 @@
       "section": "4.2",
       "quote": "The elapsed time _t_ in Figure 1 MUST NOT include periods during which _cwnd_ has not been updated due to application-limited behavior (see Section 5.8).",
       "status": "covered",
-      "reason": "Cubic::clock accumulates elapsed time only while FLAG_ACTIVE && FLAG_EPOCH; Cubic::ack_flight, sent, prepare_ack, and receiver_limited immediately freeze elapsed time during underfilled/idle/rwnd-limited periods. Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit and recovery/cubic_tests.rs::wire_partial_ack_gap_and_delayed_suffix_keep_historical_growth.",
+      "reason": "Cubic::clock accumulates elapsed time only while FLAG_ACTIVE && FLAG_EPOCH; Cubic::ack_flight, sent, and prepare_ack freeze elapsed time while the flight is below cwnd, whether the application, idleness, or the receiver window keeps it there. Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit and recovery/cubic_tests.rs::wire_partial_ack_gap_and_delayed_suffix_keep_historical_growth.",
       "target": "https://www.rfc-editor.org/rfc/rfc9438#section-4.2",
       "evidence": [
         "crates/stacks/ntcp/src/cubic.rs::pub(crate) fn ack_flight(&mut self, flight: u32, cwnd: u32) {",
@@ -558,7 +558,7 @@
       "section": "4.6",
       "quote": "Implementations that use _cwnd_ MUST use other measures to prevent _cwnd_ from growing when the volume of bytes in flight is smaller than _cwnd_.",
       "status": "covered",
-      "reason": "Non-SACK 3-dupACK and ECN use logical cwnd as reduction basis while Cubic::sent/prepare_ack/receiver_limited enforce committed-flight and receiver-window guards preventing cwnd growth when flight < cwnd or rwnd < cwnd. Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit, recovery/cubic_tests.rs::cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards, and connection_ecn_prr_tests.rs::cubic_ecn_prr_lifecycle_limits_loss_exit_pacing_and_pmtu.",
+      "reason": "Non-SACK 3-dupACK and ECN use logical cwnd as reduction basis while Cubic::sent/prepare_ack give growth only for bytes sent when flight >= cwnd or cwnd had no room for one more segment, so a flight that the application or the receiver window ends below cwnd gives none, in slow start too. Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit, recovery/cubic_tests.rs::cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards, and connection_ecn_prr_tests.rs::cubic_ecn_prr_lifecycle_limits_loss_exit_pacing_and_pmtu.",
       "target": "https://www.rfc-editor.org/rfc/rfc9438#section-4.6",
       "evidence": [
         "crates/stacks/ntcp/src/cubic.rs::pub(crate) fn sent(&mut self, now: u64, flight: u32, cwnd: u32, end: Seq, recovery: bool, cwnd_limited: bool) {",
@@ -982,7 +982,7 @@
       "section": "5.8",
       "quote": "A flow is application limited if it is currently sending less than what is allowed by the congestion window. This can happen if the flow is limited by either the sender application or the receiver application (via the receiver's advertised window) and thus sends less data than what is allowed by the sender's congestion window.",
       "status": "covered",
-      "reason": "Cubic::sent, prepare_ack, ack_flight, and receiver_limited detect both sender-app-limited (flight < cwnd && !cwnd_limited) and receiver-window-limited (send_window < cwnd) intervals. Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit.",
+      "reason": "Cubic::sent, prepare_ack, and ack_flight detect both sender-app-limited and receiver-window-limited intervals by the flight (flight < cwnd && !cwnd_limited), not by the window an ACK announces. Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit.",
       "target": "https://www.rfc-editor.org/rfc/rfc9438#section-5.8",
       "evidence": [
         "crates/stacks/ntcp/src/cubic.rs::pub(crate) fn sent(&mut self, now: u64, flight: u32, cwnd: u32, end: Seq, recovery: bool, cwnd_limited: bool) {",

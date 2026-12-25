@@ -1902,7 +1902,7 @@ fn cubic_sync_clock_after_undo_reanchors_stale_w_est() {
         let end = seq.wrapping_add(w);
         c.on_data_sent(now, w, end, true);
         now += 10_000;
-        c.prepare_ack(now, Some(10_000), seq.wrapping_add(1000), 1000, u32::MAX);
+        c.prepare_ack(now, Some(10_000), seq.wrapping_add(1000), 1000);
         c.on_ack(seq.wrapping_add(1000), 1000, w - 1000);
         seq = seq.wrapping_add(1000);
     }
@@ -1921,7 +1921,7 @@ fn cubic_sync_clock_after_undo_reanchors_stale_w_est() {
     let end = seq.wrapping_add(11_000);
     c.on_data_sent(now, 11_000, end, true);
     now += 10_000;
-    c.prepare_ack(now, Some(10_000), seq.wrapping_add(1000), 1000, u32::MAX);
+    c.prepare_ack(now, Some(10_000), seq.wrapping_add(1000), 1000);
     c.on_ack(seq.wrapping_add(1000), 1000, 10_000);
     assert!(
         c.cwnd() >= 11_000 && c.cwnd() <= 11_600,
@@ -2034,7 +2034,7 @@ fn ratelimited_increase_small_cwnd_limited_prefix_does_not_bypass_cap() {
         let mut seq = Seq(1);
         for _ in 0..7 {
             r.on_data_sent(100, 500, seq.wrapping_add(500), false);
-            r.prepare_ack(200, Some(100), seq.wrapping_add(500), 500, u32::MAX);
+            r.prepare_ack(200, Some(100), seq.wrapping_add(500), 500);
             r.on_ack(seq.wrapping_add(500), 500, 0);
             seq = seq.wrapping_add(500);
         }
@@ -2042,7 +2042,7 @@ fn ratelimited_increase_small_cwnd_limited_prefix_does_not_bypass_cap() {
         // Mark a tiny 100B cwnd-limited prefix [seq..seq+100), followed by 900B rate-limited [seq+100..seq+1000).
         r.on_data_sent(300, 100, seq.wrapping_add(100), true);
         r.on_data_sent(310, 1000, seq.wrapping_add(1000), false);
-        r.prepare_ack(400, Some(100), seq.wrapping_add(1000), 1000, u32::MAX);
+        r.prepare_ack(400, Some(100), seq.wrapping_add(1000), 1000);
         r.on_ack(seq.wrapping_add(1000), 1000, 0);
         assert_eq!(
             r.cwnd(),
@@ -2064,14 +2064,14 @@ fn ratelimited_increase_small_cwnd_limited_prefix_does_not_bypass_cap() {
         .with_ratelimited_increase(true);
         // ECN at flight=10_000 -> ssthresh=5000, cwnd=5000, maxFS=0; clear ecn_end by advancing past 10_000.
         assert!(r.on_ecn(Seq(1), 10_000, Seq(10_000)));
-        r.prepare_ack(100, Some(10), Seq(10_001), 1, u32::MAX);
+        r.prepare_ack(100, Some(10), Seq(10_001), 1);
         r.on_ack(Seq(10_001), 1, 0);
         assert_eq!(r.cwnd(), 5000);
         // Build acknowledged = 4500 via 4500B cwnd-limited? Use flight=2000 with cwnd_limited=true for 4500B:
         let mut seq = Seq(10_001);
         for _ in 0..9 {
             r.on_data_sent(200, 500, seq.wrapping_add(500), true);
-            r.prepare_ack(210, Some(10), seq.wrapping_add(500), 500, u32::MAX);
+            r.prepare_ack(210, Some(10), seq.wrapping_add(500), 500);
             r.on_ack(seq.wrapping_add(500), 500, 0);
             seq = seq.wrapping_add(500);
         }
@@ -2081,7 +2081,7 @@ fn ratelimited_increase_small_cwnd_limited_prefix_does_not_bypass_cap() {
         // and the 900B rate-limited remainder must be blocked by cap=1500!
         r.on_data_sent(300, 100, seq.wrapping_add(100), true);
         r.on_data_sent(310, 1000, seq.wrapping_add(1000), false);
-        r.prepare_ack(400, Some(10), seq.wrapping_add(1000), 1000, u32::MAX);
+        r.prepare_ack(400, Some(10), seq.wrapping_add(1000), 1000);
         r.on_ack(seq.wrapping_add(1000), 1000, 0);
         assert_eq!(
             r.cwnd(),
@@ -2104,14 +2104,14 @@ fn ratelimited_increase_small_cwnd_limited_prefix_does_not_bypass_cap() {
         // Grow cwnd to 7500 cwnd-limited with flight=4000? Send 3500B in 500B cwnd-limited steps (maxFS stays 4000).
         for _ in 0..7 {
             c.on_data_sent(100, 500, seq.wrapping_add(500), true);
-            c.prepare_ack(200, Some(100), seq.wrapping_add(500), 500, u32::MAX);
+            c.prepare_ack(200, Some(100), seq.wrapping_add(500), 500);
             c.on_ack(seq.wrapping_add(500), 500, 0);
             seq = seq.wrapping_add(500);
         }
         assert_eq!(c.cwnd(), 7500);
         c.on_data_sent(300, 100, seq.wrapping_add(100), true);
         c.on_data_sent(310, 1000, seq.wrapping_add(1000), false);
-        c.prepare_ack(400, Some(100), seq.wrapping_add(1000), 1000, u32::MAX);
+        c.prepare_ack(400, Some(100), seq.wrapping_add(1000), 1000);
         c.on_ack(seq.wrapping_add(1000), 1000, 0);
         assert_eq!(
             c.cwnd(),
@@ -2335,14 +2335,14 @@ fn reno_ratelimited_mixed_cumulative_ack_preserves_cwnd_limited_credit() {
     let mut seq = Seq(1);
     for _ in 0..10 {
         r.on_data_sent(10, 10_000, seq.wrapping_add(1000), true);
-        r.prepare_ack(20, Some(10), seq.wrapping_add(1000), 1000, u32::MAX);
+        r.prepare_ack(20, Some(10), seq.wrapping_add(1000), 1000);
         r.on_ack(seq.wrapping_add(1000), 1000, 9_000);
         seq = seq.wrapping_add(1000);
     }
     assert_eq!(r.cwnd(), 20_000);
     assert!(r.on_ecn(seq, 20_000, seq.wrapping_add(1000)));
     seq = seq.wrapping_add(1001);
-    r.prepare_ack(30, Some(10), seq, 1, u32::MAX);
+    r.prepare_ack(30, Some(10), seq, 1);
     r.on_ack(seq, 1, 0);
     assert_eq!((r.cwnd(), r.ssthresh()), (10_000, 10_000));
 
@@ -2352,14 +2352,14 @@ fn reno_ratelimited_mixed_cumulative_ack_preserves_cwnd_limited_credit() {
     // AND must preserve the 6_000B fractional credit!
     r.on_data_sent(100, 6_000, seq.wrapping_add(6_000), true);
     r.on_data_sent(110, 8_000, seq.wrapping_add(8_000), false);
-    r.prepare_ack(200, Some(10), seq.wrapping_add(8_000), 8_000, u32::MAX);
+    r.prepare_ack(200, Some(10), seq.wrapping_add(8_000), 8_000);
     r.on_ack(seq.wrapping_add(8_000), 8_000, 0);
     seq = seq.wrapping_add(8_000);
     assert_eq!(r.cwnd(), 10_000, "ACK #1 must stay at 10_000 (6000 < 10000 and 2000 rate-limited)");
 
     // Next cwnd-limited ACK #2 of 4_000B: preserved 6_000 + 4_000 == 10_000 -> cwnd grows to 11_000!
     r.on_data_sent(210, 4_000, seq.wrapping_add(4_000), true);
-    r.prepare_ack(220, Some(10), seq.wrapping_add(4_000), 4_000, u32::MAX);
+    r.prepare_ack(220, Some(10), seq.wrapping_add(4_000), 4_000);
     r.on_ack(seq.wrapping_add(4_000), 4_000, 0);
     seq = seq.wrapping_add(4_000);
     assert_eq!(
@@ -2372,7 +2372,7 @@ fn reno_ratelimited_mixed_cumulative_ack_preserves_cwnd_limited_credit() {
     // must grow by exact 1 SMSS (11_000 -> 12_000, never double-growing on the same ACK).
     r.on_data_sent(300, 11_000, seq.wrapping_add(11_000), true);
     r.on_data_sent(310, 13_000, seq.wrapping_add(13_000), false);
-    r.prepare_ack(320, Some(10), seq.wrapping_add(13_000), 13_000, u32::MAX);
+    r.prepare_ack(320, Some(10), seq.wrapping_add(13_000), 13_000);
     r.on_ack(seq.wrapping_add(13_000), 13_000, 0);
     assert_eq!(r.cwnd(), 12_000);
 }
@@ -2456,7 +2456,7 @@ fn abe_pending_snapshot_rescales_on_mss_decrease() {
     let mut seq = Seq(1);
     for _ in 0..2 {
         c.on_data_sent(10, 10_000, seq.wrapping_add(1000), true);
-        c.prepare_ack(20, Some(10), seq.wrapping_add(1000), 1000, u32::MAX);
+        c.prepare_ack(20, Some(10), seq.wrapping_add(1000), 1000);
         c.on_ack(seq.wrapping_add(1000), 1000, 9_000);
         seq = seq.wrapping_add(1000);
     }
@@ -2466,7 +2466,7 @@ fn abe_pending_snapshot_rescales_on_mss_decrease() {
     // advance past ecn_end, then trigger second ECN with ABE at cwnd = 10_200 (< w_max = 12_000)!
     assert!(c.on_ecn(seq, 12_000, seq.wrapping_add(1000)));
     seq = seq.wrapping_add(1001);
-    c.prepare_ack(30, Some(10), seq, 1, u32::MAX);
+    c.prepare_ack(30, Some(10), seq, 1);
     c.on_ack(seq, 1, 0);
     assert_eq!(c.cwnd(), 10_200);
 
@@ -3113,7 +3113,7 @@ fn reno_ecn_reduction_ack_does_not_refill_max_flight_size() {
     let mut seq = Seq(1);
     for _ in 0..10 {
         r.on_data_sent(10, 10_000, seq.wrapping_add(1000), true);
-        r.prepare_ack(20, Some(10), seq.wrapping_add(1000), 1000, u32::MAX);
+        r.prepare_ack(20, Some(10), seq.wrapping_add(1000), 1000);
         r.on_ack(seq.wrapping_add(1000), 1000, 9_000);
         seq = seq.wrapping_add(1000);
     }
@@ -3124,7 +3124,7 @@ fn reno_ecn_reduction_ack_does_not_refill_max_flight_size() {
     let ecn_end = seq.wrapping_add(20_000);
     assert!(r.on_ecn(seq, 20_000, ecn_end));
     assert_eq!((r.cwnd(), r.ssthresh()), (10_000, 10_000));
-    r.prepare_ack(30, Some(10), seq.wrapping_add(1000), 1000, u32::MAX);
+    r.prepare_ack(30, Some(10), seq.wrapping_add(1000), 1000);
     r.on_ack_with_ecn(seq.wrapping_add(1000), 1000, 19_000, true, None);
 
     // Move past the ECN epoch with a small rate-limited flight (2_000B < cwnd = 10_000B).
@@ -3134,7 +3134,7 @@ fn reno_ecn_reduction_ack_does_not_refill_max_flight_size() {
     for step in 0..10u32 {
         let a = post.wrapping_add(step * 1000);
         r.on_data_sent(40 + u64::from(step), 2_000, a.wrapping_add(1000), false);
-        r.prepare_ack(50 + u64::from(step), Some(10), a.wrapping_add(1000), 1000, u32::MAX);
+        r.prepare_ack(50 + u64::from(step), Some(10), a.wrapping_add(1000), 1000);
         r.on_ack(a.wrapping_add(1000), 1000, 1_000);
     }
     assert_eq!(
@@ -7607,7 +7607,7 @@ fn fast_path_regraduation_with_post_recovery_dsack_undo_and_retirement() {
         match mode {
             0 => {
                 let _ = a.fast_path_on_pipelined_ack(
-                    76_000, old_una, new_una, 1000, new_una, a.snd_wnd, None, None, 76_000, false,
+                    76_000, old_una, new_una, 1000, new_una, None, None, 76_000, false,
                 );
             }
             1 => {

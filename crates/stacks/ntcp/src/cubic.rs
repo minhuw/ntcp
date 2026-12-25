@@ -117,21 +117,21 @@ impl Cubic {
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9438#section-5.8
-    //= reason=Committed underfilled output or ACK-drained flight pauses curve time while historical full-flight ACK credit survives; receiver limitation revokes credit through prepare_ack/receiver_limited.
+    //= reason=Committed underfilled output or ACK-drained flight pauses curve time while historical full-flight ACK credit survives. A flight the receiver window ends below cwnd is underfilled output like any other; the window an ACK announces takes no credit.
     //# A flow is application limited if it is currently sending less than
     //# what is allowed by the congestion window.  This can happen if the
     //# flow is limited by either the sender application or the receiver
     //# application (via the receiver's advertised window) and thus sends
     //# less data than what is allowed by the sender's congestion window.
     //= https://www.rfc-editor.org/rfc/rfc9438#section-5.8
-    //= reason=Committed underfilled output or ACK-drained flight pauses curve time while historical full-flight ACK credit survives; receiver limitation revokes credit through prepare_ack/receiver_limited.
+    //= reason=Committed underfilled output or ACK-drained flight pauses curve time while historical full-flight ACK credit survives. A flight the receiver window ends below cwnd is underfilled output like any other; the window an ACK announces takes no credit.
     //# CUBIC does not increase its congestion window if a flow is
     //# application limited.  Per Section 4.2, it is required that _t_ in
     //# Figure 1 not include application-limited periods, such as idle
     //# periods; otherwise, W_cubic(_t_) might be very high after restarting
     //# from these periods.
     //= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
-    //= reason=Committed underfilled output or ACK-drained flight pauses curve time while historical full-flight ACK credit survives; receiver limitation revokes credit through prepare_ack/receiver_limited.
+    //= reason=Committed underfilled output or ACK-drained flight pauses curve time while historical full-flight ACK credit survives. A flight the receiver window ends below cwnd is underfilled output like any other; the window an ACK announces takes no credit.
     //# Implementations
     //# that use _cwnd_ MUST use other measures to prevent _cwnd_ from
     //# growing when the volume of bytes in flight is smaller than
@@ -234,7 +234,6 @@ impl Cubic {
         self.invalidate_cache();
     }
 
-    pub(crate) fn receiver_limited(&mut self, now: u64) { self.clock(now); self.pause(); }
     pub(crate) fn can_grow(&self) -> bool { self.acked != 0 }
     pub(crate) fn slow_start_acked(&self) -> u32 { self.acked }
     pub(crate) fn limited_end(&self) -> Option<Seq> { self.limited_end }
