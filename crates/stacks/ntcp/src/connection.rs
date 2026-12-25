@@ -13005,8 +13005,7 @@ impl Connection {
         }
 
         let new_wnd = u32::from(h.window) << if self.scaling { self.peer_scale } else { 0 };
-        let window_grew = (seq.after(self.wl1) || seq == self.wl1 && ack.at_or_after(self.wl2))
-            && new_wnd > self.snd_wnd;
+        let window_grew = self.window_is_newer(seq, ack) && new_wnd > self.snd_wnd;
         let tsval = if self.timestamps {
             segment.options.timestamps.map(|(v, _)| v)
         } else {
@@ -13789,8 +13788,7 @@ impl Connection {
         let ack = Seq(h.acknowledgment);
         let high = self.snd_nxt;
         let old_window = self.snd_wnd;
-        let window_update = ack.at_or_after(self.snd_una)
-            && (seq.after(self.wl1) || seq == self.wl1 && ack.at_or_after(self.wl2));
+        let window_update = self.window_is_newer(seq, ack);
         let was_blocked = old_window == 0 || self.flight() > old_window;
         let new_window = u32::from(h.window) << if self.scaling { self.peer_scale } else { 0 };
         let send_window = if window_update { new_window } else { old_window };
@@ -14595,7 +14593,18 @@ impl Connection {
         true
     }
 
+    /// Whether a segment's window is newer than SND.WND. An ACK that advances SND.UNA is newer than all
+    /// before, even on a segment that is sent again: the window from before it, counted from the new
+    /// SND.UNA, would end past what was offered. SND.WL1 and SND.WL2 order the others.
+    #[inline(always)]
+    fn window_is_newer(&self, seq: Seq, ack: Seq) -> bool {
+        ack.after(self.snd_una)
+            || ack == self.snd_una
+                && (seq.after(self.wl1) || seq == self.wl1 && ack.at_or_after(self.wl2))
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
+    //= reason=SND.WL1 and SND.WL2 order the ACKs that leave SND.UNA where it is. One that advances it brings its window in any case, as in Linux's tcp_may_update_window and as section 3.8.6 suggests for the highest acknowledgment number.
     //# If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ and SND.WL2 =< SEG.ACK)), set
     //# SND.WND <- SEG.WND, set SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
 

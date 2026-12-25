@@ -595,7 +595,9 @@ impl WireChecker {
                 0
             };
             let scaled_wnd = u32::from(tcp.window) << shift;
+            // A new ACK brings its window even on a segment that is sent again.
             let should_update = !dir.wl_init
+                || seq_gt(tcp.ack, dir.peer_ack)
                 || seq_gt(tcp.seq, dir.wl1)
                 || (tcp.seq == dir.wl1
                     && (seq_gt(tcp.ack, dir.wl2)

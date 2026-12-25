@@ -4829,6 +4829,7 @@ fn standalone_fin_at_full_cwnd_preserves_window_prr_and_output_commit() {
 
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
 //= type=test
+//= reason=SND.WL1 and SND.WL2 order the ACKs that leave SND.UNA where it is. One that advances it brings its window in any case, as in Linux's tcp_may_update_window and as section 3.8.6 suggests for the highest acknowledgment number.
 //# If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ and SND.WL2 =< SEG.ACK)), set
 //# SND.WND <- SEG.WND, set SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
 
@@ -4844,11 +4845,11 @@ fn standalone_fin_at_full_cwnd_preserves_window_prr_and_output_commit() {
 //# acknowledgment number (that is, segments with an acknowledgment
 //# number equal to or greater than the highest previously received).
 #[test]
-fn window_updates_order_by_sequence_then_ack() {
+fn window_updates_order_by_ack_then_sequence() {
     for iss in [100, u32::MAX - 4] {
         let (mut a, _) = pair(config(64, 8), iss); send_w(&mut a, 40, b"abcdefgh");
         let (seq, ack) = (a.receive.next(), a.snd_una);
-        for (i, (so, ko, w, ok)) in [(1, 0, 40, true), (1, 0, 41, true), (1, 1, 42, true), (1, 0, 43, false), (0, 2, 44, false), (2, 2, 45, true)].into_iter().enumerate() {
+        for (i, (so, ko, w, ok)) in [(1, 0, 40, true), (1, 0, 41, true), (1, 1, 42, true), (1, 0, 43, false), (0, 2, 44, true), (2, 2, 45, true), (1, 2, 46, false), (3, 1, 47, false)].into_iter().enumerate() {
             let (s, k, b) = (s_add(seq, so), s_add(ack, ko), (a.snd_wnd, a.wl1, a.wl2));
             inject(&mut a, 50 + i as u64, s, k, ACK, w, b"");
             assert_eq!((a.snd_wnd, a.wl1, a.wl2), if ok { (u32::from(w), s, k) } else { b });

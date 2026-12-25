@@ -385,6 +385,33 @@ fn urgent_pointer_ignored_when_urg_flag_clear() {
     assert_eq!(cli.urgent_remaining(), 2);
 }
 
+// What a peer sends again carries its latest ACK and window, but a lower sequence number than the
+// ACKs it sent in between. The sender must not go on with the window from before.
+#[test]
+fn a_new_ack_brings_its_window_on_an_older_segment() {
+    for (iss, irs) in [(1000u32, 5000u32), (u32::MAX - 150, u32::MAX - 10)] {
+        let mut c = establish_active_with_peer(base_conn_cfg(4096, 100), iss, irs, 300, 0);
+        let (next, una) = (c.fast_path_test_receive_next(), c.fast_path_test_seq_state().1);
+        assert_eq!(c.write(&[7; 1000]), Ok(1000));
+        while tx_opt(&mut c, 1).is_some() {}
+        assert_eq!(flight(&c), 300);
+
+        // 40 octets of the peer are lost. The ACK it sends after them offers nothing new.
+        inject_peer_seg(&mut c, 2, next.wrapping_add(40).0, una.wrapping_add(100).0, ACK, 200, 0, &[], &[]);
+        assert!(tx_opt(&mut c, 2).is_none());
+
+        // With the 40 octets it acknowledges the rest, and offers one segment more.
+        inject_peer_seg(&mut c, 3, next.0, una.wrapping_add(300).0, ACK, 100, 0, &[], &[b'x'; 40]);
+        let sent = tx_one(&mut c, 3);
+        assert_eq!((sent.h.sequence, sent.p.len()), (una.wrapping_add(300).0, 100));
+        assert!(tx_opt(&mut c, 3).is_none(), "sent past what the peer offered");
+
+        // Its next ACK counts again by its sequence number.
+        inject_peer_seg(&mut c, 4, next.wrapping_add(40).0, una.wrapping_add(300).0, ACK, 300, 0, &[], &[]);
+        assert_eq!((tx_one(&mut c, 4).p.len(), tx_one(&mut c, 4).p.len(), flight(&c)), (100, 100, 300));
+    }
+}
+
 // A peer that has filled the window sends its ACKs from the right edge. With a segment of its own
 // missing at RCV.NXT, this side must still use them, or it resends for good what has arrived.
 #[test]

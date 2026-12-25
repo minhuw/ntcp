@@ -2650,11 +2650,11 @@
       "section": "3.8.6",
       "quote": "A refinement to avoid this problem is to act on the window information from segments that carry the highest acknowledgment number (that is, segments with an acknowledgment number equal to or greater than the highest previously received).",
       "status": "covered",
-      "reason": "Connection tracks wl1/wl2 and applies window updates via apply_send_window only when SEG.SEQ > SND.WL1 or (SEG.SEQ == SND.WL1 && SEG.ACK >= SND.WL2); window_updates_order_by_sequence_then_ack explicitly verifies equal-SEQ ACKs accept equal/higher ACK numbers and reject lower ACK numbers across wrap.",
+      "reason": "process_ack takes the window of every segment that advances SND.UNA, and of one that leaves it only when SEG.SEQ > SND.WL1 or (SEG.SEQ == SND.WL1 && SEG.ACK >= SND.WL2); window_updates_order_by_ack_then_sequence verifies that a higher ACK number brings its window on an older segment and that a lower one never does, across wrap.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn apply_send_window(",
-        "crates/stacks/ntcp/src/connection_tests.rs::fn window_updates_order_by_sequence_then_ack()"
+        "crates/stacks/ntcp/src/connection_tests.rs::fn window_updates_order_by_ack_then_sequence()"
       ]
     },
     {
@@ -6154,11 +6154,11 @@
       "section": "3.10.7.4",
       "quote": "If SND.UNA =< SEG.ACK =< SND.NXT, the send window should be updated.",
       "status": "covered",
-      "reason": "process_ack gates send-window updates on ack.at_or_after(self.snd_una) (within RFC 5961 upper bound SEG.ACK =< SND.NXT) combined with SND.WL1/SND.WL2 ordering.",
+      "reason": "process_ack updates the send window for every ACK that advances SND.UNA (within RFC 5961 upper bound SEG.ACK =< SND.NXT), and for one at SND.UNA by SND.WL1/SND.WL2 ordering.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn process_ack<const IN_ORDER: bool>(",
-        "crates/stacks/ntcp/src/connection_tests.rs::fn window_updates_order_by_sequence_then_ack() {"
+        "crates/stacks/ntcp/src/connection_tests.rs::fn window_updates_order_by_ack_then_sequence() {"
       ]
     },
     {
@@ -6166,11 +6166,11 @@
       "section": "3.10.7.4",
       "quote": "If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ and SND.WL2 =< SEG.ACK)), set SND.WND <- SEG.WND, set SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.",
       "status": "covered",
-      "reason": "Preserved existing RFC 9293 Section 3.10.7.4 obligation (additions) with verified source and test annotations.",
+      "reason": "process_ack applies this order to the ACKs that leave SND.UNA where it is. Deliberate difference, as in Linux (tcp_may_update_window) and as Section 3.8.6 suggests: one that advances SND.UNA brings its window whatever SND.WL1 and SND.WL2 are (window_updates_order_by_ack_then_sequence, a_new_ack_brings_its_window_on_an_older_segment).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn apply_send_window(&mut self, seq: Seq, ack: Seq, window: u32, blocked_before_or_after: bool) {",
-        "crates/stacks/ntcp/src/connection_tests.rs::fn window_updates_order_by_sequence_then_ack() {"
+        "crates/stacks/ntcp/src/connection_tests.rs::fn window_updates_order_by_ack_then_sequence() {"
       ]
     },
     {
