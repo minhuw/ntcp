@@ -13723,8 +13723,9 @@ mod tests {
             assert!(h.server_fast_ok());
         }
 
-        // Part C: High-BDP (> 1024 flights, non-TSO) transitions once on `FlightQueueFull`, never oscillates, re-graduates on shrink.
-        {
+        // Part C: a sender without TSO that fills all 1,024 flights leaves once (`FlightQueueFull`). It is back when its window
+        // shrinks, or once as much again is acknowledged, and then stays while it doesn't fill them.
+        for shrinks in [true, false] {
             let mut h = FastPathHarness::bulk(
                 |cfg| { cfg.tcp.max_buffer_bytes = 64 * 1024 * 1024; cfg.tcp.connection.receive_capacity = 4 * 1024 * 1024; cfg.tcp.connection.receive_capacity_max = 8 * 1024 * 1024; },
                 |cfg| { cfg.tcp.max_buffer_bytes = 64 * 1024 * 1024; cfg.tcp.connection.send_capacity = 4 * 1024 * 1024; cfg.tcp.connection.send_capacity_max = 4 * 1024 * 1024; cfg.tcp.connection.initial_window = ntcp::InitialWindow::Iw10; },
@@ -13752,7 +13753,7 @@ mod tests {
             let fqf = h.server.fast_path_stats().tx_fallbacks[FastPathTxFallbackReason::FlightQueueFull.index()];
             assert!(total_recv == total_sent && fqf == 1 && !h.server.endpoint.fast_path_candidate_quick(core) && !h.server_fast_ok());
 
-            for _ in 0..8 {
+            let mut send_chunk = |h: &mut FastPathHarness| {
                 total_sent += h.server.write_turn(h.s, &chunk, true, || h.now).unwrap().0;
                 for _ in 0..64 {
                     h.server.drive(h.now, big).unwrap();
@@ -13762,8 +13763,15 @@ mod tests {
                     if total_recv == total_sent && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
                     h.tick(1_000);
                 }
-                assert!(!h.server_fast_ok() && h.server.fast_path_stats().tx_fallbacks[FastPathTxFallbackReason::FlightQueueFull.index()] == fqf);
+                assert_eq!(h.server.fast_path_stats().tx_fallbacks[FastPathTxFallbackReason::FlightQueueFull.index()], fqf);
+                h.server_fast_ok()
+            };
+            if !shrinks {
+                let fast: Vec<bool> = (0..8).map(|_| send_chunk(&mut h)).collect();
+                assert!(!fast[0] && fast.is_sorted() && fast[7], "{fast:?}");
+                continue;
             }
+            assert!(!send_chunk(&mut h));
             assert!(!h.server.has_fast_path_write_work() && !h.server.has_fast_path_drive_work());
 
             h.server.set_send_buffer(h.s, 512 * 1024).unwrap();
@@ -13897,6 +13905,51 @@ mod tests {
             drop(h);
             assert_eq!(pool.live(), 0);
         }
+    }
+
+    /// Without TSO a window may allow more than the 1,024 flights the fast path can have in the air. A
+    /// segment that its peer repeats takes a sender off; if it never needs that many flights, it is
+    /// back with its next answer.
+    #[test]
+    fn a_repeated_segment_does_not_keep_a_sender_off_whose_window_allows_more_than_1024_flights() {
+        let wide = |cfg: &mut NetworkConfig| {
+            cfg.tcp.max_buffer_bytes = 64 << 20;
+            let c = &mut cfg.tcp.connection;
+            (c.send_capacity, c.send_capacity_max, c.receive_capacity, c.receive_capacity_max) = (4 << 20, 4 << 20, 4 << 20, 4 << 20);
+            c.cubic_hystart = false;
+        };
+        let mut h = FastPathHarness::bulk(wide, wide, None, 7411);
+        let big = WorkBudget::new(1024, 1024, 1024, 1024);
+        let answer = |h: &mut FastPathHarness, len: usize| {
+            let data = make_pattern(len, 31, 7);
+            assert_eq!(h.server.try_write(h.s, &data, WriteOptions::default()).unwrap().accepted, len);
+            h.server.push(h.s, h.now).unwrap();
+            let mut got = Vec::new();
+            for _ in 0..2_000 {
+                let now = h.tick(50);
+                h.server.drive(now, big).unwrap();
+                h.client.drive(now, big).unwrap();
+                got.extend(h.read_client_str());
+                if got.len() == len && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
+            }
+            assert!(got == data);
+        };
+        // Answers of 1,020 segments open the window that far and never need the 1,024th flight.
+        for _ in 0..12 { answer(&mut h, 1_020 * 1_448); }
+        assert!(h.server.transport_info(h.s).unwrap().cwnd > 1_024 * 1_448 && h.server_fast_ok());
+        for _ in 0..3 {
+            let exits = h.server.fast_path_stats().total_exits();
+            h.client.write_turn(h.c, b"request", true, || h.now).unwrap();
+            let request = h.to_server.borrow().back().unwrap().clone();
+            h.to_server.borrow_mut().push_back(request);
+            let now = h.tick(50);
+            h.server.drive(now, big).unwrap();
+            assert_eq!(h.read_server_str(), b"request");
+            assert_eq!(h.server.fast_path_stats().total_exits(), exits + 1);
+            answer(&mut h, 100_000);
+            assert!(h.server.transport_info(h.s).unwrap().cwnd > 1_024 * 1_448 && h.server_fast_ok());
+        }
+        assert_eq!(h.server.fast_path_stats().tx_fallback_count(FastPathTxFallbackReason::FlightQueueFull), 0);
     }
 
     #[test]

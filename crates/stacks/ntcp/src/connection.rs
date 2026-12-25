@@ -21706,12 +21706,26 @@ impl Connection {
             .min(usize::from(u16::MAX)) as u16
     }
 
+    /// Whether the send window holds more than the fast path can have in the air.
+    pub(crate) fn fast_path_window_exceeds_cap(
+        &self,
+        max_payload_per_flight: u16,
+        path_mtu_payload: Option<u16>,
+    ) -> bool {
+        let window = self
+            .congestion
+            .cwnd()
+            .min(self.snd_wnd)
+            .min(self.send.capacity().min(u32::MAX as usize) as u32);
+        let eff_mss = self.fast_path_eff_mss(path_mtu_payload);
+        window > crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight)
+    }
+
     #[inline(always)]
     fn fast_path_check_core(
         &self,
         allow_live_flights: bool,
         defer_pending_ack: bool,
-        max_payload_per_flight: u16,
         path_mtu_payload: Option<u16>,
     ) -> Result<(core::net::Ipv4Addr, u16), crate::FastPathGraduateRejectReason> {
         use crate::FastPathGraduateRejectReason as R;
@@ -21743,16 +21757,6 @@ impl Connection {
             return Err(R::OutputReserved);
         }
         let eff_mss = self.fast_path_eff_mss(path_mtu_payload);
-        let max_fast_window =
-            crate::fast_path::fast_path_max_window(eff_mss, max_payload_per_flight);
-        let eff_send_window = self
-            .congestion
-            .cwnd()
-            .min(self.snd_wnd)
-            .min(self.send.capacity().min(u32::MAX as usize) as u32);
-        if eff_mss != 0 && eff_send_window > max_fast_window {
-            return Err(R::WindowExceedsFastCap);
-        }
         if self.sack_recovery.is_some()
             || self.sack_post_rto.is_some()
             || self.prr.is_some()
@@ -21820,12 +21824,8 @@ impl Connection {
         flight_bounds: Option<(u16, u32)>,
     ) -> Result<FastPathEligible, crate::FastPathGraduateRejectReason> {
         use crate::FastPathGraduateRejectReason as R;
-        let (peer_v4, eff_mss) = self.fast_path_check_core(
-            allow_live_flights,
-            defer_pending_ack,
-            max_payload_per_flight,
-            path_mtu_payload,
-        )?;
+        let (peer_v4, eff_mss) =
+            self.fast_path_check_core(allow_live_flights, defer_pending_ack, path_mtu_payload)?;
         let timebase = self.config.timebase;
         let ns_timebase = match timebase.units_per_second {
             1_000_000 => false,
@@ -21947,8 +21947,7 @@ impl Connection {
         if !self.fast_path_zero_flight_idle() || !self.rack.valid() {
             return false;
         }
-        let Ok((_, eff_mss)) = self.fast_path_check_core(false, true, max_payload_per_flight, None)
-        else {
+        let Ok((_, eff_mss)) = self.fast_path_check_core(false, true, None) else {
             return false;
         };
         let peer_shift = if self.scaling { self.peer_scale } else { 0 };

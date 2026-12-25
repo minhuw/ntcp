@@ -599,6 +599,9 @@ pub(crate) struct FastPathSlotMeta {
     pub(crate) last_exit_reason: Option<FastPathExitReason>,
     pub(crate) last_graduate_reject: Option<FastPathGraduateRejectReason>,
     pub(crate) pending_exit_reason: Option<FastPathExitReason>,
+    /// If the last stay ended with `FAST_PATH_MAX_PIPE_FLIGHT` flights in the air, the stream offset
+    /// up to which the peer has to acknowledge before the next one; else 0.
+    pub(crate) full_until: u64,
     pub(crate) in_flight_wire_segs: u32,
     pub(crate) pipe_flights: alloc::collections::VecDeque<FastPathPipeFlightMeta>,
 }
@@ -1916,7 +1919,7 @@ impl Endpoint {
         let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) else { return false };
         if slot.generation != id.generation() || slot.released
             || self.hot_fast_path[idx].fast_ok() || self.hot_fast_path[idx].has_flight()
-            || self.fast_path_cold_meta[idx].sync_pending
+            || self.fast_path_cold_meta[idx].sync_pending || self.fast_path_would_fill_again(idx)
         {
             return false;
         }
@@ -1942,10 +1945,26 @@ impl Endpoint {
             || !slot.ipv4_options.is_empty() || slot.memory_retry.is_some() || self.memory_pressure()
             || self.hot_fast_path[idx].fast_ok() || self.hot_fast_path[idx].has_flight()
             || self.fast_path_cold_meta[idx].sync_pending || self.slot_output_reserved(idx)
+            || self.fast_path_would_fill_again(idx)
         {
             return false;
         }
         slot.connection.fast_path_eligible_with_flights_quick(self.now, max_flights, max_payload_per_flight, max_payload_bytes)
+    }
+
+    /// A window above the cap alone keeps nobody off the fast path: a connection that never has that
+    /// much in the air never misses the room. One that ran out of it may do so again, and each time
+    /// the exit copies all that is in the air. So it first sends as much again on the general path,
+    /// and at most every second octet is copied.
+    fn fast_path_would_fill_again(&self, idx: usize) -> bool {
+        let meta = &self.fast_path_cold_meta[idx];
+        meta.full_until != 0
+            && self.slots[idx].as_ref().is_some_and(|s| {
+                s.connection.acknowledged() < meta.full_until
+                    && s.connection.fast_path_window_exceeds_cap(
+                        self.fast_path_max_flight_payload, meta.neigh_id.map(|_| meta.path_mtu_payload),
+                    )
+            })
     }
 
     fn fast_path_check_graduate_slot(&mut self, idx: usize, expected_gen: Option<u64>, record_reject: bool) -> bool {
@@ -1980,6 +1999,10 @@ impl Endpoint {
             return false;
         }
         s.connection.memory_pressure = false;
+        if self.fast_path_would_fill_again(idx) {
+            if record_reject { self.record_fast_path_graduate_reject(idx, FastPathGraduateRejectReason::WindowExceedsFastCap); }
+            return false;
+        }
         true
     }
 
@@ -2177,6 +2200,7 @@ impl Endpoint {
             return FastPathGraduateRejectReason::PendingFastState;
         }
         if self.slot_output_reserved(idx) { return FastPathGraduateRejectReason::OutputReserved; }
+        if self.fast_path_would_fill_again(idx) { return FastPathGraduateRejectReason::WindowExceedsFastCap; }
         slot.connection
             .fast_path_diagnose_graduate_reject(self.now, max_flights, max_payload_per_flight, max_payload_bytes, allow_live_flights, true)
             .unwrap_or(FastPathGraduateRejectReason::SendOrFlightIneligible)
@@ -2213,6 +2237,14 @@ impl Endpoint {
         self.fast_path_live = (self.fast_path_active + self.fast_path_sync_pending) as u32;
         let meta = &mut self.fast_path_cold_meta[index];
         let reason = meta.pending_exit_reason.take().unwrap_or(default_reason);
+        let hot = &self.hot_fast_path[index];
+        meta.full_until = match self.slots[index].as_ref() {
+            Some(s) if pipe_slot_in_flight(hot) >= FAST_PATH_MAX_PIPE_FLIGHT => {
+                let in_air = u64::from(hot.flight_bytes());
+                s.connection.acknowledged() + meta.tx_acked_delta(hot.snd_una) + 2 * in_air
+            }
+            _ => 0,
+        };
         meta.exits = meta.exits.saturating_add(1);
         meta.last_exit_reason = Some(reason);
         self.fast_path_diag.exits[reason.index()] += 1;
@@ -5028,6 +5060,82 @@ mod tests {
         assert_eq!((fx.srv.transport_info(fx.sid).unwrap().unacked, fx.srv.transport_info(fx.sid).unwrap().ledger_valid), (0, true));
     }
 
+    /// Without TSO 1,024 flights are 1,482,752 octets. A larger window alone keeps nobody off the fast
+    /// path: one repeated segment takes the connection off, and it is back once that is answered. Only
+    /// if it left with all 1,024 in the air does it stay off, until as much again is acknowledged or
+    /// its window fits.
+    #[test]
+    fn a_window_above_the_cap_keeps_only_a_connection_off_that_ran_out_of_flights() {
+        fn repeat_a_segment(fx: &mut Fx) {
+            let data = [0x5a; 1448];
+            fx.t += 50;
+            assert!(matches!(fx.rx_data(&data), FastPathPipeRxOutcome::FastData { .. }));
+            let ts = fx.ts_opt();
+            let old = build_cli_seg(fx.c_seq.wrapping_sub(1448), fx.c_ack, ACK | PSH, fx.peer_wnd, ts, &data);
+            let exits = fx.srv.fast_path_exits()[FastPathExitReason::EndpointColdInput.index()];
+            fx.srv.input(fx.t, c2s_ip(), &old).unwrap();
+            assert_eq!(fx.srv.fast_path_exits()[FastPathExitReason::EndpointColdInput.index()], exits + 1);
+            let _ = drain_tx(&mut fx.srv, fx.t);
+        }
+
+        for (flights, returns, shrinks) in [(1_023usize, true, false), (1_024, false, false), (1_024, false, true)] {
+            let mut fx = Fx::cubic(false, 4 << 20);
+            // Only so that the window opens quickly.
+            fx.srv.fast_path_set_max_flight_payload(u16::MAX);
+            fx.t += 5_000;
+            fx.grow_cwnd_to(2 << 20);
+            fx.srv.fast_path_set_max_flight_payload(0);
+            assert_eq!(fast_path_max_window(fx.hot().mss, fx.srv.fast_path_max_flight_payload()), 1_482_752);
+            repeat_a_segment(&mut fx);
+            assert!(fx.hot().fast_ok());
+            // What this stay has had acknowledged before it fills up doesn't count.
+            fx.tx_ack_round(1448, 100);
+
+            let payload = [0x77; 1448];
+            let sent: Vec<_> = (0..flights).map(|_| fx.tx(1448)).collect();
+            let slices: Vec<_> = sent.iter().map(|&(start, end, _)| flight(start, end, fx.t, &payload, 0)).collect();
+            // A stay may also end first and hand its flights over later.
+            if !shrinks { assert!(fx.srv.fast_path_sync_to_cold_slot_with_reason(fx.slot as usize, FastPathExitReason::ApiControl).is_none()); }
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices));
+            let (end, exits) = (sent[flights - 1].1, fx.srv.fast_path_exits().iter().sum::<u64>());
+            fx.t += 100;
+            fx.cold_ack(end);
+            fx.c_ack = end;
+            assert!(fx.conn().fast_path_window_exceeds_cap(1460, None));
+            assert_eq!(fx.hot().fast_ok(), returns, "{flights} flights");
+            if returns { continue; }
+            assert!(!fx.srv.fast_path_candidate_quick(fx.sid) && !fx.srv.fast_path_candidate_with_flights_quick(fx.sid, 16, 16 * 1460));
+            assert_eq!(fx.srv.fast_path_diagnose_graduate_reject(fx.sid, 16, 1460, 16 * 1460, true), FastPathGraduateRejectReason::WindowExceedsFastCap);
+
+            let wide = fx.peer_wnd;
+            if shrinks {
+                fx.peer_wnd = ((1u32 << 20) >> ((fx.hot().hot_flags & FAST_PATH_PEER_SCALE_MASK) >> FAST_PATH_PEER_SCALE_SHIFT)) as u16;
+                fx.t += 100;
+                fx.cold_ack(end);
+            } else {
+                for octets in [1_482_751usize, 1] {
+                    assert!(!fx.hot().fast_ok());
+                    fx.t += 100;
+                    fx.srv.on_timeout(fx.t, 16).unwrap();
+                    assert_eq!(fx.srv.write(fx.sid, &vec![0x33; octets]).unwrap(), octets);
+                    while !drain_tx(&mut fx.srv, fx.t).is_empty() {}
+                    fx.c_ack = fx.c_ack.wrapping_add(octets as u32);
+                    fx.t += 100;
+                    fx.cold_ack(fx.c_ack);
+                    assert_eq!(fx.conn().fast_path_test_rack_shape().0, 0);
+                }
+            }
+            assert!(fx.hot().fast_ok());
+            // The next stay ends with room left, so the window may be as large as it likes.
+            fx.peer_wnd = wide;
+            fx.t += 100;
+            assert!(matches!(fx.rx_data(&[1]), FastPathPipeRxOutcome::FastData { .. }));
+            repeat_a_segment(&mut fx);
+            assert!(fx.conn().fast_path_window_exceeds_cap(1460, None) && fx.hot().fast_ok());
+            assert_eq!(fx.srv.fast_path_exits().iter().sum::<u64>(), exits + 1);
+        }
+    }
+
     #[test]
     fn jumbo_9000_mtu_large_bdp_and_cubic_ca_fractional_gso() {
         // 1. Jumbo 9000 MTU scalar/GSO TX, Rack handoff, and re-graduation.
@@ -5084,13 +5192,10 @@ mod tests {
         fx.arm(1, mtu_p);
         fx.t += 5_000;
         fx.grow_cwnd_to(5 << 20);
-        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_some() && !fx.srv.fast_path_candidate_bounded_quick(fx.sid, 1460));
-        assert_eq!(fx.srv.fast_path_diagnose_graduate_reject(fx.sid, 1024, 1460, 4 << 20, true), FastPathGraduateRejectReason::WindowExceedsFastCap);
-        assert!(fx.srv.fast_path_candidate_bounded_quick(fx.sid, u16::MAX));
-        assert_eq!(fx.srv.fast_path_graduate_with_cold_flights(fx.sid, 1, mtu_p, 1460, &mut ext[..8], &mut pbuf[..4096]), None);
+        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_some() && fx.srv.fast_path_candidate_bounded_quick(fx.sid, u16::MAX));
         assert_eq!(fx.srv.fast_path_graduate_with_cold_flights(fx.sid, 1, mtu_p, u16::MAX, &mut ext[..8], &mut pbuf[..4096]), Some(0));
         fx.grow_cwnd_to(win_16m as u32);
-        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_some() && !fx.srv.fast_path_candidate_bounded_quick(fx.sid, 1460) && fx.srv.fast_path_candidate_bounded_quick(fx.sid, u16::MAX));
+        assert!(fx.srv.fast_path_invalidate_slot(fx.slot).is_some() && fx.srv.fast_path_candidate_bounded_quick(fx.sid, u16::MAX));
         fx.arm(1, mtu_p);
         let gso_len = 7 * u32::from(mss);
         let mut ends: Vec<u32> = (0..180u16).map(|i| fx.tx_multi(gso_len, mss, i == 179, true, 0).1).collect();
