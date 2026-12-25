@@ -134,6 +134,7 @@ fn room_for_a_writer_is_told_while_its_frame_waits_for_an_address() {
         now = a.network.next_deadline().unwrap();
     };
     drain_events(&mut a.network);
+    assert_eq!(a.network.next_deadline(), Some(asked + SECOND));
     a.network.set_send_buffer(client, 65_536).unwrap();
     assert_eq!(a.network.next_deadline(), Some(now));
     let report = a.drive(now);
