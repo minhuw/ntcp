@@ -263,6 +263,57 @@ fn a_larger_send_buffer_brings_a_waiting_sender_back() {
     finish(&mut h, &pairs, &data[..written], vec![]);
 }
 
+/// The send buffer grows on the general path, too, and the stack puts the connection back by itself.
+/// A writer then gets the room there is now, not what there was when the connection left.
+#[test]
+fn a_buffer_that_grew_off_the_fast_path_counts_after_the_stacks_own_return() {
+    for turn in [false, true] {
+        let (mut h, _) = pairs(1, 7_606, |cfg| {
+            (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (1 << 20, 1 << 20);
+        }, |cfg| {
+            (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (65_536, 1 << 20);
+        });
+        let (s, core, data) = (h.s, h.server_core(), make_pattern(1 << 20, 7, 3));
+        let limits = |h: &FastPathHarness| {
+            let fast_path = h.server.fast_path.as_ref().unwrap();
+            (fast_path.conn_send_cap[core.index()] as usize, h.server.endpoint.fast_path_send_space(core).unwrap() as usize)
+        };
+        let empty = |h: &mut FastPathHarness| {
+            for _ in 0..100 {
+                h.step(200);
+                h.read_client_str();
+                if h.server.transport_info(h.s).unwrap().send_used == 0 { break; }
+            }
+            assert!(h.server.transport_info(h.s).unwrap().send_used == 0 && fast_ok(h, h.s));
+        };
+        // Writes that leave some room, so only cwnd grows.
+        for _ in 0..12 {
+            send(&mut h, s, &data[..65_000]);
+            empty(&mut h);
+        }
+        // A writer that waits keeps it off until the buffer is empty.
+        assert!(h.server.try_write(s, &data, WriteOptions::default()).unwrap().accepted < data.len());
+        h.server.set_nodelay(s, true).unwrap();
+        while h.server.try_write(s, &data, WriteOptions::default()).is_ok() {}
+        assert!(!fast_ok(&h, s));
+        empty(&mut h);
+        let (old, now) = limits(&h);
+        assert!(old < now, "{old} {now}");
+
+        let mut taken = 0;
+        if turn {
+            while taken < now {
+                let (accepted, _) = h.server.write_turn(s, &data[..1_000.min(now - taken)], true, || h.now).unwrap();
+                assert_ne!(accepted, 0, "{taken} of {now}");
+                taken += accepted;
+            }
+        } else {
+            taken = h.server.try_write(s, &data, WriteOptions::default()).unwrap().accepted;
+        }
+        assert_eq!((taken, limits(&h).0, fast_ok(&h, s)), (now, now, true), "{old}");
+    }
+}
+
 /// Calls that change a limit take the connection off the fast path first, and what waits goes along.
 #[test]
 fn calls_that_change_a_limit_take_a_waiting_sender_along() {

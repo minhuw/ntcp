@@ -8059,6 +8059,13 @@ impl<P: PacketIo> Network<P> {
         let used = (hot.flight_bytes() as usize).saturating_add(unsent_len);
         let mut send_cap =
             self.fast_path.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
+        if total_offered > send_cap.saturating_sub(used) {
+            // The buffer may have grown on the general path: the stack tells nobody when it puts a
+            // connection back on the fast path by itself.
+            core::hint::cold_path();
+            self.refresh_fast_path_send_cap(self.connections[id.slot].value.as_ref()?.core);
+            send_cap = self.fast_path.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
+        }
         if used >= send_cap
             && let Some(new_cap) = self.grow_fast_send_cap(id.slot, core_slot, unsent_len)
         {
