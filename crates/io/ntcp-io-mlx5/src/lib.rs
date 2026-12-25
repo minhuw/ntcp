@@ -97,6 +97,9 @@ pub struct PortConfig {
     pub tx_inline_max: u16,
     pub require_hugepages: bool,
     pub tx_chunk_size: usize,
+    /// What is written lies in these chunks until the peer acknowledges it, sent or not. All of them
+    /// together should hold at least rate times round trip. A peer that stops reading keeps its chunks:
+    /// once such peers hold all of a queue's, nobody else on it can write more than a segment at a time.
     pub tx_chunks_per_queue: usize,
     pub tx_bounce_buffers_per_queue: usize,
     pub tx_bounce_buf_size: usize,
