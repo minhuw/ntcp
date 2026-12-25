@@ -1705,3 +1705,340 @@ fn what_was_handed_over_leaves_while_others_hold_every_chunk() {
     assert_eq!(timeouts(&h), before);
     assert_ne!(h.server.stack_counters().segmentation_refused, 0);
 }
+
+// Connections whose hand-over finds no memory for good, because others keep the budget full.
+
+const FULL: usize = 256 * 1024;
+
+/// `n` senders that have written `data`, of which only a part is in flight, as aggregates or not. Then the
+/// budget is full, and stays so.
+fn senders_without_memory(n: usize, data: &[u8], port: u16, aggregates: bool, server: impl FnOnce(&mut NetworkConfig)) -> (FastPathHarness, Pairs) {
+    let server = |cfg: &mut NetworkConfig| {
+        cfg.tcp.max_buffer_bytes = FULL;
+        server(cfg);
+    };
+    let (mut h, pairs) = if aggregates {
+        let (h, pairs, _) = pairs_with_chunks(n, port, 16_384, |_| {}, server);
+        (h, pairs)
+    } else {
+        pairs(n, port, |_| {}, server)
+    };
+    for &(_, s) in &pairs {
+        send(&mut h, s, data);
+        assert!(fast_ok(&h, s));
+    }
+    h.server.endpoint.set_embedding_charge(FULL);
+    (h, pairs)
+}
+
+/// One millisecond. Devices pad a bare ACK to 60 octets.
+fn step_padded(h: &mut FastPathHarness) {
+    let now = h.tick(1_000);
+    h.client.drive_step(now, BUDGET);
+    for frame in h.to_server.borrow_mut().iter_mut() {
+        frame.resize(frame.len().max(60), 0);
+    }
+    h.server.drive_step(now, BUDGET);
+    assert!(h.to_client.borrow().iter().all(|frame| frame.len() >= 60));
+}
+
+/// Steps until each client has all of `data`, of which it has read `got`, and the server knows. Gives how
+/// many milliseconds that took. The server charges nothing on top meanwhile.
+#[track_caller]
+fn arrive_without_memory(h: &mut FastPathHarness, pairs: &[(ConnId, ConnId)], data: &[u8], mut got: Vec<Vec<u8>>, ms: u64) -> u64 {
+    let charged = h.server.endpoint.buffer_bytes();
+    got.resize(pairs.len(), Vec::new());
+    for t in 1..=ms {
+        step_padded(h);
+        for (&(c, _), got) in pairs.iter().zip(&mut got) {
+            got.extend(read_all_len(&mut h.client, c));
+            assert!(data.starts_with(got), "at {}", got.len());
+        }
+        assert!(h.server.endpoint.buffer_bytes() <= charged);
+        if got.iter().all(|got| got.len() == data.len()) && pairs.iter().all(|&(_, s)| h.server.transport_info(s).unwrap().unacked == 0) {
+            return t;
+        }
+    }
+    panic!("after {ms} ms: {:?} of {}", got.iter().map(Vec::len).collect::<Vec<_>>(), data.len());
+}
+
+/// What is acknowledged needs no memory in the stack, and what was never sent can leave from where it is.
+#[test]
+fn a_sender_gets_on_while_the_budget_stays_full() {
+    for (i, (n, len)) in [(1usize, 10_000usize), (1, 100_000), (3, 60_000)].into_iter().enumerate() {
+        for aggregates in [false, true] {
+            let data = make_pattern(len, 7, 3);
+            let (mut h, pairs) = senders_without_memory(n, &data, 7_900 + 2 * i as u16 + u16::from(aggregates), aggregates, |_| {});
+            let before = timeouts(&h);
+            arrive_without_memory(&mut h, &pairs, &data, vec![], 200);
+            assert_eq!(timeouts(&h), before);
+        }
+    }
+
+    // Without timestamps a bare ACK is short enough to be padded. One that the device can't show in place comes
+    // another way.
+    let data = make_pattern(60_000, 7, 3);
+    for (port, views) in [(7_906, true), (7_927, false)] {
+        let (mut h, pairs) = senders_without_memory(1, &data, port, true, |cfg| cfg.tcp.connection.timestamps = false);
+        h.server.io.rx_views = views;
+        arrive_without_memory(&mut h, &pairs, &data, vec![], 200);
+    }
+}
+
+/// An ACK ends a timeout that waits for the hand-over, but not the wait of an ACK of ours. While a report
+/// that the path takes less waits as well, no data is sent: only the stack can cut it.
+#[test]
+fn what_waits_for_a_hand_over_without_memory() {
+    let data = make_pattern(60_000, 7, 3);
+    for (port, ours) in [(7_907, false), (7_908, true)] {
+        let (mut h, _) = senders_without_memory(1, &data, port, false, |_| {});
+        let slot = core_slot(&h, h.s);
+        h.server.fast_path.as_deref_mut().unwrap().mark_handoff_pending(slot, true, ours);
+        let before = h.server.endpoint.fast_path_slot_hot(slot).unwrap().snd_una;
+        step_padded(&mut h);
+        let hot = *h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+        assert!(hot.snd_una != before && hot.has_flight());
+        assert_eq!(h.server.fast_path.as_ref().unwrap().handoff.is_pto_latched(slot), ours);
+    }
+
+    for (port, lost) in [(7_909, true), (7_911, false)] {
+        let (mut h, _) = senders_without_memory(1, &data, port, false, |_| {});
+        let slot = core_slot(&h, h.s);
+        if lost { h.to_client.borrow_mut().clear(); }
+        let fast_path = h.server.fast_path.as_deref_mut().unwrap();
+        fast_path.mark_handoff_pending(slot, false, false);
+        assert!(fast_path.handoff.record_pending_ptb_with_envelope(slot, 1_000, None, &[0; 28]));
+        let kept = unsent(&h, h.s);
+        // What was sent before is still on its way, and nothing joins it.
+        let data_frames = |h: &FastPathHarness| h.to_client.borrow().iter().filter(|frame| frame.len() > 66).count();
+        let mut left = data_frames(&h);
+        for _ in 0..1_000 {
+            step_padded(&mut h);
+            assert!(data_frames(&h) <= left);
+            left = data_frames(&h);
+        }
+        assert_eq!(left, 0);
+        assert_eq!((h.server.endpoint.fast_path_slot_hot(slot).unwrap().has_flight(), unsent(&h, h.s)), (lost, kept));
+    }
+}
+
+/// A small write waits for the ACK of the one before, and then for a budget that is full by now. What is
+/// spilled lies in no chunk of the device.
+#[test]
+fn a_small_write_gets_on_while_the_budget_stays_full() {
+    let (mut h, pairs) = pairs(1, 7_910, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = FULL);
+    let s = h.s;
+    h.server.set_nodelay(s, false).unwrap();
+    assert!(fast_ok(&h, s));
+    send(&mut h, s, b"one");
+    h.server.write_whole(s, b"two", WriteOptions::default());
+    let now = h.now;
+    h.server.push(s, now).unwrap();
+    assert!(fast_ok(&h, s) && h.to_client.borrow().len() == 1);
+    h.server.endpoint.set_embedding_charge(FULL);
+    assert!(h.server.set_nodelay(s, true).is_err());
+    arrive_without_memory(&mut h, &pairs, b"onetwo", vec![], 50);
+}
+
+/// The stack doesn't have the flights of a parked connection, so what is lost is sent again from here: one
+/// segment at the RTO, and the next holes as the ACKs show them.
+#[test]
+fn a_sender_without_memory_sends_again_what_was_lost() {
+    let data = make_pattern(60_000, 7, 3);
+    let losses: [fn(usize) -> bool; 3] = [|k| k == 0, |k| k < 4, |k| k % 3 == 0];
+    for (i, lost) in losses.into_iter().enumerate() {
+        for aggregates in [false, true] {
+            let (mut h, pairs) = senders_without_memory(1, &data, 7_920 + 2 * i as u16 + u16::from(aggregates), aggregates, |_| {});
+            let (before, mut k) = (timeouts(&h), 0);
+            h.to_client.borrow_mut().retain(|_| (!lost(k), k += 1).0);
+            let took = arrive_without_memory(&mut h, &pairs, &data, vec![], 400);
+            assert!((195..=300).contains(&took), "{took} ms");
+            assert_eq!(timeouts(&h).1 - before.1, 1);
+        }
+    }
+
+    // The first segment lies in two chunks. The device takes nothing when the RTO is over, so it is tried again
+    // soon, not one more RTO later.
+    let (mut h, pairs, _) = pairs_with_chunks(1, 7_926, 1_000, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = FULL);
+    let s = h.s;
+    send(&mut h, s, &data);
+    h.server.endpoint.set_embedding_charge(FULL);
+    h.to_client.borrow_mut().pop_front();
+    h.server_stats.tx_blocked.set(true);
+    for _ in 0..250 { step_padded(&mut h); }
+    h.server_stats.tx_blocked.set(false);
+    let took = arrive_without_memory(&mut h, &pairs, &data, vec![], 400);
+    assert!(took <= 50, "{took} ms");
+}
+
+/// A peer that aborts ends the connection, whether or not there is memory.
+#[test]
+fn a_sender_without_memory_hears_a_reset() {
+    let data = make_pattern(60_000, 7, 3);
+    let (mut h, _) = senders_without_memory(1, &data, 7_952, true, |_| {});
+    let (c, s) = (h.c, h.s);
+    h.client.abort(c).unwrap();
+    for _ in 0..3 { step_padded(&mut h); }
+    assert_eq!(h.server.transport_info(s).unwrap().state, ntcp::State::Closed);
+    let fast_path = h.server.fast_path.as_ref().unwrap();
+    assert_eq!((fast_path.unsent_tx_total_bytes, fast_path.chunk_retx.live_count(), fast_path.handoff.is_empty()), (0, 0, true));
+}
+
+/// The path gets longer than the RTO, so whatever is sent once more is sent for nothing, and can't be timed.
+/// Once the RTO has grown beyond it, a round trip is timed, although the connection goes back to the fast path
+/// after each flight.
+#[test]
+fn a_sender_without_memory_learns_a_longer_round_trip() {
+    let data = make_pattern(100_000, 7, 3);
+    let (mut h, _) = senders_without_memory(1, &data, 7_928, false, |_| {});
+    let mut ways: [std::collections::VecDeque<(u64, Vec<u8>)>; 2] = Default::default();
+    let mut got = Vec::new();
+    for ms in 0..30_000 {
+        let now = h.tick(1_000);
+        for (way, queue) in ways.iter_mut().zip([&h.to_client, &h.to_server]) {
+            let mut queue = queue.borrow_mut();
+            way.extend(queue.drain(..).map(|frame| (ms + 250, frame)));
+            while way.front().is_some_and(|(at, _)| *at <= ms) { queue.push_back(way.pop_front().unwrap().1); }
+        }
+        h.client.drive_step(now, BUDGET);
+        got.extend(read_all_len(&mut h.client, h.c));
+        h.server.drive_step(now, BUDGET);
+        if got.len() == data.len() { break; }
+    }
+    assert!(got == data, "{}", got.len());
+    assert!(timeouts(&h).1 <= 3, "{:?}", timeouts(&h));
+}
+
+/// Each timeout doubles the RTO, and progress ends that. A peer that never answers ends the connection, as
+/// it does on the general path, and nothing of it is left.
+#[test]
+fn a_sender_without_memory_whose_peer_is_gone_backs_off_and_ends() {
+    let data = make_pattern(60_000, 7, 3);
+    for (port, back) in [(7_930, true), (7_931, false)] {
+        let (mut h, pairs) = senders_without_memory(1, &data, port, true, |cfg| cfg.tcp.connection.user_timeout_us = 5_000_000);
+        let (s, start) = (h.s, h.now);
+        let mut sent = Vec::new();
+        h.to_client.borrow_mut().clear();
+        while h.server.transport_info(s).is_ok_and(|t| t.state != ntcp::State::Closed) {
+            step_padded(&mut h);
+            let ms = (h.now - start) / us_to_ticks(&h.server, 1_000);
+            assert!(ms < 5_100, "{sent:?}");
+            if !h.to_client.borrow().is_empty() {
+                sent.push(ms);
+                if back && sent.len() == 3 { break; }
+                assert_eq!(h.to_client.borrow_mut().drain(..).count(), 1);
+            }
+        }
+        let gaps: Vec<_> = sent.windows(2).map(|w| w[1] - w[0]).collect();
+        let doubled = |ms: u64, of: u64| (of..of + 25).contains(&ms);
+        assert!(doubled(gaps[0], 400) && doubled(gaps[1], 800), "{sent:?}");
+        if back {
+            arrive_without_memory(&mut h, &pairs, &data, vec![], 300);
+        } else {
+            assert!(doubled(gaps[2], 1_600) && sent.len() == 4, "{sent:?}");
+            let fast_path = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((fast_path.unsent_tx_total_bytes, fast_path.chunk_retx.live_count(), fast_path.handoff.is_empty()), (0, 0, true));
+            assert!(drain_all_events(&mut h.server).iter().any(|e| matches!(e, Event::Closed { connection, .. } if *connection == s)));
+        }
+    }
+}
+
+/// The window of the peer closes on a parked connection. It asks for it, since the ACK that opens it can be
+/// lost.
+#[test]
+fn a_sender_without_memory_asks_for_a_window() {
+    let data = make_pattern(60_000, 7, 3);
+    for (port, lose) in [(7_940, false), (7_941, true)] {
+        let (mut h, pairs) = pairs(1, port, |cfg| {
+            (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (16_384, 0);
+            // Without timestamps the question is short enough to be padded.
+            cfg.tcp.connection.timestamps = !lose;
+        }, |cfg| cfg.tcp.max_buffer_bytes = FULL);
+        let (s, slot) = (h.s, core_slot(&h, h.s));
+        send(&mut h, s, &data);
+        h.server.endpoint.set_embedding_charge(FULL);
+        for _ in 0..50 { step_padded(&mut h); }
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot) && unsent(&h, s) != 0);
+        assert!(!h.server.endpoint.fast_path_slot_hot(slot).unwrap().has_flight());
+        let got = vec![read_all_len(&mut h.client, h.c)];
+        if lose {
+            let now = h.tick(1);
+            h.client.drive_step(now, BUDGET);
+            assert!(!h.to_server.borrow().is_empty());
+            h.to_server.borrow_mut().clear();
+        }
+        let took = arrive_without_memory(&mut h, &pairs, &data, got, 2_000);
+        assert!(lose || took < 100, "{took} ms");
+    }
+}
+
+/// The application of the peer pauses for longer than the user timeout. What is left of its window has no room
+/// for a segment, but it answers whenever it is asked, so the connection stays.
+#[test]
+fn a_sender_without_memory_outlasts_a_pause_of_its_peer() {
+    let data = make_pattern(60_000, 7, 3);
+    for (port, limit) in [(7_944, 300_000_000), (7_945, 5_000_000)] {
+        let (mut h, pairs) = pairs(1, port, |cfg| {
+            (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (16_384, 0);
+        }, |cfg| (cfg.tcp.max_buffer_bytes, cfg.tcp.connection.user_timeout_us) = (FULL, limit));
+        let s = h.s;
+        send(&mut h, s, &data);
+        h.server.endpoint.set_embedding_charge(FULL);
+        for _ in 0..32_000 { h.step(10_000); }
+        assert_eq!(h.server.transport_info(s).unwrap().state, ntcp::State::Established);
+        let got = vec![read_all_len(&mut h.client, h.c)];
+        // The questions left the RTO as it was.
+        let took = arrive_without_memory(&mut h, &pairs, &data, got, 2_000);
+        assert!(took < 300, "{took} ms");
+    }
+}
+
+/// The way out is lost while a connection is parked, and found again.
+#[test]
+fn a_sender_without_memory_looks_for_a_new_way_out() {
+    let data = make_pattern(60_000, 7, 3);
+    for (port, lose) in [(7_950, false), (7_951, true)] {
+        let (mut h, pairs) = senders_without_memory(1, &data, port, true, |_| {});
+        let slot = core_slot(&h, h.s);
+        let _ = h.server.endpoint.fast_path_invalidate_slot(slot);
+        if lose { h.to_client.borrow_mut().pop_front(); }
+        let took = arrive_without_memory(&mut h, &pairs, &data, vec![], 400);
+        assert!(lose || took < 100, "{took} ms");
+    }
+}
+
+/// What a program calls needs the stack, which has no room for the octets before a FIN. They leave first.
+#[test]
+fn a_sender_without_memory_can_be_shut_down_closed_or_aborted() {
+    let data = make_pattern(100_000, 7, 3);
+    for (port, then) in [(7_960, "shutdown"), (7_961, "close"), (7_962, "abort")] {
+        for back in [false, true] {
+            let (mut h, _) = senders_without_memory(1, &data, port + 10 * u16::from(back), true, |_| {});
+            let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
+            let mut got = Vec::new();
+            while back && !h.server.endpoint.fast_path_stays_with_unsent(slot) {
+                step_padded(&mut h);
+                got.extend(read_all_len(&mut h.client, c));
+                assert!(got.len() < data.len(), "{then}");
+            }
+            assert!(unsent(&h, s) != 0, "{then}");
+            match then {
+                "shutdown" => h.server.shutdown_write(s).unwrap(),
+                "close" => h.server.close(s).unwrap(),
+                _ => h.server.abort(s).unwrap(),
+            }
+            for _ in 0..100 {
+                step_padded(&mut h);
+                got.extend(read_all_len(&mut h.client, c));
+            }
+            let state = h.client.transport_info(c).unwrap().state;
+            if then == "abort" {
+                assert_eq!(state, ntcp::State::Closed);
+                assert!(data.starts_with(&got) && got.len() < data.len());
+            } else {
+                assert_eq!(state, ntcp::State::CloseWait, "{then} {back}: {} arrived", got.len());
+                assert!(got == data, "{then} {back}: {}", got.len());
+            }
+        }
+    }
+}

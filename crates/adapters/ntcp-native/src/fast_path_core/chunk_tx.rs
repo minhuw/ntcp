@@ -278,7 +278,7 @@ impl ChunkUnsentQueue {
         Ok(())
     }
 
-    /// Cold-handoff spill append (NEVER submitted to NIC DMA): uses a heap chunk
+    /// Cold-handoff spill append (backends copy it, should it be sent from here): uses a heap chunk
     /// directly so DMA chunk exhaustion never loses committed fast-TX bytes.
     #[cold]
     #[inline(never)]
@@ -928,6 +928,30 @@ impl ChunkRetxTable {
         }
     }
 
+    /// Appends the first segment that `core_slot` has in flight here to `out`, which has room for it, if
+    /// it starts at `seq`.
+    pub(crate) fn copy_first_segment(&self, core_slot: u32, seq: u32, pool: &FastPathChunkPool, out: &mut Vec<u8>) -> bool {
+        let Some(node) = self
+            .conn_fifos
+            .get(core_slot as usize)
+            .and_then(|fifo| self.nodes.get(fifo.head as usize))
+            .filter(|node| node.seq_start == seq)
+        else {
+            return false;
+        };
+        let mut left = if node.seg_mss == 0 { node.payload_len as usize } else { usize::from(node.seg_mss).min(node.payload_len as usize) };
+        if out.try_reserve(left).is_err() {
+            return false;
+        }
+        for span in node.spans.as_slice() {
+            let bytes = pool.span_bytes(span);
+            let take = left.min(bytes.len());
+            out.extend_from_slice(&bytes[..take]);
+            left -= take;
+        }
+        left == 0
+    }
+
     pub(crate) fn prepare_handoff_scratch(
         &self,
         nodes: &[u32],
@@ -1085,6 +1109,9 @@ impl HandoffTracker {
         copy.extend_from_slice(datagram);
         self.pending_ptb.push((core_slot, PendingIcmpPtb { next_hop_mtu, envelope, datagram: copy }));
         true
+    }
+    pub(crate) fn has_pending_ptb(&self, core_slot: u32) -> bool {
+        self.pending_ptb.iter().any(|(cs, _)| *cs == core_slot)
     }
     #[inline]
     pub(crate) fn take_pending_ptb(&mut self, core_slot: u32) -> Option<PendingIcmpPtb> {

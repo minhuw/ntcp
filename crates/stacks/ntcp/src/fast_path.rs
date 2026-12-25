@@ -621,6 +621,51 @@ pub(crate) enum FastPathStageError {
     Contradiction,
 }
 
+/// The timers of a parked connection, whose flights the stack doesn't have.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ParkedTimer {
+    /// The last progress or, if it was later, the last send before it was parked.
+    since: Instant,
+    /// The last ACK that found more in flight than the window had room for.
+    window_at: Instant,
+    /// Since when the peer has owed an answer, if it does.
+    unanswered_since: Option<Instant>,
+    /// When something was last sent from here, if anything was, and the end of it.
+    sent_at: Option<Instant>,
+    sent_end: u32,
+    /// How often the RTO is doubled, and `rtt_sample_after` since the last resend: once that has moved on,
+    /// something was timed again, and the RTO is that of the estimate.
+    backoff: u8,
+    untimed: Instant,
+    /// How many timeouts there were since the last progress, and how often the time between two questions
+    /// is doubled that only ask for an answer.
+    timeouts: u8,
+    asked: u8,
+}
+
+/// What a parked connection has to do now (`Endpoint::fast_path_parked_timer`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum FastPathParkedTimer {
+    Waits,
+    /// To send its first unacknowledged segment again or, with nothing in flight, to ask for the window.
+    Due,
+    /// Nothing: its peer was silent for too long, and it is closed now.
+    Ended,
+}
+
+/// Where a connection goes with octets that were never sent (`Endpoint::fast_path_stay_with_unsent`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum FastPathUnsent {
+    /// To the stack, which has room for them.
+    Leaves,
+    /// It is on the fast path and sends them.
+    Stays,
+    /// It is parked, until the window of its peer has room for a segment.
+    Waits,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FastPathSlotMeta {
     pub(crate) neigh_id: Option<u16>,
@@ -653,6 +698,9 @@ pub(crate) struct FastPathSlotMeta {
     pub(crate) last_ack_progress_instant: Instant,
     pub(crate) pipe_mode: bool,
     pub(crate) sync_pending: bool,
+    /// Back from being parked, with octets in the adapter that the stack has no room for.
+    pub(crate) unsent_without_room: bool,
+    pub(crate) parked: ParkedTimer,
     pub(crate) max_sent_ip_len: u16,
     pub(crate) max_acked_ip_len: u16,
     pub(crate) last_single_flight_ip_len: u16,
@@ -716,6 +764,25 @@ impl FastPathSlotMeta {
     #[inline]
     pub(crate) fn instant_from_us32(&self, us32: u32, tb: crate::CallerTimebase) -> Instant {
         tb.ticks_from_us(self.us64_from_us32(us32))
+    }
+
+    /// What was sent up to `now` is not timed. A backed-off RTO stays until something else is.
+    fn time_only_after(&mut self, now: Instant) {
+        self.rtt_sample_after = self.rtt_sample_after.max(now.saturating_add(1));
+        self.parked.untimed = self.rtt_sample_after;
+    }
+
+    /// How often the RTO is still doubled since the connection was parked, now or earlier.
+    //= https://www.rfc-editor.org/rfc/rfc6298#section-5
+    //= reason=The backoff outlasts a return to the fast path until a segment that was sent once is timed (Karn).
+    //# Note that after retransmitting, once a new RTT measurement is
+    //# obtained (which can only happen when new data has been sent and
+    //# acknowledged), the computations outlined in Section 2 are performed,
+    //# including the computation of RTO, which may result in "collapsing"
+    //# RTO back down after it has been subject to exponential back off
+    //# (rule 5.5).
+    fn backoff_left(&self) -> u8 {
+        if self.rtt_sample_after == self.parked.untimed { self.parked.backoff } else { 0 }
     }
 
     #[inline]
@@ -2774,15 +2841,18 @@ impl Endpoint {
         };
 
         let cc_already_recorded = !self.fast_path_cold_meta[idx].pipe_flights.is_empty();
-        let last_ack_progress = self.fast_path_cold_meta[idx].last_ack_progress_instant;
+        let backoff = self.fast_path_cold_meta[idx].backoff_left();
+        let parked = core::mem::take(&mut self.fast_path_cold_meta[idx].parked);
+        let last_ack_progress = self.fast_path_cold_meta[idx].last_ack_progress_instant.max(parked.sent_at.unwrap_or(0));
         if sync_needed && matches!(self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::ApiControl), FastPathSyncResult::Aborted) {
             self.recharge(old_charge, new_charge);
             self.settle_tx_pool_charge();
             self.refresh(idx);
             return FastPathInjectOutcome::Contradiction;
         }
-        self.slots[idx].as_mut().unwrap().connection
-            .fast_path_commit_staged_fast_flights(flights, cc_already_recorded, last_ack_progress);
+        let connection = &mut self.slots[idx].as_mut().unwrap().connection;
+        connection.fast_path_take_backoff(backoff);
+        connection.fast_path_commit_staged_fast_flights(flights, cc_already_recorded, last_ack_progress);
         self.hot_fast_path[idx].hot_flags &= !FAST_PATH_FLAG_HAS_FLIGHT;
         self.hot_fast_path[idx].tx_slot = FAST_PATH_NONE_U16;
         self.fast_path_cold_meta[idx].clear_pipe_flights();
@@ -2792,6 +2862,322 @@ impl Endpoint {
         self.refresh(idx);
         self.fast_path_share_room_left();
         FastPathInjectOutcome::Done
+    }
+
+    /// Takes the acknowledgment and the window of a segment for a parked connection, whose hand-over found
+    /// no memory. What is acknowledged needs none any more, and that may be all that ever makes it fit. The
+    /// rest of the segment is lost, as before: only the stack can take it. A reset ends the connection.
+    /// Gives SND.UNA and how many flights are left, if the adapter now has something to retire or may be
+    /// able to go on.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_parked_ack(&mut self, slot: u32, ip: crate::IpMetadata, tcp: &[u8]) -> Option<(u32, u16)> {
+        use crate::seq::Seq;
+        let idx = slot as usize;
+        let hot = *self.hot_fast_path.get(idx)?;
+        if !self.fast_path_slot_sync_pending(slot) { return None; }
+        let segment = wire::parse(ip, tcp).ok()?;
+        let h = segment.header;
+        let tuple = self.slots[idx].as_ref()?.connection.scoped_tuple().tuple;
+        if (tuple.remote.ip(), tuple.remote.port(), tuple.local.ip(), tuple.local.port())
+            != (ip.source, h.source_port, ip.destination, h.destination_port)
+        {
+            return None;
+        }
+        //= https://www.rfc-editor.org/rfc/rfc5961#section-3.2
+        //= reason=A parked connection takes only a RST at RCV.NXT, as the stack does; one elsewhere in the window gets no challenge ACK while there is no memory.
+        //# 2) If the RST bit is set and the sequence number exactly matches the
+        //# next expected sequence number (RCV.NXT), then TCP MUST reset the
+        //# connection.
+        if h.flags & wire::RST != 0 {
+            if h.flags & wire::SYN != 0 || h.sequence != hot.rcv_nxt { return None; }
+            self.fast_path_end_parked(idx, crate::CloseReason::Reset);
+            return Some((hot.snd_una, 0));
+        }
+        if h.flags & (wire::ACK | wire::SYN) != wire::ACK { return None; }
+
+        // The checks of the stack, in its order: PAWS, the sequence number, the acknowledgment.
+        let tsval = segment.options.timestamps.map(|(value, _)| value);
+        let has_ts = (hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS) != 0;
+        if has_ts && tsval.is_none_or(|value| !Seq(value).at_or_after(Seq(hot.ts_recent))) { return None; }
+        let (seq, ack, next) = (Seq(h.sequence), Seq(h.acknowledgment), Seq(hot.rcv_nxt));
+        let len = segment.payload.len() as u32 + u32::from(h.flags & wire::FIN != 0);
+        let window = self.fast_path_remaining_window(idx, &hot);
+        let acceptable = if window == 0 {
+            seq == next
+        } else if len == 0 {
+            seq.distance_from(next) <= window
+        } else {
+            seq.distance_from(next) < window || seq.wrapping_add(len - 1).distance_from(next) < window
+        };
+        let una = Seq(hot.snd_una);
+        if !acceptable || ack.distance_from(una) > hot.flight_bytes() { return None; }
+
+        if has_ts && next.at_or_after(seq) && (hot.hot_flags & FAST_PATH_FLAG_ACK_DELAYED) == 0
+            && let Some(value) = tsval
+        {
+            self.hot_fast_path[idx].ts_recent = value;
+            let now_us = self.config.connection.timebase.us_from_ticks(self.now) as u32;
+            self.fast_path_record_cold_ts_recent_at(idx, now_us);
+        }
+        // One that leaves SND.UNA where it is brings its window unless it is older than what was
+        // received (SND.WL1 is RCV.NXT here, SND.WL2 is SND.UNA).
+        if ack == una && next.after(seq) { return None; }
+        let snd_wnd = u32::from(h.window) << ((hot.hot_flags >> FAST_PATH_PEER_SCALE_SHIFT) & 0xF);
+        let (had_wnd_rem, old_wnd) = (pipe_slot_wnd_rem(&hot), fast_snd_wnd(&hot, &self.fast_path_cold_meta[idx]));
+        let hot = &mut self.hot_fast_path[idx];
+        hot.peer_wnd_wire = h.window;
+        if had_wnd_rem { hot.tx_slot &= !PIPE_SLOT_WND_REM; }
+        let (has_flight, flight) = (hot.has_flight(), hot.flight_bytes());
+        let meta = &mut self.fast_path_cold_meta[idx];
+        meta.snd_wnd_unscaled_rem = 0;
+        meta.max_snd_wnd = meta.max_snd_wnd.max(snd_wnd);
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
+        //= reason=While the window keeps a parked connection from sending, each acceptable ACK puts off its end.
+        //# As long as the receiving TCP peer continues to send acknowledgments in response
+        //# to the probe segments, the sending TCP peer MUST allow the connection to stay
+        //# open (MUST-37).
+        meta.parked.unanswered_since = None;
+        if flight > old_wnd { meta.parked.window_at = self.now; }
+        // What was sent into the closed window is due one RTO after it opens, however often it asked.
+        if old_wnd == 0 && snd_wnd != 0 && meta.parked.sent_at.is_some() {
+            (meta.parked.sent_at, meta.parked.asked) = (Some(self.now), 0);
+        }
+
+        let ack = self.fast_path_whole_segments(idx, ack);
+        if !has_flight { return Some((una.0, 0)); }
+        if ack == una {
+            self.fast_path_pipe_notify_window_update(idx, self.config.connection.timebase.us_from_ticks(self.now) as u32, snd_wnd);
+            return None;
+        }
+        Some((ack.0, self.fast_path_retire_parked(idx, ack, snd_wnd)))
+    }
+
+    /// Keeps a connection on the fast path, or lets a parked one go on there, whose `unsent` octets the
+    /// adapter still holds while the stack has no room for them: on the fast path they need none. Parking
+    /// changed nothing but who may touch the connection. Only if nothing is in flight, so that leaving is
+    /// about those octets alone, or if it was kept before and nothing but the retry wants it to leave. The
+    /// hand-over stays due all along. One that can't send now is parked until a later try: without a window
+    /// it asks for one.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_stay_with_unsent(&mut self, slot: u32, unsent: usize) -> FastPathUnsent {
+        use FastPathUnsent::{Leaves, Stays, Waits};
+        let idx = slot as usize;
+        let parked = self.fast_path_slot_sync_pending(slot);
+        let Some(hot) = self.hot_fast_path.get(idx).filter(|hot| parked || hot.fast_ok()).copied() else { return Leaves };
+        if self.fast_path_slot_is_closed(slot) || self.fast_path_tx_memory_ok(unsent + hot.flight_bytes() as usize) { return Leaves; }
+        let meta = &self.fast_path_cold_meta[idx];
+        if hot.has_flight() {
+            return if hot.fast_ok() && meta.unsent_without_room && meta.pending_exit_reason.is_none() { Stays } else { Leaves };
+        }
+        let now_us = self.config.connection.timebase.us_from_ticks(self.now) as u32;
+        let idle = fast_idle_restart_due(&hot, now_us);
+        let refused = !parked && !idle && meta.pending_exit_reason == Some(FastPathExitReason::TxFallback);
+        let Some(neigh_id) = meta.neigh_id.filter(|_| !refused && fast_snd_wnd(&hot, meta) >= u32::from(hot.mss)) else {
+            self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure);
+            return Waits;
+        };
+        if hot.neigh_id == FAST_PATH_NONE_U16 {
+            // The way out was lost and found again, and may take less now.
+            let mss = self.slots[idx].as_ref().unwrap().connection.fast_path_eff_mss(Some(meta.path_mtu_payload));
+            let hot = &mut self.hot_fast_path[idx];
+            (hot.neigh_id, hot.mss) = (neigh_id, hot.mss.min(mss));
+        }
+        if idle {
+            self.fast_path_unpack_parked(idx);
+            self.fast_path_cold_meta[idx].cwnd = self.slots[idx].as_mut().unwrap().connection.fast_path_restart_after_idle();
+            self.hot_fast_path[idx].last_tx_us = now_us;
+        }
+        let meta = &mut self.fast_path_cold_meta[idx];
+        (meta.unsent_without_room, meta.pending_exit_reason) = (true, None);
+        if parked {
+            self.fast_path_set_sync_pending(idx, false);
+            self.hot_fast_path[idx].hot_flags |= FAST_PATH_OK;
+            self.fast_path_renew_receive_view(idx);
+            self.record_fast_path_graduation(idx);
+        }
+        Stays
+    }
+
+    /// Ends a parked connection. That takes no memory; the adapter drops what it holds of it.
+    fn fast_path_end_parked(&mut self, idx: usize, reason: crate::CloseReason) {
+        self.fast_path_sync_for_abort(idx);
+        self.slots[idx].as_mut().unwrap().connection.fast_path_end(reason);
+        self.refresh(idx);
+    }
+
+    /// Puts what the hot state of a connection packs relative to its last send where a send or an ACK that
+    /// belongs to none of its flights doesn't change it.
+    fn fast_path_unpack_parked(&mut self, idx: usize) {
+        let hot = self.hot_fast_path[idx];
+        if !pipe_slot_cc_active(&hot) {
+            let single_rx = pipe_slot_single_rx_len(&hot);
+            self.fast_path_enter_pipe_cc_seed_flight1(idx, hot.snd_nxt, hot.last_tx_us);
+            if let Some(len) = single_rx {
+                let meta = &mut self.fast_path_cold_meta[idx];
+                (meta.last_ack_sent, meta.unacked_rx_segs, meta.unacked_rx_bytes) =
+                    (hot.rcv_nxt.wrapping_sub(u32::from(len)), 1, u32::from(len));
+            }
+            self.hot_fast_path[idx].tx_slot = PIPE_SLOT_CC_ACTIVE
+                | if pipe_slot_wnd_rem(&hot) { PIPE_SLOT_WND_REM } else { 0 }
+                | if pipe_slot_multi_rx(&hot) { PIPE_SLOT_MULTI_RX } else { 0 }
+                | u16::from(hot.has_flight());
+        }
+        if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0 {
+            self.fast_path_flush_delayed_ack_ts_recent(idx, hot.hot_flags, hot.last_tx_us, hot.last_rx_delta_us, true);
+            self.hot_fast_path[idx].hot_flags |= FAST_PATH_FLAG_RX_TIME_IN_META;
+        }
+    }
+
+    /// The timer of a connection that stays parked: its flights are with the adapter, so nobody else sends
+    /// them again or finds out that its peer is gone. `unsent`: so are octets that were never sent. To be
+    /// asked at every try to hand it over.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_parked_timer(&mut self, slot: u32, unsent: bool) -> FastPathParkedTimer {
+        use FastPathParkedTimer::{Due, Ended, Waits};
+        let idx = slot as usize;
+        if !self.fast_path_slot_sync_pending(slot) { return Waits; }
+        let (hot, meta) = (&self.hot_fast_path[idx], &self.fast_path_cold_meta[idx]);
+        let (tb, parked) = (self.config.connection.timebase, meta.parked);
+        if !hot.has_flight() && !unsent { return Waits; }
+        // What the window has room for must be acknowledged. Otherwise any answer will do, however far apart
+        // the questions are, so what counts is the first one without.
+        let quiet_since = if hot.has_flight() && hot.flight_bytes() <= fast_snd_wnd(hot, meta) {
+            Some(parked.since.max(parked.window_at))
+        } else {
+            parked.unanswered_since
+        };
+        let connection = &self.slots[idx].as_ref().unwrap().connection;
+        if connection.fast_path_parked_end(quiet_since, parked.since).is_some_and(|end| self.now >= end) {
+            self.fast_path_end_parked(idx, crate::CloseReason::TimedOut);
+            return Ended;
+        }
+        let sent = if hot.has_flight() {
+            let first = meta.pipe_flights.front().map_or_else(|| meta.instant_from_us32(hot.last_tx_us, tb), |f| f.tx_instant);
+            first.max(meta.last_ack_progress_instant)
+        } else {
+            parked.since
+        };
+        let rto = self.fast_path_rto_ticks_for(hot);
+        let rto = rto.saturating_mul(1 << (parked.backoff + parked.asked).min(31)).min(rto.max(tb.ticks_from_us(60_000_000)));
+        if self.now < sent.max(parked.sent_at.unwrap_or(0)).saturating_add(rto) { return Waits; }
+        // Due and not only sent: one that can never leave from here gets no answer, either.
+        self.fast_path_cold_meta[idx].parked.unanswered_since.get_or_insert(self.now);
+        Due
+    }
+
+    /// Whether the last ACK of a parked connection shows the next hole: it covers what was last sent again,
+    /// and comes late enough to answer that, not what was sent before. The hole is filled at once, one a
+    /// round trip, as in RFC 6582 after a partial acknowledgment.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_parked_hole(&self, slot: u32) -> bool {
+        use crate::seq::Seq;
+        let idx = slot as usize;
+        if !self.fast_path_slot_sync_pending(slot) { return false; }
+        let (hot, meta) = (&self.hot_fast_path[idx], &self.fast_path_cold_meta[idx]);
+        let round_trip = self.slots[idx].as_ref().unwrap().connection.fast_path_rack_min_rtt();
+        hot.has_flight() && fast_snd_wnd(hot, meta) != 0
+            && Seq(hot.snd_una).at_or_after(Seq(meta.parked.sent_end))
+            && meta.parked.sent_at.is_some_and(|at| self.now >= at.saturating_add(round_trip))
+    }
+
+    /// The TCP header for the first `len` unacknowledged octets of a parked connection, with the sum of the
+    /// pseudo header where the checksum goes. With nothing in flight it is for an empty segment that the
+    /// peer has to answer. It repeats the window that was last offered. False if the path takes less by now:
+    /// only the stack can cut a segment that has been sent.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_parked_header(&self, slot: u32, len: u16, out: &mut [u8; 32]) -> bool {
+        let idx = slot as usize;
+        let hot = &self.hot_fast_path[idx];
+        if !self.fast_path_slot_sync_pending(slot)
+            || u16::from(fast_tcp_hdr_len(hot.hot_flags)) + len > self.fast_path_cold_meta[idx].path_mtu_payload
+        {
+            return false;
+        }
+        let cfg = &self.config.connection;
+        let window = self.fast_path_remaining_window(idx, hot) >> ((hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF);
+        let (seq, flags) = if len == 0 { (hot.snd_una.wrapping_sub(1), wire::ACK) } else { (hot.snd_una, wire::ACK | wire::PSH) };
+        let csum = fold_pseudo_with_len(hot.pseudo_sum, u16::from(fast_tcp_hdr_len(hot.hot_flags)) + len);
+        let tick = cfg.timestamp_granularity.tick_in(self.now, cfg.timebase) as u32;
+        let _ = encode_fast_tcp_hdr(hot, seq, flags, window.min(u32::from(u16::MAX)) as u16, csum, tick, out);
+        true
+    }
+
+    /// The segment of `fast_path_parked_header` has left, with `len` octets. `timeout`: because the timer
+    /// was due, not because of an ACK.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_parked_sent(&mut self, slot: u32, len: u16, timeout: bool) {
+        let idx = slot as usize;
+        if !self.fast_path_slot_sync_pending(slot) { return; }
+        self.fast_path_unpack_parked(idx);
+        let hot = &mut self.hot_fast_path[idx];
+        let meta = &mut self.fast_path_cold_meta[idx];
+        let connection = &mut self.slots[idx].as_mut().unwrap().connection;
+        (meta.parked.sent_at, meta.parked.sent_end) = (Some(self.now), hot.snd_una.wrapping_add(u32::from(len)));
+        if timeout && (len == 0 || fast_snd_wnd(hot, meta) == 0) {
+            // It only asked, and nothing says that anything was lost.
+            meta.parked.asked = (meta.parked.asked + 1).min(31);
+        } else if timeout {
+            meta.parked.backoff = (meta.parked.backoff + 1).min(31);
+            meta.parked.timeouts = meta.parked.timeouts.saturating_add(1);
+            (meta.cwnd, meta.ssthresh) =
+                connection.fast_path_parked_timeout(meta.parked.timeouts, hot.flight_bytes(), crate::seq::Seq(hot.snd_nxt));
+        }
+        if len != 0 {
+            // An ACK may be for either copy, so nothing that is in flight now is timed any more.
+            meta.time_only_after(self.now);
+            hot.last_tx_us = self.config.connection.timebase.us_from_ticks(self.now) as u32;
+            connection.fast_path_count_retransmission();
+        }
+        self.refresh(idx);
+    }
+
+    /// Whether `slot` is on the fast path although its hand-over is due, to send what the stack has no room
+    /// for (`fast_path_stay_with_unsent`).
+    #[inline]
+    pub fn fast_path_stays_with_unsent(&self, slot: u32) -> bool {
+        self.fast_path_slot_hot_if_ok(slot).is_some() && self.fast_path_cold_meta[slot as usize].unsent_without_room
+    }
+
+    /// `ack`, or the start of the segment that it ends in, if that is one of an aggregate: those are
+    /// counted in whole segments. It then stands for an older ACK, which is as true.
+    fn fast_path_whole_segments(&self, idx: usize, ack: crate::seq::Seq) -> crate::seq::Seq {
+        use crate::seq::Seq;
+        self.fast_path_cold_meta[idx]
+            .pipe_flights
+            .iter()
+            .find(|f| Seq(f.seq_end).after(ack))
+            .filter(|f| f.seg_count > 1 && ack.after(Seq(f.seq_start)))
+            .map_or(ack, |f| {
+                let into = ack.distance_from(Seq(f.seq_start));
+                Seq(f.seq_start).wrapping_add(into - into % u32::from(f.seg_mss))
+            })
+    }
+
+    /// Retires what `ack` covers of a parked connection. Gives how many flights are left.
+    fn fast_path_retire_parked(&mut self, idx: usize, ack: crate::seq::Seq, snd_wnd: u32) -> u16 {
+        let tb = self.config.connection.timebase;
+        let hot = self.hot_fast_path[idx];
+        let now_us = tb.us_from_ticks(self.now) as u32;
+        let max_rtt = if (hot.hot_flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0 { MAX_FAST_NS_RTT_US } else { MAX_FAST_RTT_US };
+        self.fast_path_unpack_parked(idx);
+        let meta = &mut self.fast_path_cold_meta[idx];
+        (meta.parked.since, meta.parked.timeouts) = (self.now, 0);
+        // The estimate has no room for a longer time than the fast path measures. Such an ACK gives none.
+        if Self::fast_path_pipe_check_ack_rtt_range(meta, tb, now_us, ack.0, max_rtt).is_err() {
+            meta.time_only_after(self.now);
+        }
+        let (left, wrapped, ..) = self.fast_path_pipe_retire_ack(
+            idx, true, now_us, ack.0, ack.0.wrapping_sub(hot.snd_una), snd_wnd, false, pipe_slot_multi_rx(&hot),
+        );
+        if wrapped { self.fast_path_record_wrap_hi(idx, true, false); }
+        if self.fast_path_has_pacing { self.fast_path_cold_meta[idx].initial_pacing_open = false; }
+        left
     }
 
     /// Connections share the chunk that is filled last. If a hand-over leaves room in it, those that
@@ -3668,7 +4054,9 @@ impl Endpoint {
     fn fast_path_check_memory_pressure_slow(&mut self) {
         if !self.memory_pressure() { return; }
         for idx in 0..self.hot_fast_path.len() {
-            if self.hot_fast_path[idx].fast_ok() {
+            let hot = &self.hot_fast_path[idx];
+            // It came back because leaving takes memory. Once it has sent something, it can be parked again.
+            if hot.fast_ok() && (hot.has_flight() || !self.fast_path_cold_meta[idx].unsent_without_room) {
                 let _ = self.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::MemoryPressure);
                 if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) { s.connection.memory_pressure = true; }
             }
@@ -3772,8 +4160,13 @@ impl Endpoint {
         if self.hot_fast_path[index].fast_ok() {
             self.hot_fast_path[index].hot_flags &= !FAST_PATH_OK;
             self.record_fast_path_exit(index, reason);
+            let (hot, meta) = (&self.hot_fast_path[index], &mut self.fast_path_cold_meta[index]);
+            let last_tx = meta.instant_from_us32(hot.last_tx_us, self.config.connection.timebase);
+            let since = if hot.has_flight() { last_tx.max(meta.last_ack_progress_instant) } else { self.now };
+            meta.parked = ParkedTimer { since, backoff: meta.backoff_left(), untimed: meta.parked.untimed, ..Default::default() };
         }
         self.fast_path_set_sync_pending(index, true);
+        self.fast_path_cold_meta[index].unsent_without_room = false;
         if let Some(slot) = self.slots.get_mut(index).and_then(Option::as_mut) {
             slot.connection.fast_path_clear_satisfied_ack_deadline();
             let next = slot.deadline();
@@ -3935,6 +4328,7 @@ impl Endpoint {
                 (ts_recent_at, last_ts_tick, ts_tick_bytes, hot.snd_nxt);
         }
         if !hot.has_flight() { meta.clear_pipe_flights(); }
+        meta.unsent_without_room = false;
         self.fast_path_set_sync_pending(index, false);
         self.hot_fast_path[index].hot_flags &= !FAST_PATH_OK;
         self.hot_fast_path[index].min_rtt_us = FAST_PATH_MIN_RTT_COLD;
@@ -4866,6 +5260,479 @@ mod tests {
         let retx = drain_tx(&mut fx.srv, t_tx + rto);
         let p = first_data_pkt(&retx);
         assert_eq!((p.header.sequence, p.payload), (s, &reply[..]));
+    }
+
+    /// A connection whose hand-over finds no memory, 300 us after it sent 64 octets and an aggregate of four
+    /// segments. With SND.UNA and SND.NXT.
+    fn parked_with_two_flights() -> (Fx, u32, u32) {
+        let mut fx = Fx::cubic(true, 262_144);
+        fx.t += 10_000;
+        fx.grow_cwnd_to(40_000);
+        let mss = fx.hot().mss;
+        let (una, end, _) = fx.tx(64);
+        let (_, nxt, _) = fx.tx_multi(4 * u32::from(mss), mss, true, true, 0);
+        fx.srv.config.max_buffer_bytes = fx.srv.buffer_bytes();
+        let body = vec![0x5a; 4 * usize::from(mss)];
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(una, end, fx.t, &body[..64], 0), flight(end, nxt, fx.t, &body, mss)]) == NoMemory);
+        fx.t += 300;
+        fx.srv.advance_clock(fx.t).unwrap();
+        assert!(fx.srv.fast_path_slot_sync_pending(fx.slot));
+        (fx, una, nxt)
+    }
+
+    /// Only an ACK that the stack would take retires what a parked connection has in flight.
+    #[test]
+    fn a_parked_connection_takes_only_sound_acks() {
+        let (fx, una, nxt) = parked_with_two_flights();
+        let (next, wnd, ts, mss) = (fx.c_seq, fx.peer_wnd, fx.hot().ts_recent, u32::from(fx.hot().mss));
+        let first = una + 64;
+        let now = |ts| Options { timestamps: Some((ts, 0)), ..Default::default() };
+        let window = fx.srv.fast_path_remaining_window(fx.slot as usize, &fx.hot());
+        type Case<'a> = (&'a str, Vec<u8>, Option<(u32, u16)>, u16);
+        let seg = |seq, ack, flags, wnd, ts, body: &[u8]| build_cli_opts_seg(seq, ack, flags, wnd, now(ts), body);
+        let mut spoilt = seg(next, nxt, ACK, wnd, ts, &[]);
+        spoilt[16] ^= 1;
+        let mut other_port = seg(next, nxt, ACK, wnd, ts, &[]);
+        other_port[1] ^= 1;
+        let cases: Vec<Case<'_>> = vec![
+            ("the first flight", seg(next, first, ACK, wnd, ts, &[]), Some((first, 1)), wnd),
+            ("all", seg(next, nxt, ACK, wnd, ts, &[]), Some((nxt, 0)), wnd),
+            ("with a new window", seg(next, first, ACK, wnd - 9, ts, &[]), Some((first, 1)), wnd - 9),
+            // An aggregate is counted in whole segments.
+            ("into an aggregate", seg(next, first + mss + 10, ACK, wnd, ts, &[]), Some((first + mss, 1)), wnd),
+            // The data and the FIN come again.
+            ("with data", seg(next, nxt, ACK, wnd, ts, b"data"), Some((nxt, 0)), wnd),
+            ("with a FIN", seg(next, nxt, ACK | wire::FIN, wnd, ts, &[]), Some((nxt, 0)), wnd),
+            ("at the end of the window", seg(next + window, nxt, ACK, wnd, ts, &[]), Some((nxt, 0)), wnd),
+            ("beyond the window", seg(next + window + 1, nxt, ACK, wnd, ts, &[]), None, wnd),
+            ("a FIN at the end of the window", seg(next + window, nxt, ACK | wire::FIN, wnd, ts, &[]), None, wnd),
+            ("data from before the window", seg(next - 2, nxt, ACK, wnd, ts, b"data"), Some((nxt, 0)), wnd),
+            ("before the window", seg(next - 1, nxt, ACK, wnd, ts, &[]), None, wnd),
+            ("only a window", seg(next, una, ACK, wnd - 9, ts, &[]), None, wnd - 9),
+            ("an old window", seg(next - 2, una, ACK, wnd - 9, ts, b"data"), None, wnd),
+            ("of what was never sent", seg(next, nxt + 1, ACK, wnd, ts, &[]), None, wnd),
+            ("an old one", seg(next, una - 1, ACK, wnd - 9, ts, &[]), None, wnd),
+            ("PAWS", seg(next, nxt, ACK, wnd, ts - 1, &[]), None, wnd),
+            ("no timestamp", build_cli_seg(next, nxt, ACK, wnd, None, &[]), None, wnd),
+            ("no ACK", seg(next, nxt, PSH, wnd, ts, b"data"), None, wnd),
+            ("a SYN", seg(next, nxt, ACK | wire::SYN, wnd, ts, &[]), None, wnd),
+            ("a RST elsewhere", seg(next + 1, nxt, ACK | wire::RST, wnd, ts, &[]), None, wnd),
+            ("a wrong checksum", spoilt, None, wnd),
+            ("another connection", fix_csum(c2s_ip(), other_port), None, wnd),
+        ];
+        for (what, bytes, taken, window) in cases {
+            let (mut fx, ..) = parked_with_two_flights();
+            let before = fx.hot();
+            assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &bytes), taken, "{what}");
+            let hot = fx.hot();
+            assert_eq!((hot.snd_una, hot.snd_nxt, hot.rcv_nxt), (taken.map_or(una, |t| t.0), nxt, before.rcv_nxt), "{what}");
+            assert_eq!((hot.peer_wnd_wire, hot.has_flight(), fx.srv.state(fx.sid)), (window, taken.is_none_or(|t| t.1 != 0), Ok(State::Established)), "{what}");
+            if taken.is_none() { assert_eq!((hot.srtt_ticks, hot.ts_recent), (before.srtt_ticks, before.ts_recent), "{what}"); }
+
+            // The stack agrees with what is left.
+            fx.srv.config.max_buffer_bytes = 1 << 30;
+            let body = vec![0x5a; 4 * mss as usize];
+            let (mut left, from) = (Vec::new(), hot.snd_una);
+            if from == una { left.push(flight(una, first, fx.t - 300, &body[..64], 0)); }
+            let start = if from == una { first } else { from };
+            if start != nxt { left.push(flight(start, nxt, fx.t - 300, &body[..nxt.wrapping_sub(start) as usize], mss as u16)); }
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &left) == Done, "{what}");
+            let info = fx.srv.transport_info(fx.sid).unwrap();
+            assert_eq!((info.unacked as usize, info.ledger_valid), (left.iter().map(|f| f.wire_seg_count()).sum(), true), "{what}");
+        }
+
+        // While the own window is closed, only what comes at its start.
+        for (seq, taken) in [(next, Some((nxt, 0))), (next + 1, None)] {
+            let (mut fx, ..) = parked_with_two_flights();
+            let hot = &mut fx.srv.hot_fast_path[fx.slot as usize];
+            (hot.rcv_wnd_wire, hot.rcv_wnd_deficit) = (0, 0);
+            assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &seg(seq, nxt, ACK, wnd, ts, &[])), taken);
+        }
+
+        let (mut fx, ..) = parked_with_two_flights();
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &seg(next, nxt, ACK | wire::RST, wnd, ts, &[])), Some((una, 0)));
+        assert_eq!((fx.srv.state(fx.sid), fx.conn().close_reason()), (Ok(State::Closed), Some(crate::CloseReason::Reset)));
+        assert!(!fx.srv.fast_path_slot_sync_pending(fx.slot) && !fx.hot().has_flight());
+    }
+
+    /// What an ACK for a parked connection renews: the timestamp to echo, and the whole of the window.
+    #[test]
+    fn a_parked_connection_echoes_the_last_timestamp_and_takes_the_whole_window() {
+        let (mut fx, una, _) = parked_with_two_flights();
+        let (idx, ts) = (fx.slot as usize, fx.hot().ts_recent + 5);
+        fx.srv.fast_path_cold_meta[idx].snd_wnd_unscaled_rem = 3;
+        fx.srv.hot_fast_path[idx].tx_slot |= PIPE_SLOT_WND_REM;
+        let ack = build_cli_seg(fx.c_seq, una + 64, ACK, 700, Some((ts, 0)), &[]);
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((una + 64, 1)));
+        let hot = fx.hot();
+        assert_eq!((hot.ts_recent, hot.tx_slot & PIPE_SLOT_WND_REM, fx.meta().snd_wnd_unscaled_rem), (ts, 0, 0));
+        assert_eq!(fast_snd_wnd(&hot, fx.meta()), 700 << ((hot.hot_flags >> FAST_PATH_PEER_SCALE_SHIFT) & 0xF));
+    }
+
+    /// Octets that were never sent go to the stack if it has room. If not, the connection stays with them
+    /// while it can send, and waits parked while it can't.
+    #[test]
+    fn a_connection_stays_with_what_the_stack_has_no_room_for() {
+        use FastPathUnsent::{Leaves, Stays, Waits};
+        const UNSENT: usize = 100_000;
+        let acked = |wnd: Option<u16>| {
+            let (mut fx, _, nxt) = parked_with_two_flights();
+            assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Leaves, "in flight");
+            let ack = build_cli_seg(fx.c_seq, nxt, ACK, wnd.unwrap_or(fx.peer_wnd), Some((fx.hot().ts_recent, 0)), &[]);
+            assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((nxt, 0)));
+            fx
+        };
+        let on = |fx: &Fx| (fx.hot().fast_ok(), fx.srv.fast_path_slot_sync_pending(fx.slot), fx.srv.fast_path_stays_with_unsent(fx.slot));
+        let back = || {
+            let mut fx = acked(None);
+            assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Stays);
+            assert_eq!(on(&fx), (true, false, true));
+            fx
+        };
+
+        let mut fx = acked(None);
+        fx.srv.config.max_buffer_bytes = 1 << 30;
+        assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Leaves, "room");
+
+        let mut fx = acked(Some(0));
+        assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Waits, "no window");
+        assert_eq!(on(&fx), (false, true, false));
+
+        // Memory pressure leaves it there until it has sent something.
+        let mut fx = back();
+        fx.srv.set_embedding_charge(1 << 30);
+        assert_eq!((fx.srv.memory_pressure(), on(&fx)), (true, (true, false, true)));
+        fx.tx(64);
+        fx.srv.set_embedding_charge((1 << 30) + 1);
+        assert_eq!((on(&fx), fx.meta().unsent_without_room), ((false, true, false), false));
+
+        let mut fx = back();
+        fx.tx(64);
+        assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Stays, "only the retry asks");
+        fx.srv.fast_path_note_next_exit_reason(fx.slot, FastPathExitReason::RxFallback);
+        assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Leaves, "a segment for the stack");
+
+        let mut fx = back();
+        fx.srv.fast_path_note_next_exit_reason(fx.slot, FastPathExitReason::TxFallback);
+        assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Waits, "can't send here");
+        assert_eq!(on(&fx), (false, true, false));
+
+        // After a long pause it starts with the restart window.
+        let mut fx = acked(None);
+        let cwnd = fx.meta().cwnd;
+        fx.t += 10_000_000;
+        fx.srv.advance_clock(fx.t).unwrap();
+        assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Stays, "a pause");
+        assert!(fx.meta().cwnd < cwnd);
+
+        // A new way out may take less.
+        let mut fx = acked(None);
+        let (idx, hot) = (fx.slot as usize, fx.hot());
+        fx.srv.hot_fast_path[idx].neigh_id = FAST_PATH_NONE_U16;
+        fx.srv.fast_path_cold_meta[idx].path_mtu_payload -= 100;
+        assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Stays, "a new way out");
+        assert_eq!((fx.hot().neigh_id, fx.hot().mss), (hot.neigh_id, hot.mss - 100));
+    }
+
+    /// A peer that answers with a closed window is there, so the connection stays. Once the window opens,
+    /// what was sent into it is due one RTO later. A peer that is silent for the user timeout is gone.
+    #[test]
+    fn a_parked_connection_lives_while_its_peer_answers() {
+        use FastPathParkedTimer::{Due, Ended, Waits};
+        let (mut fx, una, _) = parked_with_two_flights();
+        let (limit, ts, wnd) = (fx.conn().fast_path_parked_end(Some(0), 0).unwrap(), fx.hot().ts_recent, fx.peer_wnd);
+        let ack = |fx: &mut Fx, wnd| {
+            let ack = build_cli_seg(fx.c_seq, una, ACK, wnd, Some((ts, 0)), &[]);
+            assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), None);
+        };
+        let after = |fx: &mut Fx, ticks| {
+            fx.t += ticks;
+            fx.srv.advance_clock(fx.t).unwrap();
+            fx.srv.fast_path_parked_timer(fx.slot, false)
+        };
+        ack(&mut fx, 0);
+        for _ in 0..3 {
+            assert_eq!(after(&mut fx, limit - 1), Due);
+            fx.srv.fast_path_parked_sent(fx.slot, 64, true);
+            ack(&mut fx, 0);
+        }
+        assert_eq!(fx.srv.loss_counters().timeouts, 0, "into a closed window it only asks");
+        assert_eq!(after(&mut fx, limit - 1), Due);
+        ack(&mut fx, wnd);
+        let rto = fx.srv.fast_path_rto_ticks_for(&fx.hot());
+        assert_eq!((after(&mut fx, rto - 1), after(&mut fx, 1)), (Waits, Due));
+        // An ACK that brings nothing new doesn't put it off.
+        ack(&mut fx, wnd);
+        assert_eq!((after(&mut fx, limit - rto - 1), after(&mut fx, 1)), (Due, Ended));
+        assert_eq!((fx.srv.state(fx.sid), fx.conn().close_reason()), (Ok(State::Closed), Some(crate::CloseReason::TimedOut)));
+
+        // So does progress just before it was parked, if that is later than the last send.
+        let mut fx = Fx::cubic(true, 262_144);
+        fx.t += 10_000;
+        let ((_, first, _), _) = (fx.tx(64), fx.tx(64));
+        fx.t += 5_000;
+        assert!(matches!(fx.rx_ack(first), FastPathPipeRxOutcome::FastPureAck { .. }));
+        fx.srv.advance_clock(fx.t).unwrap();
+        fx.srv.fast_path_park_slot_sync_pending(fx.slot as usize, FastPathExitReason::MemoryPressure);
+        assert_eq!((after(&mut fx, limit - 1), after(&mut fx, 1)), (Due, Ended));
+
+        // Progress puts off both, the end and the RTO.
+        let (mut fx, una, _) = parked_with_two_flights();
+        assert_eq!(after(&mut fx, limit - 1_000_000), Due);
+        let ack = build_cli_seg(fx.c_seq, una + 64, ACK, wnd, Some((ts, 0)), &[]);
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((una + 64, 1)));
+        let rto = fx.srv.fast_path_rto_ticks_for(&fx.hot());
+        assert_eq!((after(&mut fx, rto - 1), after(&mut fx, 1), after(&mut fx, limit - rto - 1), after(&mut fx, 1)), (Waits, Due, Due, Ended));
+    }
+
+    /// The count of what was acknowledged goes on where the sequence numbers start again.
+    #[test]
+    fn a_parked_connection_counts_over_a_wrap() {
+        let mut fx = Fx::armed(false, true);
+        let (idx, near) = (fx.slot as usize, 0xFFFF_FFF0u32);
+        let (hot, meta) = (&mut fx.srv.hot_fast_path[idx], &mut fx.srv.fast_path_cold_meta[idx]);
+        (hot.snd_una, hot.snd_nxt, meta.enter_snd_una) = (near, near, near);
+        let (una, end, _) = fx.tx(40);
+        fx.srv.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure);
+        let ack = build_cli_seg(fx.c_seq, end, ACK, fx.peer_wnd, None, &[]);
+        assert_eq!((una, end, fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack)), (near, 0x18, Some((end, 0))));
+        assert_eq!((fx.meta().tx_wrap_hi, fx.srv.acknowledged(fx.sid).unwrap()), (1u64 << 32, 40));
+    }
+
+    /// The same peer against a parked connection and against one that the stack has: both end at the same
+    /// time and for the same reason, or not at all. What counts is what the window leaves room for, whether
+    /// questions are answered, and for a timeout of the application only progress.
+    #[test]
+    fn a_parked_connection_ends_when_the_general_path_would() {
+        const LIMIT: u64 = 5_000_000;
+        let end = |parked: bool, wnd: Option<u16>, answers: u64, application: Option<u64>| {
+            let (mut fx, una, nxt) = parked_with_two_flights();
+            let connection = &mut fx.srv.slots[fx.slot as usize].as_mut().unwrap().connection;
+            connection.set_user_timeout(LIMIT).unwrap();
+            connection.set_application_timeout(application).unwrap();
+            let (sent, body, mss) = (fx.t - 300, vec![0x5a; nxt.wrapping_sub(una) as usize - 64], fx.hot().mss);
+            let ack = build_cli_seg(fx.c_seq, una, ACK, wnd.unwrap_or(fx.peer_wnd), Some((fx.hot().ts_recent, 0)), &[]);
+            if !parked {
+                fx.srv.config.max_buffer_bytes = 1 << 30;
+                assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(una, una + 64, sent, &body[..64], 0), flight(una + 64, nxt, sent, &body, mss)]) == Done);
+            }
+            let answer = |fx: &mut Fx| {
+                if parked { let _ = fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack); } else { fx.srv.input(fx.t, c2s_ip(), &ack).unwrap(); }
+            };
+            if wnd.is_some() { answer(&mut fx); }
+            let (start, mut asked_at) = (fx.t, 0);
+            while fx.t - start < 60_000_000 {
+                fx.t += 1_000;
+                let asked = if parked {
+                    fx.srv.advance_clock(fx.t).unwrap();
+                    let due = fx.srv.fast_path_parked_timer(fx.slot, true) == FastPathParkedTimer::Due;
+                    if due { fx.srv.fast_path_parked_sent(fx.slot, 64, true); }
+                    due
+                } else {
+                    fx.srv.on_timeout(fx.t, 16).unwrap();
+                    !drain_tx(&mut fx.srv, fx.t).is_empty()
+                };
+                if let Some(reason) = fx.conn().close_reason() { return Some((fx.t - sent, asked_at, reason)); }
+                if asked && fx.t - start < answers { answer(&mut fx); }
+                if asked && asked_at < answers { asked_at = fx.t - sent; }
+            }
+            None
+        };
+        let gone = Some(crate::CloseReason::TimedOut);
+        // The window has room for all, is closed, or has room for less than is in flight.
+        for (what, wnd, answers, application, lives) in [
+            ("silent", None, 0, None, false),
+            ("answers that bring nothing", Some(4096), u64::MAX, None, false),
+            ("closed and answered", Some(0), u64::MAX, None, true),
+            ("closed and silent", Some(0), 0, None, false),
+            ("closed, then silent", Some(0), 20_000_000, None, false),
+            ("shrunk and answered", Some(1), u64::MAX, None, true),
+            ("shrunk, then silent", Some(1), 20_000_000, None, false),
+            ("the application waits for less", None, 0, Some(2_000_000), false),
+            ("the application doesn't wait for a window", Some(0), u64::MAX, Some(7_000_000), false),
+        ] {
+            let (here, there) = (end(true, wnd, answers, application), end(false, wnd, answers, application));
+            assert_eq!((here.map(|e| e.2), there.map(|e| e.2)), if lives { (None, None) } else { (gone, gone) }, "{what}");
+            if let (Some(here), Some(there)) = (here, there) {
+                // The questions are a little apart, so the first without an answer is, too.
+                let apart = |a: u64, b: u64| a.abs_diff(b);
+                assert!(apart(here.0, there.0) <= 1_000 + apart(here.1, there.1), "{what}: {here:?} {there:?}");
+            }
+        }
+    }
+
+    /// With nothing in flight the peer only has to answer, also if its window has room for less than a
+    /// segment, and however far apart the questions are. One that has nothing to send asks for nothing.
+    #[test]
+    fn a_parked_connection_with_nothing_in_flight_lives_while_its_peer_answers() {
+        use FastPathParkedTimer::{Due, Ended, Waits};
+        for wnd in [0, 1] {
+            let (mut fx, _, nxt) = parked_with_two_flights();
+            let (limit, ts) = (fx.conn().fast_path_parked_end(Some(0), 0).unwrap(), fx.hot().ts_recent);
+            let ack = build_cli_seg(fx.c_seq, nxt, ACK, wnd, Some((ts, 0)), &[]);
+            assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((nxt, 0)));
+            assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, 100_000), FastPathUnsent::Waits);
+            let after = |fx: &mut Fx, ticks, unsent| {
+                fx.t += ticks;
+                fx.srv.advance_clock(fx.t).unwrap();
+                fx.srv.fast_path_parked_timer(fx.slot, unsent)
+            };
+            assert_eq!(after(&mut fx, 2 * limit, false), Waits, "nothing to send");
+            for _ in 0..4 {
+                assert_eq!(after(&mut fx, 2 * limit, true), Due, "{wnd}");
+                fx.srv.fast_path_parked_sent(fx.slot, 0, true);
+                assert_eq!(after(&mut fx, 100, true), Waits);
+                assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((nxt, 0)));
+            }
+            assert_eq!(fx.srv.loss_counters().timeouts, 0, "it only asks");
+            // The first question without an answer counts, whether or not it could leave.
+            assert_eq!((after(&mut fx, 2 * limit, true), after(&mut fx, limit - 1, true), after(&mut fx, 1, true)), (Due, Due, Ended), "{wnd}");
+            assert_eq!(fx.conn().close_reason(), Some(crate::CloseReason::TimedOut));
+        }
+    }
+
+    /// A partial ACK shows the next hole only if it can be the answer to the resend. However often the RTO
+    /// is doubled, it stays below a minute, and a segment that the path no longer takes isn't sent.
+    #[test]
+    fn a_parked_connection_fills_one_hole_a_round_trip() {
+        let resent = |wnd: Option<u16>| {
+            let (mut fx, una, _) = parked_with_two_flights();
+            fx.srv.fast_path_parked_sent(fx.slot, 64, true);
+            let round_trip = fx.conn().fast_path_rack_min_rtt();
+            assert_ne!(round_trip, 0);
+            fx.t += round_trip - 1;
+            fx.srv.advance_clock(fx.t).unwrap();
+            let ack = build_cli_seg(fx.c_seq, una + 64, ACK, wnd.unwrap_or(fx.peer_wnd), Some((fx.hot().ts_recent, 0)), &[]);
+            (fx, ack)
+        };
+        let (mut fx, ack) = resent(None);
+        let _ = fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack);
+        assert!(!fx.srv.fast_path_parked_hole(fx.slot), "it answers what was sent before");
+
+        let (mut fx, ack) = resent(None);
+        fx.t += 1;
+        fx.srv.advance_clock(fx.t).unwrap();
+        assert!(!fx.srv.fast_path_parked_hole(fx.slot), "no answer yet");
+        let _ = fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack);
+        assert!(fx.srv.fast_path_parked_hole(fx.slot));
+
+        let (mut fx, ack) = resent(Some(0));
+        fx.t += 1;
+        fx.srv.advance_clock(fx.t).unwrap();
+        let _ = fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack);
+        assert!(!fx.srv.fast_path_parked_hole(fx.slot), "no window");
+
+        let (mut fx, _) = resent(None);
+        for _ in 0..40 { fx.srv.fast_path_parked_sent(fx.slot, 64, true); }
+        for (ticks, due) in [(59_999_999, FastPathParkedTimer::Waits), (1, FastPathParkedTimer::Due)] {
+            fx.t += ticks;
+            fx.srv.advance_clock(fx.t).unwrap();
+            assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), due);
+        }
+        let hdr = u16::from(fast_tcp_hdr_len(fx.hot().hot_flags));
+        for (payload, fits) in [(hdr + 64, true), (hdr + 63, false)] {
+            fx.srv.fast_path_cold_meta[fx.slot as usize].path_mtu_payload = payload;
+            assert_eq!(fx.srv.fast_path_parked_header(fx.slot, 64, &mut [0u8; 32]), fits);
+        }
+    }
+
+    /// After a resend an ACK may be for either copy, so it times nothing, and the RTO that was doubled goes
+    /// along to the stack.
+    #[test]
+    fn a_parked_resend_is_not_timed_and_its_backoff_stays() {
+        let (mut fx, una, nxt) = parked_with_two_flights();
+        let (srtt, rto, mss) = (fx.hot().srtt_ticks, fx.srv.fast_path_rto_ticks_for(&fx.hot()), fx.hot().mss);
+        let sent = fx.t - 300;
+        for (at, due) in [(sent + rto - 1, FastPathParkedTimer::Waits), (sent + rto, FastPathParkedTimer::Due)] {
+            fx.srv.advance_clock(at).unwrap();
+            assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), due);
+        }
+        let again = sent + rto;
+        let mut hdr = [0u8; 32];
+        assert!(fx.srv.fast_path_parked_header(fx.slot, 64, &mut hdr) && be_u32(&hdr, 4) == una);
+        // It offers what is left of the window, not what was offered last.
+        let shift = (fx.hot().hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
+        fx.srv.hot_fast_path[fx.slot as usize].rcv_wnd_deficit = 3 << shift;
+        assert!(fx.srv.fast_path_parked_header(fx.slot, 64, &mut hdr));
+        assert_eq!(u16::from_be_bytes([hdr[14], hdr[15]]), fx.hot().rcv_wnd_wire - 3);
+        fx.srv.hot_fast_path[fx.slot as usize].rcv_wnd_deficit = 0;
+        fx.srv.fast_path_parked_sent(fx.slot, 64, true);
+        let loss = fx.srv.loss_counters();
+        assert_eq!((fx.meta().cwnd, loss.timeouts, loss.retransmitted_segments, fx.hot().last_tx_us), (u32::from(mss), 1, 1, again as u32));
+        for (at, due) in [(again + 2 * rto - 1, FastPathParkedTimer::Waits), (again + 2 * rto, FastPathParkedTimer::Due)] {
+            fx.srv.advance_clock(at).unwrap();
+            assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), due);
+        }
+        let ts = fx.hot().ts_recent;
+        let ack = build_cli_seg(fx.c_seq, una + 64, ACK, fx.peer_wnd, Some((ts, 0)), &[]);
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((una + 64, 1)));
+        assert_eq!(fx.hot().srtt_ticks, srtt);
+        assert!(fx.srv.fast_path_parked_hole(fx.slot), "the ACK shows the next hole");
+        fx.srv.config.max_buffer_bytes = 1 << 30;
+        let body = vec![0x5a; 4 * usize::from(mss)];
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(una + 64, nxt, sent, &body, mss)]) == Done);
+        assert_eq!(fx.conn().fast_path_test_rtt_state().2, 2 * rto);
+
+        // Nor does an ACK time anything that takes longer than the fast path can tell.
+        let (mut fx, _, nxt) = parked_with_two_flights();
+        fx.t += u64::from(MAX_FAST_RTT_US) + 1;
+        fx.srv.advance_clock(fx.t).unwrap();
+        let ack = build_cli_seg(fx.c_seq, nxt, ACK, fx.peer_wnd, Some((ts, 0)), &[]);
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((nxt, 0)));
+        assert_eq!(fx.hot().srtt_ticks, srtt);
+
+        // It also outlasts a return to the fast path, until something is timed that was sent once. What it
+        // asked in between doesn't count.
+        for (timed, direct) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut fx, _, nxt) = parked_with_two_flights();
+            fx.srv.advance_clock(again).unwrap();
+            fx.t = again;
+            for _ in 0..2 { fx.srv.fast_path_parked_sent(fx.slot, 64, true); }
+            let ack = |fx: &mut Fx, ack| {
+                fx.t += 40_000;
+                fx.srv.advance_clock(fx.t).unwrap();
+                build_cli_seg(fx.c_seq, ack, ACK, fx.peer_wnd, Some((ts, 0)), &[])
+            };
+            let all = ack(&mut fx, nxt);
+            assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &all), Some((nxt, 0)));
+            for _ in 0..3 { fx.srv.fast_path_parked_sent(fx.slot, 0, true); }
+            assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, 100_000), FastPathUnsent::Stays);
+            assert_eq!(fx.hot().srtt_ticks, srtt);
+            if timed {
+                let (_, end, _) = fx.tx(64);
+                let _ = ack(&mut fx, end);
+                assert!(matches!(fx.rx_ack(end), FastPathPipeRxOutcome::FastPureAck { .. }));
+                assert_ne!(fx.hot().srtt_ticks, srtt);
+            }
+            let (from, to, _) = fx.tx(64);
+            let (sent, times) = (fx.t, if timed { 1 } else { 4 });
+            assert!(!fx.srv.fast_path_parked_header(fx.slot, 64, &mut hdr), "not parked");
+            if direct {
+                fx.srv.config.max_buffer_bytes = 1 << 30;
+                let rto = fx.srv.fast_path_rto_ticks_for(&fx.hot());
+                assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(from, to, sent, &body[..64], 0)]) == Done);
+                assert_eq!(fx.conn().fast_path_test_rtt_state().2, times * rto, "{timed}");
+                continue;
+            }
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(from, to, sent, &body[..64], 0)]) == NoMemory);
+            let rto = fx.srv.fast_path_rto_ticks_for(&fx.hot());
+            for (at, due) in [(sent + times * rto - 1, FastPathParkedTimer::Waits), (sent + times * rto, FastPathParkedTimer::Due)] {
+                fx.srv.advance_clock(at).unwrap();
+                assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), due, "{timed}");
+            }
+            fx.srv.config.max_buffer_bytes = 1 << 30;
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(from, to, sent, &body[..64], 0)]) == Done);
+            assert_eq!(fx.conn().fast_path_test_rtt_state().2, times * rto, "{timed}");
+        }
+
+        // Handed over without an ACK, no timer of the stack runs from before the resend.
+        let (mut fx, una, nxt) = parked_with_two_flights();
+        fx.srv.advance_clock(again).unwrap();
+        fx.srv.fast_path_parked_sent(fx.slot, 64, true);
+        fx.srv.config.max_buffer_bytes = 1 << 30;
+        let flights = [flight(una, una + 64, sent, &body[..64], 0), flight(una + 64, nxt, sent, &body, mss)];
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &flights) == Done);
+        assert!(fx.conn().next_deadline() > Some(again));
     }
 
     #[test]

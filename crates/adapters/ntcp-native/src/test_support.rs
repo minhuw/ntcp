@@ -531,6 +531,8 @@ pub(crate) struct TestIo {
     pub(crate) tx_tcp_csum: bool,
     pub(crate) rx_l3_good: bool,
     pub(crate) rx_l4_good: bool,
+    /// Whether a frame of a burst can be looked at in place. DPDK has no view of one that it merged.
+    pub(crate) rx_views: bool,
     pub(crate) tx_completion: TxCompletion,
     pub(crate) tso: Option<TcpSegmentationCapabilities>,
     pub(crate) rx_frame_truesize: Option<u32>,
@@ -558,6 +560,7 @@ impl TestIo {
             tx_tcp_csum: false,
             rx_l3_good: true,
             rx_l4_good: true,
+            rx_views: true,
             tx_completion: TxCompletion::Synchronous,
             tso: None,
             rx_frame_truesize: None,
@@ -851,8 +854,8 @@ impl PacketIo for TestIo {
             }
             let boxed = pkt.into_boxed_slice();
             out[n] = RxBurstSlot {
-                data: boxed.as_ptr(),
-                len: boxed.len() as u16,
+                data: if self.rx_views { boxed.as_ptr() } else { std::ptr::null() },
+                len: if self.rx_views { boxed.len() as u16 } else { 0 },
                 l3_good: self.rx_l3_good,
                 l4_good: self.rx_l4_good,
                 slot_token: n as u32,

@@ -21929,7 +21929,7 @@ impl Connection {
     }
 
     #[inline(always)]
-    fn fast_path_eff_mss(&self, path_mtu_payload: Option<u16>) -> u16 {
+    pub(crate) fn fast_path_eff_mss(&self, path_mtu_payload: Option<u16>) -> u16 {
         let opt_len = if self.timestamps { 12usize } else { 0 };
         let configured = self
             .configured_path_payload_limit()
@@ -23515,6 +23515,47 @@ impl Connection {
             }
         }
     }
+
+    /// When a parked connection ends, as `user_deadline` and `application_deadline` have it on the general
+    /// path: after the user timeout from `quiet_since`, if that counts, and after the application's own from
+    /// the last `progress`, whatever its peer answers.
+    pub(crate) fn fast_path_parked_end(&self, quiet_since: Option<Instant>, progress: Instant) -> Option<Instant> {
+        let user = quiet_since.map(|since| since.saturating_add(self.user_timeout()));
+        let application = self.application_timeout_us.map(|us| progress.saturating_add(self.config.timebase.ticks_from_us(us)));
+        user.into_iter().chain(application).min()
+    }
+
+    /// The `count`th retransmission timeout in a row of a parked connection. The timer itself is with its
+    /// other fast state. Gives the congestion window and the slow start threshold.
+    pub(crate) fn fast_path_parked_timeout(&mut self, count: u8, flight: u32, snd_nxt: Seq) -> (u32, u32) {
+        self.cold.loss_events.timeouts += 1;
+        self.congestion.on_timeout(flight, snd_nxt);
+        if count == 3 {
+            self.events.raise(Signal::RetransmissionWarning);
+            self.cold.route_advice_pending = true;
+        }
+        self.refresh_work = true;
+        (self.congestion.cwnd(), self.congestion.ssthresh())
+    }
+
+    pub(crate) fn fast_path_count_retransmission(&mut self) { self.count_retransmitted_segment(true); }
+
+    /// What the timeouts of a parked connection leave behind: the RTO stays backed off until something is
+    /// timed that was sent once.
+    pub(crate) fn fast_path_take_backoff(&mut self, times: u8) {
+        for _ in 0..times { self.rtt.backoff(); }
+        self.karn_pending |= times != 0;
+    }
+
+    /// The window that a send after a long pause starts with.
+    pub(crate) fn fast_path_restart_after_idle(&mut self) -> u32 {
+        self.congestion.restart_after_idle(self.restart_window());
+        self.congestion.cwnd()
+    }
+
+    pub(crate) fn fast_path_rack_min_rtt(&self) -> u64 { self.rack.min_rtt().unwrap_or(0) }
+
+    pub(crate) fn fast_path_end(&mut self, reason: CloseReason) { self.terminal(reason); }
 
     pub(crate) fn fast_path_sample_min_rtt(&mut self, rtt_ticks: u64, now: Instant) {
         self.rack.sample(rtt_ticks, now);

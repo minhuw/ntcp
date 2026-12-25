@@ -1944,8 +1944,9 @@ impl FastPathState {
         }
     }
 
-    /// Cold-handoff spill append into `conn_unsent_tx` using heap-backed chunks
-    /// (NEVER submitted to NIC DMA; drained atomically by `drain_unsent_tx_to_cold`).
+    /// Cold-handoff spill append into `conn_unsent_tx` using heap-backed chunks, which
+    /// `drain_unsent_tx_to_cold` drains atomically, or which leave from here if the stack has no room
+    /// (`stay_with_unsent`). Backends copy what is in none of their own chunks.
     #[cold]
     #[inline(never)]
     pub(crate) fn push_unsent_tx_cold_spill(
@@ -3266,6 +3267,14 @@ impl<P: PacketIo> Network<P> {
         false
     }
 
+    /// After a hand-over that didn't go through: whether the stack still has to leave the connection alone,
+    /// so that its input can't go there. One that is parked may have nothing in flight, but wait for a window.
+    #[cold]
+    #[inline(never)]
+    fn fast_path_keeps_from_stack(&self, core_slot: u32) -> bool {
+        self.endpoint.fast_path_slot_sync_pending(core_slot) || self.fast_path_state_unsynced(core_slot)
+    }
+
     /// Cold guard for slow plain-TCP ingress (`deliver_plain_tcp_with_hash`):
     /// if the incoming packet targets a connection that is still `FAST_PATH_OK`
     /// or has unsynced fast TX/RX state or a pending cold handoff, sync it to
@@ -3287,11 +3296,144 @@ impl<P: PacketIo> Network<P> {
             self.now,
             FastPathExitReason::RxFallback,
         );
-        let blocked = self.fast_path_state_unsynced(core_slot);
+        let blocked = self.fast_path_keeps_from_stack(core_slot);
         if blocked {
             self.drop_ip(ntcp::DropReason::FastPathSyncPending, packet);
+            self.take_ack_for_parked(core_slot, packet);
         }
         blocked
+    }
+
+    /// `packet` is for a connection whose hand-over finds no memory, and is lost. But what it acknowledges
+    /// needs no memory any more. So that is retired where it lies, and the hand-over tried again, which
+    /// asks for less now.
+    #[cold]
+    #[inline(never)]
+    fn take_ack_for_parked(&mut self, core_slot: u32, packet: &[u8]) {
+        // A short frame is padded, so the IP header says where the packet ends.
+        let Some(tcp) = packet
+            .get(2..4)
+            .and_then(|len| packet.get(..usize::from(u16::from_be_bytes([len[0], len[1]]))))
+            .and_then(ntcp_ip::PlainTcp::parse)
+        else {
+            return;
+        };
+        let Some((acked_to, left)) = self.endpoint.fast_path_parked_ack(core_slot, tcp.ip(), tcp.payload()) else {
+            return;
+        };
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        if let Some(ring) = fast_path.retx_ring.as_mut() {
+            ring.retire_conn_acked(&mut fast_path.conn_tx_fifo[core_slot as usize], acked_to, left);
+        }
+        fast_path.retire_conn_chunk_acked(core_slot, acked_to, left);
+        // A timeout that waits for the hand-over was for what is acknowledged now. An ACK of ours stays due.
+        if fast_path.handoff.take_pto_flags(core_slot) == Some(true) {
+            fast_path.mark_handoff_pending(core_slot, true, true);
+        }
+        if matches!(self.sync_conn_fast_state_to_cold_at(core_slot, self.now), Ok(false))
+            && self.endpoint.fast_path_parked_hole(core_slot)
+        {
+            let _ = self.send_from_parked(core_slot, false);
+        }
+    }
+
+    /// The stack doesn't have the flights of a connection whose hand-over is refused, so their timer runs
+    /// here. The retries of the hand-over are close enough together to look at it.
+    #[cold]
+    #[inline(never)]
+    fn drive_parked_timer(&mut self, core_slot: u32, now: Instant) -> Result<()> {
+        let unsent = self.fast_path.as_ref().is_some_and(|r| r.conn_has_unsent_tx(core_slot));
+        match self.endpoint.fast_path_parked_timer(core_slot, unsent) {
+            ntcp::FastPathParkedTimer::Waits => {}
+            ntcp::FastPathParkedTimer::Due => self.send_from_parked(core_slot, true)?,
+            // It is closed, so this only lets go of what is still here.
+            ntcp::FastPathParkedTimer::Ended => {
+                let _ = self.sync_conn_fast_state_to_cold_at(core_slot, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends the first unacknowledged segment of a parked connection again, from where it lies, or an empty
+    /// one that its peer has to answer if nothing is in flight. If it can't leave now, the timer stays due.
+    #[cold]
+    #[inline(never)]
+    fn send_from_parked(&mut self, core_slot: u32, timeout: bool) -> Result<()> {
+        let idx = core_slot as usize;
+        let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot).copied() else {
+            return Ok(());
+        };
+        let Some(core) = self.endpoint.fast_path_connection_id(core_slot) else {
+            return Ok(());
+        };
+        let neigh_id = if hot.neigh_id != FAST_PATH_NONE_U16 && self.host.fast_path_egress_table().is_some() {
+            Some(hot.neigh_id)
+        } else {
+            self.prepare_fast_path_egress_for_grad(core, idx)
+        };
+        let Some(neigh_id) = neigh_id else {
+            return Ok(());
+        };
+        let tcp_len = if (hot.hot_flags & ntcp::FAST_PATH_FLAG_TIMESTAMPS) != 0 { 32 } else { 20 };
+        let headers = FAST_PATH_ETH_IPV4_LEN + tcp_len;
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        let mut frame = std::mem::take(&mut fast_path.handoff_payload_scratch);
+        frame.clear();
+        frame.resize(headers, 0);
+        if hot.has_flight() {
+            let fifo = fast_path.conn_tx_fifo[idx];
+            let first = fast_path
+                .retx_ring
+                .as_ref()
+                .filter(|_| !fifo.is_empty())
+                .map(|ring| ring.flight_slice(fifo.head))
+                .filter(|flight| flight.seq_start == hot.snd_una);
+            if let Some(flight) = first {
+                frame.extend_from_slice(flight.payload);
+            } else if !fast_path
+                .chunk_retx
+                .copy_first_segment(core_slot, hot.snd_una, &fast_path.chunk_pool, &mut frame)
+            {
+                fast_path.handoff_payload_scratch = frame;
+                return Ok(());
+            }
+        }
+        let len = (frame.len() - headers) as u16;
+        // The stack works on a report that the path takes less, once it has the connection.
+        if len != 0 && fast_path.handoff.has_pending_ptb(core_slot) {
+            fast_path.handoff_payload_scratch = frame;
+            return Ok(());
+        }
+        let mut tcp = [0u8; 32];
+        let fits = self.endpoint.fast_path_parked_header(core_slot, len, &mut tcp);
+        let Some(prefix) = self.host.fast_path_egress_table().filter(|_| fits).and_then(|table| table.get(neigh_id)) else {
+            self.fast_path.as_deref_mut().unwrap().handoff_payload_scratch = frame;
+            return Ok(());
+        };
+        write_eth_ipv4_hdr(&mut frame, prefix, hot.ipv4_dst, (20 + tcp_len) as u16 + len, false);
+        frame[FAST_PATH_ETH_IPV4_LEN..headers].copy_from_slice(&tcp[..tcp_len]);
+        let (head, payload) = frame.split_at_mut(headers);
+        complete_tcp_checksum_from_pseudo(&mut head[FAST_PATH_ETH_IPV4_LEN..], payload);
+        if frame.len() < 60 {
+            frame.resize(60, 0);
+        }
+        self.flush_fast_path_staged_only()?;
+        let sent = self.io.transmit(&frame);
+        frame.clear();
+        self.fast_path.as_deref_mut().unwrap().handoff_payload_scratch = frame;
+        match sent {
+            Ok(TxOutcome::Submitted) => {
+                self.endpoint.fast_path_parked_sent(core_slot, len, timeout);
+                count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, 1);
+                self.counters.transmitted += 1;
+                Ok(())
+            }
+            Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => {
+                self.counters.backend_backpressure += 1;
+                Ok(())
+            }
+            Err(error) => Err(self.stop_with_error(error)),
+        }
     }
 
     #[cold]
@@ -3454,6 +3596,8 @@ impl<P: PacketIo> Network<P> {
             steps -= 1;
             if self.sync_conn_fast_state_to_cold_at(core_slot, effective_now)? {
                 completed += 1;
+            } else {
+                self.drive_parked_timer(core_slot, effective_now)?;
             }
             if self
                 .fast_path
@@ -3667,6 +3811,10 @@ impl<P: PacketIo> Network<P> {
             (None, false)
         };
 
+        if pending_len == 0 && self.stay_with_unsent(core_slot, now) {
+            return Ok((false, false));
+        }
+
         // 2-5. Shared audited atomic handoff (`sync_core_slot_to_cold_with_chunks`):
         //      appends unread fast-RX frames to the stack's, injects live TX flights in sequence
         //      order, whichever store holds them, clears delack, syncs `HotFastPathConn` to cold,
@@ -3835,6 +3983,36 @@ impl<P: PacketIo> Network<P> {
         }
 
         Ok((true, promoted_in_sync))
+    }
+
+    /// A connection whose flights are all acknowledged may still have octets here that were never sent. If
+    /// the stack has no room for them, it stays on the fast path, which sends them from here, or goes back
+    /// there if it was parked, or waits parked until it can send. The hand-over stays pending: no write is
+    /// taken, and nobody hears of room, before the stack has the connection.
+    fn stay_with_unsent(&mut self, core_slot: u32, now: Instant) -> bool {
+        // Only the stack can work on a report that the path takes less.
+        if self.fast_path.as_ref().is_none_or(|r| !r.conn_has_unsent_tx(core_slot) || r.handoff.has_pending_ptb(core_slot)) {
+            return false;
+        }
+        let _ = self.endpoint.advance_clock(now);
+        if self.endpoint.fast_path_slot_hot(core_slot).is_some_and(|hot| hot.neigh_id == FAST_PATH_NONE_U16)
+            && self.endpoint.fast_path_slot_sync_pending(core_slot)
+            && let Some(core) = self.endpoint.fast_path_connection_id(core_slot)
+        {
+            let _ = self.prepare_fast_path_egress_for_grad(core, core_slot as usize);
+        }
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        let unsent = fast_path.conn_unsent_tx_len(core_slot);
+        match self.endpoint.fast_path_stay_with_unsent(core_slot, unsent) {
+            ntcp::FastPathUnsent::Leaves => return false,
+            ntcp::FastPathUnsent::Stays => {
+                fast_path.mark_handoff_pending(core_slot, false, false);
+                fast_path.wake_unsent(core_slot);
+            }
+            ntcp::FastPathUnsent::Waits => fast_path.mark_handoff_pending(core_slot, false, false),
+        }
+        self.record_handoff_blocked(now);
+        true
     }
 
     /// Stream chunk-backed `conn_unsent_tx[core_slot]` spans directly into cold
@@ -5219,12 +5397,13 @@ impl<P: PacketIo> Network<P> {
                 now,
                 FastPathExitReason::RxFallback,
             )?;
-            if !synced && self.fast_path_state_unsynced(core_slot) {
+            if !synced && self.fast_path_keeps_from_stack(core_slot) {
                 // Made here, not in the loop, which would have to keep it for every packet.
                 #[allow(unsafe_code)]
                 // SAFETY: the caller has just read the frame from this slot of the active burst.
                 let frame = unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
                 self.drop_received(ntcp::DropReason::FastPathSyncPending, frame);
+                self.take_ack_for_parked(core_slot, frame.get(14..).unwrap_or_default());
                 return Ok(true);
             }
         }
@@ -5736,11 +5915,12 @@ impl<P: PacketIo> Network<P> {
                     now,
                     FastPathExitReason::RxFallback,
                 )?
-                && self.fast_path_state_unsynced(core_slot)
+                && self.fast_path_keeps_from_stack(core_slot)
             {
                 // Cold handoff blocked: drop the incoming frame rather than
                 // delivering it to an unsynced cold `Connection`.
                 self.drop_received(ntcp::DropReason::FastPathSyncPending, &promoted);
+                self.take_ack_for_parked(core_slot, promoted.get(14..).unwrap_or_default());
                 return Ok(());
             }
         }
@@ -9326,7 +9506,7 @@ impl<P: PacketIo> Network<P> {
         if unsent_len == 0 {
             return UnsentTxStatus::Empty;
         }
-        if fast_path.is_handoff_pending(core_slot) {
+        if fast_path.is_handoff_pending(core_slot) && !self.endpoint.fast_path_stays_with_unsent(core_slot) {
             return UnsentTxStatus::Blocked;
         }
         let Some(limits) = self.endpoint.fast_path_tx_limits(core_slot, now) else {
