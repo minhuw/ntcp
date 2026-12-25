@@ -13439,6 +13439,25 @@ mod memory_wait_tests {
         assert!(!a.memory_pressure() && !is_waiting(&a, big) && a.memory_waiters.is_empty() && a.stream_writable(big, None) == Ok(false));
     }
 
+    /// The ledger counts segments, so a larger MSS makes room for a writer that it stopped, although nobody gives memory
+    /// back. A smaller one makes none.
+    #[test]
+    fn a_refused_writer_hears_of_the_room_that_a_larger_mss_makes() {
+        let (mut a, mut b, l) = endpoints();
+        let (writer, _) = connect(&mut a, &mut b, l, 40000);
+        assert_eq!(a.write(writer, &[1; 9]), Ok(9));
+        a.set_user_mss(writer, Some(4)).unwrap();
+        writable(&mut a, writer);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        assert!(taken(a.write(writer, &[2; 500])) != 0 && held(&a, writer) == 0 && is_waiting(&a, writer));
+        assert!(!writable(&mut a, writer));
+        a.set_user_mss(writer, Some(3)).unwrap();
+        assert!(held(&a, writer) == 0 && !writable(&mut a, writer));
+        a.set_user_mss(writer, None).unwrap();
+        assert!(held(&a, writer) != 0 && writable(&mut a, writer));
+        assert!(taken(a.write(writer, &[2; 500])) != 0);
+    }
+
     #[test]
     fn shared_buffer_memory_batches_wakes_growth_and_leave() {
         // 1) Batched publication, bounded lag, shared pressure, and drop leave.

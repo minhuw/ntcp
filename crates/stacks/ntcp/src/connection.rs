@@ -4964,8 +4964,25 @@ impl Connection {
 
     #[inline(always)]
     fn collapse_push_and_track(&mut self, pool: &mut TxPool, offset: usize, count: usize) {
+        let waits = self.waits_for_room(pool);
         self.send.collapse_push(pool, offset, count);
         self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+        self.tell_of_entry_room(pool, waits);
+    }
+
+    #[inline(always)]
+    fn waits_for_room(&self, pool: &TxPool) -> bool {
+        self.send_memory_waiting && self.allocated_send_room_in(pool) == 0
+    }
+
+    /// An output joins the entries that it sends as one, and splits one that it ends in, for which a full
+    /// list of them grows. Either can be the room that a writer waits for, and no memory comes back.
+    #[inline(always)]
+    fn tell_of_entry_room(&mut self, pool: &TxPool, waited: bool) {
+        if waited && !self.waits_for_room(pool) && self.stream_writable(None) {
+            self.send_backpressured = false;
+            self.events.raise_if(Signal::Writable, !self.shutdown);
+        }
     }
 
     #[cold]
@@ -5351,7 +5368,9 @@ impl Connection {
             self.last_timestamp_sent_at = Some(now);
         }
         if !push_at_end && flags & PSH != 0 {
+            let waits = self.waits_for_room(pool);
             self.send.collapse_push_in_place(pool, offset, count);
+            self.tell_of_entry_room(pool, waits);
         }
         self.commit_checked_time(now);
         self.last_output_ecn = ecn;
@@ -6672,7 +6691,8 @@ impl Connection {
         }
         let old_mss = self.mss as u32;
         let decreased = effective < self.mss;
-        let blocked = !self.stream_writable(None);
+        // The ledger counts segments, so larger ones are room for a writer that waits for memory.
+        let blocked = !self.stream_writable(None) || self.send_memory_waiting && !decreased;
         self.mss = effective;
         self.refresh_send_space();
         if blocked && self.stream_writable(None) {

@@ -612,3 +612,39 @@ fn a_device_that_is_gone_stops_the_network() {
     assert!(pair.client.failure().is_some() && pair.client.next_deadline().is_none());
     assert!(matches!(drain_events(&mut pair.client)[..], [Event::NetworkStopped, Event::Closed { connection, .. }] if connection == client));
 }
+
+/// Memory is short, and a writer of many pieces is refused because the list of them can't grow. The next drive makes room
+/// in that list, although nobody gives memory back: small pieces leave as one and are joined, and where a segment ends
+/// within a piece that lies apart from the next, the list grows. The writer hears of the room at once.
+#[test]
+fn a_refused_writer_hears_of_the_room_that_a_drive_makes() {
+    for (shared, piece) in [(false, 10), (true, 1_000)] {
+        let connect = |cap: Option<usize>| {
+            let mut pair = Pair::with_cfg(|c| {
+                (c.tcp.connection.send_capacity, c.tcp.connection.send_capacity_max) = (262_144, 0);
+                if let Some(cap) = cap {
+                    (c.tcp.max_buffer_bytes, c.tcp.buffer_pressure_bytes, c.tcp.buffer_low_bytes) = (cap, Some(cap), Some(cap - 1));
+                }
+            });
+            let (_, server) = pair.connect_drained(true);
+            write_ok(&mut pair.server, server, b"keeps a chunk open");
+            (pair, server)
+        };
+        let idle = connect(None).0.server.stack_counters().buffer_bytes;
+        let mut told = 0;
+        for spare in (1_000..=20_000).step_by(500) {
+            let (mut pair, server) = connect(Some(idle + spare));
+            let write = |net: &mut Network<Wire>| match shared {
+                false => net.try_write(server, &vec![1; piece], WriteOptions::default()),
+                true => net.try_write_shared(server, &mut Payload::from_vec(vec![1; piece])),
+            };
+            let mut taken = 0;
+            while let Ok(receipt) = write(&mut pair.server) { taken += receipt.accepted; }
+            pair.server.drive_step(pair.now + 1, BUDGET64);
+            let hears = drain_events(&mut pair.server).contains(&Event::Writable(server));
+            assert_eq!(write(&mut pair.server).is_ok(), hears, "shared: {shared}, {spare} to spare, {taken} taken");
+            told += usize::from(hears);
+        }
+        assert!(told > 10, "shared: {shared}, told {told}");
+    }
+}
