@@ -1567,15 +1567,15 @@ mod tests {
         assert_eq!(starts(&[0, 200, 100, 300]), [0, 100, 200, 300]);
     }
 
-    /// Which store holds a flight is the writer's choice and says nothing about its age. No writer
-    /// puts a small flight into the ring behind chunk flights any more, so the test moves it there.
-    #[test]
-    fn handoff_takes_flights_by_sequence_whichever_store_holds_them() {
+    /// A server that has a burst in flight in chunks and a small reply behind it in the ring, all of it lost. Which
+    /// store holds a flight is the writer's choice and says nothing about its age. No writer puts a small flight
+    /// into the ring behind chunk flights any more, so this moves it there. Gives what was sent.
+    fn a_young_flight_in_the_ring(port: u16) -> (crate::test_support::FastPathHarness, Vec<u8>) {
         use crate::test_support::{FastPathHarness, Stepped, dpdk_tso_caps, make_pattern};
         use crate::WriteOptions;
 
-        let mut h = FastPathHarness::stage2(1500, 4096, 32, Some(dpdk_tso_caps()), true, |_| {}, |_| {}, 7592);
-        let (pool, core, cs) = (h.server_pool.clone().unwrap(), h.server_core(), h.server_core_slot());
+        let mut h = FastPathHarness::stage2(1500, 4096, 32, Some(dpdk_tso_caps()), true, |_| {}, |_| {}, port);
+        let cs = h.server_core_slot();
         let (burst, reply) = (make_pattern(5_792, 13, 2), make_pattern(300, 7, 1));
         for data in [&burst, &reply] {
             assert_eq!(h.server.try_write(h.s, data, WriteOptions::default()).unwrap().accepted, data.len());
@@ -1599,11 +1599,30 @@ mod tests {
             fp.chunk_retx.conn_fifos[cs as usize].bytes -= reply.len();
             fp.chunk_retx.retire_node(last, &mut fp.chunk_pool);
         }
+        (h, [burst, reply].concat())
+    }
 
+    #[test]
+    fn handoff_takes_flights_by_sequence_whichever_store_holds_them() {
+        let (mut h, data) = a_young_flight_in_the_ring(7592);
+        let (pool, core) = (h.server_pool.clone().unwrap(), h.server_core());
         assert!(h.server.sync_fast_path_conn_to_cold(core), "handoff refused");
         let fp = h.server.fast_path.as_ref().unwrap();
         assert_eq!((fp.retx_ring.live_count(), fp.chunk_retx.live_count()), (0, 0));
-        h.pump_server_to_client(&[burst, reply].concat(), 80, 20_000);
+        h.pump_server_to_client(&data, 80, 20_000);
+        drop(h);
+        assert_eq!(pool.live(), 0);
+    }
+
+    /// Without memory in the stack the first segment is sent again from here, and the holes behind it. A younger
+    /// flight in the ring must not take its place: its octets would arrive under the wrong number.
+    #[test]
+    fn a_resend_takes_the_oldest_flight_whichever_store_holds_it() {
+        let (mut h, data) = a_young_flight_in_the_ring(7593);
+        let (pool, core) = (h.server_pool.clone().unwrap(), h.server_core());
+        h.server.endpoint.set_embedding_charge(h.server.config.tcp.max_buffer_bytes);
+        assert!(!h.server.sync_fast_path_conn_to_cold(core), "there was memory");
+        h.pump_server_to_client(&data, 400, 1_000);
         drop(h);
         assert_eq!(pool.live(), 0);
     }

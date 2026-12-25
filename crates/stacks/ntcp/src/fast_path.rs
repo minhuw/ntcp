@@ -5575,6 +5575,27 @@ mod tests {
         }
     }
 
+    /// Each question that brings no window doubles the time to the next one, as with the probes of the stack,
+    /// also if it is answered.
+    #[test]
+    fn a_parked_connection_asks_less_and_less_often() {
+        use FastPathParkedTimer::{Due, Waits};
+        let (mut fx, _, nxt) = parked_with_two_flights();
+        let ack = build_cli_seg(fx.c_seq, nxt, ACK, 0, Some((fx.hot().ts_recent, 0)), &[]);
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((nxt, 0)));
+        assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, 100_000), FastPathUnsent::Waits);
+        let rto = fx.srv.fast_path_rto_ticks_for(&fx.hot());
+        for doubled in 0..5 {
+            for (ticks, due) in [((rto << doubled) - 1, Waits), (1, Due)] {
+                fx.t += ticks;
+                fx.srv.advance_clock(fx.t).unwrap();
+                assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, true), due, "after {doubled} questions");
+            }
+            fx.srv.fast_path_parked_sent(fx.slot, 0, true);
+            assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((nxt, 0)));
+        }
+    }
+
     /// A partial ACK shows the next hole only if it can be the answer to the resend. However often the RTO
     /// is doubled, it stays below a minute, and a segment that the path no longer takes isn't sent.
     #[test]
@@ -5691,6 +5712,9 @@ mod tests {
             let (from, to, _) = fx.tx(64);
             let (sent, times) = (fx.t, if timed { 1 } else { 4 });
             assert!(!fx.srv.fast_path_parked_header(fx.slot, 64, &mut hdr), "not parked");
+            let before = (fx.meta().cwnd, fx.srv.loss_counters());
+            fx.srv.fast_path_parked_sent(fx.slot, 64, true);
+            assert_eq!((fx.meta().cwnd, fx.srv.loss_counters()), before, "not parked");
             if direct {
                 fx.srv.config.max_buffer_bytes = 1 << 30;
                 let rto = fx.srv.fast_path_rto_ticks_for(&fx.hot());

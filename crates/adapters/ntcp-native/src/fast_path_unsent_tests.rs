@@ -1837,7 +1837,7 @@ fn a_small_write_gets_on_while_the_budget_stays_full() {
     send(&mut h, s, b"one");
     h.server.write_whole(s, b"two", WriteOptions::default());
     let now = h.now;
-    h.server.push(s, now).unwrap();
+    h.server.push_step(s, now);
     assert!(fast_ok(&h, s) && h.to_client.borrow().len() == 1);
     h.server.endpoint.set_embedding_charge(FULL);
     assert!(h.server.set_nodelay(s, true).is_err());
@@ -2046,6 +2046,34 @@ fn a_sender_without_memory_asks_for_a_window() {
         let took = arrive_without_memory(&mut h, &pairs, &data, got, 2_000);
         assert!(lose || took < 100, "{took} ms");
     }
+}
+
+/// The device refuses what an application pushes, and the stack has no room for it. The caller sleeps until a
+/// frame arrives or something comes due, and the peer has nothing to say, so only the next try wakes it.
+#[test]
+fn a_sender_without_memory_wakes_its_caller_to_try_again() {
+    let data = make_pattern(20_000, 7, 3);
+    let (mut h, _) = pairs(1, 7_942, |_| {}, |cfg| (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL)));
+    let (s, start) = (h.s, h.now);
+    h.server.write_whole(s, &data, WriteOptions::default());
+    // Less room than the data takes, but no pressure, which would have parked the connection before.
+    h.server.endpoint.set_embedding_charge(FULL - h.server.endpoint.buffer_bytes() - 8_192);
+    assert!(fast_ok(&h, s));
+    h.server_stats.fast_path_tx_reject_remaining.set(1);
+    h.server.push_step(s, start);
+    assert!(!fast_ok(&h, s) && unsent(&h, s) == data.len() && h.to_client.borrow().is_empty());
+    let mut got = Vec::new();
+    while got.len() < data.len() {
+        if h.to_server.borrow().is_empty() {
+            h.now = h.server.next_deadline().expect("nobody wakes the caller").max(h.now);
+        }
+        assert!(h.now - start < us_to_ticks(&h.server, 50_000), "{} of {}", got.len(), data.len());
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+        deliver(&mut h);
+        got.extend(h.read_client_str());
+    }
+    assert!(got == data);
 }
 
 /// The application of the peer pauses for longer than the user timeout. What is left of its window has no room
