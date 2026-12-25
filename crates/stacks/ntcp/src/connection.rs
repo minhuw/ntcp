@@ -42,6 +42,8 @@ pub(crate) const PAWS_RECENT_EXPIRY_US: u64 = 2_147_000_000;
 pub(crate) const PEER_TS_RECENT_IDLE_US: u64 = 24 * 86_400 * 1_000_000;
 
 const ACK_TIMEOUT_FLOOR_US: u64 = 40_000;
+/// Between two answers to refused segments without data, as Linux's tcp_invalid_ratelimit by default.
+const REFUSED_ACK_INTERVAL_US: u64 = 500_000;
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.2.1
 //# The override
 //# timeout should be in the range 0.1 - 1.0 seconds.
@@ -1284,6 +1286,8 @@ pub(crate) struct ConnectionCold {
     keepalive: Option<KeepaliveConfig>,
     challenge_ack_start: Option<Instant>,
     challenge_ack_sent: u32,
+    /// Until then no other refused segment that carries nothing is answered.
+    refused_quiet_until: Instant,
     rcv_up: Option<u64>,
     local_resource: Option<LocalResource>,
     last_pmtu_output: Option<(Seq, Seq)>,
@@ -1871,7 +1875,7 @@ const _: () = {
     use core::mem::{align_of, size_of};
     assert!(align_of::<Connection>() == 64);
     assert!(size_of::<Connection>() <= 2752);
-    assert!(size_of::<ConnectionCold>() <= 3200);
+    assert!(size_of::<ConnectionCold>() <= 3264);
 };
 
 #[cfg(test)]
@@ -2153,7 +2157,7 @@ impl Connection {
                 iw_setup_loss_pending: false, retransmit_burst: None,
                 growth_dupack_bytes: 0, ecn_backoff: None, ecn_ce_end: None,
                 shrink_unanswered_since: None, keepalive_probes: 0, keepalive: config.keepalive,
-                challenge_ack_start: None, challenge_ack_sent: 0, rcv_up: None, local_resource: None,
+                challenge_ack_start: None, challenge_ack_sent: 0, refused_quiet_until: 0, rcv_up: None, local_resource: None,
                 last_pmtu_output: None, last_pmtu_deferred: false, last_discovery: None, reserved_ledger: None,
                 reserved_retransmit_counts: None, user_mss: config.user_mss, config_mss: config.mss,
                 receive_ip_payload_limit, initial_window, pmtud_policy, route_advice_pending: false,
@@ -7714,6 +7718,27 @@ impl Connection {
         self.ack_deadline = None;
     }
 
+    /// Answers a segment that is refused for its sequence number or its timestamp, and tells whether
+    /// it did. Two ends that refuse each other's ACKs would answer each other for ever, so of the
+    /// `limited` ones, which carry nothing, one is answered in `REFUSED_ACK_INTERVAL_US`.
+    #[cold]
+    #[inline(never)]
+    fn answer_refused(&mut self, limited: bool) -> bool {
+        if limited {
+            if self.now < self.cold.refused_quiet_until {
+                self.refresh_work = true;
+                return false;
+            }
+            let interval = self.config.timebase.ticks_from_us(REFUSED_ACK_INTERVAL_US);
+            self.cold.refused_quiet_until = self.now.saturating_add(interval);
+        }
+        self.immediate_ack();
+        if self.synchronized() {
+            self.empty_ack_pending = true;
+        }
+        true
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc5961#section-7
     //= reason=Validated nonzero per-connection count/interval tunables; caller-clock fixed windows, bounded successful-output counters, coalescing and transactional encode. No shared challenge counter; held erratum 4772 is considered, not treated as verified normative text.
     //# 2) The values for both the time and number of ACKs SHOULD be tunable
@@ -10596,7 +10621,7 @@ impl Connection {
     //= reason=ACK-only/text without SYN cannot establish a SYN-SENT connection.
     //# Fifth, if neither of the SYN or RST bits is set, then drop the segment and return.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
-    //= reason=Rejected input leaves receive state unchanged and replies with current ACK; invalid RST is silent.
+    //= reason=Rejected input leaves receive state unchanged and replies with current ACK; invalid RST is silent. What carries nothing and lies beyond the window is answered once in 500 ms, see section 3.5.2 below.
     //# If an incoming segment is not acceptable, an acknowledgment should be sent in reply
     //# (unless the RST bit is set, if so drop the segment and return):
     //# <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK> o After sending the acknowledgment, drop the
@@ -11343,7 +11368,7 @@ impl Connection {
         //# clock or timestamp value associated with the connection whenever
         //# TS.Recent is updated, for example.
         //= https://www.rfc-editor.org/rfc/rfc7323#section-5.3
-        //= reason=R1 stale negotiated non-RST schedules immediate ACK and returns without accepting data; missing TS is silent per section 3.2.
+        //= reason=R1 stale negotiated non-RST schedules immediate ACK and returns without accepting data; one that carries nothing is answered once in 500 ms, as in Linux. Missing TS is silent per section 3.2.
         //# Send an acknowledgment in reply as specified in Section 3.9
         //# of [RFC0793], page 69, and drop the segment.
         //= https://www.rfc-editor.org/rfc/rfc7323#section-5.5
@@ -11401,9 +11426,10 @@ impl Connection {
                     self.challenge_ack();
                     self.dropped = Some(DropReason::TcpInvalidSyn);
                 } else {
-                    self.immediate_ack();
-                    if self.synchronized() {
-                        self.empty_ack_pending = true;
+                    // A probe carries the time it is sent, so that none waits for this answer.
+                    let empty = segment.payload.is_empty() && h.flags & (SYN | FIN) == 0;
+                    if !self.answer_refused(empty) {
+                        self.cold.loss_events.acks_skipped_paws += 1;
                     }
                     self.dropped = Some(DropReason::TcpRfc7323Paws);
                 }
@@ -11787,9 +11813,11 @@ impl Connection {
                     self.syn_pending = true;
                     return Ok(());
                 }
-                self.immediate_ack();
-                if self.synchronized() {
-                    self.empty_ack_pending = true;
+                // What is old gets its answer every time: a probe of a closed window waits for it, and so
+                // does a keepalive.
+                let limited = len == 0 && seq.after(next);
+                if !self.answer_refused(limited) {
+                    self.cold.loss_events.acks_skipped_seq += 1;
                 }
             }
             self.dropped = Some(if h.flags & RST != 0 {
@@ -17982,6 +18010,7 @@ impl Connection {
         let mut startup_room = 0;
         let reset = if STREAM { None } else { self.pending_rst };
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2
+        //= reason=Deliberate difference, as in Linux's tcp_oow_rate_limited: of the segments that carry nothing and lie beyond the window or have an old timestamp, one in 500 ms is answered. Two ends that refuse each other's ACKs would answer each other for ever. What carries data, and what is old by its sequence number, is answered every time. The "must" is no RFC 2119 keyword.
         //# 3. If the connection is in a synchronized state (ESTABLISHED, FIN-WAIT-1,
         //# FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), any unacceptable
         //# segment (out-of-window sequence number or unacceptable acknowledgment

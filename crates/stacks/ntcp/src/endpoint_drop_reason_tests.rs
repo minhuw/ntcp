@@ -101,3 +101,19 @@ fn endpoint_drop_reasons_wire_policy_state_time_wait_egress_and_feed() {
     assert_eq!((ev.reason, ev.at, ev.len, ev.subject), (D::TcpInvalidSyn, 3_000, 32, DropSubject::Transport { protocol: 6, source: local, destination: remote }));
     assert!(p.b.drops_mut().take_event().is_some() && p.b.drops_mut().take_event().is_none() && (p.b.drops().feed_lost(), p.b.drop_counts()[D::TcpInvalidSyn]) == (1, 3));
 }
+
+// An ACK that is refused and gets no answer leaves the endpoint nothing to send, but its count
+// arrives all the same. Both kinds share one answer in 500 ms.
+#[test]
+fn refused_acks_without_an_answer_are_counted() {
+    let mut p = Pair::new(); packets(&mut p.b, 3_000);
+    for skipped in 0..3 {
+        assert_eq!(p.with(|h| h.sequence = h.sequence.wrapping_add(1 << 20), &[]), [DropReason::TcpInvalidSequence]);
+        assert_eq!(packets(&mut p.b, 3_000).len(), usize::from(skipped == 0));
+        assert_eq!(p.b.loss_counters().acks_skipped_seq, skipped);
+    }
+    let old = seg_bytes(p.next, Some((p.ts.0.wrapping_sub(10_000), p.ts.1)), &[]);
+    assert_eq!((p.input_b(&old), packets(&mut p.b, 3_000).len()), (vec![DropReason::TcpRfc7323Paws], 0));
+    let counts = p.b.loss_counters();
+    assert_eq!((counts.acks_skipped_seq, counts.acks_skipped_paws), (2, 1));
+}

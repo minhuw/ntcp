@@ -70,6 +70,13 @@ pub struct LossCounters {
     /// LINUX_MIB_TCPDSACKOFORECV). A D-SACK after a retransmission shows
     /// the retransmission, or its original, spurious.
     pub dsack_received: u64,
+    /// Segments without data that were refused for their sequence number and not answered, because
+    /// another such answer went out less than 500 ms before: Linux's TCPACKSkippedSeq
+    /// (LINUX_MIB_TCPACKSKIPPEDSEQ). Many of them are the sign of an ACK loop.
+    pub acks_skipped_seq: u64,
+    /// The same for segments refused for an old timestamp (RFC 7323 PAWS): Linux's TCPACKSkippedPAWS
+    /// (LINUX_MIB_TCPACKSKIPPEDPAWS).
+    pub acks_skipped_paws: u64,
     /// Congestion control undos performed after F-RTO (RFC 5682 §2/§3)
     /// detected a spurious retransmission timeout and RFC 4015 §3 Step 9
     /// restored congestion state: Linux's TCPSpuriousRTOs
@@ -92,6 +99,8 @@ impl LossCounters {
         self.sack_recoveries += other.sack_recoveries;
         self.reno_recoveries += other.reno_recoveries;
         self.dsack_received += other.dsack_received;
+        self.acks_skipped_seq += other.acks_skipped_seq;
+        self.acks_skipped_paws += other.acks_skipped_paws;
         self.spurious_rto_undos += other.spurious_rto_undos;
         self.dsack_undos += other.dsack_undos;
     }

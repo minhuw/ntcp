@@ -372,6 +372,10 @@ pub struct Counters {
     pub sack_recoveries: u64,
     pub reno_recoveries: u64,
     pub dsack_received: u64,
+    /// Refused segments without data left unanswered, by sequence number and by timestamp (PAWS):
+    /// `TCPACKSkippedSeq` and `TCPACKSkippedPAWS`.
+    pub acks_skipped_seq: u64,
+    pub acks_skipped_paws: u64,
     /// Writes throttled by the buffer budget or allocator (`sk_stream_wait_memory`).
     pub memory_throttled_writes: u64,
     /// Buffer memory charge and pressure counters (group-wide when sharing buffer memory).

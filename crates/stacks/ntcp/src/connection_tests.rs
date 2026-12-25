@@ -501,6 +501,9 @@ mod ecn_prr;
 #[path = "connection_tier1_standards_tests.rs"]
 mod tier1_standards;
 
+#[path = "connection_refused_segment_tests.rs"]
+mod refused_segments;
+
 #[test]
 fn transport_info_ecn_epochs_and_fin_completion() {
     for (enabled, timeout) in [(false, false), (true, false), (true, true)] {

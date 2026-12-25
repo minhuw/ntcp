@@ -1048,7 +1048,7 @@
       "section": "5.3",
       "quote": "Send an acknowledgment in reply as specified in Section 3.9 of [RFC0793], page 69, and drop the segment.",
       "status": "covered",
-      "reason": "On R1 failure, Connection::input_slow (connection.rs:10839-10850) schedules an immediate empty ACK (or RFC 5961 challenge ACK for synchronized non-handshake SYN), records DropReason::TcpRfc7323Paws, and drops the segment without mutating receive/ACK state; time_wait::Record::input (time_wait.rs:92-95) sets ack_pending = true (or challenge for SYN) and returns Input::Dropped(DropReason::TcpRfc7323TwPaws). Verified in connection_tests.rs::timestamps_paws_echo_order_wrap_idle_and_rst_exemption and endpoint_time_wait_tests.rs:33-37.",
+      "reason": "On R1 failure, Connection::input_slow (connection.rs:10839-10850) schedules an immediate empty ACK (or RFC 5961 challenge ACK for synchronized non-handshake SYN), records DropReason::TcpRfc7323Paws, and drops the segment without mutating receive/ACK state; time_wait::Record::input (time_wait.rs:92-95) sets ack_pending = true (or challenge for SYN) and returns Input::Dropped(DropReason::TcpRfc7323TwPaws). Verified in connection_tests.rs::timestamps_paws_echo_order_wrap_idle_and_rst_exemption and endpoint_time_wait_tests.rs:33-37. Deliberate difference, as in Linux: a segment that carries nothing is answered at most once in 500 ms (refused_acks_are_answered_twice_a_second).",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-5.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::let recent_valid = now.saturating_sub(self.ts_recent_at)",

@@ -1249,6 +1249,8 @@ impl<P: PacketIo> Network<P> {
             sack_recoveries: loss.sack_recoveries,
             reno_recoveries: loss.reno_recoveries,
             dsack_received: loss.dsack_received,
+            acks_skipped_seq: loss.acks_skipped_seq,
+            acks_skipped_paws: loss.acks_skipped_paws,
             buffer_bytes: memory.buffer_bytes,
             memory_pressure: memory.memory_pressure,
             memory_pressures: memory.memory_pressures,

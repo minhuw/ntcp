@@ -2848,7 +2848,7 @@ fn congestion_undo_is_lazily_boxed_with_zero_steady_state_overhead() {
         core::mem::size_of::<usize>()
     );
     assert!(
-        core::mem::size_of::<crate::connection::ConnectionCold>() <= 3200,
+        core::mem::size_of::<crate::connection::ConnectionCold>() <= 3264,
         "ConnectionCold must stay compact without inline 64-entry undo array (got {} B)",
         core::mem::size_of::<crate::connection::ConnectionCold>()
     );

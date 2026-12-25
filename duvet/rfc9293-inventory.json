@@ -1289,7 +1289,7 @@
       "section": "3.5.2",
       "quote": "3. If the connection is in a synchronized state (ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), any unacceptable segment (out-of-window sequence number or unacceptable acknowledgment number) must be responded to with an empty acknowledgment segment (without any user data) containing the current send sequence number and an acknowledgment indicating the next sequence number expected to be received, and the connection remains in the same state.",
       "status": "covered",
-      "reason": "In all synchronized states (ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), unacceptable out-of-window sequence numbers and unacceptable ACKs set challenge_ack_pending so plan_output emits an empty <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK> without coalescing queued user data or pending retransmissions and preserves connection state (with RFC 5961 challenge-ACK throttling for unacceptable ACKs and out-of-window RST silence per Section 3.10.7.4), verified across all synchronized states and sequence wrap by synchronized_unacceptable_segments_emit_empty_ack_without_user_data_or_retransmit.",
+      "reason": "In all synchronized states (ESTABLISHED, FIN-WAIT-1, FIN-WAIT-2, CLOSE-WAIT, CLOSING, LAST-ACK, TIME-WAIT), unacceptable out-of-window sequence numbers and unacceptable ACKs set challenge_ack_pending so plan_output emits an empty <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK> without coalescing queued user data or pending retransmissions and preserves connection state (with RFC 5961 challenge-ACK throttling for unacceptable ACKs and out-of-window RST silence per Section 3.10.7.4), verified across all synchronized states and sequence wrap by synchronized_unacceptable_segments_emit_empty_ack_without_user_data_or_retransmit. Deliberate difference, as in Linux (tcp_oow_rate_limited): of the refused segments that carry nothing and lie beyond the window or have an old timestamp, one in 500 ms is answered (refused_acks_are_answered_twice_a_second).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.5.2",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::let challenge = !STREAM && reset.is_none() && self.challenge_ack_pending;",
@@ -5741,7 +5741,7 @@
       "section": "3.10.7.4",
       "quote": "If an incoming segment is not acceptable, an acknowledgment should be sent in reply (unless the RST bit is set, if so drop the segment and return): <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK> o After sending the acknowledgment, drop the unacceptable segment and return.",
       "status": "covered",
-      "reason": "Rejected input leaves receive state unchanged and replies with current ACK; invalid RST is silent.",
+      "reason": "Rejected input leaves receive state unchanged and replies with current ACK; invalid RST is silent. Deliberate difference, as in Linux (tcp_oow_rate_limited): of the refused segments that carry nothing and lie beyond the window or have an old timestamp, one in 500 ms is answered (refused_acks_are_answered_twice_a_second).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::pub(crate) fn input_with_traffic_class(",
