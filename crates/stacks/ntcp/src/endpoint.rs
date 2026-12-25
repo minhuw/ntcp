@@ -9202,6 +9202,8 @@ impl Endpoint {
     pub fn reuse_address(&self, id: ConnectionId) -> Result<bool, EndpointError> {
         Ok(self.retained_slot(id)?.reuse_address)
     }
+    #[cfg(test)]
+    pub(crate) fn isns(&self, id: ConnectionId) -> (u32, Option<u32>) { self.slot(id).unwrap().connection.isns() }
     pub fn close_reason(
         &self,
         id: ConnectionId,
