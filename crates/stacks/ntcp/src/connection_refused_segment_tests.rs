@@ -502,3 +502,91 @@ fn a_repeated_fin_ends_closing_and_last_ack() {
         }
     }
 }
+
+// An old timestamp on a segment with data or a FIN is answered each time, since the peer repeats it
+// until it is.
+#[test]
+fn a_fin_with_an_old_timestamp_is_answered_each_time() {
+    let mut r = Receiver::new(ConnectionConfig { timestamps: true, ..config(8_192, 1_000) });
+    let old = Some((r.end.ts_recent.wrapping_sub(1), 0));
+    for now in [100, 200, 300] {
+        timestamp_input(&mut r.end, now, r.next, r.una, ACK | FIN, old, b"");
+        assert_eq!(answers(&mut r.end, now).len(), 1);
+    }
+    assert_eq!(r.end.state(), State::Established);
+}
+
+// The guards of RFC 5961 and RFC 9293 hold for a refused segment too: an ACK number below what can
+// still come in, or a reset, tells nothing, not even that the peer is alive.
+#[test]
+fn a_refused_segment_that_proves_nothing_changes_nothing() {
+    for (ack, flags, sent) in [(-70_000, ACK, 1), (501, ACK, 1), (500, ACK | RST, 0)] {
+        let mut r = Receiver::new(ConnectionConfig { delayed_ack_us: 0, ..config(2_000, 1_000) });
+        let (first, una) = (r.next, r.una);
+        r.input(first, una, ACK, &[2; 100]);
+        assert_eq!(r.answers().len(), 1);
+        let before = r.end.last_received;
+        r.input(first, una.wrapping_add(ack as u32), flags, &[2; 100]);
+        assert_eq!((r.end.last_received, r.end.snd_una, r.end.flight()), (before, una, 500));
+        assert_eq!(r.answers().len(), sent);
+    }
+}
+
+// Before the handshake is through, an ACK on an old segment does not take the SYN off the send queue
+// behind the back of the connection.
+#[test]
+fn an_old_segment_does_not_acknowledge_the_syn_alone() {
+    let mut a = Connection::active(tuple(), config(8_192, 1_000), 1_000, 0).unwrap();
+    let syn = packet(&mut a, 0);
+    let mut b = Connection::passive(reverse(tuple()), config(8_192, 1_000), 9_000, 1, &seg_a(&syn)).unwrap();
+    packet(&mut b, 1);
+    let (next, una, ack) = (b.receive.next(), b.snd_una, b.snd_nxt);
+    inject(&mut b, 2, next.wrapping_add(0u32.wrapping_sub(5)), ack, ACK, 1_000, b"hello");
+    assert_eq!((b.state(), b.snd_una), (State::SynReceived, una));
+    inject(&mut b, 3, next, ack, ACK, 1_000, b"");
+    assert_eq!((b.state(), b.snd_una, b.take_events().connected), (State::Established, ack, true));
+}
+
+// For the sender's side it makes no difference whether an ACK comes with new data or with data that
+// is refused as old: liveness, timers, congestion response and corked data come out the same.
+#[test]
+fn the_ack_of_a_refused_segment_does_all_that_an_ack_does() {
+    let (idle_us, interval_us) = (9_000_000, 1_000_000);
+    let keepalive = Some(KeepaliveConfig { idle_us, interval_us, probes: 3, send_garbage: false });
+    for (ack, flags, accecn) in [
+        (300, ACK, false),
+        (500, ACK, false),
+        (0, ACK, false),
+        (300, ACK | wire::ECE, false),
+        (300, ACK | wire::ECE, true),
+    ] {
+        let run = |repeated: bool| {
+            let mut r = Receiver::new(ConnectionConfig {
+                delayed_ack_us: 0,
+                nagle: false,
+                ecn: true,
+                accecn,
+                keepalive,
+                ..config(8_192, 1_000)
+            });
+            let (first, una) = (r.next, r.una);
+            r.input(first, una, ACK, &[2; 100]);
+            r.answers();
+            let corked = |c: &mut Connection, pool: &mut _| {
+                c.queue_write_in(pool, &[3; 50], false, true, false, None)
+            };
+            assert_eq!(r.end.with_local_tx(corked), Ok(50));
+            r.end.cold.keepalive_probes = 2;
+            let cwnd = r.end.congestion.cwnd();
+            let seq = if repeated { first } else { first.wrapping_add(100) };
+            r.input(seq, una.wrapping_add(ack), flags, &[2; 100]);
+            assert_eq!(r.end.dropped.is_some(), repeated);
+            let c = &r.end;
+            assert_eq!(c.congestion.cwnd() < cwnd, flags != ACK);
+            let timers = (c.rto_deadline, c.loss_timer, c.keepalive_deadline, c.cork_deadline);
+            let state = (c.snd_una, c.last_received, c.cold.keepalive_probes, c.duplicate_acks);
+            (state, timers, c.congestion.cwnd(), c.cork_flush)
+        };
+        assert_eq!(run(false), run(true), "ack {ack} flags {flags:#x} accecn {accecn}");
+    }
+}
