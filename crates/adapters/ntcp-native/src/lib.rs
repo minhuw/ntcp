@@ -2936,11 +2936,15 @@ impl<P: PacketIo> Network<P> {
     }
     // The endpoint's events into the network's queues. An endpoint without
     // any (`Endpoint::has_events`) gives none until another call changes it.
+    // Returns whether it still holds some: a full queue of network-wide events
+    // takes no more.
     #[inline]
-    fn collect_core_events(&mut self) {
-        if self.endpoint.has_events() {
-            self.collect_events_pass::<false, false>();
+    fn collect_core_events(&mut self) -> bool {
+        if !self.endpoint.has_events() {
+            return false;
         }
+        self.collect_events_pass::<false, false>();
+        self.endpoint.has_events()
     }
 
     #[inline]
@@ -3201,7 +3205,7 @@ impl<P: PacketIo> Network<P> {
         out: &mut [Event<C>],
         target: impl Fn(Option<RecordKey>, ConnId) -> C + Copy,
     ) -> DrainReport {
-        self.collect_core_events();
+        let held_back = self.collect_core_events();
         self.check_live();
         // All that is queued now is given, or `more` tells of it.
         self.told = self.ready.queued;
@@ -3250,7 +3254,8 @@ impl<P: PacketIo> Network<P> {
             out[written] = event;
             written += 1;
         }
-        let more = !self.ready.is_empty();
+        // No network-wide event is left, so the next drain has room for what the endpoint held back.
+        let more = !self.ready.is_empty() || held_back;
         if !more {
             self.check_ready();
         }
@@ -3270,9 +3275,10 @@ impl<P: PacketIo> Network<P> {
         }
     }
     // The full-scan form of the ready queue, for debug builds: when a drain
-    // leaves nothing queued, no live connection or listener has an event a
-    // refresh would raise, save those the core still holds.
+    // leaves nothing queued, the core holds no event back, and no live
+    // connection or listener has one that a refresh would raise.
     fn check_ready(&self) {
+        debug_assert!(!self.endpoint.has_events(), "the core holds an event back");
         if !cfg!(debug_assertions) || self.stopped {
             return;
         }
@@ -3339,10 +3345,21 @@ impl<P: PacketIo> Network<P> {
         }
         false
     }
+    /// Drains up to `out.len()` TX timestamps that are ready, also while events wait for
+    /// `drain_events`. `more` speaks of timestamps only.
     pub fn drain_timestamps(&mut self, out: &mut [TimestampEvent]) -> DrainReport {
         // Observations that became ready since the last drive are announced
         // by their connections' events.
-        self.collect_core_events();
+        if self.collect_core_events() {
+            core::hint::cold_path();
+            // Only drain_events empties the full queue that holds the announcements back. So each
+            // connection that waits for timestamps is asked.
+            for &slot in &self.live_connections {
+                if self.connections[slot].value.as_ref().is_some_and(|c| c.trace_count != 0) {
+                    self.stamped.push(slot);
+                }
+            }
+        }
         let mut written = 0;
         while written < out.len() && self.stage_timestamp() {
             let event = self.staged_timestamp.take().unwrap();

@@ -268,6 +268,7 @@ pub struct TimestampEvent {
 #[must_use = "tells how many entries were taken, and whether more wait"]
 pub struct DrainReport {
     pub written: usize,
+    /// There can be more, so drain again. False says that the same drain has nothing left to give.
     pub more: bool,
 }
 

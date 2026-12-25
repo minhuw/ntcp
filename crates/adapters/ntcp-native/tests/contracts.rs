@@ -162,7 +162,10 @@ fn a_full_device_is_work_now() {
 // the handshake the errors belong to.
 fn listener_errors(errors: usize) -> (Pair, ConnId, ConnId, Vec<u8>) {
     let (peer, local) = (Ipv4Addr::new(10, 75, 0, 1), Ipv4Addr::new(10, 75, 0, 2));
-    let mut pair = Pair::with_cfg(|c| (c.tcp.max_connections, c.tcp.max_control_packets, c.tcp.max_listeners) = (2, 1, 1));
+    let mut pair = Pair::with_cfg(|c| {
+        (c.tcp.max_connections, c.tcp.max_control_packets, c.tcp.max_listeners) = (2, 1, 1);
+        c.tx_timestamp_phases = 2;
+    });
     let (client, server) = pair.connect_drained(true);
     pair.steps(400);
     pair.to_server.push(tcp_packet(peer.into(), local.into(), 40_000, PORT, 1, 0, SYN, &[]));
@@ -213,6 +216,44 @@ fn a_full_event_queue_lets_a_caller_sleep_until_it_drains() {
         assert_due_once(&mut pair.server, pair.now, &format!("one to accept, drain_timestamps: {stamps}"));
         assert_eq!(drain_events(&mut pair.server), [Event::Acceptable(pair.listener)]);
     }
+}
+
+/// The same full queue. A drain that has room for all of it says that there is more, until it has given what the stack
+/// kept back. On a network that has stopped nothing else would tell of that, as no drive comes after it.
+#[test]
+fn a_drain_that_says_nothing_is_left_has_given_every_event() {
+    let mut out = [Event::NetworkStopped; 16];
+    let error = |e: &Event| matches!(e, Event::PassiveError { .. });
+
+    let (mut pair, client, server, _) = listener_errors(4);
+    write_ok(&mut pair.client, client, b"x");
+    pair.client.drive_step(pair.now, BUDGET);
+    pair.server.drive_step(pair.now, BUDGET);
+    assert_eq!(pair.server.drain_events(&mut out), DrainReport { written: 4, more: true });
+    assert!(out[..4].iter().all(error), "{out:?}");
+    assert_eq!(pair.server.drain_events(&mut out), DrainReport { written: 1, more: false });
+    assert_eq!(out[0], Event::Readable(server));
+    assert_sleeps(&pair.server, pair.now, "all is drained");
+
+    let (mut pair, _, server, _) = listener_errors(6);
+    pair.server.stop();
+    assert_eq!(pair.server.drain_events(&mut out), DrainReport { written: 6, more: true });
+    assert!(out[..4].iter().all(error) && out[4] == Event::NetworkStopped, "{out:?}");
+    assert!(matches!(out[5], Event::Closed { connection, .. } if connection == server), "{out:?}");
+    assert_eq!(pair.server.drain_events(&mut out), DrainReport { written: 2, more: false });
+    assert!(out[..2].iter().all(error), "{out:?}");
+}
+
+/// Only `drain_events` empties that queue. `drain_timestamps` gives what is ready nevertheless, also to a caller that
+/// asks for the timestamps first.
+#[test]
+fn a_full_event_queue_holds_no_timestamps_back() {
+    let (mut pair, _, server, _) = listener_errors(4);
+    let request = TxTimestampRequest { cookie: 7, scheduled: true, acknowledged: true, ..Default::default() };
+    pair.server.write_whole(server, b"stamped", WriteOptions { timestamps: request });
+    pair.steps(200);
+    assert_eq!(drain_timestamps(&mut pair.server, server).len(), 2);
+    assert!(drain_events(&mut pair.server).iter().all(|e| matches!(e, Event::PassiveError { .. })));
 }
 
 // Something was raised since the last report: it is due, and one drive tells of it. After that a caller sleeps that
