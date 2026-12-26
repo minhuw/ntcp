@@ -3054,7 +3054,8 @@ impl Endpoint {
                 | if pipe_slot_multi_rx(&hot) { PIPE_SLOT_MULTI_RX } else { 0 }
                 | u16::from(hot.has_flight());
         }
-        if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0 {
+        // With something in flight and no ACK pending, what is packed is older than the last send.
+        if !hot.has_flight() || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0 {
             self.fast_path_flush_delayed_ack_ts_recent(idx, hot.hot_flags, hot.last_tx_us, hot.last_rx_delta_us, true);
             self.hot_fast_path[idx].hot_flags |= FAST_PATH_FLAG_RX_TIME_IN_META;
         }
@@ -5456,6 +5457,24 @@ mod tests {
         fx.srv.fast_path_cold_meta[idx].path_mtu_payload -= 100;
         assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Stays, "a new way out");
         assert_eq!((fx.hot().neigh_id, fx.hot().mss), (hot.neigh_id, hot.mss - 100));
+    }
+
+    /// After a pause the restart moves the time of the last send. The time of the last ACK is packed relative to that,
+    /// and must not move along: a hand-over would put the clock of the connection ahead, and refuse the next write.
+    #[test]
+    fn a_restart_with_unsent_octets_leaves_the_clock_alone() {
+        let mut fx = Fx::cubic(true, 262_144);
+        fx.t += 10_000;
+        assert!(matches!(fx.rx_data(b"ping"), FastPathPipeRxOutcome::FastData { .. }));
+        fx.tx_ack_round(64, 300);
+        fx.t += 10_000_000;
+        fx.srv.advance_clock(fx.t).unwrap();
+        let limit = core::mem::replace(&mut fx.srv.config.max_buffer_bytes, 0);
+        assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, 64), FastPathUnsent::Stays);
+        let (una, end, _) = fx.tx(64);
+        fx.srv.config.max_buffer_bytes = limit;
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(una, end, fx.t, &[0x5a; 64], 0)]) == Done);
+        assert_eq!(fx.srv.write(fx.sid, b"next"), Ok(4));
     }
 
     /// A peer that answers with a closed window is there, so the connection stays. Once the window opens,
