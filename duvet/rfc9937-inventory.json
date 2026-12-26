@@ -242,7 +242,7 @@
       "section": "6.2",
       "quote": "In recovery without SACK, DeliveredData is estimated to be 1 SMSS on each received duplicate ACK (i.e., SND.UNA did not change). When SND.UNA advances (i.e., a full or partial ACK), DeliveredData is the change in SND.UNA, minus 1 SMSS for each preceding duplicate ACK.",
       "status": "exception",
-      "reason": "Deliberate Linux-compatible deviation: without SACK, each duplicate ACK estimates one delivered packet (Linux tcp_add_reno_sack), and a cumulative ACK delivers the hole it fills plus what its packets exceed the earlier estimates by, at least one packet; the rest consume estimates (Linux tcp_remove_reno_sacks: one ACK acked the hole, the rest eat duplicate ACKs). Delivery stays capped by RecoverFS as section 6.2 requires.",
+      "reason": "Deliberate Linux-compatible deviation: without SACK, each duplicate ACK estimates one delivered packet (Linux tcp_add_reno_sack), and a cumulative ACK delivers the hole it fills plus what its packets exceed the earlier estimates by, at least one packet; the rest consume estimates (Linux tcp_remove_reno_sacks: one ACK acked the hole, the rest eat duplicate ACKs). A duplicate ACK beyond the packets out less the holes delivers nothing (Linux tcp_limit_reno_sacked), except the one that starts the recovery: the resend needs its packet, and ntcp's packets out don't include a FIN, while Linux's packets_out does. RecoverFS does not cap delivery, see the exception for that sentence of section 6.2.",
       "target": "https://www.rfc-editor.org/rfc/rfc9937#section-6.2"
     },
     {
@@ -250,19 +250,15 @@
       "section": "6.2",
       "quote": "Note that without SACK, a poorly behaved receiver that returns extraneous duplicate ACKs (as described in [Savage99]) could attempt to artificially inflate DeliveredData.",
       "status": "context",
-      "reason": "Threat motivation [Savage99] introducing the non-SACK RecoverFS delivery cap immediately following."
+      "reason": "Threat motivation [Savage99] for the RecoverFS cap on DeliveredData in the next sentence, which is an exception: duplicate ACKs count up to the packets out less the holes, as in Linux."
     },
     {
       "id": "9937-6.2-nonsack-cap",
       "section": "6.2",
       "quote": "As a mitigation, if not using SACK, then PRR disallows incrementing DeliveredData when the total bytes delivered in a PRR episode would exceed the estimated data outstanding upon entering recovery (RecoverFS).",
-      "status": "covered",
-      "reason": "Prr::non_sack_delivery caps incremental delivery at self.recover_fs.saturating_sub(self.delivered), so extraneous non-SACK duplicate ACKs cannot push total delivered packets above RecoverFS; verified at wire level by rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion (20 extra dupACKs capped at 10 packets through sequence wrap) and unit level by rfc9937_non_sack_estimates_cap_delivery_and_deduct_prior_duplicates.",
-      "target": "https://www.rfc-editor.org/rfc/rfc9937#section-6.2",
-      "evidence": [
-        "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn non_sack_delivery(&mut self, cumulative: u32, duplicate: bool) -> u32 {",
-        "crates/stacks/ntcp/src/connection_tests.rs::fn rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion() {"
-      ]
+      "status": "exception",
+      "reason": "Deliberate Linux-compatible deviation (maintainer's decision, 2026-12-26): without SACK, DeliveredData does not stop at RecoverFS. New data that duplicate ACKs let out during recovery is delivered as well and uses RecoverFS up while holes are open; SndCnt then stays 0, the next partial ACK resends nothing and recovery waits for the RTO. Instead the count of duplicate ACKs stops at the packets out less those marked lost, at least one, and a duplicate beyond that delivers nothing (Linux tcp_limit_reno_sacked), except the one that starts the recovery. A receiver that sends extraneous duplicate ACKs [Savage99] can therefore draw new data beyond RecoverFS, up to the window it offers, as from Linux.",
+      "target": "https://www.rfc-editor.org/rfc/rfc9937#section-6.2"
     },
     {
       "id": "9937-6.2-context-3",
@@ -296,7 +292,7 @@
       "section": "6.2",
       "quote": "For non-SACK-enabled connections, instead of subtracting out bytes SACKed in the SACK scoreboard, senders MUST subtract out: min(RecoverFS, 1 SMSS for each preceding duplicate ACK in the fast recovery episode); the min() with RecoverFS is to protect against misbehaving receivers [Savage99].",
       "status": "exception",
-      "reason": "Deliberate Linux-compatible deviation: without SACK, inflight subtracts one packet per duplicate ACK, including the duplicates before the episode that triggered fast retransmit, capped by RecoverFS, as Linux's reno sacked_out counts every duplicate ACK (tcp_add_reno_sack) and enters tcp_packets_in_flight. Those packets left the network (RFC 5681 section 3.2 step 4 inflates cwnd by them). With only the episode's duplicates, inflight equals the packet target when every packet beyond a hole was delivered, and recovery waits for a timer.",
+      "reason": "Deliberate Linux-compatible deviation from this MUST (maintainer's decision, 2026-12-26): without SACK, inflight subtracts one packet per duplicate ACK, including the duplicates before the episode that triggered fast retransmit, and without the min() with RecoverFS, as Linux's reno sacked_out counts every duplicate ACK (tcp_add_reno_sack) and enters tcp_packets_in_flight. The count stops at the packets out less the holes instead (Linux tcp_limit_reno_sacked). Those packets left the network (RFC 5681 section 3.2 step 4 inflates cwnd by them). With only the episode's duplicates, inflight equals the packet target when every packet beyond a hole was delivered, and recovery waits for a timer. With the min(), inflight stops falling after RecoverFS duplicate ACKs, and no new data follows the later ones.",
       "target": "https://www.rfc-editor.org/rfc/rfc9937#section-6.2"
     },
     {
@@ -584,7 +580,7 @@
       "section": "13",
       "quote": "Implementers that change PRR from counting bytes to segments have to be cautious about the effects of ACK splitting attacks [Savage99], where the receiver acknowledges partial segments for the purpose of confusing the sender's congestion accounting.",
       "status": "covered",
-      "reason": "ntcp's packet-unit PRR resists ACK-splitting attacks [Savage99]: with SACK, Rack::Run::unit requires complete coverage of a transmission unit (`self.sacked && r.sacked`) before marking it SACKed and Rack::trim_cumulative retains partially cumulatively ACKed units in intervals until completely covered; without SACK, trim_cumulative ignores sub-packet cumulative advances and Prr::non_sack_delivery caps total duplicate-ACK delivery at RecoverFS. Verified at wire level by prr_delivery_snapshot_short_tail_target_and_stall (250B partial SACK delivers 0 packets), tlp_partial_sack_then_full_tail_delivery_cannot_inflate_prr_credit (500B partial SACK delivers 0 packets), rfc9937_safe_ack_pacing_and_cubic_lost_retransmission (500B partial cumulative ACK delivers 0 packets), ordinary_output_policy_matrix (non-SACK 250B partial cumulative ACK delivers 0 packets), and rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion.",
+      "reason": "ntcp's packet-unit PRR resists ACK-splitting attacks [Savage99]: with SACK, Rack::Run::unit requires complete coverage of a transmission unit (`self.sacked && r.sacked`) before marking it SACKed and Rack::trim_cumulative retains partially cumulatively ACKed units in intervals until completely covered; without SACK, trim_cumulative ignores sub-packet cumulative advances and Prr::non_sack_delivery counts duplicate ACKs only up to the packets out less the holes. Verified at wire level by prr_delivery_snapshot_short_tail_target_and_stall (250B partial SACK delivers 0 packets), tlp_partial_sack_then_full_tail_delivery_cannot_inflate_prr_credit (500B partial SACK delivers 0 packets), rfc9937_safe_ack_pacing_and_cubic_lost_retransmission (500B partial cumulative ACK delivers 0 packets), ordinary_output_policy_matrix (non-SACK 250B partial cumulative ACK delivers 0 packets), and rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion.",
       "target": "https://www.rfc-editor.org/rfc/rfc9937#section-13",
       "evidence": [
         "crates/stacks/ntcp/src/rack.rs::fn unit(self, r: &Interval) -> Self {",
