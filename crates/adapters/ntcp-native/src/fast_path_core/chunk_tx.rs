@@ -1016,6 +1016,10 @@ impl ChunkRetxTable {
 const FLAG_PENDING: u8 = 1 << 0;
 const FLAG_PTO: u8 = 1 << 1;
 const FLAG_DELACK: u8 = 1 << 2;
+/// Something that is about this connection alone may let it be handed over now.
+const FLAG_NEWS: u8 = 1 << 3;
+/// The last try left it on the fast path, to send what the stack has no room for.
+const FLAG_KEPT: u8 = 1 << 4;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingIcmpPtb {
@@ -1029,6 +1033,8 @@ pub(crate) struct HandoffTracker {
     flags: Vec<u8>,
     pending: Vec<u32>,
     pending_ptb: Vec<(u32, PendingIcmpPtb)>,
+    /// How many have `FLAG_NEWS`.
+    news: usize,
 }
 
 impl HandoffTracker {
@@ -1038,7 +1044,7 @@ impl HandoffTracker {
         flags.resize(max_connections, 0);
         let mut pending = Vec::new();
         pending.try_reserve_exact(max_connections).map_err(|_| AllocError::OutOfMemory)?;
-        Ok(Self { flags, pending, pending_ptb: Vec::new() })
+        Ok(Self { flags, pending, pending_ptb: Vec::new(), news: 0 })
     }
     #[inline(always)] pub(crate) fn is_empty(&self) -> bool { self.pending.is_empty() }
     #[inline(always)] pub(crate) fn pending_slots(&self) -> &[u32] { &self.pending }
@@ -1064,6 +1070,36 @@ impl HandoffTracker {
         }
         if promote_timeout {
             *f |= FLAG_PTO | if is_delack { FLAG_DELACK } else { 0 };
+        }
+    }
+    #[inline(always)] pub(crate) fn has_news(&self) -> bool { self.news != 0 }
+    /// What `core_slot` waits for may be there now, so it is tried again soon.
+    #[inline(always)]
+    pub(crate) fn note_news(&mut self, core_slot: u32) {
+        if self.is_pending(core_slot) {
+            core::hint::cold_path();
+            self.news += usize::from((self.flags[core_slot as usize] & FLAG_NEWS) == 0);
+            self.flags[core_slot as usize] |= FLAG_NEWS;
+        }
+    }
+    #[inline]
+    pub(crate) fn take_news(&mut self, core_slot: u32) -> bool {
+        let Some(f) = self.flags.get_mut(core_slot as usize) else {
+            return false;
+        };
+        let news = (*f & FLAG_NEWS) != 0;
+        *f &= !FLAG_NEWS;
+        self.news -= usize::from(news);
+        news
+    }
+    #[inline]
+    pub(crate) fn was_kept(&self, core_slot: u32) -> bool {
+        self.flags.get(core_slot as usize).is_some_and(|&f| (f & FLAG_KEPT) != 0)
+    }
+    #[inline]
+    pub(crate) fn set_kept(&mut self, core_slot: u32, kept: bool) {
+        if let Some(f) = self.flags.get_mut(core_slot as usize) {
+            *f = (*f & !FLAG_KEPT) | if kept { FLAG_KEPT } else { 0 };
         }
     }
     #[inline]
@@ -1124,11 +1160,12 @@ impl HandoffTracker {
         if let Some(pos) = self.pending_ptb.iter().position(|(cs, _)| *cs == core_slot) {
             self.pending_ptb.swap_remove(pos);
         }
+        self.take_news(core_slot);
         let Some(f) = self.flags.get_mut(core_slot as usize) else {
             return (false, false);
         };
         let (was_pending, had_pto, is_delack) = ((*f & FLAG_PENDING) != 0, (*f & FLAG_PTO) != 0, (*f & FLAG_DELACK) != 0);
-        *f &= !(FLAG_PENDING | FLAG_PTO | FLAG_DELACK);
+        *f &= !(FLAG_PENDING | FLAG_PTO | FLAG_DELACK | FLAG_KEPT);
         if was_pending && let Some(pos) = self.pending.iter().position(|&cs| cs == core_slot) {
             self.pending.swap_remove(pos);
         }

@@ -1607,12 +1607,9 @@ impl<P: PacketIo> Network<P> {
             core::hint::cold_path();
             report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
         }
-        if FAST_PATH
-            && self.fast_path_has_handoff_pending()
-            && (report.received != 0 || self.fast_path_handoff_retry_ready())
-        {
+        if FAST_PATH && self.fast_path_has_handoff_pending() {
             core::hint::cold_path();
-            let _ = self.retry_pending_fast_path_handoffs(now);
+            let _ = self.retry_pending_fast_path_handoffs(now, true);
         }
         // What wants another drive whether or not the backend takes output.
         let input_work = report.more_work;
@@ -1698,12 +1695,9 @@ impl<P: PacketIo> Network<P> {
             }
         }
         self.collect_core_events_for_drive::<FAST_PATH>();
-        if FAST_PATH
-            && self.fast_path_has_handoff_pending()
-            && (self.fast_path_handoff_retry_ready() || self.fast_path_handoff_retry_due(now))
-        {
+        if FAST_PATH && self.fast_path_has_handoff_pending() {
             core::hint::cold_path();
-            let _ = self.retry_pending_fast_path_handoffs(now);
+            let _ = self.retry_pending_fast_path_handoffs(now, false);
         }
         self.maintain_connections()?;
         self.sync_listener_cookie_state();
@@ -1782,8 +1776,7 @@ impl<P: PacketIo> Network<P> {
             // very ACKs retained here; the stack has the rest of the state.
             if self.has_fast_path_drive_work()
                 && !self.sync_fast_path_conn_to_cold(owner)
-                && (self.fast_path_state_unsynced(owner.index() as u32)
-                    || self.endpoint.fast_path_slot_sync_pending(owner.index() as u32))
+                && self.fast_path_keeps_from_stack(owner.index() as u32)
             {
                 if self.receive_free.is_empty()
                     && let Some(item) = self.retained.pop_front_for_owner(owner)
@@ -5656,7 +5649,8 @@ impl<P: PacketIo> Network<P> {
                 && !matches!(self.endpoint.state(core)?, State::Closed | State::TimeWait)
             {
                 if self.fast_path_burst_active()
-                    && !self.clear_fast_path_conn_state(index, core, false)
+                    && (self.is_fast_path_handoff_pending(core.index() as u32)
+                        || !self.clear_fast_path_conn_state(index, core, false))
                 {
                     self.maintain.push(index);
                     continue;

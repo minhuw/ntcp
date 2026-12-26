@@ -2,8 +2,8 @@
 // `FastPathState::unsent_tx_conns`, where nobody looks at them, until something lets them send.
 use super::*;
 use crate::test_support::{
-    BUDGET, FastPathHarness, NO_DEVICE, Queue, Stepped, TestChunkPool, TestIo, TestIoStats, default_bulk_tso_caps,
-    drain_all_events, make_pattern, read_all_len, tight_buffer_memory, us_to_ticks,
+    BUDGET, CLIENT_MAC, FastPathHarness, NO_DEVICE, Queue, SERVER_MAC, Stepped, TestChunkPool, TestIo, TestIoStats, default_bulk_tso_caps,
+    drain_all_events, make_pattern, read_all_len, refuse, tight_buffer_memory, us_to_ticks,
 };
 use std::sync::{Arc, atomic::Ordering};
 
@@ -2194,6 +2194,333 @@ fn a_sender_without_memory_takes_no_write() {
             assert_eq!(state, if shut { ntcp::State::CloseWait } else { ntcp::State::Established }, "{case}");
         }
     }
+}
+
+fn hand_over_waits(h: &FastPathHarness, s: ConnId) -> bool { h.server.is_fast_path_handoff_pending(core_slot(h, s)) }
+
+fn waiting(h: &FastPathHarness, pairs: &Pairs) -> usize { pairs.iter().filter(|&&(_, s)| hand_over_waits(h, s)).count() }
+
+fn tries(h: &FastPathHarness) -> u64 { h.server.fast_path.as_ref().unwrap().handoff_tries }
+
+/// Whether some connection is to be tried again for a reason of its own.
+fn news(h: &FastPathHarness) -> bool { h.server.fast_path.as_ref().unwrap().handoff.has_news() }
+
+/// Leaves `room` octets in the budget, beside what the server itself has charged.
+fn leave_room(h: &mut FastPathHarness, room: usize) {
+    h.server.endpoint.set_embedding_charge(0);
+    let charged = h.server.endpoint.buffer_bytes();
+    h.server.endpoint.set_embedding_charge(FULL - charged - room);
+    assert_eq!(h.server.endpoint.buffer_room(), room);
+}
+
+/// A try to hand a connection over gathers all of its flights. So one that was refused is tried again for a reason:
+/// there is more room in the budget, its own peer has done something, or 10 ms are over. That the network is driven is
+/// none, nor is a frame for somebody else, and one that closes waits like the others.
+#[test]
+fn a_refused_hand_over_is_tried_again_for_a_reason() {
+    const N: usize = 3;
+    let data = make_pattern(60_000, 7, 3);
+    for (port, frames, close) in [(8_060, false, false), (8_061, true, false), (8_062, false, true)] {
+        let case = format!("frames {frames}, close {close}");
+        let (mut h, pairs) = senders_without_memory(N, &data, port, true, |_| {});
+        if close {
+            for &(_, s) in &pairs { h.server.close(s).unwrap(); }
+        }
+        // Nothing comes back from their peers. That lets their probes come due, once.
+        let mut flights = std::mem::take(&mut *h.to_client.borrow_mut());
+        let now = h.tick(20_000);
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(waiting(&h, &pairs), N, "{case}");
+
+        // More room than there was is a reason, once: it isn't enough for any of them.
+        let before = tries(&h);
+        leave_room(&mut h, 1_024);
+        for _ in 0..150 {
+            if frames {
+                // Of a type that nobody takes.
+                let mut frame = [SERVER_MAC, CLIENT_MAC].concat();
+                frame.extend([0x88, 0xb5]);
+                frame.resize(60, 0);
+                h.to_server.borrow_mut().push_back(frame);
+            }
+            let now = h.tick(100);
+            assert_eq!(h.server.drive(now, BUDGET).unwrap().received, usize::from(frames), "{case}");
+        }
+        assert_eq!((tries(&h) - before, waiting(&h, &pairs)), (2 * N as u64, N), "{case}: the room, and 10 ms after that");
+
+        // An ACK is about one of them: it is tried before the ACK is taken, and with what that leaves.
+        let first = client_port(&h, pairs[0].0);
+        flights.retain(|f| u16::from_be_bytes([f[36], f[37]]) == first);
+        flights.truncate(1);
+        h.to_client.borrow_mut().append(&mut flights);
+        let now = h.tick(100);
+        h.client.drive_step(now, BUDGET);
+        assert_eq!(h.to_server.borrow().len(), 1, "{case}");
+        let before = tries(&h);
+        h.server.drive_step(now, BUDGET);
+        assert_eq!((tries(&h) - before, waiting(&h, &pairs)), (2, N), "{case}");
+
+        // Room is about all of them.
+        h.server.endpoint.set_embedding_charge(0);
+        assert_eq!(h.server.next_deadline(), Some(h.now), "{case}");
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(waiting(&h, &pairs), 0, "{case}");
+    }
+}
+
+/// One that is refused takes nothing away from the others: neither the end of their 10 ms, nor the room that was made
+/// since their last try.
+#[test]
+fn a_refused_hand_over_leaves_the_others_their_reason() {
+    let data = make_pattern(60_000, 7, 3);
+    let went = [(8_063, false), (8_064, true)].map(|(port, pushes)| {
+        let (mut h, pairs, _) = pairs_with_chunks(3, port, 4_096, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = FULL);
+        let (small, large, idle) = (pairs[0].1, pairs[1].1, pairs[2].1);
+        send(&mut h, small, &data[..5_000]);
+        send(&mut h, large, &data);
+        h.to_client.borrow_mut().clear();
+        h.server.endpoint.set_embedding_charge(FULL);
+        let now = h.tick(20_000);
+        h.server.drive_step(now, BUDGET);
+        assert!(hand_over_waits(&h, small) && hand_over_waits(&h, large));
+
+        // The time is over, and the application pushes before the next drive.
+        let now = h.tick(10_000);
+        if pushes {
+            assert!(!h.server.push(idle, now).unwrap().tx_blocked && h.server.push(large, now).unwrap().tx_blocked);
+        }
+        let before = tries(&h);
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(tries(&h) - before, 2, "pushes {pushes}");
+
+        // It does so while the room grows, until that is enough for one of them.
+        let room = (1..100).map(|k| 1_024 * k).find(|&room| {
+            leave_room(&mut h, room);
+            let now = h.tick(10);
+            assert!(!pushes || h.server.push(large, now).unwrap().tx_blocked);
+            h.server.drive_step(now, BUDGET);
+            !hand_over_waits(&h, small)
+        });
+        assert!(hand_over_waits(&h, large));
+        room
+    });
+    assert!(went[0].is_some() && went[0] == went[1], "{went:?}");
+}
+
+/// The end of memory pressure is a reason as well. That somebody was refused under it stays noted when another one is
+/// refused without it. The test has to look at the note, because with the end of pressure there is more room, too.
+#[test]
+fn a_refused_hand_over_leaves_the_others_their_pressure() {
+    let data = make_pattern(20_000, 7, 3);
+    let (mut h, pairs) = pairs(2, 8_087, |_| {}, |cfg| {
+        (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL));
+    });
+    for &(_, s) in &pairs { send(&mut h, s, &data); }
+    h.server.endpoint.set_embedding_charge(FULL);
+    for (&(_, s), pressure) in pairs.iter().zip([true, false]) {
+        assert_eq!(h.server.endpoint.memory_pressure(), pressure);
+        let (slot, now) = (core_slot(&h, s), h.now);
+        assert!(!h.server.sync_conn_fast_state_to_cold_at(slot, now).unwrap());
+        assert!(h.server.fast_path.as_ref().unwrap().handoff_blocked_pressure, "refused with pressure {pressure}");
+        leave_room(&mut h, 1_024);
+    }
+}
+
+/// The members of a group share one budget, so memory that another one gives back is a reason as well.
+#[test]
+fn a_refused_hand_over_goes_through_once_another_member_gives_memory_back() {
+    let limits = SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64) };
+    let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
+    let mut h = FastPathHarness::builder().connect(false).port(8_068).server_flows(Some(flows.clone())).build_with(
+        |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
+        |cfg| (cfg.tcp.max_buffer_bytes, cfg.tcp.connection.send_capacity) = (FULL, 262_144),
+    );
+    let pairs = h.connect_n(1, true);
+    let s = pairs[0].1;
+    let io = TestIo::new(&Queue::default(), &Queue::default(), TestIoStats::new());
+    let config = NetworkConfig { local_address: [10, 99, 0, 3].into(), ..h.server.config.clone() };
+    let mut other = Network::with_shared_flows(config, io, [5; 32], 0, None, &flows, 1).unwrap();
+
+    send(&mut h, s, &make_pattern(60_000, 7, 3));
+    other.endpoint.set_embedding_charge(2 * FULL);
+    let now = h.tick(100);
+    h.server.drive_step(now, BUDGET);
+    assert!(hand_over_waits(&h, s) && h.server.next_deadline() > Some(now));
+    other.endpoint.set_embedding_charge(0);
+    other.drive_step(now, BUDGET);
+    assert_eq!(h.server.next_deadline(), Some(now));
+    h.server.drive_step(now, BUDGET);
+    assert!(!hand_over_waits(&h, s));
+}
+
+/// Once the last octet that was kept on the fast path is acknowledged, the stack needs no room for the connection. The
+/// drive that takes this ACK hands it over, and a writer goes on at once. Otherwise each sender would pause for up to
+/// 10 ms for every send buffer. Memory pressure would park the connection while it sends the rest; without it, only the
+/// hand-over does.
+#[test]
+fn a_refused_hand_over_goes_through_with_the_last_ack() {
+    for (i, len) in (20_000..100_000).step_by(10_000).enumerate() {
+        for pressure in [false, true] {
+            let case = format!("{len}, pressure {pressure}");
+            let data = make_pattern(len, 7, 3);
+            let (mut h, pairs) = senders_without_memory(1, &data, 8_070 + 2 * i as u16 + u16::from(pressure), false, |cfg| {
+                if !pressure { cfg.tcp.buffer_pressure_bytes = Some(FULL); }
+            });
+            if !pressure { leave_room(&mut h, 1_024); }
+            let s = h.s;
+            while h.server.try_write(s, b"x", WriteOptions::default()).is_ok() {}
+            drain_all_events(&mut h.server);
+            arrive_without_memory(&mut h, &pairs, &data, vec![], 200);
+            assert_eq!(h.server.endpoint.memory_pressure(), pressure, "{case}");
+            assert!(!hand_over_waits(&h, s) && !news(&h), "{case}");
+            assert!(drain_all_events(&mut h.server).contains(&Event::Writable(s)), "{case}");
+        }
+    }
+}
+
+/// While memory is short, the stack parks a connection that was kept on the fast path as soon as it has sent something.
+/// What is in flight then may fit where the rest didn't, so it is tried at once, but only once. Otherwise it would
+/// stand still until its ACK, with most of its cwnd unused.
+#[test]
+fn a_refused_hand_over_is_tried_again_once_the_stack_parks_it() {
+    let data = make_pattern(100_000, 7, 3);
+    // Too little for one chunk of the stack, and enough. For all of the data neither is.
+    for (port, room, fits) in [(8_066, 60_000, false), (8_067, 80_000, true)] {
+        let (mut h, pairs) = senders_without_memory(1, &data, port, false, |_| {});
+        let (slot, silent) = (core_slot(&h, h.s), WorkBudget { transmit: 0, ..BUDGET });
+        // All that was in flight is acknowledged, and nothing leaves yet.
+        while !h.server.endpoint.fast_path_stays_with_unsent(slot) {
+            let now = h.tick(100);
+            h.client.drive_step(now, BUDGET);
+            h.server.drive_step(now, silent);
+        }
+        leave_room(&mut h, room);
+        let now = h.tick(100);
+        h.server.drive_step(now, silent);
+        assert!(h.server.endpoint.memory_pressure() && h.server.endpoint.fast_path_stays_with_unsent(slot));
+
+        assert!(h.to_client.borrow().is_empty());
+        h.server.drive_step(now, WorkBudget { transmit: 1, ..BUDGET });
+        assert_eq!(h.to_client.borrow().len(), 1);
+        let before = tries(&h);
+        for _ in 0..5 { h.server.drive_step(now, BUDGET); }
+        assert_eq!((tries(&h) - before, h.to_client.borrow().len() > 1), (1, fits), "{room}");
+        finish(&mut h, &pairs, &data, vec![]);
+    }
+}
+
+/// An error ends a round of tries early. Here the heap refuses the octets of a short write, which neither cwnd nor the
+/// budget has room for. The second sender wasn't tried then. That happens 10 ms later all the same.
+#[test]
+fn a_refused_hand_over_keeps_its_deadline_through_an_error() {
+    let data = make_pattern(20_000, 7, 3);
+    let (mut h, pairs) = pairs(2, 8_086, |_| {}, |cfg| {
+        (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL));
+    });
+    let (first, second) = (pairs[0].1, pairs[1].1);
+    // Round trips of 20 ms, so that no probe comes due before.
+    for _ in 0..10 {
+        for s in [first, second] { send(&mut h, s, b"x"); }
+        let now = h.tick(20_000);
+        h.client.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+    }
+    let now = h.now;
+    for s in [first, second] {
+        let limits = h.server.endpoint.fast_path_tx_limits(core_slot(&h, s), now).unwrap();
+        for segment in data[..limits.cwnd as usize].chunks(limits.mss.into()) {
+            h.server.write_turn(s, segment, true, || now).unwrap();
+        }
+    }
+    leave_room(&mut h, 1_024);
+
+    // The second of two short writes pushes the first. The heap has a block for the younger octets, not for the older.
+    h.server.try_write(first, &data[..1_000], WriteOptions::default()).unwrap();
+    let refused = refuse::during(|size| size == 1_000, || {
+        assert_eq!(h.server.write_turn(first, &data[..700], true, || now).unwrap().0, 700);
+    });
+    let core = h.server.connections[second.slot()].value.as_ref().unwrap().core;
+    assert!(!h.server.sync_fast_path_conn_to_cold(core));
+    assert_eq!((refused, waiting(&h, &pairs)), (1, 2));
+
+    let (now, before) = (h.tick(10_000), tries(&h));
+    refuse::during(|size| size == 1_000, || {
+        assert!(matches!(h.server.retry_pending_fast_path_handoffs(now, false), Err(Error::NoMemory)));
+    });
+    assert_eq!((tries(&h) - before, waiting(&h, &pairs)), (1, 2));
+    let due = h.server.next_deadline().unwrap();
+    assert_eq!(due - now, us_to_ticks(&h.server, 10_000));
+    h.server.endpoint.set_embedding_charge(0);
+    h.server.drive_step(due, BUDGET);
+    assert_eq!((waiting(&h, &pairs), h.server.fast_path.as_ref().unwrap().handoff_retry_at), (0, None));
+}
+
+/// An error can also end the very first hand-over, while nobody else waits. If the stack refused the flights, the
+/// connection is tried again after 10 ms, like any other. If it took them, the connection waits for no hand-over, and
+/// there is no deadline for one.
+#[test]
+fn a_refused_hand_over_that_ends_in_an_error_has_a_deadline() {
+    let data = make_pattern(20_000, 7, 3);
+    for (port, room, waits) in [(8_088, 1_024, true), (8_089, 100_000, false)] {
+        let (mut h, pairs) = pairs(1, port, |_| {}, |cfg| {
+            (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL));
+        });
+        let (s, slot) = (h.s, core_slot(&h, h.s));
+        // Round trips of 20 ms, so that no probe comes due before.
+        for _ in 0..10 {
+            send(&mut h, s, b"x");
+            let now = h.tick(20_000);
+            h.client.drive_step(now, BUDGET);
+            h.server.drive_step(now, BUDGET);
+        }
+        // One segment is in flight, more is written, and the octets of a short write wait beside that.
+        send(&mut h, s, &data[..1_000]);
+        h.server.try_write(s, &data, WriteOptions::default()).unwrap();
+        leave_room(&mut h, room);
+        let (now, fast_path) = (h.now, h.server.fast_path.as_deref_mut().unwrap());
+        assert!(fast_path.conn_has_unsent_tx(slot));
+        fast_path.try_alloc_and_store_pending_tx(s, slot, &data[..1_000], 1_000, now).unwrap();
+
+        let refused = refuse::during(|size| size == 1_000, || {
+            assert!(matches!(h.server.sync_conn_fast_state_to_cold_at(slot, now), Err(Error::NoMemory)));
+        });
+        assert_eq!((refused, waiting(&h, &pairs)), (1, usize::from(waits)), "{room}");
+        let (due, retry_at) = (h.server.next_deadline(), waits.then(|| now + us_to_ticks(&h.server, 10_000)));
+        assert!(!waits || due == retry_at, "{due:?} instead of {retry_at:?}");
+        assert_eq!(h.server.fast_path.as_ref().unwrap().handoff_retry_at, retry_at, "{room}");
+    }
+}
+
+/// The stack took what was in flight and a part of the rest when memory was short, and has limited the send buffer to
+/// that. What is left waits for room there, also when the budget has plenty again, and goes along with the ACKs that
+/// make some.
+#[test]
+fn a_refused_hand_over_goes_through_as_the_send_buffer_empties() {
+    let data = make_pattern(120_000, 7, 3);
+    let server = |cfg: &mut NetworkConfig| {
+        (cfg.tcp.max_buffer_bytes, cfg.tcp.connection.send_capacity_max) = (FULL, 4 << 20);
+    };
+    let (mut h, pairs, _) = pairs_with_chunks(1, 8_065, 65_536, |_| {}, server);
+    let (s, core, slot) = (h.s, h.server_core(), core_slot(&h, h.s));
+    send(&mut h, s, &data);
+    leave_room(&mut h, 100_000);
+    assert!(!h.server.sync_fast_path_conn_to_cold(core));
+    h.server.endpoint.set_embedding_charge(0);
+    let now = h.tick(100);
+    h.server.drive_step(now, BUDGET);
+    let left = unsent(&h, s);
+    assert!(left != 0 && hand_over_waits(&h, s) && !h.server.fast_path_state_unsynced(slot));
+    assert!(h.server.endpoint.buffer_room() > left && !h.server.endpoint.memory_pressure());
+
+    // The first ACKs free octets, but not the chunk that they lie in.
+    let (start, chunks) = (h.now, h.server.endpoint.buffer_bytes());
+    let now = h.tick(100);
+    h.client.drive_step(now, BUDGET);
+    h.server.drive_step(now, BUDGET);
+    assert!(unsent(&h, s) < left && h.server.endpoint.buffer_bytes() >= chunks, "{}", unsent(&h, s));
+    finish(&mut h, &pairs, &data, vec![]);
+    assert!(h.now - start < us_to_ticks(&h.server, 5_000) && !news(&h), "{} of 10 ms", h.now - start);
 }
 
 /// The stack fills one chunk after the other for all connections. A writer that finds the last one full, and no other,

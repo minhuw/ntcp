@@ -1244,11 +1244,13 @@ pub(crate) struct FastPathState {
     /// `fast_path_inject_unread_rx_batch`) failed due to memory pressure and must be
     /// retried non-destructively before cold ingress/writes proceed.
     pub(crate) handoff: HandoffTracker,
-    /// Snapshot of `endpoint.buffer_bytes()` and `endpoint.memory_pressure()` when a
-    /// cold handoff was last blocked by memory pressure, plus a bounded retry deadline.
-    pub(crate) handoff_blocked_bytes: usize,
+    /// The least `Endpoint::buffer_room`, and whether there was memory pressure, when a handoff was blocked
+    /// since the last try of all of them, plus the deadline of the next one.
+    pub(crate) handoff_blocked_room: usize,
     pub(crate) handoff_blocked_pressure: bool,
     pub(crate) handoff_retry_at: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) handoff_tries: u64,
     pub(crate) egress_epoch: u32,
     pub(crate) burst_active: bool,
     pub(crate) in_rx_burst_loop: bool,
@@ -1366,9 +1368,11 @@ impl FastPathState {
             unsent_tx_total_bytes: 0,
             handoff_payload_scratch: Vec::new(),
             handoff,
-            handoff_blocked_bytes: 0,
+            handoff_blocked_room: usize::MAX,
             handoff_blocked_pressure: false,
             handoff_retry_at: None,
+            #[cfg(test)]
+            handoff_tries: 0,
             egress_epoch: 1,
             burst_active: false,
             in_rx_burst_loop: false,
@@ -1942,6 +1946,8 @@ impl FastPathState {
         if self.unsent_tx_total_bytes == 0 && self.chunk_retx.live_count() == 0 {
             self.chunk_pool.release_idle_tail();
         }
+        // One that was kept for the sake of these octets has no other reason to stay.
+        self.handoff.note_news(core_slot);
     }
 
     /// Cold-handoff spill append into `conn_unsent_tx` using heap-backed chunks, which
@@ -2763,7 +2769,7 @@ impl<P: PacketIo> Network<P> {
         if fp.handoff.is_empty() {
             return false;
         }
-        self.endpoint.buffer_bytes() < fp.handoff_blocked_bytes
+        self.endpoint.buffer_room() > fp.handoff_blocked_room
             || (fp.handoff_blocked_pressure && !self.endpoint.memory_pressure())
             || self
                 .flows
@@ -2771,37 +2777,24 @@ impl<P: PacketIo> Network<P> {
                 .is_some_and(|f| f.handoff_memory_woken())
     }
 
-    #[inline(always)]
-    pub(crate) fn fast_path_handoff_retry_ready(&self) -> bool {
-        self.fast_path_active_flag
-            && self
-                .fast_path
-                .as_ref()
-                .is_some_and(|fp| self.handoff_retry_ready(fp))
+    /// When hand-overs that are refused at `now` are tried again at the latest.
+    fn next_handoff_retry(&self, now: Instant) -> Instant {
+        let ticks = ticks_from_us(self.config.tcp.connection.timebase, 10_000).max(1);
+        self.now.max(now).saturating_add(ticks)
     }
 
-    #[inline(always)]
-    pub(crate) fn fast_path_handoff_retry_due(&self, now: Instant) -> bool {
-        self.fast_path_active_flag
-            && self.fast_path.as_ref().is_some_and(|fp| {
-                !fp.handoff.is_empty() && fp.handoff_retry_at.is_none_or(|at| now >= at)
-            })
-    }
-
+    /// A hand-over was refused. What the others wait for stays as it is: neither the memory that came back
+    /// since they were refused nor their deadline may get lost.
     #[cold]
     #[inline(never)]
     fn record_handoff_blocked(&mut self, now: Instant) {
-        let effective_now = self.now.max(now);
-        let buf_bytes = self.endpoint.buffer_bytes();
+        let room = self.endpoint.buffer_room();
         let pressure = self.endpoint.memory_pressure();
-        let retry_ticks = ticks_from_us(self.config.tcp.connection.timebase, 10_000).max(1);
-        let retry_at = effective_now.saturating_add(retry_ticks);
+        let retry_at = self.next_handoff_retry(now);
         if let Some(fp) = self.fast_path.as_deref_mut() {
-            fp.handoff_blocked_bytes = buf_bytes;
-            fp.handoff_blocked_pressure = pressure;
-            if fp.handoff_retry_at.is_none_or(|d| d <= effective_now) {
-                fp.handoff_retry_at = Some(retry_at);
-            }
+            fp.handoff_blocked_room = fp.handoff_blocked_room.min(room);
+            fp.handoff_blocked_pressure |= pressure;
+            fp.handoff_retry_at.get_or_insert(retry_at);
         }
         if let Some(flows) = &self.flows {
             flows.set_handoff_memory_waiting(true);
@@ -2816,7 +2809,7 @@ impl<P: PacketIo> Network<P> {
             .is_none_or(|fp| fp.handoff.is_empty());
         if empty {
             if let Some(fp) = self.fast_path.as_deref_mut() {
-                fp.handoff_blocked_bytes = 0;
+                fp.handoff_blocked_room = usize::MAX;
                 fp.handoff_blocked_pressure = false;
                 fp.handoff_retry_at = None;
             }
@@ -3269,10 +3262,15 @@ impl<P: PacketIo> Network<P> {
 
     /// After a hand-over that didn't go through: whether the stack still has to leave the connection alone,
     /// so that its input can't go there. One that is parked may have nothing in flight, but wait for a window.
+    /// Input that does go there may make the room that the rest of the connection waits for.
     #[cold]
     #[inline(never)]
-    fn fast_path_keeps_from_stack(&self, core_slot: u32) -> bool {
-        self.endpoint.fast_path_slot_sync_pending(core_slot) || self.fast_path_state_unsynced(core_slot)
+    pub(crate) fn fast_path_keeps_from_stack(&mut self, core_slot: u32) -> bool {
+        let keeps = self.endpoint.fast_path_slot_sync_pending(core_slot) || self.fast_path_state_unsynced(core_slot);
+        if !keeps && let Some(fast_path) = self.fast_path.as_deref_mut() {
+            fast_path.handoff.note_news(core_slot);
+        }
+        keeps
     }
 
     /// Cold guard for slow plain-TCP ingress (`deliver_plain_tcp_with_hash`):
@@ -3567,18 +3565,36 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
-    /// Retry all connections whose cold handoff was previously blocked by memory
-    /// pressure. Returns the number of connections whose handoff completed.
+    /// Tries refused hand-overs again, if there is a reason. That the network is driven is none, nor is a frame
+    /// for somebody else: each try gathers all flights of its connection. More room than there was is a reason
+    /// for all of them, and so are 10 ms, because a heap that refused, a way out that is missing and the timers
+    /// of parked connections have no news. Otherwise `own` tries those with news of their own. That is for after
+    /// the receive, as the ACK that ends their wait may be in it.
+    /// Returns the number of connections whose handoff completed.
     #[cold]
     #[inline(never)]
-    pub(crate) fn retry_pending_fast_path_handoffs(&mut self, now: Instant) -> Result<usize> {
+    pub(crate) fn retry_pending_fast_path_handoffs(&mut self, now: Instant, own: bool) -> Result<usize> {
         if !self.fast_path_has_handoff_pending() {
             return Ok(0);
         }
-        if let Some(flows) = &self.flows {
-            let _ = flows.take_handoff_memory_woken();
-        }
         let effective_now = self.now.max(now);
+        let fast_path = self.fast_path.as_ref().unwrap();
+        let all = self.handoff_retry_ready(fast_path)
+            || fast_path.handoff_retry_at.is_none_or(|at| effective_now >= at);
+        if !all && !(own && fast_path.handoff.has_news()) {
+            return Ok(0);
+        }
+        if all {
+            // From here on, what this round is refused at counts. Memory may come back while it is under way.
+            // The next deadline is set at once, because an error ends the round before all have been tried.
+            let retry_at = self.next_handoff_retry(now);
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            (fast_path.handoff_blocked_room, fast_path.handoff_blocked_pressure) = (usize::MAX, false);
+            fast_path.handoff_retry_at = Some(retry_at);
+            if let Some(flows) = &self.flows {
+                let _ = flows.take_handoff_memory_woken();
+            }
+        }
         let mut completed = 0usize;
         let mut idx = 0usize;
         let mut steps = self.fast_path.as_ref().unwrap().handoff.pending_slots().len();
@@ -3594,6 +3610,10 @@ impl<P: PacketIo> Network<P> {
                 break;
             };
             steps -= 1;
+            if !self.fast_path.as_deref_mut().unwrap().handoff.take_news(core_slot) && !all {
+                idx += 1;
+                continue;
+            }
             if self.sync_conn_fast_state_to_cold_at(core_slot, effective_now)? {
                 completed += 1;
             } else {
@@ -3611,10 +3631,10 @@ impl<P: PacketIo> Network<P> {
                 idx += 1;
             }
         }
-        if self.fast_path_has_handoff_pending() {
-            self.record_handoff_blocked(effective_now);
-        } else {
+        if !self.fast_path_has_handoff_pending() {
             self.sync_handoff_wait_state();
+        } else if all {
+            self.record_handoff_blocked(effective_now);
         }
         Ok(completed)
     }
@@ -3700,6 +3720,13 @@ impl<P: PacketIo> Network<P> {
         now: Instant,
     ) -> Result<(bool, bool)> {
         let idx = core_slot as usize;
+        if let Some(fast_path) = self.fast_path.as_deref_mut() {
+            fast_path.handoff.set_kept(core_slot, false);
+            #[cfg(test)]
+            {
+                fast_path.handoff_tries += 1;
+            }
+        }
         // 0. Extract any buffered/unpushed fast-TX bytes belonging to `core_slot`
         //    non-reentrantly onto the stack WITHOUT emitting on the wire so Steps
         //    1-5 move prior flights cleanly and Step 6 appends these bytes strictly
@@ -3991,6 +4018,7 @@ impl<P: PacketIo> Network<P> {
             ntcp::FastPathUnsent::Leaves => return false,
             ntcp::FastPathUnsent::Stays => {
                 fast_path.mark_handoff_pending(core_slot, false, false);
+                fast_path.handoff.set_kept(core_slot, true);
                 fast_path.wake_unsent(core_slot);
             }
             ntcp::FastPathUnsent::Waits => fast_path.mark_handoff_pending(core_slot, false, false),
@@ -5015,7 +5043,7 @@ impl<P: PacketIo> Network<P> {
         max_tx: usize,
     ) -> Result<(usize, usize)> {
         if self.fast_path_has_handoff_pending() {
-            let _ = self.retry_pending_fast_path_handoffs(now);
+            let _ = self.retry_pending_fast_path_handoffs(now, false);
         }
         if !self.fast_path.as_ref().is_some_and(|r| r.delack_ring.has_due(now)) {
             return Ok((0, 0));
@@ -7275,6 +7303,10 @@ impl<P: PacketIo> Network<P> {
             }
         };
         if !spilled {
+            // The error ends the hand-over before its caller records that it was refused.
+            if self.is_fast_path_handoff_pending(core_slot) {
+                self.record_handoff_blocked(now);
+            }
             return Err(Error::NoMemory);
         }
         self.record_handoff_blocked(now);
@@ -9499,7 +9531,13 @@ impl<P: PacketIo> Network<P> {
             return UnsentTxStatus::Empty;
         }
         if fast_path.is_handoff_pending(core_slot) && !self.endpoint.fast_path_stays_with_unsent(core_slot) {
-            return UnsentTxStatus::Blocked;
+            // Once one that was kept has sent something, the stack parks it again. What is in flight then may fit
+            // where the rest didn't.
+            return if fast_path.handoff.was_kept(core_slot) {
+                UnsentTxStatus::FallbackToCold
+            } else {
+                UnsentTxStatus::Blocked
+            };
         }
         let Some(limits) = self.endpoint.fast_path_tx_limits(core_slot, now) else {
             return UnsentTxStatus::FallbackToCold;

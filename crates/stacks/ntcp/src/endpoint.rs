@@ -3604,7 +3604,8 @@ impl Endpoint {
         Ok(())
     }
 
-    pub(crate) fn buffer_room(&self) -> usize {
+    /// How much more may be charged before the budget is full.
+    pub fn buffer_room(&self) -> usize {
         self.budget.high(self.config.max_buffer_bytes).saturating_sub(self.budget.allocated())
     }
 

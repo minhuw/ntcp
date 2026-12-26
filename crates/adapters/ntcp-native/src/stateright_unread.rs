@@ -98,8 +98,10 @@ fn side(net: &Network<TestIo>, id: ConnId, core: ntcp::ConnectionId, now: u64) -
     let mut facts = vec![
         ("parked", u64::from(endpoint.fast_path_slot_sync_pending(slot))),
         ("handoff", u64::from(fast_path.handoff.is_pending(slot)) + 2 * u64::from(fast_path.handoff.is_pto_latched(slot))),
+        ("handoffs with news", u64::from(fast_path.handoff.has_news())),
+        ("kept by the last handoff", u64::from(fast_path.handoff.was_kept(slot))),
         ("handoff retry", due(fast_path.handoff_retry_at)),
-        ("handoff blocked at", fast_path.handoff_blocked_bytes as u64),
+        ("handoff blocked at", fast_path.handoff_blocked_room as u64),
         ("handoff blocked by pressure", u64::from(fast_path.handoff_blocked_pressure)),
         ("probe timer", due(endpoint.fast_path_next_pto_deadline())),
         ("stack's timer", due(endpoint.next_deadline())),
