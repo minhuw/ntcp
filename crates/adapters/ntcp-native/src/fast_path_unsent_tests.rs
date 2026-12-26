@@ -1653,7 +1653,7 @@ fn a_write_that_stays_off_gets_the_open_chunk_that_nobody_uses() {
     let data = make_pattern(3 * CHUNK + 5_000, 7, 3);
     for (i, write) in WAYS.into_iter().enumerate() {
         let (mut h, pairs, pool) = pairs_with_chunks(3, 8_020 + i as u16, CHUNK, |_| {}, |_| {});
-        let kept = |h: &FastPathHarness| h.server.fast_path.as_ref().unwrap().chunk_pool.live();
+        let kept = |h: &FastPathHarness| h.server.endpoint.tx_store().arena().live_uncounted();
         // The second one fills a chunk, and nothing of it arrives. The third one begins another, and all of it arrives.
         send(&mut h, pairs[1].1, &data[..CHUNK]);
         let held = std::mem::take(&mut *h.to_client.borrow_mut());

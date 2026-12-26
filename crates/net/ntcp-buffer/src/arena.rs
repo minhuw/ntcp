@@ -62,21 +62,41 @@ struct Page {
     // generation a handle into the freed page can hold.
     next_generation: u32,
     // Free entries counted during shrink.
-    scratch: u32,
+    scratch: u16,
+    kind: Kind,
 }
+
+// Whether `storage_bytes` covers a page. All chunks in a page are of its kind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Counted = 0,
+    Uncounted = 1,
+}
+
+const PAGE_BYTES: usize = size_of::<[Entry; PAGE]>();
 
 /// One owner's transmit chunks, each with the count of `ChunkRef`s held on
 /// it: a slab of pages of 64 entries, allocated as needed, with one LIFO
 /// free list, so a released slot is the next one reused while its page is
 /// still cached. Not thread-safe and not shared: the counts are plain
 /// integers, as an owner's connections all run on its thread.
+///
+/// Chunks are counted or not. The owner charges the counted ones to its
+/// memory budget, and the pages they lie in: these have a free list of their
+/// own, and `live`, `page_count`, `capacity`, `storage_bytes`, `growth_bytes`
+/// and `shrink` are about them alone, as if they had the arena to themselves.
+/// Everything that takes a `ChunkRef` is the same for both.
 pub struct ChunkArena {
     pages: Vec<Page>,
     // Page slots shrink emptied, refilled before the table grows.
     empty: Vec<u32>,
-    free: u32,
-    live: usize,
-    present: usize,
+    // By `Kind`.
+    free: [u32; 2],
+    live: [u32; 2],
+    // Counted pages, and how long a table with only those would be: a page
+    // that shrink frees keeps its place in it.
+    present: u32,
+    slots: u32,
     #[cfg(debug_assertions)]
     id: u32,
 }
@@ -95,83 +115,83 @@ impl ChunkArena {
         Self {
             pages: Vec::new(),
             empty: Vec::new(),
-            free: NIL,
-            live: 0,
+            free: [NIL; 2],
+            live: [0; 2],
             present: 0,
+            slots: 0,
             #[cfg(debug_assertions)]
             id: ARENAS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         }
     }
 
-    /// Chunks with at least one reference.
+    /// Counted chunks with at least one reference.
     #[inline]
     pub fn live(&self) -> usize {
-        self.live
+        self.live[Kind::Counted as usize] as usize
     }
 
-    /// Pages currently allocated in the arena.
+    /// Uncounted chunks with at least one reference.
+    #[inline]
+    pub fn live_uncounted(&self) -> usize {
+        self.live[Kind::Uncounted as usize] as usize
+    }
+
+    /// Whether the chunk `handle` references is a counted one.
+    #[inline]
+    pub fn is_counted(&self, handle: &ChunkRef) -> bool {
+        self.pages[(handle.index >> SHIFT) as usize].kind == Kind::Counted
+    }
+
+    /// Pages currently allocated for counted chunks.
     #[inline]
     pub fn page_count(&self) -> usize {
-        self.present
+        self.present as usize
     }
 
-    /// Total chunk slots across currently allocated pages.
+    /// Total chunk slots across the pages allocated for counted chunks.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.present * PAGE
+        self.page_count() * PAGE
     }
 
-    /// Exact heap bytes the arena itself holds (its allocated pages and
-    /// tables), not the chunks' memory, which their owner charges per chunk.
+    /// Exact heap bytes an arena of only the counted chunks holds itself (its
+    /// allocated pages and tables), not the chunks' memory, which their owner
+    /// charges per chunk.
     #[inline]
     pub fn storage_bytes(&self) -> usize {
-        self.present * size_of::<[Entry; PAGE]>()
-            + self.pages.capacity() * size_of::<Page>()
-            + self.empty.capacity() * size_of::<u32>()
+        self.page_count() * PAGE_BYTES + Self::table_bytes(self.slots as usize)
     }
 
-    /// Bytes the arena itself holds (its pages and tables), not the chunks'
-    /// memory, which their owner charges per chunk.
+    // The tables of `slots` pages: try_grow doubles both together.
     #[inline]
-    pub fn held_bytes(&self) -> usize {
-        self.storage_bytes()
+    fn table_bytes(slots: usize) -> usize {
+        Self::table_capacity(slots) * (size_of::<Page>() + size_of::<u32>())
+    }
+
+    #[inline]
+    fn table_capacity(slots: usize) -> usize {
+        if slots == 0 { 0 } else { slots.next_power_of_two().clamp(4, MAX_PAGES) }
     }
 
     /// Peak additional bytes the next `try_insert` will allocate if no free
     /// slot is available, or `0` when a free slot is ready. Returns
     /// `usize::MAX` if the arena's index space is exhausted.
     pub fn growth_bytes(&self) -> usize {
-        if self.free != NIL {
+        if self.free[Kind::Counted as usize] != NIL {
             return 0;
         }
-        let mut bytes = size_of::<[Entry; PAGE]>();
-        if self.empty.is_empty() {
-            if self.pages.len() >= MAX_PAGES {
-                return usize::MAX;
-            }
-            let grow_pages = self.pages.len() == self.pages.capacity();
-            let new_cap = if grow_pages {
-                self.next_pages_capacity()
-            } else {
-                self.pages.capacity()
-            };
-            if grow_pages {
-                bytes = bytes.saturating_add(new_cap.saturating_mul(size_of::<Page>()));
-            }
-            if self.empty.capacity() < new_cap {
-                bytes = bytes.saturating_add(new_cap.saturating_mul(size_of::<u32>()));
-            }
+        let slots = self.slots as usize;
+        if self.present != self.slots {
+            return PAGE_BYTES;
         }
-        bytes
-    }
-
-    fn next_pages_capacity(&self) -> usize {
-        if self.pages.capacity() == 0 {
-            4
+        if self.pages.len() >= MAX_PAGES {
+            return usize::MAX;
+        }
+        if Self::table_capacity(slots) > slots {
+            PAGE_BYTES
         } else {
-            self.pages.capacity().saturating_mul(2)
+            PAGE_BYTES + Self::table_bytes(slots + 1)
         }
-        .min(MAX_PAGES)
     }
 
     #[inline]
@@ -211,22 +231,32 @@ impl ChunkArena {
         debug_assert_eq!(entry.generation, handle.generation, "stale ChunkRef");
     }
 
-    /// Stores `chunk` with one reference, the returned handle, or returns
-    /// `chunk` untouched if allocating a new page fails or the arena's index
-    /// space is exhausted.
+    /// Stores `chunk`, a counted one, with one reference, the returned handle,
+    /// or returns `chunk` untouched if allocating a new page fails or the
+    /// arena's index space is exhausted.
     pub fn try_insert(&mut self, chunk: TxChunk) -> Result<ChunkRef, TxChunk> {
-        if self.free == NIL && self.try_grow().is_err() {
+        self.try_insert_as(Kind::Counted, chunk)
+    }
+
+    /// `try_insert` for a chunk that is not counted.
+    pub fn try_insert_uncounted(&mut self, chunk: TxChunk) -> Result<ChunkRef, TxChunk> {
+        self.try_insert_as(Kind::Uncounted, chunk)
+    }
+
+    #[inline]
+    fn try_insert_as(&mut self, kind: Kind, chunk: TxChunk) -> Result<ChunkRef, TxChunk> {
+        if self.free[kind as usize] == NIL && self.try_grow(kind).is_err() {
             return Err(chunk);
         }
-        let index = self.free;
+        let index = self.free[kind as usize];
         let entry = self.entry_mut(index);
         let Slot::Free { next } = entry.slot else {
             unreachable!("free list through a live slot")
         };
         entry.slot = Slot::Live { count: 1, chunk };
         let generation = entry.generation;
-        self.free = next;
-        self.live += 1;
+        self.free[kind as usize] = next;
+        self.live[kind as usize] += 1;
         Ok(ChunkRef {
             index,
             generation,
@@ -235,13 +265,13 @@ impl ChunkArena {
         })
     }
 
-    /// Stores `chunk` with one reference, the returned handle.
+    /// Stores `chunk`, a counted one, with one reference, the returned handle.
     pub fn insert(&mut self, chunk: TxChunk) -> ChunkRef {
         self.try_insert(chunk)
             .unwrap_or_else(|_| panic!("chunk arena page allocation failed"))
     }
 
-    fn alloc_page(base: u32, generation: u32, tail: u32) -> Result<Box<[Entry; PAGE]>, ()> {
+    fn alloc_page(base: u32, generation: u32) -> Result<Box<[Entry; PAGE]>, ()> {
         let mut entries = Vec::new();
         entries.try_reserve_exact(PAGE).map_err(|_| ())?;
         debug_assert_eq!(entries.capacity(), PAGE);
@@ -249,11 +279,7 @@ impl ChunkArena {
             entries.push(Entry {
                 generation,
                 slot: Slot::Free {
-                    next: if k + 1 < PAGE {
-                        base + k as u32 + 1
-                    } else {
-                        tail
-                    },
+                    next: if k + 1 < PAGE { base + k as u32 + 1 } else { NIL },
                 },
             });
         }
@@ -261,56 +287,44 @@ impl ChunkArena {
             .unwrap_or_else(|_| unreachable!("page has PAGE entries")))
     }
 
+    // Only for a kind without a free slot.
     #[cold]
     #[inline(never)]
-    fn try_grow(&mut self) -> Result<(), ()> {
-        let free = self.free;
-        if let Some(&slot) = self.empty.last() {
-            let slot = slot as usize;
-            let base = (slot << SHIFT) as u32;
-            let generation = self.pages[slot].next_generation;
-            let entries = Self::alloc_page(base, generation, free)?;
+    fn try_grow(&mut self, kind: Kind) -> Result<(), ()> {
+        debug_assert_eq!(self.free[kind as usize], NIL);
+        let slot = if let Some(&slot) = self.empty.last() {
+            let page = &mut self.pages[slot as usize];
+            page.entries = Some(Self::alloc_page(slot << SHIFT, page.next_generation)?);
+            page.kind = kind;
             self.empty.pop();
-            self.pages[slot].entries = Some(entries);
+            slot
+        } else {
+            let slot = self.pages.len();
+            if slot >= MAX_PAGES {
+                return Err(());
+            }
+            let entries = Self::alloc_page((slot as u32) << SHIFT, 0)?;
+            let capacity = Self::table_capacity(slot + 1);
+            if self.empty.capacity() < capacity {
+                debug_assert!(self.empty.is_empty());
+                let mut empty = Vec::new();
+                empty.try_reserve_exact(capacity).map_err(|_| ())?;
+                self.pages.try_reserve_exact(capacity - slot).map_err(|_| ())?;
+                self.empty = empty;
+            }
+            self.pages.push(Page {
+                entries: Some(entries),
+                next_generation: 0,
+                scratch: 0,
+                kind,
+            });
+            slot as u32
+        };
+        self.free[kind as usize] = slot << SHIFT;
+        if kind == Kind::Counted {
+            self.slots += u32::from(self.present == self.slots);
             self.present += 1;
-            self.free = base;
-            return Ok(());
         }
-        let slot = self.pages.len();
-        if slot >= MAX_PAGES {
-            return Err(());
-        }
-        let base = (slot << SHIFT) as u32;
-        let entries = Self::alloc_page(base, 0, free)?;
-        let grow_pages = self.pages.len() == self.pages.capacity();
-        let new_cap = if grow_pages {
-            self.next_pages_capacity()
-        } else {
-            self.pages.capacity()
-        };
-        let new_empty = if self.empty.capacity() < new_cap {
-            let mut empty = Vec::new();
-            empty.try_reserve_exact(new_cap).map_err(|_| ())?;
-            Some(empty)
-        } else {
-            None
-        };
-        if grow_pages {
-            self.pages
-                .try_reserve_exact(new_cap - self.pages.len())
-                .map_err(|_| ())?;
-        }
-        if let Some(empty) = new_empty {
-            debug_assert!(self.empty.is_empty());
-            self.empty = empty;
-        }
-        self.pages.push(Page {
-            entries: Some(entries),
-            next_generation: 0,
-            scratch: 0,
-        });
-        self.present += 1;
-        self.free = base;
         Ok(())
     }
 
@@ -431,31 +445,7 @@ impl ChunkArena {
     /// returns the chunk, for the owner to keep for reuse or drop.
     #[inline]
     pub fn release(&mut self, handle: ChunkRef) -> Option<TxChunk> {
-        #[cfg(debug_assertions)]
-        let id = self.id;
-        let free = self.free;
-        let entry = self.entry_mut(handle.index);
-        #[cfg(debug_assertions)]
-        Self::check_entry(id, entry, &handle);
-        #[cfg(not(debug_assertions))]
-        Self::check_entry(entry, &handle);
-        match &mut entry.slot {
-            Slot::Live { count, .. } if *count > 1 => {
-                *count -= 1;
-                return None;
-            }
-            Slot::Live { .. } => {}
-            Slot::Free { .. } => panic!("ChunkRef into a free slot"),
-        }
-        let Slot::Live { chunk, .. } =
-            core::mem::replace(&mut entry.slot, Slot::Free { next: free })
-        else {
-            unreachable!()
-        };
-        entry.generation = entry.generation.wrapping_add(1);
-        self.free = handle.index;
-        self.live -= 1;
-        Some(chunk)
+        if self.drop_reference(&handle) { Some(self.take_last(handle.index)) } else { None }
     }
 
     /// Gives `handle`'s reference back and drops the chunk if it was the last
@@ -464,19 +454,25 @@ impl ChunkArena {
     /// and 40-byte `Option<TxChunk>` return copies.
     #[inline]
     pub fn release_drop(&mut self, handle: ChunkRef) -> usize {
+        if self.drop_reference(&handle) { self.release_last(handle.index) } else { 0 }
+    }
+
+    // Whether `handle` is the last reference. Any other is given back.
+    #[inline]
+    fn drop_reference(&mut self, handle: &ChunkRef) -> bool {
         #[cfg(debug_assertions)]
         let id = self.id;
         let entry = self.entry_mut(handle.index);
         #[cfg(debug_assertions)]
-        Self::check_entry(id, entry, &handle);
+        Self::check_entry(id, entry, handle);
         #[cfg(not(debug_assertions))]
-        Self::check_entry(entry, &handle);
+        Self::check_entry(entry, handle);
         match &mut entry.slot {
             Slot::Live { count, .. } if *count > 1 => {
                 *count -= 1;
-                0
+                false
             }
-            Slot::Live { .. } => self.release_last(handle.index),
+            Slot::Live { .. } => true,
             Slot::Free { .. } => panic!("ChunkRef into a free slot"),
         }
     }
@@ -484,36 +480,40 @@ impl ChunkArena {
     #[cold]
     #[inline(never)]
     fn release_last(&mut self, index: u32) -> usize {
-        let free = self.free;
-        let entry = self.entry_mut(index);
-        let Slot::Live { chunk, .. } =
-            core::mem::replace(&mut entry.slot, Slot::Free { next: free })
-        else {
+        let chunk = self.take_last(index);
+        chunk.capacity()
+    }
+
+    fn take_last(&mut self, index: u32) -> TxChunk {
+        let page = &mut self.pages[(index >> SHIFT) as usize];
+        let kind = page.kind as usize;
+        let entry = &mut page.entries.as_mut().expect("handle into a freed page")
+            [index as usize & (PAGE - 1)];
+        let free = Slot::Free { next: self.free[kind] };
+        let Slot::Live { chunk, .. } = core::mem::replace(&mut entry.slot, free) else {
             unreachable!()
         };
         entry.generation = entry.generation.wrapping_add(1);
-        self.free = index;
-        self.live -= 1;
-        let cap = chunk.capacity();
-        drop(chunk);
-        cap
+        self.free[kind] = index;
+        self.live[kind] -= 1;
+        chunk
     }
 
-    /// Frees the pages with no live entry, as an owner gives memory back
-    /// under pressure; returns how many. Linear in free entries and pages:
-    /// never on a per-packet path.
+    /// Frees the counted pages with no live entry, as an owner gives memory
+    /// back under pressure; returns how many. Linear in free entries and
+    /// pages: never on a per-packet path.
     #[cold]
     pub fn shrink(&mut self) -> usize {
         for page in &mut self.pages {
             page.scratch = 0;
         }
-        let mut index = self.free;
+        let mut index = self.free[Kind::Counted as usize];
         while index != NIL {
             self.pages[(index >> SHIFT) as usize].scratch += 1;
             index = self.next_free(index);
         }
         let mut head = NIL;
-        let mut index = self.free;
+        let mut index = self.free[Kind::Counted as usize];
         while index != NIL {
             let next = self.next_free(index);
             if self.pages[(index >> SHIFT) as usize].scratch as usize != PAGE {
@@ -522,12 +522,30 @@ impl ChunkArena {
             }
             index = next;
         }
-        self.free = head;
-        let mut freed = 0;
+        self.free[Kind::Counted as usize] = head;
+        self.free_pages(|page| page.scratch as usize == PAGE)
+    }
+
+    /// Frees all pages for counted chunks, of which none may be live, and
+    /// their share of the tables: `storage_bytes` is 0 afterwards.
+    #[cold]
+    pub fn clear_counted(&mut self) {
+        assert_eq!(self.live(), 0, "counted chunks are live");
+        if self.pages.iter().any(|page| page.kind == Kind::Uncounted && page.entries.is_some()) {
+            self.free[Kind::Counted as usize] = NIL;
+            self.free_pages(|page| page.kind == Kind::Counted);
+            self.slots = 0;
+        } else {
+            *self = Self::new();
+        }
+    }
+
+    // Frees the counted pages `which` picks, whose entries are in no free list.
+    fn free_pages(&mut self, which: impl Fn(&Page) -> bool) -> usize {
         debug_assert!(self.empty.capacity() >= self.pages.len());
+        let mut freed = 0;
         for (slot, page) in self.pages.iter_mut().enumerate() {
-            if page.scratch as usize == PAGE {
-                let entries = page.entries.take().unwrap();
+            if which(page) && let Some(entries) = page.entries.take() {
                 // Each entry's generation moved past its last handle's when
                 // it was released, so no handle holds the page's maximum.
                 page.next_generation = entries.iter().map(|e| e.generation).max().unwrap();
@@ -536,7 +554,7 @@ impl ChunkArena {
             }
         }
         self.present -= freed;
-        freed
+        freed as usize
     }
 
     fn next_free(&self, index: u32) -> u32 {
@@ -562,7 +580,7 @@ mod tests {
     #[test]
     fn references_count_and_the_last_release_returns_the_chunk() {
         let mut arena = ChunkArena::new();
-        assert_eq!((arena.live(), arena.held_bytes()), (0, 0));
+        assert_eq!((arena.live(), arena.storage_bytes()), (0, 0));
         let a = arena.insert(chunk(&[1, 2, 3]));
         let b = arena.dup(&a);
         assert_eq!(arena.references(&a), 2);
@@ -578,7 +596,7 @@ mod tests {
         let c = arena.insert(back);
         assert_eq!(c.index, 0);
         assert_eq!(c.generation, 1);
-        assert!(arena.held_bytes() >= PAGE * size_of::<Entry>());
+        assert!(arena.storage_bytes() >= PAGE * size_of::<Entry>());
         let _ = arena.release(c);
     }
 
@@ -588,7 +606,7 @@ mod tests {
         let handles: Vec<ChunkRef> = (0..3 * PAGE as u8)
             .map(|k| arena.insert(chunk(&[k])))
             .collect();
-        let held = arena.held_bytes();
+        let held = arena.storage_bytes();
         let mut kept = Vec::new();
         for (k, handle) in handles.into_iter().enumerate() {
             // Keep one entry of the middle page live.
@@ -599,7 +617,7 @@ mod tests {
             }
         }
         assert_eq!(arena.shrink(), 2);
-        assert!(arena.held_bytes() < held);
+        assert!(arena.storage_bytes() < held);
         assert_eq!(arena.get(&kept[0]).bytes(0..1), &[PAGE as u8 + 5]);
         // Refilled: the middle page's free entries first, then a recreated
         // page whose generations start past every old handle's.
@@ -802,9 +820,8 @@ mod tests {
                 arena.page_count(),
                 arena.capacity(),
                 arena.storage_bytes(),
-                arena.held_bytes(),
             ),
-            (0, 0, 0, 0, 0)
+            (0, 0, 0, 0)
         );
         // First insert allocates page 0 plus initial table capacity (4) for pages & empty.
         assert_eq!(
@@ -832,7 +849,6 @@ mod tests {
             assert_eq!(arena.page_count(), page + 1);
             assert_eq!(arena.capacity(), (page + 1) * PAGE);
             assert_eq!(arena.live(), (page + 1) * PAGE);
-            assert_eq!(arena.storage_bytes(), arena.held_bytes());
             assert_eq!(arena.storage_bytes(), before + expected_growth);
         }
 
@@ -877,6 +893,107 @@ mod tests {
         assert_eq!(arena.growth_bytes(), 0);
         assert_eq!(arena.get(&h).bytes(0..1), &[42]);
         assert!(arena.release(h).is_some());
+    }
+
+    fn figures(arena: &ChunkArena) -> [usize; 5] {
+        [arena.live(), arena.page_count(), arena.capacity(), arena.storage_bytes(), arena.growth_bytes()]
+    }
+
+    // Inserts a counted chunk into an arena without others: its figures are what it allocates.
+    fn insert_measured(alone: &mut ChunkArena) -> ChunkRef {
+        let tables = |a: &ChunkArena| a.pages.capacity() * size_of::<Page>() + a.empty.capacity() * size_of::<u32>();
+        let pages = |a: &ChunkArena| a.pages.iter().filter(|p| p.entries.is_some()).count() * PAGE_BYTES;
+        let (growth, page_bytes, table_bytes) = (alone.growth_bytes(), pages(alone), tables(alone));
+        let handle = alone.insert(chunk(&[1]));
+        // Tables that grow are there twice for a moment.
+        let new_tables = if tables(alone) == table_bytes { 0 } else { tables(alone) };
+        assert_eq!(growth, pages(alone) - page_bytes + new_tables);
+        assert_eq!(alone.storage_bytes(), pages(alone) + tables(alone));
+        handle
+    }
+
+    #[test]
+    fn freed_places_of_counted_pages_are_filled_before_their_table_grows() {
+        let (mut both, mut alone) = (ChunkArena::new(), ChunkArena::new());
+        let (mut counted, mut uncounted) = (Vec::new(), Vec::new());
+        for pages in [4, 5, 9] {
+            while counted.len() < pages * PAGE {
+                counted.push((both.insert(chunk(&[1])), insert_measured(&mut alone)));
+                uncounted.push(both.try_insert_uncounted(chunk(&[2])).unwrap());
+                assert_eq!(figures(&both), figures(&alone), "{} counted chunks", counted.len());
+            }
+            for (a, b) in counted.drain(1..) {
+                assert_eq!(both.release_drop(a), alone.release_drop(b));
+            }
+            assert_eq!((both.shrink(), alone.shrink()), (pages - 1, pages - 1));
+            assert_eq!(figures(&both), figures(&alone));
+        }
+        assert_eq!((both.live(), both.live_uncounted()), (1, uncounted.len()));
+    }
+
+    // What the owner charges must not depend on the uncounted chunks beside it: every figure is that
+    // of a second arena, which gets the counted chunks alone.
+    #[test]
+    fn counted_chunks_are_charged_as_if_they_were_alone() {
+        let (seeds, steps) = if cfg!(miri) { (2, 600) } else { (48, 12_000) };
+        let (mut cleared, mut reused, mut most_pages) = ([0, 0], 0, 0);
+        for seed in 0..seeds {
+            let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ (seed as u64 + 1);
+            let mut next = move |bound: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % bound as u64) as usize
+            };
+            let (mut both, mut alone) = (ChunkArena::new(), ChunkArena::new());
+            let (mut counted, mut uncounted) = (Vec::new(), Vec::new());
+            for step in 0..steps {
+                let growing = (step / (steps / 6)) % 2 == 0;
+                match (next(20), growing) {
+                    (0..=6, true) | (0..=1, false) => {
+                        let id = (step % 251) as u8;
+                        counted.push((both.insert(chunk(&[id])), alone.insert(chunk(&[id])), id));
+                    }
+                    (7..=11, true) | (2, false) => {
+                        let empty = both.empty.len();
+                        let handle = both.try_insert_uncounted(chunk(&[7])).unwrap();
+                        reused += usize::from(both.empty.len() < empty);
+                        uncounted.push(handle);
+                    }
+                    (12..=13, _) | (3..=7, false) if !counted.is_empty() => {
+                        let (a, b, _) = counted.swap_remove(next(counted.len()));
+                        assert_eq!(both.release_drop(a), alone.release_drop(b));
+                    }
+                    (14..=15, _) | (8..=11, false) if !uncounted.is_empty() => {
+                        assert_eq!(both.release_drop(uncounted.swap_remove(next(uncounted.len()))), 32);
+                    }
+                    (16..=17, _) if next(8) == 0 => assert_eq!(both.shrink(), alone.shrink()),
+                    (18, _) if next(60) == 0 => {
+                        // All pages but one at most are empty now.
+                        for (a, b, _) in counted.drain(next(2).min(counted.len())..) {
+                            assert_eq!(both.release_drop(a), alone.release_drop(b));
+                        }
+                        if counted.is_empty() {
+                            cleared[usize::from(uncounted.is_empty())] += 1;
+                            both.clear_counted();
+                            alone = ChunkArena::new();
+                        } else {
+                            assert_eq!(both.shrink(), alone.shrink());
+                        }
+                    }
+                    (19, false) if next(60) == 0 => {
+                        uncounted.drain(..).for_each(|handle| assert_eq!(both.release_drop(handle), 32));
+                    }
+                    _ => {}
+                }
+                assert_eq!(figures(&both), figures(&alone), "seed {seed}, step {step}");
+                assert_eq!(both.live_uncounted(), uncounted.len());
+                most_pages = most_pages.max(both.page_count());
+            }
+            assert!(counted.iter().all(|(a, _, id)| both.is_counted(a) && both.get(a).bytes(0..1) == [*id]));
+            assert!(uncounted.iter().all(|h| !both.is_counted(h) && both.get(h).bytes(0..1) == [7]));
+        }
+        assert!(cfg!(miri) || cleared.iter().all(|&n| n > 0) && reused > 0 && most_pages > 4, "{cleared:?} {reused} {most_pages}");
     }
 
     #[test]

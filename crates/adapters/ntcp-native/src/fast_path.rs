@@ -10,7 +10,7 @@ use ntcp::{
     CallerTimebase, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_MAX_PIPE_FLIGHT, FAST_PATH_NONE_U16,
     FastPathDemuxKey, FastPathExitReason, FastPathExtractedFlight, FastPathGraduateRejectReason,
     FastPathInjectOutcome, FastPathPipeRxOutcome, FastPathPipeTxWithOutcome,
-    FastPathRxFallbackReason, FastPathTcpHdr, FastPathTxFallbackReason,
+    FastPathRxFallbackReason, FastPathTcpHdr, FastPathTxFallbackReason, TxStore,
 };
 use ntcp_host::{
     EgressPrefix, FAST_PATH_ETH_IPV4_LEN, FastPathRxL2L3, emit_tx_eth_ipv4_34b,
@@ -21,7 +21,7 @@ use ntcp_io::{
     TcpSegmentationRequest, TransmitError, TransmitRequest, TxOutcome,
 };
 use crate::fast_path_core::{
-    ChunkAllocError, ChunkRetxTable, ChunkUnsentQueue, ConnTxFifo, FastPathChunkPool,
+    ChunkAllocError, ChunkRetxTable, ChunkUnsentQueue, ConnTxFifo, FastPathOpenChunk,
     FastPathClockCache, HandoffOutcome, HandoffTracker, LazyFastPathDelayedAckRing,
     LazyFastPathRetxRing, MAX_FAST_PATH_TX_PARTS, PendingFastRx, PendingIcmpPtb,
     complete_tcp_checksum_from_pseudo, complete_tcp_checksum_from_pseudo_parts, copy_small_slice,
@@ -830,7 +830,7 @@ const _: () = {
     assert!(core::mem::size_of::<PendingTxMeta>() == 32);
 };
 
-/// Lazily allocated chunk-backed per-connection unsent TX FIFO for multi-segment
+/// Per-connection unsent TX FIFO with spans allocated on demand for multi-segment
 /// (`> 1 MSS`), jumbo scalar, cwnd/window-limited, paced, or Nagle/SWS-held writes
 /// on `FAST_PATH_OK` connections so bulk/streaming flows stay zero-copy on the fast path.
 pub(crate) type FastPathUnsentQueue = ChunkUnsentQueue;
@@ -1220,11 +1220,10 @@ pub(crate) struct FastPathState {
     pub(crate) write_waiting_live: u32,
     /// Maximum connection slot capacity.
     pub(crate) max_connections: usize,
-    /// Lazily initialized zero-copy `TxChunk` pool isolated from `Endpoint::tx_pool`
-    /// (zero allocations and zero `io.tx_chunk_source()` calls on small-RPC workloads).
-    pub(crate) chunk_pool: FastPathChunkPool,
-    /// Lazily allocated chunk-backed retransmit flight table (1 entry per jumbo
-    /// scalar or GSO super-segment, with O(1) global age list for PTO/TLP).
+    /// The chunk that zero-copy writes fill (none on small-RPC workloads).
+    pub(crate) open_chunk: FastPathOpenChunk,
+    /// Per-connection FIFOs allocated at setup. Flight nodes are allocated on demand, one per
+    /// jumbo scalar or GSO super-segment, with an O(1) global age list for PTO/TLP.
     pub(crate) chunk_retx: ChunkRetxTable,
     /// Per-`core_slot` chunk-backed unsent TX FIFO.
     pub(crate) conn_unsent_tx: Vec<FastPathUnsentQueue>,
@@ -1371,7 +1370,7 @@ impl FastPathState {
             conn_fast_path_flags: try_vec_clone(max_connections, 0u16)?,
             write_waiting_live: 0,
             max_connections,
-            chunk_pool: FastPathChunkPool::new(),
+            open_chunk: FastPathOpenChunk::default(),
             chunk_retx: ChunkRetxTable::with_connections(max_connections)
                 .map_err(|_| Error::Capacity)?,
             conn_unsent_tx: try_vec_with(max_connections, || FastPathUnsentQueue::new(0, 0, 0))?,
@@ -1830,6 +1829,7 @@ impl FastPathState {
         core_slot: u32,
         acked_to: u32,
         in_flight_segs: u16,
+        store: &mut TxStore,
     ) {
         let idx = core_slot as usize;
         if self
@@ -1843,33 +1843,32 @@ impl FastPathState {
             core_slot,
             acked_to,
             in_flight_segs,
-            &mut self.chunk_pool,
+            store,
         );
         if !still_has {
             self.conn_fast_path_flags[idx] &= !FAST_PATH_CONN_HAS_CHUNK_RETX;
             if self.chunk_retx.live_count() == 0 && self.unsent_tx_total_bytes == 0 {
-                self.chunk_pool.release_idle_tail();
+                self.open_chunk.release_idle(store);
             }
         }
     }
 
     #[inline]
-    pub(crate) fn discard_chunk_retx_for_core(&mut self, core_slot: u32) {
+    pub(crate) fn discard_chunk_retx_for_core(&mut self, core_slot: u32, store: &mut TxStore) {
         if !self.conn_has_chunk_retx(core_slot) {
             return;
         }
-        self.chunk_retx
-            .commit_detach_conn_fifo(core_slot, &mut self.chunk_pool);
+        self.chunk_retx.commit_detach_conn_fifo(core_slot, store);
         self.clear_conn_has_chunk_retx(core_slot);
         if self.chunk_retx.live_count() == 0 && self.unsent_tx_total_bytes == 0 {
-            self.chunk_pool.release_idle_tail();
+            self.open_chunk.release_idle(store);
         }
     }
 
-    /// Release every `ChunkRef` in `conn_unsent_tx`, `chunk_retx`, and `chunk_pool`'s tail.
-    pub(crate) fn release_all_chunks(&mut self) {
+    /// Release every `ChunkRef` in `conn_unsent_tx`, `chunk_retx`, and `open_chunk`.
+    pub(crate) fn release_all_chunks(&mut self, store: &mut TxStore) {
         for q in &mut self.conn_unsent_tx {
-            q.clear(&mut self.chunk_pool);
+            q.clear(store);
         }
         self.conn_unsent_tx.clear();
         while let Some(core_slot) = self.unsent_tx_conns.first() {
@@ -1877,11 +1876,11 @@ impl FastPathState {
         }
         self.unsent_tx_waiting = 0;
         self.unsent_tx_total_bytes = 0;
-        self.chunk_retx.clear_all(&mut self.chunk_pool);
+        self.chunk_retx.clear_all(store);
         for f in &mut self.conn_fast_path_flags {
             *f &= !(FAST_PATH_CONN_HAS_UNSENT | FAST_PATH_CONN_HAS_CHUNK_RETX);
         }
-        self.chunk_pool.release_tail();
+        self.open_chunk.release(store);
     }
 
     /// Exact byte demand to pass to `Endpoint::fast_path_tx_memory_ok`, including
@@ -1928,6 +1927,7 @@ impl FastPathState {
         core_slot: u32,
         data: &[u8],
         now: Instant,
+        store: &mut TxStore,
         io: &mut P,
     ) -> core::result::Result<(), ChunkAllocError> {
         if data.is_empty() {
@@ -1936,10 +1936,9 @@ impl FastPathState {
         debug_assert!(!self.is_handoff_pending(core_slot));
         let idx = core_slot as usize;
         self.ensure_unsent_slot(id, core_slot, now);
-        self.chunk_pool.ensure_source(|| io.tx_chunk_source());
         let q = &mut self.conn_unsent_tx[idx];
         let mut reclaim = || io.reclaim_transmit(usize::MAX);
-        q.push_bytes(&mut self.chunk_pool, data, now, &mut reclaim)?;
+        q.push_bytes(store, &mut self.open_chunk, data, now, &mut reclaim)?;
         self.finish_unsent_push(idx, id, core_slot, data.len());
         Ok(())
     }
@@ -1991,13 +1990,13 @@ impl FastPathState {
 
     /// `core_slot` has nothing unsent any more.
     #[inline]
-    fn clear_unsent(&mut self, core_slot: u32) {
+    fn clear_unsent(&mut self, core_slot: u32, store: &mut TxStore) {
         self.conn_fast_path_flags[core_slot as usize] &= !FAST_PATH_CONN_HAS_UNSENT;
         if !self.unsent_tx_conns.remove(core_slot) {
             self.unsent_tx_waiting -= 1;
         }
         if self.unsent_tx_total_bytes == 0 && self.chunk_retx.live_count() == 0 {
-            self.chunk_pool.release_idle_tail();
+            self.open_chunk.release_idle(store);
         }
         // One that was kept for the sake of these octets has no other reason to stay.
         self.handoff.note_news(core_slot);
@@ -2013,46 +2012,47 @@ impl FastPathState {
         id: ConnId,
         core_slot: u32,
         data: &[u8],
+        store: &mut TxStore,
     ) -> core::result::Result<(), ChunkAllocError> {
         if data.is_empty() {
             return Ok(());
         }
         self.ensure_unsent_slot(id, core_slot, 0);
         let idx = core_slot as usize;
-        self.conn_unsent_tx[idx].push_cold_spill_bytes(&mut self.chunk_pool, data)?;
+        self.conn_unsent_tx[idx].push_cold_spill_bytes(store, data)?;
         self.finish_unsent_push(idx, id, core_slot, data.len());
         self.mark_handoff_pending(core_slot, false, false);
         Ok(())
     }
 
     #[inline]
-    pub(crate) fn mark_unsent_empty_if_needed(&mut self, core_slot: u32) {
+    pub(crate) fn mark_unsent_empty_if_needed(&mut self, core_slot: u32, store: &mut TxStore) {
         let idx = core_slot as usize;
         let is_empty = self
             .conn_unsent_tx
             .get(idx)
             .is_none_or(|q| q.is_empty());
         if is_empty && (self.conn_fast_path_flags[idx] & FAST_PATH_CONN_HAS_UNSENT) != 0 {
-            self.clear_unsent(core_slot);
+            self.clear_unsent(core_slot, store);
         }
     }
 
     #[inline]
-    pub(crate) fn discard_unsent_tx_for_core(&mut self, core_slot: u32) {
+    pub(crate) fn discard_unsent_tx_for_core(&mut self, core_slot: u32, store: &mut TxStore) {
         if !self.conn_has_unsent_tx(core_slot) {
             return;
         }
         if let Some(q) = self.conn_unsent_tx.get_mut(core_slot as usize) {
             self.unsent_tx_total_bytes = self.unsent_tx_total_bytes.saturating_sub(q.len());
-            q.clear(&mut self.chunk_pool);
+            q.clear(store);
         }
-        self.clear_unsent(core_slot);
+        self.clear_unsent(core_slot, store);
     }
 
     #[inline]
-    pub(crate) fn discard_pending_tx_for_core(&mut self, core_slot: u32) {
+    pub(crate) fn discard_pending_tx_for_core(&mut self, core_slot: u32, store: &mut TxStore) {
         let _ = self.free_tx_slot(core_slot);
-        self.discard_unsent_tx_for_core(core_slot);
+        self.discard_unsent_tx_for_core(core_slot, store);
     }
 
     #[inline]
@@ -2309,12 +2309,10 @@ impl FastPathState {
 
 impl Drop for FastPathState {
     fn drop(&mut self) {
-        self.release_all_chunks();
         if !std::thread::panicking() {
-            debug_assert_eq!(
-                self.chunk_pool.live(),
-                0,
-                "FastPathState dropped with live FastPathChunkPool ChunkRefs"
+            debug_assert!(
+                self.open_chunk.is_none() && self.unsent_tx_total_bytes == 0 && self.chunk_retx.live_count() == 0,
+                "FastPathState dropped with ChunkRefs, see Network::drop_fast_path"
             );
         }
     }
@@ -2337,12 +2335,12 @@ const FAST_PATH_CONN_REJECT_LOGGED: u16 = 1 << 7;
 const FAST_PATH_CONN_HAS_CHUNK_RETX: u16 = 1 << 8;
 
 /// Clear A1 side tables, fast-RX slots, pending queues, TX FIFO bits, and A6
-/// hardware flow mark when a released connection is reclaimed while `endpoint`
-/// is borrowed (`driver.rs`).
+/// hardware flow mark when a released connection is reclaimed (`driver.rs`).
 #[inline]
 pub(crate) fn clear_fast_path_reclaimed_slot<P: PacketIo>(
     fast_path: &mut Option<Box<FastPathState>>,
     write_grad_candidates: &mut u32,
+    store: &mut TxStore,
     io: &mut P,
     conn_slot: usize,
     core: ntcp::ConnectionId,
@@ -2364,8 +2362,8 @@ pub(crate) fn clear_fast_path_reclaimed_slot<P: PacketIo>(
     }
     let _ = fast_path.clear_conn_pending_rx(conn_slot);
     fast_path.clear_delack_slot(core_slot);
-    fast_path.discard_pending_tx_for_core(core_slot);
-    fast_path.discard_chunk_retx_for_core(core_slot);
+    fast_path.discard_pending_tx_for_core(core_slot, store);
+    fast_path.discard_chunk_retx_for_core(core_slot, store);
     if let Some(fifo) = fast_path.conn_tx_fifo.get_mut(cidx)
         && !fifo.is_empty()
         && let Some(ring) = fast_path.retx_ring.as_mut()
@@ -3119,8 +3117,8 @@ impl<P: PacketIo> Network<P> {
             .unwrap_or(self.config.tcp.connection.send_capacity.min(u32::MAX as usize) as u32);
         self.set_conn_write_grad_candidate(core_slot as usize, false);
         let fast_path = self.fast_path.as_deref_mut().unwrap();
-        fast_path.discard_unsent_tx_for_core(core_slot);
-        fast_path.discard_chunk_retx_for_core(core_slot);
+        fast_path.discard_unsent_tx_for_core(core_slot, self.endpoint.tx_store_mut());
+        fast_path.discard_chunk_retx_for_core(core_slot, self.endpoint.tx_store_mut());
         fast_path.native_to_core[conn_slot] = FastNativeMeta {
             generation,
             read_cursor_delta: 0,
@@ -3394,7 +3392,7 @@ impl<P: PacketIo> Network<P> {
         if let Some(ring) = fast_path.retx_ring.as_mut() {
             ring.retire_conn_acked(&mut fast_path.conn_tx_fifo[core_slot as usize], acked_to, left);
         }
-        fast_path.retire_conn_chunk_acked(core_slot, acked_to, left);
+        fast_path.retire_conn_chunk_acked(core_slot, acked_to, left, self.endpoint.tx_store_mut());
         // A timeout that waits for the hand-over was for what is acknowledged now. An ACK of ours stays due.
         if fast_path.handoff.take_pto_flags(core_slot) == Some(true) {
             fast_path.mark_handoff_pending(core_slot, true, true);
@@ -3461,7 +3459,7 @@ impl<P: PacketIo> Network<P> {
                 frame.extend_from_slice(flight.payload);
             } else if !fast_path
                 .chunk_retx
-                .copy_first_segment(core_slot, hot.snd_una, &fast_path.chunk_pool, &mut frame)
+                .copy_first_segment(core_slot, hot.snd_una, self.endpoint.tx_store(), &mut frame)
             {
                 fast_path.handoff_payload_scratch = frame;
                 return Ok(());
@@ -3889,7 +3887,6 @@ impl<P: PacketIo> Network<P> {
                 retx_ring,
                 fifo,
                 &mut fast_path.chunk_retx,
-                &mut fast_path.chunk_pool,
                 &mut fast_path.handoff_payload_scratch,
                 pending_rx,
                 delack_ring,
@@ -3935,7 +3932,7 @@ impl<P: PacketIo> Network<P> {
                     if fast_path.chunk_retx.live_count() == 0
                         && fast_path.unsent_tx_total_bytes == 0
                     {
-                        fast_path.chunk_pool.release_idle_tail();
+                        fast_path.open_chunk.release_idle(self.endpoint.tx_store_mut());
                     }
                 }
                 if let Some(conn_slot) = conn_slot_opt {
@@ -4086,7 +4083,7 @@ impl<P: PacketIo> Network<P> {
             .map(|q| (q.conn_slot as usize, q.generation))
         else {
             if let Some(fast_path) = self.fast_path.as_deref_mut() {
-                fast_path.mark_unsent_empty_if_needed(core_slot);
+                fast_path.mark_unsent_empty_if_needed(core_slot, self.endpoint.tx_store_mut());
             }
             return true;
         };
@@ -4099,7 +4096,7 @@ impl<P: PacketIo> Network<P> {
             .map(|c| c.core)
         else {
             if let Some(fast_path) = self.fast_path.as_deref_mut() {
-                fast_path.discard_unsent_tx_for_core(core_slot);
+                fast_path.discard_unsent_tx_for_core(core_slot, self.endpoint.tx_store_mut());
             }
             return true;
         };
@@ -4107,11 +4104,13 @@ impl<P: PacketIo> Network<P> {
             let write_outcome = {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
                 let Some(q) = fast_path.conn_unsent_tx.get(idx) else {
-                    fast_path.mark_unsent_empty_if_needed(core_slot);
+                    fast_path.mark_unsent_empty_if_needed(core_slot, self.endpoint.tx_store_mut());
                     return true;
                 };
-                let Some(bytes) = q.front_span_bytes(&fast_path.chunk_pool) else {
-                    fast_path.mark_unsent_empty_if_needed(core_slot);
+                #[allow(unsafe_code)]
+                // SAFETY: the endpoint has the store, and outlives `bytes`.
+                let Some(bytes) = (unsafe { q.lent_front_span(self.endpoint.tx_store()) }) else {
+                    fast_path.mark_unsent_empty_if_needed(core_slot, self.endpoint.tx_store_mut());
                     return true;
                 };
                 let span_len = bytes.len();
@@ -4127,7 +4126,7 @@ impl<P: PacketIo> Network<P> {
                     if accepted != 0
                         && let Some(q) = fast_path.conn_unsent_tx.get_mut(idx)
                     {
-                        q.consume_prefix(&mut fast_path.chunk_pool, accepted);
+                        q.consume_prefix(self.endpoint.tx_store_mut(), accepted);
                         fast_path.unsent_tx_total_bytes =
                             fast_path.unsent_tx_total_bytes.saturating_sub(accepted);
                     }
@@ -4154,7 +4153,7 @@ impl<P: PacketIo> Network<P> {
                     self.fast_path
                         .as_deref_mut()
                         .unwrap()
-                        .discard_unsent_tx_for_core(core_slot);
+                        .discard_unsent_tx_for_core(core_slot, self.endpoint.tx_store_mut());
                     return true;
                 }
             }
@@ -4266,8 +4265,8 @@ impl<P: PacketIo> Network<P> {
             }
             if is_abort {
                 fast_path.clear_delack_slot(core_slot);
-                fast_path.discard_pending_tx_for_core(core_slot);
-                fast_path.discard_chunk_retx_for_core(core_slot);
+                fast_path.discard_pending_tx_for_core(core_slot, self.endpoint.tx_store_mut());
+                fast_path.discard_chunk_retx_for_core(core_slot, self.endpoint.tx_store_mut());
                 let _ = fast_path.clear_handoff_pending(core_slot);
                 if let Some(fifo) = fast_path.conn_tx_fifo.get_mut(core_slot as usize)
                     && !fifo.is_empty()
@@ -4429,8 +4428,7 @@ impl<P: PacketIo> Network<P> {
     /// this may open it.
     fn fast_path_has_chunk(&mut self, core: ntcp::ConnectionId, idx: usize) -> bool {
         let (io, fast_path) = (&mut self.io, self.fast_path.as_deref_mut().unwrap());
-        fast_path.chunk_pool.ensure_source(|| io.tx_chunk_source());
-        match fast_path.chunk_pool.ensure_tail(&mut || io.reclaim_transmit(usize::MAX)) {
+        match fast_path.open_chunk.ensure(self.endpoint.tx_store_mut(), &mut || io.reclaim_transmit(usize::MAX)) {
             Ok(()) => return true,
             Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => {
                 self.record_graduate_reject(core, idx, FastPathGraduateRejectReason::MemoryPressureOrResource);
@@ -4705,14 +4703,15 @@ impl<P: PacketIo> Network<P> {
                 }
             };
             let mut push_chunk_flight = |io: &mut P,
+                                         store: &mut TxStore,
                                          fast_path: &mut FastPathState,
                                          f: &FastPathExtractedFlight,
                                          payload: &[u8],
                                          allow_heap_fallback: bool|
              -> bool {
-                fast_path.chunk_pool.ensure_source(|| io.tx_chunk_source());
                 let mut reclaim = || io.reclaim_transmit(usize::MAX);
-                let spans = match fast_path.chunk_pool.alloc_flight_spans_from_slice(
+                let spans = match fast_path.open_chunk.alloc_flight_spans_from_slice(
+                    store,
                     payload,
                     allow_heap_fallback,
                     &mut reclaim,
@@ -4764,6 +4763,7 @@ impl<P: PacketIo> Network<P> {
                 used_chunks = true;
                 if push_chunk_flight(
                     &mut self.io,
+                    self.endpoint.tx_store_mut(),
                     self.fast_path.as_deref_mut().unwrap(),
                     f,
                     payload,
@@ -4786,7 +4786,7 @@ impl<P: PacketIo> Network<P> {
                         ring.commit_detach_conn_fifo(&mut fast_path.conn_tx_fifo[idx]);
                     }
                     if chunk_added {
-                        fast_path.discard_chunk_retx_for_core(core_slot);
+                        fast_path.discard_chunk_retx_for_core(core_slot, self.endpoint.tx_store_mut());
                     }
                 }
                 let mut reinject_buf =
@@ -4824,6 +4824,7 @@ impl<P: PacketIo> Network<P> {
                             let off = f.payload_offset as usize;
                             if !push_chunk_flight(
                                 &mut self.io,
+                                self.endpoint.tx_store_mut(),
                                 fast_path,
                                 f,
                                 &payload_buf[off..off + usize::from(f.payload_len)],
@@ -4836,7 +4837,7 @@ impl<P: PacketIo> Network<P> {
                         if heap_ok {
                             fast_path.mark_handoff_pending(core_slot, false, false);
                         } else {
-                            fast_path.discard_chunk_retx_for_core(core_slot);
+                            fast_path.discard_chunk_retx_for_core(core_slot, self.endpoint.tx_store_mut());
                         }
                     }
                     if heap_ok {
@@ -5133,12 +5134,12 @@ impl<P: PacketIo> Network<P> {
                 fast_path.flow_marks_live = 0;
             }
             fast_path.clear_all_pending_tx();
-            fast_path.release_all_chunks();
+            fast_path.release_all_chunks(self.endpoint.tx_store_mut());
             if !std::thread::panicking() {
                 debug_assert_eq!(
-                    fast_path.chunk_pool.live(),
+                    self.endpoint.tx_store().arena().live_uncounted(),
                     0,
-                    "Network::drop_fast_path left live FastPathChunkPool ChunkRefs"
+                    "Network::drop_fast_path left live ChunkRefs"
                 );
             }
             let burst_len = fast_path.take_and_reset_active_rx_burst();
@@ -5842,6 +5843,7 @@ impl<P: PacketIo> Network<P> {
                                                 core_slot,
                                                 acked_to,
                                                 in_flight_segs,
+                                                self.endpoint.tx_store_mut(),
                                             );
                                         }
                                         fp.write_waiting_live != 0
@@ -6588,7 +6590,7 @@ impl<P: PacketIo> Network<P> {
             if needs_chunk && self.endpoint.fast_path_slot_hot_if_ok(core.index() as u32).is_none()
                 && let Some(fast_path) = self.fast_path.as_deref_mut()
             {
-                fast_path.chunk_pool.release_idle_tail();
+                fast_path.open_chunk.release_idle(self.endpoint.tx_store_mut());
             }
         }
     }
@@ -6649,7 +6651,7 @@ impl<P: PacketIo> Network<P> {
         if unsent_consumed != 0 {
             fast_path.unsent_tx_total_bytes =
                 fast_path.unsent_tx_total_bytes.saturating_sub(unsent_consumed);
-            fast_path.mark_unsent_empty_if_needed(core_slot);
+            fast_path.mark_unsent_empty_if_needed(core_slot, self.endpoint.tx_store_mut());
         }
         let meta = &mut fast_path.native_to_core[conn_slot];
         let bidx = meta.burst_idx;
@@ -7079,7 +7081,7 @@ impl<P: PacketIo> Network<P> {
         let push_res = {
             let io = &mut self.io;
             let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.push_unsent_tx(id, core_slot, data, now, io)
+            fast_path.push_unsent_tx(id, core_slot, data, now, self.endpoint.tx_store_mut(), io)
         };
         match push_res {
             Ok(()) => {}
@@ -7361,7 +7363,7 @@ impl<P: PacketIo> Network<P> {
         now: Instant,
     ) -> Result<bool> {
         let fp = self.fast_path.as_deref_mut().unwrap();
-        let has_place = fp.hold_tx(id, core_slot, payload) || fp.push_unsent_tx_cold_spill(id, core_slot, payload).is_ok();
+        let has_place = fp.hold_tx(id, core_slot, payload) || fp.push_unsent_tx_cold_spill(id, core_slot, payload, self.endpoint.tx_store_mut()).is_ok();
         if !has_place && let Some(c) = self.connections[id.slot].value.as_mut() {
             c.write_waiting = Some(crate::TxTimestampRequest::default());
         }
@@ -7398,7 +7400,7 @@ impl<P: PacketIo> Network<P> {
         let now = self.now;
         let fp = self.fast_path.as_deref_mut().unwrap();
         // Nothing goes past what is held already.
-        if fp.held_tx_slot(core_slot).is_some() || fp.push_unsent_tx_cold_spill(id, core_slot, bytes).is_err() {
+        if fp.held_tx_slot(core_slot).is_some() || fp.push_unsent_tx_cold_spill(id, core_slot, bytes, self.endpoint.tx_store_mut()).is_err() {
             let held = fp.hold_tx(id, core_slot, bytes);
             assert!(held, "the slot they come from is free");
         }
@@ -8460,7 +8462,7 @@ impl<P: PacketIo> Network<P> {
             let push_res = {
                 let io = &mut self.io;
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
-                fast_path.push_unsent_tx(id, core_slot, &slice[..take], self.now, io)
+                fast_path.push_unsent_tx(id, core_slot, &slice[..take], self.now, self.endpoint.tx_store_mut(), io)
             };
             match push_res {
                 Ok(()) => {}
@@ -8538,7 +8540,7 @@ impl<P: PacketIo> Network<P> {
         let push_res = {
             let io = &mut self.io;
             let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.push_unsent_tx(id, core_slot, slice, last_now, io)
+            fast_path.push_unsent_tx(id, core_slot, slice, last_now, self.endpoint.tx_store_mut(), io)
         };
         match push_res {
             Ok(()) => {
@@ -9960,7 +9962,7 @@ impl<P: PacketIo> Network<P> {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
                 match status {
                     UnsentTxStatus::Empty => {
-                        fast_path.mark_unsent_empty_if_needed(core_slot);
+                        fast_path.mark_unsent_empty_if_needed(core_slot, self.endpoint.tx_store_mut());
                         continue;
                     }
                     UnsentTxStatus::Blocked => {
@@ -9985,7 +9987,7 @@ impl<P: PacketIo> Network<P> {
                 }
                 let cmeta = fast_path.core_to_native[core_slot as usize];
                 if !cmeta.active {
-                    fast_path.discard_unsent_tx_for_core(core_slot);
+                    fast_path.discard_unsent_tx_for_core(core_slot, self.endpoint.tx_store_mut());
                     continue;
                 }
                 let id = ConnId {
@@ -10141,7 +10143,7 @@ impl<P: PacketIo> Network<P> {
                 let fast_path = self.fast_path.as_ref().unwrap();
                 let q = &fast_path.conn_unsent_tx[core_slot as usize];
                 q.max_bytes_within_parts(
-                    &fast_path.chunk_pool,
+                    self.endpoint.tx_store(),
                     payload_len,
                     MAX_FAST_PATH_TX_PARTS,
                 )
@@ -10152,7 +10154,7 @@ impl<P: PacketIo> Network<P> {
                     let fast_path = self.fast_path.as_deref_mut().unwrap();
                     let q = &mut fast_path.conn_unsent_tx[core_slot as usize];
                     let mut reclaim = || io.reclaim_transmit(usize::MAX);
-                    q.compact_prefix(&mut fast_path.chunk_pool, payload_len, &mut reclaim)
+                    q.compact_prefix(self.endpoint.tx_store_mut(), &mut fast_path.open_chunk, payload_len, &mut reclaim)
                 };
                 match compact_res {
                     Ok(()) => {}
@@ -10213,7 +10215,7 @@ impl<P: PacketIo> Network<P> {
             let io = &mut self.io;
             let fast_path = self.fast_path.as_ref().unwrap();
             let q = &fast_path.conn_unsent_tx[core_slot as usize];
-            q.with_prefix_tx_parts(&fast_path.chunk_pool, payload_len, |parts| {
+            q.with_prefix_tx_parts(self.endpoint.tx_store(), payload_len, |parts| {
                 if IS_GSO {
                     // CRITICAL backend contract (DPDK & mlx5): BOTH `ipv4_checksum_offload`
                     // and `tcp_checksum_offload` MUST be `false` when `segmentation.is_some()`.
@@ -10278,7 +10280,7 @@ impl<P: PacketIo> Network<P> {
                 {
                     let fast_path = self.fast_path.as_deref_mut().unwrap();
                     let spans = fast_path.conn_unsent_tx[core_slot as usize]
-                        .take_prefix_flight_spans(&mut fast_path.chunk_pool, payload_len);
+                        .take_prefix_flight_spans(self.endpoint.tx_store_mut(), payload_len);
                     let _ = fast_path.chunk_retx.push_flight(
                         core_slot,
                         now,
@@ -10364,11 +10366,11 @@ impl<P: PacketIo> Network<P> {
         let scratch_len = {
             let fast_path = self.fast_path.as_ref().unwrap();
             let q = &fast_path.conn_unsent_tx[core_slot as usize];
-            if q.front_contiguous_slice(&fast_path.chunk_pool, seg_len).is_some() {
+            if q.front_contiguous_slice(self.endpoint.tx_store(), seg_len).is_some() {
                 None
             } else {
                 let copied = q
-                    .copy_prefix_into_uninit(&fast_path.chunk_pool, &mut seg_scratch[..seg_len])
+                    .copy_prefix_into_uninit(self.endpoint.tx_store(), &mut seg_scratch[..seg_len])
                     .len();
                 debug_assert_eq!(copied, seg_len);
                 Some(copied)
@@ -10386,7 +10388,7 @@ impl<P: PacketIo> Network<P> {
                 }
             } else {
                 fast_path.conn_unsent_tx[core_slot as usize]
-                    .front_contiguous_slice(&fast_path.chunk_pool, seg_len)
+                    .front_contiguous_slice(self.endpoint.tx_store(), seg_len)
                     .expect("contiguous front span")
             };
             transmit_fast_path_frame_staged(
@@ -10421,7 +10423,7 @@ impl<P: PacketIo> Network<P> {
                             core::slice::from_raw_parts(seg_scratch.as_ptr().cast::<u8>(), copied)
                         }
                     } else {
-                        q.front_contiguous_slice(&fast_path.chunk_pool, seg_len)
+                        q.front_contiguous_slice(self.endpoint.tx_store(), seg_len)
                             .expect("contiguous front span")
                     };
                     let _ = ring.alloc_slot_for_conn(
@@ -10432,7 +10434,7 @@ impl<P: PacketIo> Network<P> {
                         seq_end,
                         payload_slice,
                     );
-                    q.consume_prefix(&mut fast_path.chunk_pool, seg_len);
+                    q.consume_prefix(self.endpoint.tx_store_mut(), seg_len);
                 }
                 self.record_fast_path_tx_submitted::<false>(id.slot, core_slot, 1, false, seg_len)?;
                 Ok(DrainStep::Submitted(1))
@@ -10484,7 +10486,7 @@ impl<P: PacketIo> Network<P> {
                 self.fast_path
                     .as_deref_mut()
                     .unwrap()
-                    .mark_unsent_empty_if_needed(core_slot);
+                    .mark_unsent_empty_if_needed(core_slot, self.endpoint.tx_store_mut());
                 break;
             }
             let Some(limits) = self.endpoint.fast_path_tx_limits(core_slot, now) else {
@@ -10577,7 +10579,7 @@ impl<P: PacketIo> Network<P> {
                         let fast_path = self.fast_path.as_ref().unwrap();
                         let q = &fast_path.conn_unsent_tx[core_slot as usize];
                         q.max_bytes_within_parts(
-                            &fast_path.chunk_pool,
+                            self.endpoint.tx_store(),
                             sendable.min(max_gso_bytes),
                             MAX_FAST_PATH_TX_PARTS,
                         )
@@ -14915,7 +14917,7 @@ mod tests {
             h.server.push_step(h.s, h.now);
             h.pump_server_to_client(&p_rec, 40, 1_000);
 
-            h.server.fast_path.as_deref_mut().unwrap().chunk_pool.release_tail();
+            h.server.fast_path.as_deref_mut().unwrap().open_chunk.release(h.server.endpoint.tx_store_mut());
             let pinned: Vec<_> = (0..4).map(|_| pool.try_alloc_chunk().unwrap()).collect();
             let p_fb = make_pattern(6_000, 5, 9);
             assert!(matches!(h.server.try_write(h.s, &p_fb, WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));

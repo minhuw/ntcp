@@ -9835,6 +9835,7 @@ impl Endpoint {
         source: Box<dyn ntcp_buffer::TxChunkSource>,
     ) -> Result<(), EndpointError> {
         if self.tx_pool.live() != 0
+            || self.tx_store().arena().live_uncounted() != 0
             || self.slots.iter().any(Option::is_some)
             || self.reservations.iter().any(|s| s.current.is_some())
         {
@@ -14567,6 +14568,14 @@ mod deferred_timer_model_tests {
         let (mut a, mut b) = (mk_ep(Default::default(), 1, 0), mk_ep(Default::default(), 2, 0));
         a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))).unwrap();
         assert_eq!((a.tx_pool.chunk_size(), a.tx_pool_bytes()), (4096, 0));
+        // While the fast path has a chunk, the arena must stay.
+        let chunk = a.tx_store_mut().allocate().unwrap();
+        let held = a.tx_store_mut().arena_mut().try_insert_uncounted(chunk).ok().unwrap();
+        assert_eq!(a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))), Err(Error::InvalidState.into()));
+        assert_eq!(a.tx_pool_bytes(), 0);
+        a.tx_store_mut().arena_mut().release_drop(held);
+        a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))).unwrap();
+        allocs.store(0, Ordering::SeqCst);
         let l = b.listen(addr4(2, 8080), 8).unwrap();
         let client = a.connect(0, addr4(1, 43001), addr4(2, 8080)).unwrap();
         assert_eq!(a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))), Err(Error::InvalidState.into()));

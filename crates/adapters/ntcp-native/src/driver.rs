@@ -5756,8 +5756,9 @@ impl<P: PacketIo> Network<P> {
             }
         }
         let reclaimed = self.endpoint.reclaimed();
-        if let Some(gone) = self.endpoint.reclaimed_since(self.reclaimed) {
-            for core in gone {
+        if self.endpoint.reclaimed_since(self.reclaimed).is_some() {
+            for n in self.reclaimed..reclaimed {
+                let core = self.endpoint.reclaimed_since(n).and_then(|mut gone| gone.next()).expect("the endpoint keeps it");
                 if self.holding != 0
                     && let Some(entry) = self.held_flows.get_mut(core.index())
                     && entry.is_some_and(|(id, _)| id == core)
@@ -5782,6 +5783,7 @@ impl<P: PacketIo> Network<P> {
                         &mut self.empty_reader,
                         &mut self.fast_path,
                         &mut self.fast_path_write_grad_candidates,
+                        self.endpoint.tx_store_mut(),
                         &mut self.io,
                         &mut self.live_connections,
                         &mut self.free_connections,
@@ -5809,6 +5811,7 @@ impl<P: PacketIo> Network<P> {
                     &mut self.empty_reader,
                     &mut self.fast_path,
                     &mut self.fast_path_write_grad_candidates,
+                    self.endpoint.tx_store_mut(),
                     &mut self.io,
                     &mut self.live_connections,
                     &mut self.free_connections,
@@ -5845,6 +5848,7 @@ impl<P: PacketIo> Network<P> {
         empty_reader: &mut Option<ConnId>,
         fast_path: &mut Option<Box<fast_path::FastPathState>>,
         write_grad_candidates: &mut u32,
+        store: &mut ntcp::TxStore,
         io: &mut P,
         live_connections: &mut Vec<usize>,
         free_connections: &mut Vec<usize>,
@@ -5861,6 +5865,7 @@ impl<P: PacketIo> Network<P> {
         crate::fast_path::clear_fast_path_reclaimed_slot(
             fast_path,
             write_grad_candidates,
+            store,
             io,
             index,
             core,

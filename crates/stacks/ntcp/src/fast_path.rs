@@ -3263,6 +3263,13 @@ impl Endpoint {
         left
     }
 
+    /// The chunks of the stack, for the adapter's fast path to keep its own beside them.
+    #[inline(always)]
+    pub fn tx_store(&self) -> &crate::TxStore { self.tx_pool.store() }
+
+    #[inline(always)]
+    pub fn tx_store_mut(&mut self) -> &mut crate::TxStore { self.tx_pool.store_mut() }
+
     /// Connections share the chunk that is filled last. If a hand-over leaves room in it, those that
     /// wait for memory have to hear of that: nobody gave it back, which is what they wait for.
     fn fast_path_share_room_left(&mut self) {

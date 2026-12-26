@@ -102,6 +102,9 @@ impl<'a, const N: usize> TxPartsBuf<'a, N> {
 
 const ARENA_PAGE_SLOTS: usize = 64;
 
+// Why `TxPool` checks each reference in debug builds: a chunk with octets of both would be charged for some of them only.
+const FOREIGN: &str = "a chunk of the fast path in the stack";
+
 enum TxSource {
     Heap(HeapChunkSource),
     Custom(Box<dyn TxChunkSource>),
@@ -123,10 +126,38 @@ impl TxSource {
     }
 }
 
-// Filled prefix `0..chunk.len()` is frozen forever (DMA may still reference it); writes only append.
-pub(crate) struct TxPool {
+/// The transmit chunks of one network thread, and where it gets new ones: `TxPool`, and the fast path that an
+/// adapter keeps beside the stack. Each of the two opens and fills chunks of its own. The stack's are counted
+/// (`ChunkArena`) and charged to the buffer memory as a whole, the fast path's are neither.
+pub struct TxStore {
     arena: ChunkArena,
     source: TxSource,
+}
+
+impl TxStore {
+    pub fn new(source: Box<dyn TxChunkSource>) -> Self {
+        Self::with_source(TxSource::Custom(source))
+    }
+
+    fn with_source(source: TxSource) -> Self {
+        Self { arena: ChunkArena::new(), source }
+    }
+
+    #[inline(always)]
+    pub fn arena(&self) -> &ChunkArena { &self.arena }
+
+    /// For the fast path, which inserts uncounted chunks and gives back only references to those.
+    #[inline(always)]
+    pub fn arena_mut(&mut self) -> &mut ChunkArena { &mut self.arena }
+
+    /// An empty chunk, or `None` while the source has none.
+    #[inline]
+    pub fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { self.source.allocate() }
+}
+
+// Filled prefix `0..chunk.len()` is frozen forever (DMA may still reference it); writes only append.
+pub(crate) struct TxPool {
+    store: TxStore,
     tail: Option<ChunkRef>,
     tail_remaining: u32,
     takes_over: bool,
@@ -138,10 +169,10 @@ pub(crate) struct TxPool {
 impl fmt::Debug for TxPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TxPool")
-            .field("live", &self.arena.live())
+            .field("live", &self.live())
             .field("chunk_bytes", &self.chunk_bytes)
             .field("tail_remaining", &self.tail_remaining())
-            .field("chunk_size", &self.source.chunk_size())
+            .field("chunk_size", &self.chunk_size())
             .finish()
     }
 }
@@ -149,8 +180,7 @@ impl fmt::Debug for TxPool {
 impl TxPool {
     fn with_source(source: TxSource) -> Self {
         Self {
-            arena: ChunkArena::new(),
-            source,
+            store: TxStore::with_source(source),
             tail: None,
             tail_remaining: 0,
             takes_over: false,
@@ -173,18 +203,22 @@ impl TxPool {
         Self::with_source(TxSource::Heap(HeapChunkSource::new(chunk_size)))
     }
 
+    #[inline(always)]
+    pub(crate) fn store(&self) -> &TxStore { &self.store }
+    #[inline(always)]
+    pub(crate) fn store_mut(&mut self) -> &mut TxStore { &mut self.store }
     #[inline]
-    pub(crate) fn arena(&self) -> &ChunkArena { &self.arena }
+    pub(crate) fn arena(&self) -> &ChunkArena { &self.store.arena }
     #[inline]
-    pub(crate) fn chunk_size(&self) -> usize { self.source.chunk_size() }
+    pub(crate) fn chunk_size(&self) -> usize { self.store.source.chunk_size() }
     #[inline]
-    pub(crate) fn live(&self) -> usize { self.arena.live() }
+    pub(crate) fn live(&self) -> usize { self.store.arena.live() }
     #[cfg(test)]
     pub(crate) fn chunk_bytes(&self) -> usize { self.chunk_bytes }
 
     #[inline]
     pub(crate) fn storage_bytes(&self) -> usize {
-        debug_assert_eq!(self.storage_bytes, self.arena.storage_bytes() + self.chunk_bytes);
+        debug_assert_eq!(self.storage_bytes, self.store.arena.storage_bytes() + self.chunk_bytes);
         self.storage_bytes
     }
 
@@ -192,7 +226,7 @@ impl TxPool {
     pub(crate) fn tail_remaining(&self) -> usize {
         debug_assert_eq!(
             self.tail_remaining as usize,
-            self.tail.as_ref().map_or(0, |h| self.arena.get(h).remaining())
+            self.tail.as_ref().map_or(0, |h| self.store.arena.get(h).remaining())
         );
         self.tail_remaining as usize
     }
@@ -200,29 +234,29 @@ impl TxPool {
     #[inline]
     pub(crate) fn tail_continues(&self, handle: &ChunkRef, end: u32) -> bool {
         self.tail.as_ref().is_some_and(|t| {
-            self.arena.same_chunk(handle, t) && self.arena.get(t).len() as u32 == end
+            self.store.arena.same_chunk(handle, t) && self.store.arena.get(t).len() as u32 == end
         })
     }
 
     #[inline]
     pub(crate) fn same_chunk(&self, a: &ChunkRef, b: &ChunkRef) -> bool {
-        self.arena.same_chunk(a, b)
+        self.store.arena.same_chunk(a, b)
     }
 
     #[inline]
     pub(crate) fn has_idle_tail(&self) -> bool {
-        self.tail.as_ref().is_some_and(|h| self.arena.references(h) == 1)
+        self.tail.as_ref().is_some_and(|h| self.store.arena.references(h) == 1)
     }
 
     #[inline]
     pub(crate) fn has_multiple_arena_pages(&self) -> bool {
-        self.arena.page_count() > 1
+        self.store.arena.page_count() > 1
     }
 
     #[inline]
     pub(crate) fn has_excess_arena_pages(&self) -> bool {
-        self.arena.capacity() > ARENA_PAGE_SLOTS
-            && (self.arena.live() == 0 || (self.arena.live() == 1 && self.has_idle_tail()))
+        self.store.arena.capacity() > ARENA_PAGE_SLOTS
+            && (self.store.arena.live() == 0 || (self.store.arena.live() == 1 && self.has_idle_tail()))
     }
 
     pub(crate) fn growth_bytes(&self, copy_bytes: usize) -> usize {
@@ -238,18 +272,18 @@ impl TxPool {
         let Some(chunk_cost) = new_chunks.checked_mul(chunk_size) else {
             return usize::MAX;
         };
-        let free_slots = self.arena.capacity().saturating_sub(self.arena.live());
+        let free_slots = self.store.arena.capacity().saturating_sub(self.store.arena.live());
         let deficit = new_chunks.saturating_sub(free_slots);
         let arena_cost = if deficit == 0 {
             0
         } else if free_slots == 0 && deficit <= ARENA_PAGE_SLOTS {
-            self.arena.growth_bytes()
+            self.store.arena.growth_bytes()
         } else {
             let pages = deficit.div_ceil(ARENA_PAGE_SLOTS);
             let single = ChunkArena::new().growth_bytes();
-            let first = if free_slots == 0 { self.arena.growth_bytes() } else { single };
+            let first = if free_slots == 0 { self.store.arena.growth_bytes() } else { single };
             let rest = pages.saturating_sub(1).saturating_mul(single);
-            let total_pages = self.arena.page_count().saturating_add(pages);
+            let total_pages = self.store.arena.page_count().saturating_add(pages);
             let table = if total_pages > 4 {
                 total_pages.checked_next_power_of_two().map_or(usize::MAX, |c| c.saturating_mul(32))
             } else {
@@ -264,7 +298,8 @@ impl TxPool {
     pub(crate) fn append_to_tail_and_dup(&mut self, bytes: &[u8]) -> (ChunkRef, u32) {
         debug_assert!(!bytes.is_empty() && bytes.len() <= self.tail_remaining as usize);
         let tail = self.tail.as_ref().expect("tail chunk present");
-        let (offset, taken, full, dup) = self.arena.append_and_dup(tail, bytes);
+        debug_assert!(self.store.arena.is_counted(tail), "{FOREIGN}");
+        let (offset, taken, full, dup) = self.store.arena.append_and_dup(tail, bytes);
         self.tail_remaining -= taken as u32;
         if full {
             debug_assert_eq!(self.tail_remaining, 0);
@@ -279,7 +314,8 @@ impl TxPool {
     pub(crate) fn append_to_tail_no_dup(&mut self, bytes: &[u8]) -> (u32, usize) {
         debug_assert!(!bytes.is_empty() && bytes.len() <= self.tail_remaining as usize);
         let tail = self.tail.as_ref().expect("tail chunk present");
-        let chunk = self.arena.get_mut(tail);
+        debug_assert!(self.store.arena.is_counted(tail), "{FOREIGN}");
+        let chunk = self.store.arena.get_mut(tail);
         let offset = chunk.len() as u32;
         let taken = chunk.append(bytes);
         let full = chunk.is_full();
@@ -314,7 +350,7 @@ impl TxPool {
         while !bytes.is_empty() {
             let mut private = false;
             if self.tail.is_none() {
-                let chunk = self.source.allocate_for_write(bytes.len()).or_else(|| {
+                let chunk = self.store.source.allocate_for_write(bytes.len()).or_else(|| {
                     self.refusals = self.refusals.saturating_add(1);
                     self.chunk_to_take_over()
                 });
@@ -324,21 +360,22 @@ impl TxPool {
                     break;
                 }
                 let cap = chunk.capacity();
-                private = cap > self.source.chunk_size();
-                let Ok(handle) = self.arena.try_insert(chunk) else { break };
+                private = cap > self.store.source.chunk_size();
+                let Ok(handle) = self.store.arena.try_insert(chunk) else { break };
                 self.chunk_bytes += cap;
-                self.storage_bytes = self.arena.storage_bytes() + self.chunk_bytes;
+                self.storage_bytes = self.store.arena.storage_bytes() + self.chunk_bytes;
                 self.tail_remaining = rem;
                 self.tail = Some(handle);
             }
             let tail = self.tail.take().unwrap();
-            let chunk = self.arena.get_mut(&tail);
+            debug_assert!(self.store.arena.is_counted(&tail), "{FOREIGN}");
+            let chunk = self.store.arena.get_mut(&tail);
             let offset = chunk.len() as u32;
             let taken = chunk.append(bytes);
             let full = chunk.is_full();
             debug_assert!(taken > 0);
             self.tail_remaining -= taken as u32;
-            emit(&mut self.arena, &tail, offset, taken as u32);
+            emit(&mut self.store.arena, &tail, offset, taken as u32);
             if full || private {
                 self.tail_remaining = 0;
                 self.release(tail);
@@ -353,12 +390,14 @@ impl TxPool {
 
     #[inline]
     pub(crate) fn dup(&mut self, handle: &ChunkRef) -> ChunkRef {
-        self.arena.dup(handle)
+        debug_assert!(self.store.arena.is_counted(handle), "{FOREIGN}");
+        self.store.arena.dup(handle)
     }
 
     #[inline]
     pub(crate) fn release(&mut self, handle: ChunkRef) {
-        let freed = self.arena.release_drop(handle);
+        debug_assert!(self.store.arena.is_counted(&handle), "{FOREIGN}");
+        let freed = self.store.arena.release_drop(handle);
         if freed != 0 {
             self.finish_release(freed);
         }
@@ -368,7 +407,7 @@ impl TxPool {
     #[inline(never)]
     fn finish_release(&mut self, freed: usize) {
         self.chunk_bytes -= freed;
-        self.storage_bytes = self.arena.storage_bytes() + self.chunk_bytes;
+        self.storage_bytes = self.store.arena.storage_bytes() + self.chunk_bytes;
     }
 
     pub(crate) fn release_idle_tail(&mut self) -> bool {
@@ -386,7 +425,7 @@ impl TxPool {
         if needed == 0 || self.tail_remaining() >= needed {
             return true;
         }
-        let Some(chunk) = self.source.allocate() else {
+        let Some(chunk) = self.store.source.allocate() else {
             self.refusals = self.refusals.saturating_add(1);
             return false;
         };
@@ -395,25 +434,25 @@ impl TxPool {
             return false;
         }
         let cap = chunk.capacity();
-        let Ok(handle) = self.arena.try_insert(chunk) else { return false };
+        let Ok(handle) = self.store.arena.try_insert(chunk) else { return false };
         self.chunk_bytes += cap;
         self.tail_remaining = rem as u32;
         if let Some(old) = self.tail.replace(handle) {
             self.release(old);
         }
-        self.storage_bytes = self.arena.storage_bytes() + self.chunk_bytes;
+        self.storage_bytes = self.store.arena.storage_bytes() + self.chunk_bytes;
         true
     }
 
     pub(crate) fn shrink(&mut self) -> usize {
         let before = self.storage_bytes();
         self.release_idle_tail();
-        if self.arena.live() == 0 {
-            self.arena = ChunkArena::new();
+        if self.store.arena.live() == 0 {
+            self.store.arena.clear_counted();
         } else {
-            self.arena.shrink();
+            self.store.arena.shrink();
         }
-        self.storage_bytes = self.arena.storage_bytes() + self.chunk_bytes;
+        self.storage_bytes = self.store.arena.storage_bytes() + self.chunk_bytes;
         before.saturating_sub(self.storage_bytes())
     }
 
@@ -432,11 +471,11 @@ impl Drop for TxPool {
         {
             extern crate std;
             if !std::thread::panicking() {
-                debug_assert_eq!(self.arena.live(), 0, "TxPool dropped with live ChunkRefs");
+                debug_assert_eq!((self.store.arena.live(), self.store.arena.live_uncounted()), (0, 0), "TxPool dropped with live ChunkRefs");
             }
         }
         #[cfg(not(test))]
-        debug_assert_eq!(self.arena.live(), 0, "TxPool dropped with live ChunkRefs");
+        debug_assert_eq!((self.store.arena.live(), self.store.arena.live_uncounted()), (0, 0), "TxPool dropped with live ChunkRefs");
     }
 }
 
@@ -525,6 +564,46 @@ mod tests {
         for (h, _, _) in small { pool.release(h); }
         pool.shrink();
         assert_eq!(pool.live(), 0);
+    }
+
+    fn insert_uncounted(pool: &mut TxPool, bytes: &[u8]) -> ChunkRef {
+        let mut chunk = pool.store_mut().allocate().unwrap();
+        chunk.append(bytes);
+        pool.store_mut().arena_mut().try_insert_uncounted(chunk).ok().unwrap()
+    }
+
+    /// With and without chunks of the fast path beside them, the stack's cost the same, and a `shrink` leaves the others.
+    #[test]
+    fn chunks_of_the_fast_path_change_no_charge() {
+        let (mut alone, mut shared) = (TxPool::heap(16), TxPool::heap(16));
+        let (mut refs, mut foreign) = ((Vec::new(), Vec::new()), Vec::new());
+        for round in 0..200u8 {
+            for _ in 0..3 { foreign.push((round, insert_uncounted(&mut shared, &[round; 16]))); }
+            let data = [round; 23];
+            assert_eq!(alone.growth_bytes(data.len()), shared.growth_bytes(data.len()));
+            assert_eq!(append_into_vec(&mut alone, &mut refs.0, &data, false), data.len());
+            assert_eq!(append_into_vec(&mut shared, &mut refs.1, &data, false), data.len());
+            assert_eq!((alone.storage_bytes(), alone.live(), alone.tail_remaining()), (shared.storage_bytes(), shared.live(), shared.tail_remaining()));
+        }
+        for (h, _, _) in refs.0 { alone.release(h); }
+        for (h, _, _) in refs.1 { shared.release(h); }
+        assert!(shared.has_excess_arena_pages() && alone.has_excess_arena_pages());
+        assert_eq!(alone.shrink(), shared.shrink());
+        assert_eq!((alone.storage_bytes(), shared.storage_bytes(), shared.live()), (0, 0, 0));
+        assert_eq!(shared.arena().live_uncounted(), foreign.len());
+        for (round, h) in foreign {
+            assert_eq!(shared.arena().get(&h).bytes(0..16), [round; 16]);
+            shared.store_mut().arena_mut().release_drop(h);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a chunk of the fast path in the stack")]
+    fn a_reference_to_a_chunk_of_the_fast_path_is_refused() {
+        let mut pool = TxPool::heap(16);
+        let foreign = insert_uncounted(&mut pool, b"abc");
+        let _ = pool.dup(&foreign);
     }
 
     #[test]
