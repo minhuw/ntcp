@@ -1605,3 +1605,26 @@ fn a_contradiction_ends_a_connection_with_unread_data_instead_of_waiting() {
         assert!(data.starts_with(&got), "{case}");
     }
 }
+
+/// What a read leaves is news, also of a connection that left the fast path while the stack had no memory for its
+/// unread data.
+#[test]
+fn what_a_read_leaves_off_the_fast_path_is_due() {
+    let mut h = FastPathHarness::graduated(|_| {}, |_| {}, false, 7_950);
+    h.exchange_transparent_rpc(b"ping", b"pong");
+    h.client.write_whole(h.c, b"unread", WriteOptions::default());
+    for _ in 0..2 { h.step(1_000); }
+    let slot = h.server_core_slot();
+    let limit = h.server.config.tcp.max_buffer_bytes;
+    h.server.endpoint.set_embedding_charge(limit);
+    assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
+    let now = h.now;
+    h.server.drive_step(now, BUDGET);
+    drain_all_events(&mut h.server);
+    assert!(!h.server_fast_ok() && h.server.next_deadline().is_none_or(|at| at > now));
+
+    assert_eq!(h.server.try_read_len(h.s, &mut [0; 2]).unwrap(), 2);
+    assert_eq!(h.server.next_deadline(), Some(now));
+    assert_eq!(h.server.try_read_len(h.s, &mut [0; 64]).unwrap(), 4);
+    assert!(h.server.next_deadline().is_none_or(|at| at > now));
+}

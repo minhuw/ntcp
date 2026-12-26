@@ -2622,6 +2622,9 @@ fn a_read_that_finds_its_own_writer_ready_is_due() {
         assert_eq!(h.server.next_deadline(), Some(now), "end: {end}");
         let report = h.server.drive(now, BUDGET).unwrap();
         assert!(report.events_pending && !report.more_work && h.server.next_deadline().is_none_or(|at| at > now), "{report:?}");
+        // The drive has told of the writer, so another read of the end makes nothing due.
+        assert!(!end || h.server.try_read_len(writer, &mut [0; 64]).unwrap() == 0);
+        assert!(h.server.next_deadline().is_none_or(|at| at > now), "end: {end}");
         let events = drain_all_events(&mut h.server);
         assert!(events.contains(&Event::Writable(writer)), "end: {end}, {events:?}");
         assert_ne!(h.server.try_write(writer, &data, WriteOptions::default()).unwrap().accepted, 0);
