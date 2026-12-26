@@ -239,6 +239,10 @@ pub struct PortConfig {
     pub mbuf_data_size: u16,
     pub isolate: bool,
     pub rx_timestamps: bool,
+    /// Asks the port for receive timestamps, as `rx_timestamps` does, but only for ntcp-native's
+    /// arrival log. With `rx_timestamps` a queue lends no fast bursts, so set one of the two.
+    #[cfg(feature = "arrival-log")]
+    pub arrival_stamps: bool,
     pub rss: bool,
     pub tcp_segmentation: bool,
     pub checksum_offload: bool,
@@ -252,6 +256,8 @@ impl PortConfig {
         Self {
             device: device.into(), queues: 1, rx_desc: 1024, tx_desc: 1024, mtu: 1500,
             mbufs_per_queue: 16383, mbuf_data_size: 2048, isolate: false, rx_timestamps: false,
+            #[cfg(feature = "arrival-log")]
+            arrival_stamps: false,
             rss: false, rss_key: None, tcp_segmentation: false, checksum_offload: true,
             fast_free_tx: false, tcp_lro: false,
         }
@@ -270,6 +276,8 @@ struct PortInner {
     tx_desc: u16,
     taken: Box<[AtomicBool]>,
     clock: Option<ClockDescriptor>,
+    #[cfg(feature = "arrival-log")]
+    arrival_stamps: bool,
     rss: bool,
     tcp_segmentation: bool,
     rx_checksum: bool,
@@ -352,6 +360,13 @@ impl Port {
         }
         if config.rss && config.isolate { return Err(invalid_input("rss spreads no traffic on an isolated port")); }
         if config.rss_key.is_some() && !config.rss { return Err(invalid_input("rss_key requires rss")); }
+        let rx_timestamps = config.rx_timestamps;
+        #[cfg(feature = "arrival-log")]
+        if rx_timestamps && config.arrival_stamps {
+            return Err(invalid_input("rx_timestamps switches the fast path off that arrival_stamps is for"));
+        }
+        #[cfg(feature = "arrival-log")]
+        let rx_timestamps = rx_timestamps || config.arrival_stamps;
         let rss = config.rss && config.queues > 1;
         let rss_key = config.rss_key.map(Vec::into_boxed_slice);
         let rss_key_len = rss_key.as_ref().map_or(Ok(0), |k| u8::try_from(k.len()).map_err(|_| invalid_input("rss key too long")))?;
@@ -363,7 +378,9 @@ impl Port {
         let mut inner = PortInner {
             _eal: eal, port, owner, started: false, pools: Vec::with_capacity(usize::from(config.queues)),
             rx_desc: 0, tx_desc: 0, taken: (0..config.queues).map(|_| AtomicBool::new(false)).collect(),
-            clock: config.rx_timestamps.then_some(ClockDescriptor {
+            #[cfg(feature = "arrival-log")]
+            arrival_stamps: config.arrival_stamps,
+            clock: rx_timestamps.then_some(ClockDescriptor {
                 domain: ClockDomain::Device(u64::from(port)),
                 unit: TimestampUnit::RawTicks { identity: generation },
             }),
@@ -379,7 +396,7 @@ impl Port {
         let setup = PortSetup {
             queues: config.queues, rx_desc: config.rx_desc, tx_desc: config.tx_desc,
             mtu: config.mtu, mbuf_data_size: config.mbuf_data_size,
-            rx_timestamps: u8::from(config.rx_timestamps), rss: u8::from(rss), rss_key_len,
+            rx_timestamps: u8::from(rx_timestamps), rss: u8::from(rss), rss_key_len,
             tcp_segmentation: u8::from(config.tcp_segmentation), checksum_offload: u8::from(config.checksum_offload),
             fast_free_tx: u8::from(config.fast_free_tx), tcp_lro: u8::from(config.tcp_lro),
             rss_key: inner._rss_key.as_ref().map_or(std::ptr::null(), |k| k.as_ptr()),
@@ -559,7 +576,26 @@ fn query_resized<T>(mut sizes: (u16, u16), mut query: impl FnMut(u16, u16) -> Re
     unreachable!()
 }
 
-fn read_clock(port: u16) -> io::Result<u64> {
+/// The clock of port `port`, whose ticks its receive timestamps count (`rte_eth_read_clock`). For a
+/// thread that holds neither the [`Port`] nor one of its queues.
+///
+/// The caller must see to it that the port exists and is neither closed, reset nor configured again
+/// until the call returns, and should not stop it meanwhile either. Any thread may call, registered
+/// with EAL or not.
+///
+/// What the call does was read in DPDK 25.07, not promised by DPDK, whose rule is that calls on one
+/// port don't run in parallel unless documented otherwise. ethdev looks the port up and calls the
+/// driver. mlx5 without the device argument `tx_pp` (`mlx5_txpp_read_clock`):
+/// - A card that stamps in real time: one load of a 64-bit register through the mapped PCI BAR,
+///   converted to nanoseconds. It writes nothing, so it doesn't disturb the queues' threads, but the
+///   load goes to the card and back. The mapping is made by `rte_eth_dev_configure` and undone by
+///   `rte_eth_dev_close`; `rte_eth_dev_stop` leaves it.
+/// - Any other card: `ibv_query_rt_values_ex` of rdma-core, which fails for an isolated port.
+///
+/// Only assumed: that the card answers such loads in parallel with its queues' work without slowing
+/// it, and that rdma-core's call is as harmless. With `tx_pp` the driver reads a completion of its
+/// clock queue instead, and an error there writes to state it shares.
+pub fn read_clock(port: u16) -> io::Result<u64> {
     let mut clock = 0;
     let res = unsafe { ntcp_dpdk_read_clock(port, &mut clock) };
     if res < 0 { Err(dpdk_error("rte_eth_read_clock", res)) } else { Ok(clock) }
@@ -607,7 +643,12 @@ impl QueueHandle {
         let pool = self.port.pools[usize::from(self.queue)];
         let mut io = unsafe { Dpdk::from_borrowed(self.port.port, self.queue, self.queue, pool.as_ptr()) }?;
         let zero_copy = io.enable_zero_copy().err();
-        if let Some(clock) = self.port.clock { io.enable_rx_timestamps(clock)?; }
+        match self.port.clock {
+            #[cfg(feature = "arrival-log")]
+            Some(clock) if self.port.arrival_stamps => io.enable_arrival_stamps(clock)?,
+            Some(clock) => io.enable_rx_timestamps(clock)?,
+            None => {}
+        }
         if self.port.tcp_segmentation { io.enable_tcp_segmentation()?; }
         if self.port.rx_checksum { io.enable_rx_checksum()?; }
         if self.port.rx_ipv4_checksum { io.enable_rx_ipv4_checksum()?; }

@@ -15,6 +15,9 @@ native = ["dep:cc", "dep:pkg-config", "dep:shlex"]
 static = ["native"]
 # Clock each hardware receive burst for owner-window diagnostics.
 rx-poll-window = ["native"]
+# What the arrival log of ntcp-native takes from a queue: receive stamps that leave the fast path
+# on, the count of output flushes, and the port's clock for another thread.
+arrival-log = ["native", "ntcp-native/arrival-log"]
 test-pmd = ["native"]
 
 [dependencies]

@@ -471,6 +471,8 @@ pub struct Dpdk {
     tx_release: TxRelease,
     lease_zero_copy: Option<io::Error>,
     rx_timestamp: Option<TimestampConfig>,
+    #[cfg(feature = "arrival-log")]
+    arrival_stamps: Option<TimestampConfig>,
     tx_scheduling: Option<TimestampConfig>,
     rx_checksum: bool,
     rx_ipv4_checksum: bool,
@@ -557,6 +559,7 @@ impl Dpdk {
             mbuf_tx_layout: MbufTxLayout::query(),
             tso: None, tso_psh: false,
             shared_limit: None, tx_release: TxRelease::Cleanup, lease_zero_copy: None,
+            #[cfg(feature = "arrival-log")] arrival_stamps: None,
             rx_timestamp: None, tx_scheduling: None, rx_checksum: false, rx_ipv4_checksum: false,
             rx_lro: false, last_rx_rss_hash: None, rx_rss_toeplitz_key: None,
             tx_checksum: false, tx_ipv4_checksum: false, fast_free_tx: false,
@@ -667,7 +670,7 @@ impl Dpdk {
 
     unsafe fn receive_into_ptr(&mut self, packet: *mut c_void, ptr: *mut u8, cap: usize) -> io::Result<ReceivedPacket> {
         let (mut len, mut ts, mut valid, mut l4, mut segsz, mut hash, mut hash_ok) = (0, 0, 0, 0, 0u16, 0u32, 0u8);
-        let cfg = self.rx_timestamp;
+        let cfg = self.rx_stamps();
         self.last_rx_rss_hash = None;
         match unsafe {
             ntcp_dpdk_receive(
@@ -715,7 +718,7 @@ impl Dpdk {
             l4_checksum: match l4 { 1 => RxChecksum::Good, 2 => RxChecksum::Bad, _ => RxChecksum::Unknown },
             timestamps: PacketTimestamps {
                 software: None,
-                hardware: self.rx_timestamp.filter(|_| valid != 0).map(|c| PacketTimestamp {
+                hardware: self.rx_stamps().filter(|_| valid != 0).map(|c| PacketTimestamp {
                     value: timestamp, source: TimestampSource::Hardware, point: TimestampPoint::DeviceReceive, clock: c.clock,
                 }),
             },
@@ -724,6 +727,8 @@ impl Dpdk {
 
     fn take_meta_frame(&mut self, packet: *mut c_void, max_copy_len: usize, use_ts: bool) -> io::Result<(RxFrame, ReceivedPacket)> {
         let cfg = use_ts.then_some(self.rx_timestamp).flatten();
+        #[cfg(feature = "arrival-log")]
+        let cfg = cfg.or(self.arrival_stamps);
         let mut rec = RxMeta::default();
         match unsafe {
             ntcp_dpdk_receive_meta(
@@ -1001,6 +1006,60 @@ impl Dpdk {
     }
 }
 
+impl Dpdk {
+    /// What a received packet's metadata take their hardware timestamp from.
+    #[inline(always)]
+    fn rx_stamps(&self) -> Option<TimestampConfig> {
+        #[cfg(feature = "arrival-log")]
+        return self.rx_timestamp.or(self.arrival_stamps);
+        #[cfg(not(feature = "arrival-log"))]
+        self.rx_timestamp
+    }
+
+    /// The timestamp, and whether there is one, of a packet that came with a view, which has none.
+    #[inline(always)]
+    fn viewed_stamp(&self, _packet: *mut c_void) -> (u64, i32) {
+        #[cfg(feature = "arrival-log")]
+        return self.arrival_stamp(_packet).map_or((0, 0), |stamp| (stamp, 1));
+        #[cfg(not(feature = "arrival-log"))]
+        (0, 0)
+    }
+}
+
+#[cfg(feature = "arrival-log")]
+impl Dpdk {
+    /// Reads the port's receive timestamps for ntcp-native's arrival log. Unlike
+    /// [`Self::enable_rx_timestamps`] it leaves fast bursts, packet views and flow marks on.
+    pub fn enable_arrival_stamps(&mut self, clock: ClockDescriptor) -> io::Result<()> {
+        let (mut offset, mut flag) = (-1, 0);
+        let res = unsafe { ntcp_dpdk_rx_timestamp_lookup(&mut offset, &mut flag) };
+        if res < 0 { return Err(io::Error::from_raw_os_error(-res)); }
+        self.arrival_stamps = Some(TimestampConfig { clock, offset, flag });
+        Ok(())
+    }
+
+    /// How often at least one staged frame went to the driver, whoever flushed: all ways out end in
+    /// the one `rte_eth_tx_burst` that these counts are of. If the ring takes only a part of the
+    /// stage, that counts, and so does the rest when it goes; a burst that it refuses whole doesn't.
+    #[inline]
+    pub fn tx_flushes(&self) -> u64 {
+        self.tx_stage.stats.bursts - self.tx_stage.stats.accepted_per_burst[0]
+    }
+
+    #[inline(always)]
+    fn arrival_stamp(&self, packet: *mut c_void) -> Option<u64> {
+        let config = self.arrival_stamps?;
+        if packet.is_null() { return None; }
+        // SAFETY: a packet of this queue that has not been given away is a live mbuf. `ol_flags`
+        // lies where the shim's compiler put it, and DPDK registered the timestamp's field, whose
+        // size and alignment `ntcp_dpdk_rx_timestamp_lookup` has checked, within every mbuf.
+        unsafe {
+            let flags = packet.byte_add(usize::from(self.mbuf_tx_layout.ol_flags_off)).cast::<u64>().read();
+            (flags & config.flag != 0).then(|| packet.byte_add(config.offset as usize).cast::<u64>().read())
+        }
+    }
+}
+
 impl Drop for Dpdk {
     fn drop(&mut self) {
         if self.tx_stage.count != 0 || self.tx_stage.alloc_count != 0 {
@@ -1114,7 +1173,8 @@ impl PacketIo for Dpdk {
         let (rx_frame, rx_meta) = if let Some(data) = NonNull::new(view.data) {
             debug_assert!(self.rx_timestamp.is_none());
             self.last_rx_rss_hash = (view.rss_valid != 0).then_some(view.rss_hash);
-            let meta = self.metadata(usize::from(view.length), 0, 0, i32::from(view.l4_status), view.tcp_segment_size);
+            let (stamp, valid) = self.viewed_stamp(packet);
+            let meta = self.metadata(usize::from(view.length), stamp, valid, i32::from(view.l4_status), view.tcp_segment_size);
             (unsafe { self.wrap_direct_frame(packet, data, view.length) }, meta)
         } else {
             self.take_meta_frame(packet, scratch.len(), true)?
@@ -1289,6 +1349,12 @@ impl PacketIo for Dpdk {
         Ok(self.take_prefetched_fast_path_burst(self.rx_count.min(cap), out))
     }
 
+    #[cfg(feature = "arrival-log")]
+    #[inline(always)]
+    fn rx_slot_stamp(&self, slot_token: u32) -> Option<u32> {
+        self.arrival_stamp(*self.fast_path_rx_packets.get(slot_token as usize)?).map(|stamp| stamp as u32)
+    }
+
     #[inline]
     fn release_rx_burst(&mut self, count: usize) {
         debug_assert!(count <= self.fast_path_rx_count);
@@ -1328,7 +1394,8 @@ impl PacketIo for Dpdk {
             let v = self.fast_path_rx_views[idx];
             if let Some(data) = NonNull::new(v.data) {
                 self.last_rx_rss_hash = (v.rss_valid != 0).then_some(v.rss_hash);
-                let meta = self.metadata(usize::from(v.length), 0, 0, i32::from(v.l4_status), v.tcp_segment_size);
+                let (stamp, valid) = self.viewed_stamp(packet);
+                let meta = self.metadata(usize::from(v.length), stamp, valid, i32::from(v.l4_status), v.tcp_segment_size);
                 return Ok(Some((unsafe { self.wrap_direct_frame(packet, data, v.length) }, meta)));
             }
         }

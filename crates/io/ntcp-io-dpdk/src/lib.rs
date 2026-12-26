@@ -46,6 +46,8 @@ mod eal_args;
 mod host;
 #[cfg(feature = "native")]
 pub use host::{Eal, Flow, HostedQueue, Port, PortConfig, QueueHandle, Rss, RssAlgorithm};
+#[cfg(feature = "arrival-log")]
+pub use host::read_clock;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(feature = "native")]

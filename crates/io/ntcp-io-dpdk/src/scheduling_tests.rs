@@ -16,6 +16,10 @@ use std::{
     },
 };
 
+#[cfg(feature = "arrival-log")]
+#[path = "arrival_tests.rs"]
+mod arrival;
+
 // The tests step their networks themselves: what a report leaves to do is for the next step.
 #[track_caller]
 fn drive_step<P: PacketIo>(net: &mut Network<P>, now: u64, budget: WorkBudget) { let _report = net.drive(now, budget).unwrap(); }
@@ -414,6 +418,8 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         assert_eq!(ntcp_test_available(), 1023);
         rx_lro_and_rss_forwarding(new_io());
         assert_eq!(ntcp_test_available(), 1023);
+        #[cfg(feature = "arrival-log")]
+        arrival::ring_test(port as u16, new_io);
     }
 }
 

@@ -359,11 +359,11 @@ unsigned ntcp_test_take(uint8_t *out, unsigned cap, unsigned *mss) {
     return length;
 }
 // `frame` on the rx ring, in a chain of pool mbufs: 0, or -1 without room.
-int ntcp_test_inject(const uint8_t *frame, unsigned length) {
+static struct rte_mbuf *copy_of(const uint8_t *frame, unsigned length) {
     struct rte_mbuf *head = NULL, *tail = NULL;
     for (unsigned offset = 0; offset < length;) {
         struct rte_mbuf *m = rte_pktmbuf_alloc(pool);
-        if (!m) { rte_pktmbuf_free(head); return -1; }
+        if (!m) { rte_pktmbuf_free(head); return NULL; }
         unsigned chunk = RTE_MIN(length - offset, (unsigned)rte_pktmbuf_tailroom(m));
         memcpy(rte_pktmbuf_append(m, (uint16_t)chunk), frame + offset, chunk);
         if (!head) head = m;
@@ -371,8 +371,24 @@ int ntcp_test_inject(const uint8_t *frame, unsigned length) {
         tail = m;
         offset += chunk;
     }
-    if (rte_ring_enqueue(rx, head)) { rte_pktmbuf_free(head); return -1; }
+    return head;
+}
+int ntcp_test_inject(const uint8_t *frame, unsigned length) {
+    struct rte_mbuf *m = copy_of(frame, length);
+    if (!m) return -1;
+    if (rte_ring_enqueue(rx, m)) { rte_pktmbuf_free(m); return -1; }
     return 0;
+}
+// The same with a receive timestamp. Without `valid` the field has the value and the flag is off.
+void ntcp_test_inject_stamped(const uint8_t *frame, unsigned length, uint64_t value, int valid) {
+    int offset = rte_mbuf_dynfield_lookup(RTE_MBUF_DYNFIELD_TIMESTAMP_NAME, NULL);
+    int bit = rte_mbuf_dynflag_lookup(RTE_MBUF_DYNFLAG_RX_TIMESTAMP_NAME, NULL);
+    assert(offset >= 0 && bit >= 0);
+    struct rte_mbuf *m = copy_of(frame, length);
+    assert(m);
+    *RTE_MBUF_DYNFIELD(m, offset, rte_mbuf_timestamp_t *) = value;
+    if (valid) m->ol_flags |= UINT64_C(1) << bit;
+    assert(rte_ring_enqueue(rx, m) == 0);
 }
 
 // Inspect the original external payload addresses, then perform actual mbuf
@@ -904,6 +920,28 @@ void ntcp_test_tx_prepare_spy_remove(uint16_t port_id) {
     assert(saved_tx_prepare != NULL);
     rte_eth_fp_ops[port_id].tx_pkt_prepare = saved_tx_prepare;
     saved_tx_prepare = NULL;
+}
+
+// Counts the calls of the driver's tx_pkt_burst that took at least one packet.
+static eth_tx_burst_t saved_tx_burst;
+static unsigned spy_bursts_taken;
+
+static uint16_t test_tx_burst_spy(void *txq, struct rte_mbuf **packets, uint16_t count) {
+    uint16_t taken = saved_tx_burst(txq, packets, count);
+    spy_bursts_taken += taken != 0;
+    return taken;
+}
+void ntcp_test_tx_burst_spy_install(uint16_t port_id) {
+    assert(saved_tx_burst == NULL);
+    saved_tx_burst = rte_eth_fp_ops[port_id].tx_pkt_burst;
+    spy_bursts_taken = 0;
+    rte_eth_fp_ops[port_id].tx_pkt_burst = test_tx_burst_spy;
+}
+unsigned ntcp_test_tx_burst_spy_taken(void) { return spy_bursts_taken; }
+void ntcp_test_tx_burst_spy_remove(uint16_t port_id) {
+    assert(saved_tx_burst != NULL);
+    rte_eth_fp_ops[port_id].tx_pkt_burst = saved_tx_burst;
+    saved_tx_burst = NULL;
 }
 
 int ntcp_test_inject_indirect(const uint8_t *frame, unsigned length,
