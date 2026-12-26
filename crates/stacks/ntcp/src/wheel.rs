@@ -1,5 +1,5 @@
 // Hierarchical non-cascading bitmap timer wheel (after Linux kernel/time/timer.c).
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::cell::Cell;
 
 pub(crate) const NONE: u32 = u32::MAX;
@@ -324,7 +324,9 @@ impl SocketTimerSlot {
 /// a binary heap that knows the place of each.
 pub(crate) struct TimerHeap {
     order: Vec<u32>,
-    timers: Vec<HeapTimer>,
+    timers: Box<[HeapTimer]>,
+    /// The deadline of the first one, `u64::MAX` if there is none.
+    first_deadline: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -338,13 +340,17 @@ impl TimerHeap {
         // Filled once, so that no timer is the first to touch a page of it.
         let mut order = try_vec(capacity, NONE)?;
         order.clear();
-        Ok(Self { order, timers: try_vec(capacity, HeapTimer::UNARMED)? })
+        Ok(Self { order, timers: try_vec(capacity, HeapTimer::UNARMED)?.into_boxed_slice(), first_deadline: u64::MAX })
     }
 
     #[inline(always)]
     pub(crate) fn first(&self) -> Option<(u64, u32)> {
-        self.order.first().map(|&id| (self.timers[id as usize].deadline, id))
+        self.order.first().map(|&id| (self.first_deadline, id))
     }
+
+    /// When the first timer fires, `u64::MAX` if there is none: one load, as every drive asks.
+    #[inline(always)]
+    pub(crate) fn first_deadline(&self) -> u64 { self.first_deadline }
 
     /// When `id` fires, `u64::MAX` if it is not armed.
     #[inline(always)]
@@ -360,7 +366,11 @@ impl TimerHeap {
             None if place != NONE => {
                 self.timers[id as usize] = HeapTimer::UNARMED;
                 let last = self.order.pop().unwrap();
-                if last != id { self.settle(last, self.timers[last as usize].deadline, place as usize); }
+                if last != id {
+                    self.settle(last, self.timers[last as usize].deadline, place as usize);
+                } else if self.order.is_empty() {
+                    self.first_deadline = u64::MAX;
+                }
             }
             None => {}
         }
@@ -381,6 +391,7 @@ impl TimerHeap {
         }
         self.timers[id as usize].deadline = deadline;
         self.put(id, at);
+        self.first_deadline = self.key(0).0;
     }
 
     #[inline(always)]
@@ -650,7 +661,7 @@ impl SocketWheel {
         } else {
             self.first_bucket().map_or(u64::MAX, |(t, _)| sat_shl(t, self.tick_shift))
         };
-        self.due.first().map_or(wheel_min, |(d, _)| d.min(wheel_min))
+        self.due.first_deadline().min(wheel_min)
     }
 
     #[inline]
@@ -1025,6 +1036,24 @@ mod tests {
             heap.set(timer.1, None);
         }
         assert!(heap.first().is_none());
+    }
+
+    /// So few timers that the heap is often empty: then no deadline may be left behind.
+    #[test]
+    fn a_timer_heap_knows_its_first_deadline_and_that_it_has_none() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for ids in 1..=6 {
+            let (mut heap, mut oracle, mut empty) = (TimerHeap::new(ids as usize).unwrap(), BTreeMap::new(), 0);
+            assert_eq!(heap.first_deadline(), u64::MAX);
+            for _ in 0..2_000 {
+                let (id, deadline) = (rng.below(ids) as u32, (rng.below(2) == 0).then(|| rng.below(16)));
+                heap.set(id, deadline);
+                if let Some(at) = deadline { oracle.insert(id, at); } else { oracle.remove(&id); }
+                assert_eq!(heap.first_deadline(), oracle.values().copied().min().unwrap_or(u64::MAX));
+                empty += usize::from(oracle.is_empty());
+            }
+            assert!(empty > 10, "{ids}: empty {empty} times");
+        }
     }
 
     #[test]

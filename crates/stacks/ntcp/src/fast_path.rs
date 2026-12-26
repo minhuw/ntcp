@@ -2637,11 +2637,15 @@ impl Endpoint {
     /// A connection whose flight is due for a probe or a retransmission at `now`, the one that is due
     /// first. It stays due until the stack has the flight (`fast_path_inject_flights`) or
     /// `fast_path_drop_pto` was called.
-    #[inline(always)]
+    #[inline]
     pub fn fast_path_due_pto(&mut self, now: Instant) -> Option<u32> {
-        if self.fast_path_pto_timers.get_mut().first().is_none_or(|(at, _)| now < at) { return None; }
-        core::hint::cold_path();
         self.fast_path_first_pto(now).map(|(_, slot)| slot)
+    }
+
+    /// Whether a PTO timer has come up by `now`. Unless one has, `fast_path_due_pto` finds none.
+    #[inline(always)]
+    pub fn fast_path_pto_timer_is_up(&mut self, now: Instant) -> bool {
+        self.fast_path_pto_timers.get_mut().first_deadline() <= now
     }
 
     /// Stops the PTO timer of a connection whose flight waits for memory to get to the stack. The

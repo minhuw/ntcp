@@ -5055,26 +5055,32 @@ impl<P: PacketIo> Network<P> {
         Ok(((self.counters.transmitted - before) as usize, subs))
     }
 
-    /// Inline 1-byte guard for `Network::drive_inner`: hands the connections whose PTO (RFC 8985
+    /// Inline guard for `Network::drive_inner`: hands the connections whose PTO (RFC 8985
     /// section 7.2) or RTO (RFC 6298 section 5.3) is due to the cold path, which sends the probe or
     /// the retransmission, and returns whether any went. Runs AFTER `drive_receive`, so that
     /// incoming ACKs retire their flights first.
     #[inline(always)]
     pub(crate) fn drive_promote_due_fast_path_pto(&mut self, now: Instant) -> bool {
-        self.fast_path_active_flag && self.promote_due_fast_path_ptos(now).unwrap_or(false)
+        self.fast_path_active_flag
+            && self.endpoint.fast_path_pto_timer_is_up(now)
+            && self.promote_due_fast_path_ptos(now)
     }
 
     /// What is due beyond `MAX_TIMEOUT_PROMOTIONS_PER_BURST` stays due for the next drive.
+    #[cold]
     #[inline(never)]
-    fn promote_due_fast_path_ptos(&mut self, now: Instant) -> Result<bool> {
+    fn promote_due_fast_path_ptos(&mut self, now: Instant) -> bool {
         let mut promoted = false;
         for _ in 0..MAX_TIMEOUT_PROMOTIONS_PER_BURST {
             let Some(core_slot) = self.endpoint.fast_path_due_pto(now) else {
                 break;
             };
-            promoted |= self.sync_conn_fast_state_and_promote_timeout(core_slot, now)?;
+            match self.sync_conn_fast_state_and_promote_timeout(core_slot, now) {
+                Ok(went) => promoted |= went,
+                Err(_) => return false,
+            }
         }
-        Ok(promoted)
+        promoted
     }
 
     /// Internal: release any active RX burst and remove installed hardware
