@@ -1305,6 +1305,8 @@ pub(crate) struct ConnectionCold {
     orphan_asked: bool,
     /// Whether somebody has set R2, `user_timeout_us`. Its default gives way to the limits of `end_orphan`.
     r2_set: bool,
+    /// See `Endpoint::set_lingering`.
+    pub(crate) lingering: bool,
     keepalive_probes: u32,
     keepalive: Option<KeepaliveConfig>,
     challenge_ack_start: Option<Instant>,
@@ -2183,7 +2185,7 @@ impl Connection {
                 iw_setup_loss_pending: false, retransmit_burst: None,
                 growth_dupack_bytes: 0, ecn_backoff: None, ecn_ce_end: None,
                 shrink_unanswered_since: None, orphan_waits: None, orphan_asked: false, keepalive_probes: 0, keepalive: config.keepalive,
-                r2_set: user_timeout_us != ConnectionConfig::default().user_timeout_us,
+                r2_set: user_timeout_us != ConnectionConfig::default().user_timeout_us, lingering: false,
                 challenge_ack_start: None, challenge_ack_sent: 0, refused_quiet_until: 0, rcv_up: None, local_resource: None,
                 last_pmtu_output: None, last_pmtu_deferred: false, last_discovery: None, reserved_ledger: None,
                 reserved_retransmit_counts: None, user_mss: config.user_mss, config_mss: config.mss,
@@ -8115,11 +8117,12 @@ impl Connection {
         Some(since.saturating_add(self.user_timeout()))
     }
 
-    /// Ends an orphan, a connection that its application has closed, if its peer has taken nothing for long
-    /// enough, and says whether that was the end. Asked at every retransmission timeout and every due probe,
-    /// whatever window the peer has announced: its answers put off the user timeout, and nobody is left to
-    /// give up. As in Linux, the time starts with the first of these since the peer has taken something, also
-    /// if that was before the close. What its window held back gets a time of its own once it has left.
+    /// Ends an orphan if its peer has taken nothing for long enough, and says whether that was the end. An
+    /// orphan is a connection that its application has closed, if nobody waits for that any more (`lingering`).
+    /// Asked at every retransmission timeout and every due probe, whatever window the peer has announced: its
+    /// answers put off the user timeout, and nobody is left to give up. As in Linux, the time starts with the
+    /// first of these since the peer has taken something, also if that was before the close or while somebody
+    /// waited for it. What its window held back gets a time of its own once it has left.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
     //= reason=Only a connection that its application has closed (read_closed, which shutdown() doesn't set) ends although the peer answers. For all others MUST-37 holds without a limit.
     //# The behavior
@@ -8146,7 +8149,7 @@ impl Connection {
             _ => self.now,
         };
         self.cold.orphan_waits = Some((since, self.acknowledged, flying));
-        if !self.read_closed {
+        if !self.read_closed || self.cold.lingering {
             return false;
         }
         // As in Linux, whose count of resends stands still while an open connection's window is 0.

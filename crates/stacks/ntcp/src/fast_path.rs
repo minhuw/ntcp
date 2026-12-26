@@ -6972,7 +6972,7 @@ mod tests {
             ("set_fast_open_write_pending", |e, id| e.set_fast_open_write_pending(id, false)),
             ("release", |e, id| e.release(id)),
         ];
-        let served: [(&str, Call); 13] = [
+        let served: [(&str, Call); 14] = [
             ("state", |e, id| e.state(id).map(drop)),
             ("stream_state", |e, id| e.stream_state(id).map(drop)),
             ("send_progress", |e, id| e.send_progress(id).map(drop)),
@@ -6982,6 +6982,7 @@ mod tests {
             ("set_dscp", |e, id| e.set_dscp(id, 7)),
             ("set_hop_limit", |e, id| e.set_hop_limit(id, 7)),
             ("set_reuse_address", |e, id| e.set_reuse_address(id, true)),
+            ("set_lingering", |e, id| e.set_lingering(id, true)),
             ("next_tx_timestamp", |e, id| e.next_tx_timestamp(id).map(drop)),
             ("discard_tx_timestamp_request", |e, id| e.discard_tx_timestamp_request(id, 7)),
             ("cancel_tx_timestamps", |e, id| e.cancel_tx_timestamps(id)),

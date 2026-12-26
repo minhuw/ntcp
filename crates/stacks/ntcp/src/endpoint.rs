@@ -8462,6 +8462,13 @@ impl Endpoint {
         self.refresh(id.slot);
         Ok(())
     }
+    /// Tells whether somebody still waits for the close of this connection, as with SO_LINGER. While that is
+    /// so, it ends as if it were still open. After that the limits for a closed connection hold, and the time
+    /// before counts, too. To be called right after `close`.
+    pub fn set_lingering(&mut self, id: ConnectionId, lingering: bool) -> Result<(), EndpointError> {
+        self.slot_mut_even_parked(id)?.connection.cold.lingering = lingering;
+        Ok(())
+    }
     pub fn write_urgent(&mut self, id: ConnectionId, bytes: &[u8]) -> Result<usize, EndpointError> {
         self.with_owner_turn(id, |endpoint, finish| {
             let room =

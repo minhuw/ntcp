@@ -243,6 +243,85 @@ fn user_timeout_post_idle_zero_window_inheritance_and_converse_appends() {
     assert_eq!(cli.owner.execute(fd, Op::Get(SOL_SOCKET, SO_ERROR)).unwrap().value, ETIMEDOUT);
 }
 
+/// A socket that was accepted from a peer played by hand, with 500 octets that the peer never takes. They are in
+/// flight, or they wait behind a window that 500 octets before them have filled.
+struct Stuck {
+    a: Node,
+    clocks: std::sync::Arc<VirtualClocks>,
+    socket: u64,
+    cid: ConnectionId,
+    /// What the peer says to every segment, if it still answers: nothing taken, and a closed window.
+    refusal: Option<Vec<u8>>,
+}
+impl Stuck {
+    fn new(flying: bool, answers: bool, options: &[Op]) -> Self {
+        let (local, peer) = (Ipv4Addr::new(10, 73, 0, 2), Ipv4Addr::new(10, 73, 0, 3));
+        let clocks = VirtualClocks::default_virtual();
+        let mut a = Node::ipv4(2, clocks.clone());
+        let l = a.socket(SOCK_NONBLOCK);
+        a.owner.execute(l, Op::Bind(SocketAddr::new(local.into(), 8080))).unwrap();
+        a.owner.execute(l, Op::Listen(4)).unwrap();
+        let room = if flying { 65_535 } else { 500 };
+        a.inject_ip_and_step(&ipv4_tcp(peer, local, peer_hdr(40_000, 8080, 1_000, 0, SYN, room), &[2, 4, 5, 180], &[]));
+        let first = parse_tcp(&a.pop_sent_ip().unwrap()).1.header.sequence.wrapping_add(1);
+        let says = |taken, window| ipv4_tcp(peer, local, peer_hdr(40_000, 8080, 1_001, first.wrapping_add(taken), ACK, window), &[], &[]);
+        a.inject_ip_and_step(&says(0, room));
+        let socket = a.owner.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
+        for option in options { a.owner.execute(socket, option.clone()).unwrap(); }
+        let write = |a: &mut Node| {
+            let mut send = a.submit_wait(socket, send_op(&[7; 500], 0), None);
+            assert_eq!(a.poll_wait(&mut send).unwrap().unwrap().value, 500);
+            a.step();
+            a.drain_sent_ips().len()
+        };
+        let taken = if flying { 0 } else { assert_eq!(write(&mut a), 1); a.inject_ip_and_step(&says(500, 0)); 500 };
+        assert_eq!(write(&mut a), usize::from(flying));
+        let cid = a.cid(socket);
+        Self { a, clocks, socket, cid, refusal: answers.then(|| says(taken, 0)) }
+    }
+    /// One turn of the runtime, the peer's answers, and 200 ms, which every timeout is a multiple of. Returns
+    /// whether the connection was gone after the turn.
+    fn tick(&mut self) -> bool {
+        self.a.step();
+        for _ in self.a.drain_sent_ips() { if let Some(refusal) = &self.refusal { self.a.queue_rx_ip(refusal); } }
+        let gone = !self.a.owner.endpoint.state(self.cid).is_ok_and(|state| state != State::Closed);
+        self.clocks.advance_all_us(200_000);
+        gone
+    }
+}
+
+/// A blocking close() under SO_LINGER, with a peer that takes nothing of what is left. It goes on for as long as
+/// the application has asked for, whatever the limit for a closed connection is. Once it has returned nobody
+/// waits for the connection any more, and that limit holds. The time before counts, too.
+#[test]
+fn a_lingering_close_has_its_time_and_the_connection_ends_after_it() {
+    // SO_LINGER and TCP_USER_TIMEOUT in seconds, 0 for none. Whether what is left is in flight. For how many seconds
+    // the peer has said before the close that its window is closed, or None if it has vanished. Then how many ms after
+    // the close it returned, and how many the connection was gone. The timeouts come 0.2, 0.6, 1.4 s and so on after
+    // the data, up to 51.0 and 102.2 s, and then every 60 s.
+    for (linger, user, flying, closed_for, back, gone) in [
+        (150, 0, true, None, 150_000, 162_200),
+        (150, 0, true, Some(400), 150_000, 242_200), (150, 0, false, Some(400), 150_000, 182_200),
+        (10, 0, true, None, 10_000, 102_200),
+        // What holds whether somebody waits or not: 300 s without an answer, and the application's own timeout.
+        (400, 0, true, None, 300_000, 300_000), (150, 60, true, None, 60_000, 60_000),
+        (0, 0, true, None, 0, 102_200), (0, 0, true, Some(400), 0, 62_200),
+    ] {
+        let user_timeout = Op::Set(IPPROTO_TCP, TCP_USER_TIMEOUT, user * 1_000);
+        let mut s = Stuck::new(flying, closed_for.is_some(), &[Op::SetLinger(i32::from(linger != 0), linger), user_timeout]);
+        for _ in 0..closed_for.unwrap_or(0) * 5 { assert!(!s.tick()); }
+        let (reply, returned) = mpsc::sync_channel(1);
+        s.a.owner.admit_request(Request { id: s.socket, op: Op::Close, reply, deadline: None, send: None, closing: None, waiter: None });
+        let (mut came_back, mut ended) = (None, None);
+        for ms in (0..1_000_000).step_by(200) {
+            if s.tick() { ended.get_or_insert(ms); }
+            if let Ok(result) = returned.try_recv() { result.unwrap(); came_back = Some(ms); }
+            if came_back.is_some() && ended.is_some() { break; }
+        }
+        assert_eq!((came_back, ended), (Some(back), Some(gone)), "SO_LINGER {linger}, TCP_USER_TIMEOUT {user}, in flight {flying}, closed for {closed_for:?}");
+    }
+}
+
 /// Contract #7 (`ntcp-ported/mtu_probe/basic-v4.pkt`):
 /// Upward route-MTU probing on a live established IPv4 socket via `Owner`/`ntcp-host`.
 #[test]

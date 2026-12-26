@@ -1079,6 +1079,8 @@ impl Owner {
             ) {
                 return false;
             }
+            // Nobody waits any more. The connection may be gone.
+            let _ = self.endpoint.set_lingering(cid, false);
             let _ = request.reply.send(Ok(Reply::default()));
             return true;
         }
@@ -1114,7 +1116,8 @@ impl Owner {
             }))
             .flatten();
         let result = self.execute(request.id, op.clone());
-        if result.is_ok() && closing.is_some() {
+        if result.is_ok() && let Some((cid, linger)) = closing {
+            let _ = self.endpoint.set_lingering(cid, linger != LingerWait::Off);
             request.closing = closing;
             return false;
         }

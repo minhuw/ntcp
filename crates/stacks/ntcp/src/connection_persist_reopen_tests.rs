@@ -409,8 +409,8 @@ fn an_orphan_is_kept_for_100_s() {
     assert_eq!((b.now, b.close_reason()), (300_000_010, Some(CloseReason::TimedOut)));
 }
 
-/// What moves the end of an orphan: the peer takes something, a late close, a flush, and a limit that somebody
-/// has set, the application's own timeout (TCP_USER_TIMEOUT) or R2.
+/// What moves the end of an orphan: the peer takes something, a late close, a flush, somebody who still waits
+/// for the close, and a limit that somebody has set, the application's own timeout (TCP_USER_TIMEOUT) or R2.
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
 //= type=test
@@ -457,6 +457,16 @@ fn what_moves_the_end_of_an_orphan() {
         if later != 0 { a.write(&vec![4; later]).unwrap(); }
         a.close().unwrap(); play(&mut a, una, Says(0), 9_000_000_000);
         assert_eq!(end(&a), (at, Some(CloseReason::TimedOut)), "flushed, sent {sent}, {later} octets later");
+    }
+    // While somebody waits for the close (SO_LINGER), these limits don't hold, but the time runs on. After that the
+    // first timeout, here 162.2 s after the first segment, can be the end, or the second one, as after a late close.
+    for (peer, sent, at) in [(Says(0), true, 222_200_000), (Says(0), false, 342_200_000), (Vanished, true, 162_200_000)] {
+        let (mut a, una) = left_behind(500, sent, rto, Connection::close); a.cold.lingering = true;
+        play(&mut a, una, peer, 150_000_000); assert_eq!(a.close_reason(), None, "{peer:?}, sent {sent}");
+        a.cold.lingering = false; play(&mut a, una, peer, 2_000_000_000);
+        assert_eq!(end(&a), (40 + at, Some(CloseReason::TimedOut)), "{peer:?}, sent {sent}");
+        let (mut a, una) = left_behind(500, sent, rto, Connection::close); a.cold.lingering = true; play(&mut a, una, peer, 2_000_000_000);
+        assert_eq!(a.close_reason(), matches!(peer, Vanished).then_some(CloseReason::TimedOut), "{peer:?}, sent {sent}");
     }
     // The application's own timeout counts if it's shorter, and with something in flight also if it's longer.
     // A peer that doesn't answer is given up after 300 s at the latest, as without a close.
