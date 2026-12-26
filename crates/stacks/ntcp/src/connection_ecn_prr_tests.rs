@@ -67,6 +67,53 @@ fn local_sender() -> Connection {
 }
 fn no_tx(a: &mut Connection, now: u64) { assert_eq!(a.transmit(now, &mut [0; 1500]), Ok(None)); }
 
+#[test]
+fn ecn_echo_in_loss_recovery_allows_new_data_when_prr_finishes() {
+    for sack in [true, false] {
+        let mut a = ecn_sender(sack, false, 0, 4000);
+        let (base, end) = (a.snd_una, a.snd_nxt);
+        // The first segment is missing. Each of the next three draws a duplicate ACK.
+        for i in 2..=4 {
+            let blocks = [(s_u(base, 1000), s_u(base, i * 1000))];
+            eack(&mut a, 50, base, false, if sack { &blocks } else { &[] });
+        }
+        assert_eq!(a.sack_recovery.is_some(), sack);
+        assert_eq!(prr_packet(&mut a, 50), (base.0, 1000));
+        a.write(&[2; 1000]).unwrap();
+        no_tx(&mut a, 50);
+        assert!(a.congestion.in_recovery() && a.congestion.recovery_target() > 1000);
+        assert_eq!((a.congestion.cwnd(), a.prr.unwrap().credit()), (1000, 0));
+
+        eack(&mut a, 60, end, true, &[]);
+        assert!(a.prr.is_none() && a.flight() == 0);
+        assert_eq!(out(&mut a, 60), [(60, end.0, 1000)], "sack={sack}");
+    }
+}
+
+#[test]
+fn ecn_echo_in_loss_recovery_waits_one_rto_at_a_one_segment_target() {
+    let cfg = ConnectionConfig {
+        ecn: true, prr: true, pmtud: Some(crate::PmtudConfig::new(1500)), ..config(32_000, 1000)
+    };
+    let (mut a, _) = pair(cfg, 0);
+    a.set_user_mss(Some(500)).unwrap();
+    send_n(&mut a, 40, 1, 2000, 4);
+    let (base, end) = (a.snd_una, a.snd_nxt);
+    for _ in 0..3 { eack(&mut a, 50, base, false, &[]); }
+    assert_eq!(prr_packet(&mut a, 50), (base.0, 500));
+    // Raising the path MSS preserves the byte target. Two old segments now fit in one.
+    a.set_user_mss(None).unwrap();
+    assert!(a.congestion.in_recovery() && a.prr.is_some());
+    assert_eq!((a.congestion.recovery_target(), a.mss), (1000, 1000));
+    a.write(&[2; 1000]).unwrap();
+    eack(&mut a, 60, end, true, &[]);
+    let due = 60 + a.rto();
+    assert_eq!(a.ecn_pause, Some(due));
+    no_tx(&mut a, due - 1);
+    a.timeout(due).unwrap();
+    assert_eq!(out(&mut a, due), [(due, end.0, 1000)]);
+}
+
 //= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
 //= type=test
 //= reason=Real short-flight and receiver-limited ACKs do not grow the next ECN basis; an enlarged validated window is reduced by actual idle restart before its next ECN response. Complements Cubic clock/limited-end tests.

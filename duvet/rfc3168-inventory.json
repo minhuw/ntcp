@@ -944,7 +944,7 @@
       "section": "6.1.2",
       "quote": "Therefore, the sending TCP MUST reset the retransmit timer on receiving the ECN-Echo packet when the congestion window is one.",
       "status": "covered",
-      "reason": "Connection::process_ack (connection.rs:13587-13623) detects ecn_one (cwnd <= 1*MSS on ECN reduction), resets rto_deadline / arms ecn_pause with exponential backoff on repeated cwnd=1 CE marks; verified in connection_tests.rs::ecn_one_mss_waits_rto_and_zero_window_probe_is_not_ect and ecn_one_mss_pause_backs_off_exponentially.",
+      "reason": "Connection::process_ack (connection.rs:13587-13623) detects ecn_one (cwnd <= 1*MSS on ECN reduction; while PRR is active in a loss recovery, the recovery's target, as cwnd is inflight + SndCnt there), resets rto_deadline / arms ecn_pause with exponential backoff on repeated cwnd=1 CE marks; verified in connection_tests.rs::ecn_one_mss_waits_rto_and_zero_window_probe_is_not_ect and ecn_one_mss_pause_backs_off_exponentially, in a loss recovery in connection_ecn_prr_tests.rs::ecn_echo_in_loss_recovery_waits_one_rto_at_a_one_segment_target.",
       "target": "https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if ecn_one {",

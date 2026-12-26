@@ -14196,6 +14196,9 @@ impl Connection {
             && self.flight() != 0
             && (if self.congestion.ecn_prr_end().is_some() {
                 self.congestion.unsuppressed_cwnd()
+            } else if self.prr.is_some() {
+                // During loss recovery PRR sets cwnd to inflight + SndCnt, which can be just the resend.
+                self.congestion.recovery_target()
             } else {
                 self.congestion.cwnd()
             }) <= self.mss as u32
