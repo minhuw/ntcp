@@ -9235,8 +9235,6 @@ impl Endpoint {
     pub fn connection_id(&self, tuple: Tuple) -> Option<ConnectionId> {
         self.scoped_connection_id(ScopedTuple::unscoped(tuple))
     }
-    /// `connection_id` for a scoped identity: identical link-local tuples on
-    /// two links name two connections.
     /// The sequence number of the peer's first octet of data and the next one expected, wherever
     /// the connection is now. `None` before the peer's SYN.
     #[cfg(feature = "arrival-log")]
@@ -9251,6 +9249,8 @@ impl Endpoint {
         Some((first, next))
     }
 
+    /// `connection_id` for a scoped identity: identical link-local tuples on
+    /// two links name two connections.
     pub fn scoped_connection_id(&self, tuple: ScopedTuple) -> Option<ConnectionId> {
         self.tuples
             .find(self.hash(tuple), tuple, &self.slots)

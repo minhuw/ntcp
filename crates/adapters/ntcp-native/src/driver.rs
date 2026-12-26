@@ -3291,8 +3291,6 @@ impl<P: PacketIo> Network<P> {
                 }
                 let count = batch.len();
                 if count < 2 { return Ok(0); }
-                #[cfg(feature = "arrival-log")]
-                self.note_arrival_stamps(&slots[start..start + count]);
                 self.flush_input_batch(now, batch.as_mut_slice());
                 return Ok(count);
             }

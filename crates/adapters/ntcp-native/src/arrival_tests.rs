@@ -338,6 +338,140 @@ fn the_base_ties_sequence_numbers_to_the_applications_positions() {
     assert!(log.h.client.arrival_base(c).is_err_and(|e| e.is_would_block()), "no number before the handshake");
 }
 
+/// Full segments of one write that come in one burst reach the stack merged into one packet.
+#[test]
+fn merged_frames_give_an_entry_each() {
+    let mut log = Log::fast(256);
+    let frames = log.send(log.h.c, &[7; 6000]);
+    let full = data(&frames[0]).unwrap().payload.len() as u32;
+    assert!(frames.len() == 5 && frames[..4].iter().all(|f| data(f).unwrap().payload.len() as u32 == full));
+    let base = log.h.server.arrival_base(log.h.s).unwrap();
+    let entry = |stamp, from: u32, len: u32, in_order, next: u32| Arrival::Long {
+        stamp, connection: base.connection, seq: base.next.wrapping_add(from), len: len as u16, in_order,
+        next: base.next.wrapping_add(next),
+    };
+    // Two that come early leave the next number where it was.
+    log.deliver(frames[2..4].to_vec());
+    assert_eq!(log.recorder.entries(), [entry(1, 2 * full, full, false, 0), entry(2, 3 * full, full, false, 0)]);
+    // Two fill the gap. The first counts for itself, the last for what is there already.
+    log.deliver(frames[..2].to_vec());
+    assert_eq!(log.recorder.entries(), [entry(3, 0, full, true, full), entry(4, full, full, true, 4 * full)]);
+    // All of it again: the end is new, and the frames before move nothing.
+    let rest = 6000 - 4 * full;
+    log.deliver(frames);
+    let entries = log.recorder.entries();
+    assert_eq!(entries[..4], [0, 1, 2, 3].map(|i| entry(5 + i, i * full, full, false, 4 * full)));
+    assert_eq!(entries[4..], [entry(9, 4 * full, rest, true, 6000)]);
+    assert_eq!((log.counts().data_frames, log.h.read_server_str().len()), (9, 6000));
+}
+
+/// While the connection's own frame waits for the device, a packet for it waits, too. It has one
+/// entry, made when the stack takes it, with the stamp it came with.
+#[test]
+fn a_retained_frame_gives_its_entry_when_it_is_replayed() {
+    let mut log = Log::new(FastPathHarness::builder().burst(false).build(), 256);
+    let core = log.h.server_core();
+    log.h.server_stats.tx_blocked.set(true);
+    log.h.server.write_whole(log.h.s, b"waits", WriteOptions::default());
+    let now = log.h.tick(10);
+    log.h.server.drive_step(now, BUDGET);
+    assert!(log.h.server.endpoint.is_output_reserved(core));
+    let frames = log.send(log.h.c, b"retained");
+    log.deliver(frames);
+    assert_eq!((log.h.server.retained.len(), log.seen(), log.counts().data_frames), (1, vec![], 0));
+    // The stamp is the frame's own, not that of the last one received.
+    log.deliver(vec![vec![0; 60]]);
+    log.h.server_stats.tx_blocked.set(false);
+    for _ in 0..3 { log.deliver(vec![]); }
+    assert_eq!(log.h.server.retained.len(), 0);
+    assert_eq!((kinds(&log.seen()), log.counts().data_frames), (vec![(1, false, true)], 1));
+    assert_eq!(log.h.read_server_str(), b"retained");
+}
+
+/// A connection that memory keeps from leaving the fast path drops what comes, be it a frame that
+/// the fast path would take or one that the device lends without a view of its bytes.
+#[test]
+fn a_frame_that_a_parked_connection_drops_gives_an_entry_that_moves_nothing() {
+    for view in [true, false] { parked_connection_drops(view); }
+}
+
+fn parked_connection_drops(view: bool) {
+    let mut log = Log::fast(256);
+    let (core, slot) = (log.h.server_core(), log.h.server_core_slot());
+    let now = log.h.tick(1_000);
+    log.h.server.write_turn(log.h.s, b"in flight", true, || now).unwrap();
+    let frames = log.send(log.h.c, b"unread");
+    log.deliver(frames);
+    let limit = log.h.server.config.tcp.max_buffer_bytes;
+    log.h.server.endpoint.set_embedding_charge(limit);
+    assert!(!log.h.server.sync_fast_path_conn_to_cold(core));
+    assert!(log.h.server.endpoint.fast_path_slot_sync_pending(slot));
+    let base = log.h.server.arrival_base(log.h.s).unwrap();
+    let frames = log.send(log.h.c, b"dropped");
+    log.h.server.io.rx_views = view;
+    log.deliver(frames.clone());
+    assert_eq!(kinds(&log.seen()), [(1, true, true), (2, false, true)]);
+    assert_eq!(log.recorder.expected[&base.connection], base.next);
+    assert_eq!(log.h.server.arrival_base(log.h.s).unwrap(), base);
+    // It comes again when there is memory.
+    log.h.server.endpoint.set_embedding_charge(0);
+    log.deliver(vec![]);
+    log.deliver(frames);
+    assert_eq!(kinds(&log.seen()), [(3, false, true)]);
+    assert_eq!(log.recorder.expected[&base.connection], base.next.wrapping_add(7));
+    assert_eq!((log.h.read_server_str(), log.counts().data_frames), (b"unreaddropped".to_vec(), 3));
+}
+
+/// Data that waits unread on the fast path moves to the stack when the connection leaves, or when
+/// there is too much of it. It has been logged as it came.
+#[test]
+fn unread_data_that_moves_to_the_stack_is_not_logged_again() {
+    let mut log = Log::fast(8192);
+    for text in [&b"one"[..], b"two"] {
+        let frames = log.send(log.h.c, text);
+        log.deliver(frames);
+    }
+    let words = log.h.server.arrival_position();
+    let (core, slot) = (log.h.server_core(), log.h.s.slot());
+    assert_eq!(log.h.server.fast_path_unread_rx_bytes(slot), 6);
+    assert!(log.h.server.sync_fast_path_conn_to_cold(core));
+    assert_eq!((log.h.server.fast_path_unread_rx_bytes(slot), log.h.server.endpoint.readable_bytes(core).unwrap()), (0, 6));
+    log.deliver(vec![]);
+    assert_eq!((words, log.h.server.arrival_position()), (2, 2));
+    assert_eq!((kinds(&log.seen()), log.counts().data_frames), (vec![(1, true, true), (2, true, true)], 2));
+    assert_eq!(log.h.read_server_str(), b"onetwo");
+
+    // More frames than may wait on the fast path.
+    let room = |c: &mut crate::NetworkConfig| c.tcp.connection.receive_capacity = 4 << 20;
+    let mut log = Log::new(FastPathHarness::graduated(|_| {}, room, false, 7101), 8192);
+    let count = u32::from(ntcp::FAST_PATH_MAX_PIPE_FLIGHT) + 10;
+    for _ in 0..count {
+        let frames = log.send(log.h.c, &[7; 300]);
+        log.deliver(frames);
+        log.answer();
+    }
+    assert!(log.h.server.endpoint.readable_bytes(log.h.server_core()).unwrap() != 0, "the stack has a part");
+    let seen = log.seen();
+    assert_eq!(seen.len(), count as usize);
+    assert!(seen.iter().filter(|s| s.fast).count() > 1024, "still on the fast path");
+    assert_eq!((log.h.read_server_str().len() as u32, log.counts().data_frames), (300 * count, u64::from(count)));
+}
+
+/// The writer tells the reader of its entries once a drive, but before it drops one, too: a reader
+/// that empties the ring meanwhile makes room.
+#[test]
+fn a_full_ring_is_published_at_once() {
+    let (mut writer, mut reader) = ring(64);
+    let mut out = [0; 128];
+    for i in 0..64 { writer.short(Some(i), 1, 2); }
+    assert_eq!(reader.read(&mut out), 0);
+    writer.short(Some(64), 1, 2);
+    assert_eq!((writer.dropped, reader.read(&mut out)), (1, 64));
+    writer.short(Some(65), 1, 2);
+    writer.publish();
+    assert_eq!((writer.dropped, reader.read(&mut out), out[0]), (1, 1, word(65, 1, 2)));
+}
+
 /// Random loads over a wire that loses, repeats and reorders. From the log and the bases alone
 /// each frame's place in its stream follows; the payloads put there must be what was read.
 #[test]

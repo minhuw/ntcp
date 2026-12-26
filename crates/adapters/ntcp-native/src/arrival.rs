@@ -177,8 +177,9 @@ pub enum Arrival {
         len: u16,
         /// Whether `seq` was the next number expected.
         in_order: bool,
-        /// The next number expected after the frame. Frames of one burst can go through the
-        /// stack together. Then what early data adds to it shows only in the last one's entry.
+        /// The next number expected after the frame. The stack can take successive frames of a
+        /// burst merged into one. Each has its entry as if it had come alone, but what early data
+        /// adds to the number shows only in the last one's.
         next: u32,
     },
 }
@@ -232,7 +233,7 @@ pub(crate) struct Arrivals {
     fast_seen: u64,
     // The stamp of the frame that is being delivered.
     stamp: Option<u32>,
-    // Those of the burst frames that go to the stack together, and where their data lies.
+    // Those of the burst frames that the stack gets merged, and where their data lies.
     stamps: Vec<Option<u32>>,
     segments: Vec<(u32, u16)>,
 }
@@ -412,7 +413,7 @@ impl<P: PacketIo> Network<P> {
         self.arrived(arriving);
     }
 
-    /// The stamps of burst frames that go to the stack together, taken while the backend has them.
+    /// The stamps of burst frames to be merged, taken while the backend has them.
     pub(crate) fn note_arrival_stamps(&mut self, slots: &[RxBurstSlot]) {
         if self.arrival.log.is_some() {
             self.arrival.stamps.clear();
@@ -420,7 +421,8 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
-    /// Like [`Self::arriving`], for segments of one connection.
+    /// Like [`Self::arriving`], for segments of one connection that the stack gets together:
+    /// frames with data that it merges, or bare ACKs.
     pub(crate) fn arriving_together(&mut self, batch: &[ntcp::BatchSegment<'_>]) -> ArrivingTogether {
         self.arrival.log.as_ref()?;
         let segments = &mut self.arrival.segments;
