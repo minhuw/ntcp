@@ -56,7 +56,8 @@ fn after_ack(h: &mut FastPathHarness, segment: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// The client's first segment is lost, and between the duplicates for the next ones the server writes.
-/// With something unsent the client stays off the fast path, without it the client goes back at once.
+/// With something unsent the first two let a new segment out each and the client stays off the fast path,
+/// without it the client goes back at once.
 #[test]
 fn data_between_duplicates_keeps_their_count_on_and_off_the_fast_path() {
     for unsent in [false, true] {
@@ -70,7 +71,7 @@ fn data_between_duplicates_keeps_their_count_on_and_off_the_fast_path() {
                 assert_eq!(seqs(&resent), [seq(&sent[0])], "{unsent}");
                 break;
             }
-            assert!(resent.is_empty());
+            assert_eq!(resent.len(), usize::from(unsent));
             assert_eq!(on_fast_path(&h.client, h.c), !unsent);
 
             h.server.write_whole(h.s, b"reply", WriteOptions::default());
@@ -82,6 +83,27 @@ fn data_between_duplicates_keeps_their_count_on_and_off_the_fast_path() {
             assert_eq!(read_all_len(&mut h.client, h.c), b"reply");
             assert_eq!(on_fast_path(&h.client, h.c), !unsent);
         }
+        let loss = h.client.endpoint.loss_counters();
+        assert_eq!((loss.reno_recoveries, loss.timeouts), (1, 0));
+    }
+}
+
+/// Of the first flight only two segments arrive behind the lost one, too few for a recovery. Each of their
+/// duplicates lets a new segment out, and those bring the third one, whether we offered SACK or not.
+#[test]
+fn two_duplicates_are_enough_while_data_is_unsent() {
+    for offered in [true, false] {
+        let mut h = pair(offered, 7_612);
+        let sent = sends(&mut h, &make_pattern(100_000, 7, 3));
+        let mut new = Vec::new();
+        for segment in &sent[1..3] {
+            let out = after_ack(&mut h, segment);
+            assert_eq!(out.len(), 1, "{offered}");
+            new.extend(out);
+        }
+        let end = |frame: &[u8]| seq(frame).wrapping_add(parse_eth_ipv4_tcp(frame).unwrap().2.len() as u32);
+        assert_eq!(seqs(&new), [end(sent.last().unwrap()), end(&new[0])]);
+        assert_eq!(seqs(&after_ack(&mut h, &new[0]))[0], seq(&sent[0]));
         let loss = h.client.endpoint.loss_counters();
         assert_eq!((loss.reno_recoveries, loss.timeouts), (1, 0));
     }

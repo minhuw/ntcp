@@ -3858,7 +3858,7 @@ impl Connection {
     //# Acknowledgment (SACK) option, either because the option is not locally supported or
     //# because the TCP peer did not indicate a willingness to use SACK.
     //= https://www.rfc-editor.org/rfc/rfc6582#section-1
-    //= reason=Local receive-SACK permission is directional. Actual ACK scoreboard evidence selects RFC6675; absent evidence ordinary NewReno repairs two holes, for local sack=true/peer sack=false with RACK/PRR on or off. Limited Transmit still requires new SACK if permitted; existing first-flight directional SACK tests remain intact.
+    //= reason=Local receive-SACK permission is directional. Actual ACK scoreboard evidence selects RFC6675; absent evidence ordinary NewReno repairs two holes, for local sack=true/peer sack=false with RACK/PRR on or off. Limited Transmit requires new SACK only where both sides agreed on it; existing first-flight directional SACK tests remain intact.
     //# This document applies to TCP connections that are unable to use the TCP Selective
     //# Acknowledgment (SACK) option, either because the option is not locally supported or because the
     //# TCP peer did not indicate a willingness to use SACK.
@@ -3870,6 +3870,12 @@ impl Connection {
     //# treated independently.
     fn sack_recovery_enabled(&self) -> bool {
         self.sack_receive && (!(self.config.rack || self.config.prr) || self.sack_send)
+    }
+
+    /// Whether Limited Transmit goes by the scoreboard: the peer agreed on SACK, or sends blocks without that.
+    /// If it does neither, the scoreboard's pipe is the whole flight, whatever the duplicates tell.
+    fn scoreboard_tells(&self) -> bool {
+        self.sack_send || !self.scoreboard.is_empty()
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9937#section-5
@@ -14665,8 +14671,7 @@ impl Connection {
                     //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
                     //# arrival of the first two consecutive duplicate ACKs when the following conditions are
                     //# satisfied:
-                    self.limited_pending =
-                        !ece && self.duplicate_acks <= 2 && (!self.sack_receive || sack_evidence);
+                    self.limited_pending = !ece && self.duplicate_acks <= 2;
                     if self.duplicate_acks == 3 {
                         self.note_probe_loss(self.snd_una, false);
                     }
@@ -19342,7 +19347,7 @@ impl Connection {
                 } else {
                     0
                 }
-            } else if self.sack_recovery_enabled() && self.limited_pending {
+            } else if self.sack_recovery_enabled() && self.limited_pending && self.scoreboard_tells() {
                 let pipe = self.recovery_pipe(self.snd_una);
                 if cwnd.saturating_sub(pipe) >= self.mss as u32 {
                     self.snd_wnd
@@ -21128,6 +21133,7 @@ impl Connection {
             if !STREAM && self.limited_pending && !retransmit && !probe {
                 self.record_limited_transmit(seq, count as u32);
                 self.limited_pending = self.sack_recovery_enabled()
+                    && self.scoreboard_tells()
                     && !self.rack_enabled()
                     && !self.config.prr
                     && self

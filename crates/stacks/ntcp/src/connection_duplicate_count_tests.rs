@@ -1,5 +1,5 @@
-//! How long the count of duplicate ACKs lasts. Where the peer didn't agree on SACK, a loss is told by
-//! duplicate ACKs alone, and only an ACK that moves SND.UNA ends their count.
+//! How long the count of duplicate ACKs lasts, and what the first two let out. Where the peer didn't agree
+//! on SACK, a loss is told by duplicate ACKs alone, and only an ACK that moves SND.UNA ends their count.
 use super::*;
 
 const WINDOW: u16 = 20_000;
@@ -7,11 +7,15 @@ const WINDOW: u16 = 20_000;
 /// Six segments of 1,000 octets in flight and nothing unsent, in the native stack's setup. Both sides
 /// offer SACK as told, and data was acknowledged before, so NewReno's guard of the first flight is gone.
 fn in_flight(ours: bool, peers: bool, iss: u32) -> (Connection, Seq) {
+    in_flight_with(ours, peers, ours, true, iss)
+}
+
+fn in_flight_with(ours: bool, peers: bool, rack: bool, prr: bool, iss: u32) -> (Connection, Seq) {
     let cfg = ConnectionConfig {
         sack: ours,
-        rack: ours,
-        tlp: ours,
-        prr: true,
+        rack,
+        tlp: rack,
+        prr,
         ecn: true,
         initial_window: InitialWindow::Iw10,
         congestion_algorithm: CongestionAlgorithm::Cubic,
@@ -19,7 +23,7 @@ fn in_flight(ours: bool, peers: bool, iss: u32) -> (Connection, Seq) {
         delayed_ack_us: 0,
         ..config(65_536, 1000)
     };
-    let (mut a, _) = pair_cfg(cfg.clone(), ConnectionConfig { sack: peers, rack: peers, tlp: peers, ..cfg }, iss, 10, 20);
+    let (mut a, _) = pair_cfg(cfg.clone(), ConnectionConfig { sack: peers, rack: peers && rack, tlp: peers && rack, ..cfg }, iss, 10, 20);
     assert_eq!((a.sack_receive, a.sack_send), (ours, ours && peers));
     send_w(&mut a, 30, b"x");
     ack_nxt(&mut a, 40, WINDOW);
@@ -181,6 +185,57 @@ fn without_sack_a_window_that_closes_in_a_recovery_leaves_the_count_alone() {
         ack_a(&mut a, now, una, WINDOW);
         assert_eq!((a.duplicate_acks > 3, a.limited_pending), (true, false));
         no_tx(&mut a, now);
+    }
+}
+
+//= https://www.rfc-editor.org/rfc/rfc3042#section-2
+//= type=test
+//= reason=We offer SACK and the peer doesn't agree: with a full window each of the first two duplicates lets one new segment out, with RACK and PRR on or off; cwnd stays, and a full peer window or an empty queue lets nothing out.
+//# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
+//# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
+//# arrival of the first two consecutive duplicate ACKs when the following conditions are
+//# satisfied:
+#[test]
+fn an_offer_of_sack_that_the_peer_turns_down_leaves_limited_transmit() {
+    for (rack, prr) in [(false, false), (true, false), (false, true), (true, true)] {
+        // What the peer's window has room for beyond the flight, and what is unsent, in segments.
+        for (room, unsent) in [(9, 3), (1, 3), (0, 3), (9, 1), (9, 0)] {
+            let (mut a, una) = in_flight_with(true, false, rack, prr, 100);
+            send_n(&mut a, 60, 0x56, 4_000, 4);
+            let (cwnd, full) = (a.congestion.cwnd(), a.flight());
+            assert_eq!(full, cwnd);
+            let window = ((full + room * 1_000) >> a.peer_scale) as u16;
+            // A window that closes and opens is set without a duplicate.
+            ack_a(&mut a, 70, una, 0);
+            ack_a(&mut a, 80, una, window);
+            assert_eq!((a.duplicate_acks, a.snd_wnd), (0, u32::from(window) << a.peer_scale));
+            if unsent != 0 { a.write(&vec![0x57; unsent as usize * 1_000]).unwrap(); }
+            no_tx(&mut a, 80);
+            for count in 1..=2 {
+                let now = 100 + 10 * u64::from(count);
+                ack_a(&mut a, now, una, window);
+                if count <= room.min(unsent) { assert_eq!(tx(&mut a, now).seq(), s_u(una, full + (count - 1) * 1_000)); }
+                no_tx(&mut a, now);
+                let sent = 1_000 * count.min(room).min(unsent);
+                assert_eq!((a.congestion.cwnd(), a.flight(), a.limited_sent), (cwnd, full + sent, sent), "{rack} {prr}");
+            }
+            ack_a(&mut a, 130, una, window);
+            sends_the_first_again(&mut a, 130, una);
+        }
+    }
+}
+
+/// With room in `cwnd` a grant is for one segment all the same. The others are ordinary data and count for
+/// ssthresh.
+#[test]
+fn a_grant_is_for_one_segment_even_with_room_in_cwnd() {
+    for (ours, rack, prr) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true), (true, true, true)] {
+        let (mut a, una) = in_flight_with(ours, false, rack, prr, 100);
+        ack_a(&mut a, 100, una, WINDOW);
+        a.write(&[0x57; 3_000]).unwrap();
+        assert_eq!(drain_pkts(&mut a, 100).len(), 3);
+        assert_eq!((a.flight(), a.limited_sent, a.limited_pending), (9_000, 1_000, false), "{ours} {rack} {prr}");
+        assert!(a.flight() < a.congestion.cwnd());
     }
 }
 

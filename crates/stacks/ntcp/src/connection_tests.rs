@@ -862,7 +862,7 @@ fn newreno_initial_boundary_and_loss_epoch_are_distinct() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc6582#section-1
 //= type=test
-//= reason=Local receive-SACK permission is directional. Actual ACK scoreboard evidence selects RFC6675; absent evidence ordinary NewReno repairs two holes, for local sack=true/peer sack=false with RACK/PRR on or off. Limited Transmit still requires new SACK if permitted; existing first-flight directional SACK tests remain intact.
+//= reason=Local receive-SACK permission is directional. Actual ACK scoreboard evidence selects RFC6675; absent evidence ordinary NewReno repairs two holes, for local sack=true/peer sack=false with RACK/PRR on or off. Limited Transmit requires new SACK only where both sides agreed on it; existing first-flight directional SACK tests remain intact.
 //# This document applies to TCP connections that are unable to use the TCP Selective
 //# Acknowledgment (SACK) option, either because the option is not locally supported or because the
 //# TCP peer did not indicate a willingness to use SACK.
@@ -878,7 +878,7 @@ fn unavailable_sack_feedback_uses_newreno_without_bilateral_permission() {
             for (_, bytes) in flight.iter().enumerate().skip(1).filter(|&(i, _)| i != 2) {
                 b.input(50, &seg_a(bytes)).unwrap(); let ack = deliver(&mut b, &mut a, 50);
                 assert!(seg_b(&ack).options.sack_blocks.iter().all(Option::is_none));
-                if a.duplicate_acks <= 2 { assert!(!a.limited_pending && a.congestion.cwnd() == cwnd); }
+                if a.duplicate_acks <= 2 { assert!(a.limited_pending && a.congestion.cwnd() == cwnd); }
             }
             assert!(a.congestion.in_fast_recovery() && a.sack_recovery.is_none() && a.prr.is_some() == prr);
             assert_eq!(seg_a(&deliver(&mut a, &mut b, 60)).header.sequence, base.0);
