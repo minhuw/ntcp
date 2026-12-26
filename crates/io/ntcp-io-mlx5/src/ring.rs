@@ -811,6 +811,16 @@ impl SqRing {
         usize::from(self.cfg.sq_wqebbs).saturating_sub(used_closed + used_open)
     }
 
+    /// Whether there is room for a packet with `inline_header` octets inline and the rest in one data
+    /// segment, sent at a given time if `scheduled`. For a caller that has to copy that rest first: in a
+    /// full ring the copy would be for nothing, and again with every try.
+    #[inline]
+    pub fn has_room_to_copy(&mut self, inline_header: usize, scheduled: bool) -> bool {
+        let room = usize::from(scheduled) + ds_to_wqebbs(2 + eth_seg_ds_count(inline_header)) <= self.free_wqebbs();
+        self.stats.tx_nombuf += u64::from(!room);
+        room
+    }
+
     #[inline] fn ring_slice_mut(&mut self) -> &mut [u8] { unsafe { slice::from_raw_parts_mut(self.sq_buf, self.ring_bytes) } }
     #[inline] fn ring_slice(&self) -> &[u8] { unsafe { slice::from_raw_parts(self.sq_buf, self.ring_bytes) } }
     #[inline] fn bb_byte_offset(&self, bb: u16) -> usize { (usize::from(bb) & (usize::from(self.cfg.sq_wqebbs) - 1)) * WQEBB_SIZE }

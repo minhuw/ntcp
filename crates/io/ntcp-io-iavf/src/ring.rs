@@ -699,6 +699,15 @@ impl TxRing {
         Ok(())
     }
 
+    /// Whether there is room for `len` octets from one chunk, behind `context_descs` descriptors without
+    /// data. For a caller that has to copy them into that chunk first: in a full ring the copy would be
+    /// for nothing, and again with every try.
+    #[inline]
+    pub fn check_room_to_copy(&mut self, len: usize, context_descs: usize) -> Result<(), TxSubmitError> {
+        let data_descs = data_descs_for_len(len);
+        self.check_desc_budget(data_descs, context_descs + data_descs)
+    }
+
     #[inline]
     fn check_bounce_len(&mut self, len: usize) -> Result<(usize, usize), TxSubmitError> {
         let buf_cap = self.bounce_pool.buf_size();

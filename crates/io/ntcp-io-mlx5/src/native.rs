@@ -487,6 +487,7 @@ impl Mlx5 {
                 if payload.is_empty() {
                     return self.sq.post_scheduled_sge_signaled(ts, header, &[], TxRetentions::new(), cs_flags, force_cqe);
                 }
+                if !self.sq.has_room_to_copy(hdr_len, true) { return Ok(TxOutcome::WouldBlock); }
                 let Some((addr, lkey, len, lease)) = self.tx_bounce.copy_in(payload) else {
                     self.sq.stats.tx_nombuf += 1;
                     return Ok(TxOutcome::WouldBlock);
@@ -498,6 +499,7 @@ impl Mlx5 {
             return Ok(self.sq.post_bounce_signaled(header, payload, &self.tx_bounce, cs_flags, force_cqe));
         }
         if payload.len() > self.tx_chunks.chunk_size() { return Err(TransmitError::InvalidInput); }
+        if !self.sq.has_room_to_copy(hdr_len, when.is_some()) { return Ok(TxOutcome::WouldBlock); }
         let Some((addr, lkey, len, dma_ref)) = self.tx_chunks.copy_slices_in(&[payload]) else {
             self.sq.stats.tx_nombuf += 1;
             return Ok(TxOutcome::WouldBlock);
@@ -568,6 +570,7 @@ impl Mlx5 {
             {
                 return Ok(this.sq.post_lso(lso_hdr, mss, &sges[..cnt], rets, cs_flags)?);
             }
+            if !this.sq.has_room_to_copy(lso_hdr.len(), false) { return Ok(TxOutcome::WouldBlock); }
             let copied = this.copy_parts_to_registered_sge(extra_hdr_payload, parts, 0, payload_len)?;
             no_chunk = copied.is_none() && payload_len > this.tx_bounce.buf_size();
             match copied {
@@ -646,6 +649,7 @@ impl Mlx5 {
             if sge_payload_len == 0 {
                 return this.post_sge_opt(when, inline_hdr, &[], TxRetentions::new(), cs_flags, force_cqe);
             }
+            if !this.sq.has_room_to_copy(inline_hdr.len(), when.is_some()) { return Ok(TxOutcome::WouldBlock); }
             match this.copy_parts_to_registered_sge(extra_hdr, packet.payload, skip_payload, sge_payload_len)? {
                 Some((sge, rets)) => this.post_sge_opt(when, inline_hdr, &[sge], rets, cs_flags, force_cqe),
                 None => { this.sq.stats.tx_nombuf += 1; Ok(TxOutcome::WouldBlock) }
@@ -1054,6 +1058,8 @@ impl PacketIo for Mlx5 {
                 } else {
                     this.sq.post_bounce_slices(inl_hdr, &[rem_hdr, tail_pay], &this.tx_bounce, cs_flags)
                 }
+            } else if !this.sq.has_room_to_copy(inl_hdr.len(), false) {
+                TxOutcome::WouldBlock
             } else if let Some((a, l, n, d)) = this.tx_chunks.copy_slices_in(&[rem_hdr, tail_pay]) {
                 let mut ret = TxRetentions::new();
                 ret.push(TxRetention::Chunk(d));

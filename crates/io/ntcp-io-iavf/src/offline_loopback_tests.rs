@@ -923,6 +923,53 @@ fn an_aggregate_waits_for_room_in_a_full_ring() {
     assert_eq!(send(&mut io, &header, 6_000, tso), TxOutcome::Submitted);
 }
 
+/// Data that lie in none of the device's chunks are copied. That is for nothing while the ring has no
+/// room for the frame or aggregate, and its sender tries again and again until then. So the ring comes
+/// first, but nothing that fits is refused.
+#[test]
+fn no_data_are_copied_before_the_ring_has_room() {
+    let mut spec = EpSpec::std();
+    (spec.cfg.tcp_segmentation, spec.tx_desc, spec.chunk_n) = (true, 128, 4);
+    let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_448 }), ..Default::default() };
+    let mut heap = ntcp_io::TxChunk::heap(16_384);
+    assert_eq!(heap.append(&[9; 6_000]), 6_000);
+    let packet = |io: &mut Iavf<_>, len: usize, request| {
+        let payload = [TxPart::Chunk(ntcp_io::ChunkSlice::new(&heap, 0..len).unwrap())];
+        io.transmit_packet(&TxPacket { header: &tcp_header(54 + len, 0x10), payload: &payload }, request).unwrap()
+    };
+    // What is sent, and how many descriptors it takes. A long frame fits into no bounce buffer.
+    let sends: [(&str, usize, &dyn Fn(&mut Iavf<Arc<MockBar>>) -> TxOutcome); 5] = [
+        ("an aggregate", 2, &|io| packet(io, 6_000, tso)),
+        ("a frame", 1, &|io| packet(io, 1_448, TransmitRequest::default())),
+        ("a long frame", 1, &|io| packet(io, 4_000, TransmitRequest::default())),
+        ("a long frame in one piece", 1, &|io| io.transmit(&[9; 4_000]).unwrap()),
+        ("a long frame from the fast path", 1, &|io| {
+            io.transmit_fast_path_copy_staged(&tcp_header(4_054, 0x10), &[9; 4_000], Default::default()).unwrap()
+        }),
+    ];
+    let copied = |io: &Iavf<Arc<MockBar>>| [io.tx_ring().chunk_pool().dma(), io.tx_ring().bounce_pool().dma()].iter().any(|m| {
+        // SAFETY: `io` keeps the mapping, and nobody writes to it meanwhile.
+        unsafe { std::slice::from_raw_parts(m.as_ptr(), m.len()) }.contains(&9)
+    });
+    for (what, needs, send) in sends {
+        for free in [needs, needs - 1] {
+            let (mut io, mut sim, mut frames) = (make_iavf(&spec), SimNic::default(), 0);
+            while io.tx_ring().free_descs() > free {
+                assert_eq!(io.transmit(&[7; 1_500]).unwrap(), TxOutcome::Submitted);
+                frames += 1;
+            }
+            if free < needs {
+                for _ in 0..20 {
+                    assert_eq!(send(&mut io), TxOutcome::WouldBlock, "{what}");
+                }
+                assert_eq!((copied(&io), io.tx_queue_stats().tx_nombuf), (false, 20), "{what}");
+                assert_eq!(sim.drain_tx(&io).len(), frames);
+            }
+            assert_eq!((send(&mut io), copied(&io)), (TxOutcome::Submitted, true), "{what}, {free} free");
+        }
+    }
+}
+
 fn tcp_header(total: usize, flags: u8) -> Vec<u8> {
     let mut h = vec![0u8; 54];
     h[0..6].copy_from_slice(&SERVER_MAC);

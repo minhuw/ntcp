@@ -390,6 +390,7 @@ impl<B: BarAccess> Iavf<B> {
         if total > self.tx_chunks.chunk_size() {
             return Err(TxSubmitError::InvalidInput);
         }
+        self.tx.check_room_to_copy(total, 0)?;
         let Some(mut chunk) = self.tx_chunks.source().allocate() else {
             self.tx.stats.tx_nombuf += 1;
             return Err(TxSubmitError::RingFull);
@@ -465,6 +466,7 @@ impl<B: BarAccess> Iavf<B> {
         let slices = collect_slices(header, parts);
         let mut no_chunk = false;
         let res = self.submit_retry(|s| {
+            s.tx.check_room_to_copy(total, 1)?;
             let (mut params, mut prep_called) = (None, false);
             let copied = s.tx_chunks.copy_slices_in_with_prep(&slices, |buf| {
                 prep_called = true;

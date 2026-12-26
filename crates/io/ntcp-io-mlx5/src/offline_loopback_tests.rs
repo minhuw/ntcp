@@ -25,7 +25,7 @@ use crate::{
 use ntcp_io::{
     ChunkSlice, ClockDescriptor, ClockDomain, PacketIo, TcpSegmentationRequest, TimestampPoint,
     TimestampUnit, TransmitError, TransmitRequest, TransmitTime, TxChunk, TxCompletion, TxOutcome,
-    TxPacket, TxPart, TxTimestampRequest,
+    TxPacket, TxPart, TxTimestampRequest, slab::SlabMemory,
 };
 use ntcp_native::{
     CallerTimebase, ConnId, EthernetNextHop, Event, Link, Network, NetworkConfig, ReadOutcome,
@@ -52,6 +52,8 @@ struct SimEndpointMem {
     tx_cq_buf: AlignedRegion,
     sq_dbr: AlignedRegion,
     _other_bufs: Vec<AlignedRegion>,
+    tx_chunks: Mlx5ChunkPool,
+    tx_bounce: TxBouncePool,
     hw_sq_ci: u16,
     hw_rq_ci: u16,
     hw_rx_cq_pi: u32,
@@ -87,14 +89,12 @@ impl SimEndpointMem {
                 empw_enabled: true, wait_on_time_enabled: wait_on_time, bf_size: 64, tx_cqe_interval: 16, ..Default::default()
             })
         };
-        let io = Mlx5::new(
-            rx_cq, tx_cq, rx, sq,
-            Mlx5ChunkPool::new(16, 64 * 1024, 0x2222_0001, HugepagePolicy::RegularOnly).unwrap(),
-            TxBouncePool::new(64, 2048, 0x3333_0001, HugepagePolicy::RegularOnly).unwrap(),
-            cfg,
-        );
+        let tx_chunks = Mlx5ChunkPool::new(16, 64 * 1024, 0x2222_0001, HugepagePolicy::RegularOnly).unwrap();
+        let tx_bounce = TxBouncePool::new(64, 2048, 0x3333_0001, HugepagePolicy::RegularOnly).unwrap();
+        let io = Mlx5::new(rx_cq, tx_cq, rx, sq, tx_chunks.clone(), tx_bounce.clone(), cfg);
         let mem = Self {
             rx_cq_buf, tx_cq_buf, sq_dbr, _other_bufs: vec![rx_cq_dbr, tx_cq_dbr, rq_buf, rq_dbr, sq_buf, bf_buf],
+            tx_chunks, tx_bounce,
             hw_sq_ci: 0, hw_rq_ci: 0, hw_rx_cq_pi: 0, hw_tx_cq_pi: 0,
             mprq_active_wqe: 0, mprq_next_stride: 0, mprq_strides_per_wqe, mprq_stride_bytes, is_mprq: use_mprq, sim_clock: 1_000_000,
         };
@@ -537,6 +537,60 @@ fn a_small_aggregate_waits_for_a_bounce_buffer() {
     assert_eq!(send(&mut io, 2_000, tso), TxOutcome::WouldBlock);
     assert_eq!(mem.drain_tx_wqes(&io).len(), 64);
     assert_eq!(send(&mut io, 2_000, tso), TxOutcome::Submitted);
+}
+
+/// Data that lie in none of the device's chunks are copied. That is for nothing while the ring has no
+/// room for the frame or aggregate, and its sender tries again and again until then. So the ring comes
+/// first, but nothing that fits is refused.
+#[test]
+fn no_data_are_copied_before_the_ring_has_room() {
+    let clock = ClockDescriptor { domain: ClockDomain::Device(9), unit: TimestampUnit::RawTicks { identity: 99 } };
+    let cfg = Mlx5Config { tcp_segmentation: true, max_lso_bytes: 65_535, tx_scheduling_clock: Some(clock), ..Default::default() };
+    let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_448 }), ..Default::default() };
+    let at = TransmitTime { value: 5_000_000, clock };
+    let mut heap = TxChunk::heap(16_384);
+    assert_eq!(heap.append(&[9; 6_000]), 6_000);
+    let packet = |io: &mut Mlx5, len: u16, request| {
+        let payload = [TxPart::Chunk(ChunkSlice::new(&heap, 0..usize::from(len)).unwrap())];
+        io.transmit_packet(&TxPacket { header: &tcp_header(len), payload: &payload }, request).unwrap()
+    };
+    let fast = |io: &mut Mlx5, payload: &[u8]| {
+        io.transmit_fast_path_copy_staged(&tcp_header(payload.len() as u16), payload, Default::default()).unwrap()
+    };
+    // What is sent, and how many of the ring's blocks it takes: one more if it is sent at a given time.
+    // A long frame fits into no bounce buffer.
+    let sends: [(&str, usize, &dyn Fn(&mut Mlx5) -> TxOutcome); 9] = [
+        ("an aggregate", 2, &|io| packet(io, 6_000, tso)),
+        ("a frame", 2, &|io| packet(io, 1_448, TransmitRequest::default())),
+        ("a long frame", 2, &|io| packet(io, 4_000, TransmitRequest::default())),
+        ("a frame at a given time", 3, &|io| packet(io, 1_448, TransmitRequest { when: Some(at), ..Default::default() })),
+        ("a long frame in one piece", 1, &|io| io.transmit(&[9; 4_000]).unwrap()),
+        ("a frame in one piece at a given time", 2, &|io| io.transmit_at(&[9; 1_448], at, None).unwrap()),
+        ("a long one in one piece at a given time", 2, &|io| io.transmit_at(&[9; 4_000], at, None).unwrap()),
+        ("a frame from the fast path", 2, &|io| fast(io, &[9; 1_448])),
+        ("a long frame from the fast path", 2, &|io| fast(io, &[9; 4_000])),
+    ];
+    let copied = |mem: &SimEndpointMem| [mem.tx_chunks.memory(), mem.tx_bounce.memory()].iter().any(|m| {
+        // SAFETY: `mem` keeps the memory, and nobody writes to it meanwhile.
+        unsafe { std::slice::from_raw_parts(m.as_mut_ptr(), m.len()) }.contains(&9)
+    });
+    for (what, needs, send) in sends {
+        for free in [needs, needs - 1] {
+            let ((mut io, mut mem), mut frames) = (SimEndpointMem::create(64, 32, false, cfg.clone(), true, 256), 0);
+            while io.sq().free_wqebbs() > free {
+                assert_eq!(io.transmit(&[7; 1_448]).unwrap(), TxOutcome::Submitted);
+                frames += 1;
+            }
+            if free < needs {
+                for _ in 0..20 {
+                    assert_eq!(send(&mut io), TxOutcome::WouldBlock, "{what}");
+                }
+                assert_eq!((copied(&mem), io.tx_queue_stats().tx_nombuf), (false, 20), "{what}");
+                assert_eq!(mem.drain_tx_wqes(&io).len(), frames);
+            }
+            assert_eq!((send(&mut io), copied(&mem)), (TxOutcome::Submitted, true), "{what}, {free} free");
+        }
+    }
 }
 
 #[test]
