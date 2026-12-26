@@ -9303,6 +9303,19 @@ mod tests {
         }
     }
 
+    /// Before the first RTT sample the PTO is a second, unless the RTO is shorter.
+    #[test]
+    fn without_an_rtt_sample_a_flight_is_due_after_a_second_at_most() {
+        for (rto_min, due) in [(200_000, 200_000), (1_000_000, 1_000_000), (1_048_560, 1_000_000)] {
+            let mut m = Many::with(1, |c| (c.peer_max_ack_delay_us, c.tlp_timer_margin_us, c.rto_min_us) = (25_000, 2_000, rto_min));
+            assert!(m.send(0));
+            let hot = &mut m.srv.hot_fast_path[m.peers[0].id.index()];
+            (hot.srtt_ticks, hot.rttvar_ticks, hot.rto_16us) = (0, 0, (rto_min / 16) as u16);
+            hot.hot_flags &= !FAST_PATH_FLAG_HAS_SRTT;
+            assert_eq!(m.pto(0), Some(m.now + due), "{rto_min}");
+        }
+    }
+
     /// The timer is armed by a lower bound of the PTO. It must be one for every clock, delay and RTT,
     /// and a close one, or the timer is armed again and again.
     #[test]
