@@ -1,5 +1,5 @@
 """Shared build, namespace, TUN/veth, tc netem witness, listener, and LD_PRELOAD helpers."""
-import collections, concurrent.futures, contextlib, hashlib, json, os, select, socket, struct, subprocess, sys, tempfile, threading, time
+import collections, concurrent.futures, contextlib, errno, hashlib, json, os, select, socket, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from socket_config import config_env
 
@@ -394,6 +394,18 @@ def tcp_listener(host, port=0, *, timeout=None, rcvbuf=None, reuse=True):
         if timeout is not None:
             sock.settimeout(timeout)
         yield sock
+
+
+def zerocopy_refused(octets):
+    """Linux pins MSG_ZEROCOPY pages within RLIMIT_MEMLOCK."""
+    with tcp_listener('127.0.0.1') as listener, socket.create_connection(listener.getsockname()) as sender:
+        sender.setsockopt(socket.SOL_SOCKET, 60, 1)  # SO_ZEROCOPY
+        try:
+            sender.send(bytes(octets), 0x4000000 | socket.MSG_DONTWAIT)
+        except OSError as exc:
+            if exc.errno == errno.ENOBUFS: return True
+            raise
+        return False
 
 
 def run_peer(host, port, peer_fn, cmd, *, env, timeout=25, peer_timeout=10, rcvbuf=None, listen_timeout=None, done=None):

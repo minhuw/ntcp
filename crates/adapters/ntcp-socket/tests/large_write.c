@@ -18,9 +18,9 @@ static ssize_t send_family(int fd, int f, const void *buf, size_t len, struct io
     return f == 0 ? write(fd, buf, len) : f == 1 ? send(fd, buf, len, 0) :
            f == 2 ? sendto(fd, buf, len, 0, NULL, 0) : f == 3 ? writev(fd, v, 2) : sendmsg(fd, &m, msg_flags);
 }
-static void phases(int fd, unsigned last) {
+static void phases(int fd, unsigned last, unsigned expected_zc) {
     unsigned stages = 0, zc = 0; char ctrl[512];
-    for (double end = now_sec() + 3; now_sec() < end && (stages != 7 || zc != 1);) {
+    for (double end = now_sec() + 3; now_sec() < end && (stages != 7 || zc != expected_zc);) {
         struct msghdr m = {.msg_control = ctrl, .msg_controllen = sizeof(ctrl)};
         ssize_t n = recvmsg(fd, &m, MSG_ERRQUEUE | MSG_DONTWAIT);
         if (n < 0) { CHECK(errno == EAGAIN); usleep(1000); continue; }
@@ -32,7 +32,7 @@ static void phases(int fd, unsigned last) {
         }
     }
     struct msghdr m = {.msg_control = ctrl, .msg_controllen = sizeof(ctrl)};
-    CHECK(stages == 7 && zc == 1); CHECK_ERRNO(recvmsg(fd, &m, MSG_ERRQUEUE | MSG_DONTWAIT), EAGAIN);
+    CHECK(stages == 7 && zc == expected_zc); CHECK_ERRNO(recvmsg(fd, &m, MSG_ERRQUEUE | MSG_DONTWAIT), EAGAIN);
 }
 static unsigned peer_count(int fd) {
     uint32_t count; CHECK(!shutdown(fd, SHUT_WR)); read_exact(fd, &count, sizeof(count)); return ntohl(count);
@@ -40,7 +40,7 @@ static unsigned peer_count(int fd) {
 static void *stop_write(void *arg) { usleep(60000); CHECK(!shutdown(*(int *)arg, SHUT_WR)); return NULL; }
 
 int main(int argc, char **argv) {
-    CHECK(argc == 2); alarm(25); signal(SIGPIPE, broken);
+    CHECK(argc == 2 || (argc == 3 && !strcmp(argv[2], "no-zerocopy"))); alarm(25); signal(SIGPIPE, broken);
     size_t count = 150000, big = 4 * 1024 * 1024; char *bytes = malloc(big); CHECK(bytes);
     for (size_t i = 0; i < big; ++i) bytes[i] = (char)(i % 251);
     for (int f = 0; f < 5; ++f) {
@@ -50,8 +50,8 @@ int main(int argc, char **argv) {
             set_opt_int(fd, SOL_SOCKET, SO_TIMESTAMPING, SOF_TIMESTAMPING_TX_SCHED | SOF_TIMESTAMPING_TX_SOFTWARE |
                         SOF_TIMESTAMPING_TX_ACK | SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_OPT_ID | SOF_TIMESTAMPING_OPT_TSONLY);
         }
-        CHECK(send_family(fd, f, bytes, count, v, MSG_ZEROCOPY | MSG_EOR) == (ssize_t)count);
-        if (f == 4) phases(fd, count - 1);
+        CHECK(send_family(fd, f, bytes, count, v, MSG_EOR | (argc == 2 ? MSG_ZEROCOPY : 0)) == (ssize_t)count);
+        if (f == 4) phases(fd, count - 1, argc == 2);
         CHECK(!close(fd));
     }
     size_t page = (size_t)sysconf(_SC_PAGESIZE), valid = 24 * page; void *map = mmap_guard(valid, page); memset(map, 19, valid);

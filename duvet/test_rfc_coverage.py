@@ -92,13 +92,14 @@ class CoverageGate(unittest.TestCase):
             text = root / f"workbench/hystart-rfcs/rfc{rfc}.txt"
             if not text.exists():
                 self.skipTest("Local official RFC texts are not shipped with the repository")
-            official = " ".join(text.read_text(encoding="utf-8-sig").split())
+            # Rejoin hyphenated words split across lines, such as RFC 9438's long-distance.
+            official = " ".join(text.read_text(encoding="utf-8-sig").split()).replace("- ", "-")
             for suffix in ("additions", "todos"):
                 data = tomllib.loads((root / f"duvet/rfc{rfc}-{suffix}.toml").read_text())
                 for kind in ("spec", "TODO", "exception"):
                     for entry in data.get(kind, []):
                         with self.subTest(rfc=rfc, suffix=suffix, quote=entry["quote"][:80]):
-                            self.assertIn(" ".join(entry["quote"].split()), official)
+                            self.assertIn(" ".join(entry["quote"].split()).replace("- ", "-"), official)
 
     def test_all_requested_rfcs_require_complete_spans_and_inventory(self):
         report = complete_report()

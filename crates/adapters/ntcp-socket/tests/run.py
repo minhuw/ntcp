@@ -8,7 +8,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from harness import VALID_PROFILES, build_adapter, clean_env, library_path
+from harness import VALID_PROFILES, build_adapter, clean_env, library_path, zerocopy_refused
 
 
 def kernel_major_minor():
@@ -39,7 +39,7 @@ def build_plan(*, skip_netem=False):
         ('socket_features.py', 'linux-tun', [], None),
         ('stream_controls.py', 'linux-tun', [], None),
         ('linux_semantics.py', 'linux-tun', [], None),
-        ('large_write.py', 'linux-tun', [], None),
+        ('large_write.py', 'linux-tun', [], 'MSG_ZEROCOPY over Linux TCP skipped (RLIMIT_MEMLOCK too low)' if zerocopy_refused(150000) else None),
         ('file_transfer.py', 'linux-tun', [], None),
         ('linux_boundary.py', 'linux-tun', [], None),
         ('abi_safety.py', 'linux-tun', [], None),
