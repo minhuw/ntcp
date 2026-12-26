@@ -406,6 +406,81 @@ fn group_with_psh_and_a_full_entry_ring_stays_within_buffer_memory() {
     assert!(got == data, "{} of {} bytes arrived", got.len(), data.len());
 }
 
+/// The same for segments that leave one by one: each carries the end of a write, so PSH, and most of them
+/// end within the entry of another one. The writes leave two entries of the ring free.
+#[test]
+fn segments_with_psh_and_a_full_entry_ring_stay_within_buffer_memory() {
+    let (mut a, mut peer, id, server) = connected_with(false, false, 65_535, |c| (c.pmtud, c.send_capacity) = (None, 65_536));
+    let data: Vec<u8> = (0..62 * 700).map(|i| (i * 7 + i / 256) as u8).collect();
+    for part in data.chunks(700) {
+        let payload = crate::Payload::from_vec(part.to_vec());
+        assert_eq!(a.write_shared(id, payload, false, false, None), Ok(part.len()));
+    }
+    assert_eq!(ring(&a, id), (62, 64));
+    let high = a.buffer_bytes();
+    let memory = crate::BufferMemory { low: 0, pressure: high - 1, high };
+    a.share_buffer_memory(&crate::SharedBufferMemory::new(1, Some(memory), 1).unwrap(), 0).unwrap();
+    let (mut now, mut got, mut full, mut buf) = (2, Vec::new(), 0, std::vec![0; data.len()]);
+    while got.len() < data.len() {
+        let wire: Vec<_> = sent(&mut a, now).into_iter().map(|(_, w)| w).collect();
+        full += usize::from(ring(&a, id) == (64, 64) && wire.iter().filter(|w| has_psh(w)).count() > 2);
+        assert!(a.buffer_bytes() <= high, "{} octets charged of {high}, ring {:?}", a.buffer_bytes(), ring(&a, id));
+        now += 100;
+        for (ip, ack) in deliver(&mut peer, ip4(), &wire, now) { a.input(now, ip, &ack).unwrap(); }
+        if let Ok(n) = peer.read(server, &mut buf) { got.extend_from_slice(&buf[..n]); }
+        for (ip, update) in sent(&mut peer, now) { a.input(now, ip, &update).unwrap(); }
+        assert!(now < 100_000, "{} of {} octets arrived", got.len(), data.len());
+    }
+    assert!(got == data && full != 0, "the ring of entries was never full: {full}");
+}
+
+/// The end of a record within an entry splits it. A full ring grows for that only if the budget has room;
+/// else it is `NoMemory`, and all that was marked before stays.
+#[test]
+fn the_end_of_a_record_asks_for_room_before_the_entry_ring_grows() {
+    let (mut a, _, id, _) = connected_with(false, false, 65_535, |c| (c.pmtud, c.send_capacity) = (None, 65_536));
+    a.write(id, &[1; 1_000]).unwrap();
+    let high = a.buffer_bytes();
+    let start = a.send_progress(id).unwrap().queued_end - 1_000;
+    let limit = |a: &mut Endpoint, high: usize| a.config.max_buffer_bytes = high;
+    limit(&mut a, high);
+    let mut marked = 0;
+    let refused = loop {
+        match a.finish_send(id, start + 10 * (marked + 1), false, true, false) {
+            Ok(()) => marked += 1,
+            Err(error) => break error,
+        }
+        assert!(a.buffer_bytes() <= high && marked < 100, "{} octets charged of {high}", a.buffer_bytes());
+    };
+    let (used, room) = ring(&a, id);
+    assert_eq!((refused, used, marked), (EndpointError::Connection(crate::Error::NoMemory), room, room as u64 - 1));
+    // A mark for PSH alone is left out, and one at the end of an entry takes no room.
+    for (end, record) in [(start + 995, false), (start + 10, true), (start + 1_000, true)] {
+        assert_eq!((a.finish_send(id, end, false, record, false), ring(&a, id)), (Ok(()), (used, room)), "{end}");
+    }
+    limit(&mut a, 2 * high);
+    assert_eq!(a.finish_send(id, start + 10 * (marked + 1), false, true, false), Ok(()));
+    assert_eq!(ring(&a, id), (used + 1, 2 * room));
+    assert!(a.buffer_bytes() > high);
+}
+
+/// Only the record goes without its end if there is no room for it. The call lets out what is corked all the same.
+#[test]
+fn a_record_without_room_for_its_end_leaves_the_cork() {
+    let (mut a, _, id, _) = connected_with(false, false, 65_535, |c| (c.pmtud, c.send_capacity) = (None, 65_536));
+    a.set_cork(id, true).unwrap();
+    a.write(id, &[1; 500]).unwrap();
+    a.config.max_buffer_bytes = a.buffer_bytes();
+    let start = a.send_progress(id).unwrap().queued_end - 500;
+    let mut end = start + 10;
+    while a.finish_send(id, end, true, true, false).is_ok() { end += 10; }
+    // The records that got their end leave, the rest is corked.
+    let records = sent(&mut a, 2);
+    assert!(end < start + 500 && !records.is_empty() && sent(&mut a, 2).is_empty());
+    assert_eq!(a.finish_send(id, end, false, true, true), Err(EndpointError::Connection(crate::Error::NoMemory)));
+    assert!(!sent(&mut a, 2).is_empty());
+}
+
 /// Three groups fill the window, each opened by a window update, and the third finds the entry ring
 /// full. A last group ends the queue. All of it is lost. The retransmissions carry PSH where the
 /// first transmission did, except where the ring had no room for the mark, and always at the end of

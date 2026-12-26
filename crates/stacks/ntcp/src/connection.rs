@@ -5020,7 +5020,6 @@ impl Connection {
     fn collapse_push_and_track(&mut self, pool: &mut TxPool, offset: usize, count: usize) {
         let waits = self.waits_for_room(pool);
         self.send.collapse_push(pool, offset, count);
-        self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
         self.tell_of_entry_room(pool, waits);
     }
 
@@ -5029,8 +5028,8 @@ impl Connection {
         self.send_memory_waiting && self.allocated_send_room_in(pool) == 0
     }
 
-    /// An output joins the entries that it sends as one, and splits one that it ends in, for which a full
-    /// list of them grows. Either can be the room that a writer waits for, and no memory comes back.
+    /// An output joins the entries that it sends as one. That can be the room that a writer waits for, and
+    /// no memory comes back.
     #[inline(always)]
     fn tell_of_entry_room(&mut self, pool: &TxPool, waited: bool) {
         if waited && !self.waits_for_room(pool) && self.stream_writable(None) {
@@ -5422,9 +5421,7 @@ impl Connection {
             self.last_timestamp_sent_at = Some(now);
         }
         if !push_at_end && flags & PSH != 0 {
-            let waits = self.waits_for_room(pool);
-            self.send.collapse_push_in_place(pool, offset, count);
-            self.tell_of_entry_room(pool, waits);
+            self.collapse_push_and_track(pool, offset, count);
         }
         self.commit_checked_time(now);
         self.last_output_ecn = ecn;
@@ -10800,7 +10797,7 @@ impl Connection {
 
     #[cfg(test)]
     pub(crate) fn finish_send(&mut self, end: u64, more: bool, end_of_record: bool, force: bool) {
-        self.with_local_tx(|c, pool| c.finish_send_in(pool, end, more, end_of_record, force));
+        self.with_local_tx(|c, pool| c.finish_send_in(pool, end, more, end_of_record, force, usize::MAX)).unwrap();
     }
 
     pub(crate) fn finish_send_in(
@@ -10810,14 +10807,24 @@ impl Connection {
         more: bool,
         end_of_record: bool,
         force: bool,
-    ) {
+        max_additional: usize,
+    ) -> Result<(), Error> {
+        let mut marked = Ok(());
         if let Some(offset) = end
             .checked_sub(self.acknowledged)
             .and_then(|n| n.checked_sub(1))
             && let Ok(offset) = usize::try_from(offset)
         {
+            // Nobody misses a mark for PSH, but the caller hears of a record that gets no end.
+            if end_of_record && self.send.mark_needs_entry(offset) {
+                let fits = self.send.entry_growth_bytes(1).is_some_and(|bytes| bytes <= max_additional);
+                if fits && self.send.reserve_entries(1).is_ok() {
+                    self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
+                } else {
+                    marked = Err(Error::NoMemory);
+                }
+            }
             self.send.finish_send(pool, offset, !more, end_of_record);
-            self.large_send_ring = self.send.entries_storage_bytes() > SEND_RING_RESERVE;
         }
         if end == self.acknowledged + self.send.len() as u64 {
             self.more = more;
@@ -10827,6 +10834,7 @@ impl Connection {
             self.release_corked();
         }
         self.arm_work();
+        marked
     }
 
     fn release_corked(&mut self) {

@@ -8429,8 +8429,10 @@ impl Endpoint {
         Ok(())
     }
 
-    // Finalize an accepted stream prefix without writing or discarding bytes.
-    // force releases queued output even under MORE/CORK, not future writes.
+    /// Finalize an accepted stream prefix without writing or discarding bytes.
+    /// force releases queued output even under MORE/CORK, not future writes.
+    /// The end of a record that later data follows can take buffer memory. Without room for that the
+    /// record gets no end, which is `NoMemory`, and all else is done.
     pub fn finish_send(
         &mut self,
         id: ConnectionId,
@@ -8441,16 +8443,14 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         self.with_owner_turn(id, |endpoint, finish| {
             endpoint.access_cold_slot(id, true)?;
-            let entries_delta = {
-                let connection = &mut endpoint.slots[id.slot].as_mut().unwrap().connection;
-                connection.finish_send_in(&mut endpoint.tx_pool, end, more, end_of_record, force);
-                connection.settle_send_entries_charge()
-            };
-            if let Some((old, new)) = entries_delta {
+            let room = endpoint.buffer_room();
+            let connection = &mut endpoint.slots[id.slot].as_mut().unwrap().connection;
+            let marked = connection.finish_send_in(&mut endpoint.tx_pool, end, more, end_of_record, force, room);
+            if let Some((old, new)) = connection.settle_send_entries_charge() {
                 endpoint.recharge(old, new);
             }
             endpoint.refresh_in_turn(id.slot, finish);
-            Ok(())
+            Ok(marked?)
         })
     }
 

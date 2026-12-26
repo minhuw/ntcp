@@ -307,7 +307,9 @@ impl Owner {
             let full = !send.done() && self.endpoint.send_admission_room(cid, None) == Ok(0);
             let eor = send.flags & MSG_EOR != 0;
             let res = self.endpoint.finish_send(cid, send.end, send.flags & MSG_MORE != 0, eor, full);
-            debug_assert!(matches!(res, Ok(()) | Err(ntcp::EndpointError::InvalidHandle)), "{res:?}");
+            // Without memory a send that was cut short, and that another one follows, ends in no record. In
+            // Linux it never does: only a whole send ends one (`tcp_sendmsg_locked`).
+            debug_assert!(matches!(res, Ok(()) | Err(ntcp::EndpointError::InvalidHandle | ntcp::EndpointError::Connection(ntcp::Error::NoMemory))), "{res:?}");
             if eor && let Some(s) = self.sockets.get_mut(&id) { s.send_batch = None; }
         }
         if let Some(cookie) = send.cookie.take() { self.finish_timestamp(id, cookie); }
