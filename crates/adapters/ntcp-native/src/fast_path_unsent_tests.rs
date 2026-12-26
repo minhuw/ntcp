@@ -2436,7 +2436,8 @@ fn a_refused_hand_over_keeps_its_deadline_through_an_error() {
     leave_room(&mut h, 1_024);
 
     // The second of two short writes pushes the first. The heap has a block for the younger octets, not for the older.
-    h.server.try_write(first, &data[..1_000], WriteOptions::default()).unwrap();
+    let receipt = h.server.try_write(first, &data[..1_000], WriteOptions::default()).unwrap();
+    assert_eq!(receipt.accepted, 1_000);
     let refused = refuse::during(|size| size == 1_000, || {
         assert_eq!(h.server.write_turn(first, &data[..700], true, || now).unwrap().0, 700);
     });
@@ -2476,7 +2477,8 @@ fn a_refused_hand_over_that_ends_in_an_error_has_a_deadline() {
         }
         // One segment is in flight, more is written, and the octets of a short write wait beside that.
         send(&mut h, s, &data[..1_000]);
-        h.server.try_write(s, &data, WriteOptions::default()).unwrap();
+        let receipt = h.server.try_write(s, &data, WriteOptions::default()).unwrap();
+        assert_eq!(receipt.accepted, data.len());
         leave_room(&mut h, room);
         let (now, fast_path) = (h.now, h.server.fast_path.as_deref_mut().unwrap());
         assert!(fast_path.conn_has_unsent_tx(slot));
