@@ -3989,7 +3989,7 @@ fn sack_invalid_future_out_of_bounds_ack_and_dsack_are_not_delivery() {
 //# (1.c) IsLost (S2) returns true.
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5
 //= type=test
-//= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Entry records fixed data_high boundary; cumulative ACK at exclusive boundary ends recovery.
+//= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Entry records SND.NXT as a fixed boundary; a cumulative ACK at that exclusive boundary ends recovery.
 //# (4.1) RecoveryPoint = HighData When the TCP sender receives a cumulative ACK
 //# for this data octet, the loss recovery phase is terminated.
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5
@@ -4615,17 +4615,83 @@ fn sack_nextseg_speculative_then_single_transactional_tail_rescue() {
     }
 }
 
+fn recover_lost_fin(sack: bool, holes: &[usize]) {
+    for prr in [true, false] {
+        let cfg = ConnectionConfig { sack, rack: sack && prr, prr, initial_window: InitialWindow::Iw10, ..sack_config(128) };
+        let (mut a, mut b) = primed_pair(cfg, u32::MAX - 512);
+        a.write(&[7; 1024]).unwrap(); let data = drain_pkts(&mut a, 1000); assert_eq!(data.len(), 8);
+        a.shutdown().unwrap(); let fin = tx(&mut a, 1000);
+        assert_eq!((fin.len(), fin.flags() & FIN), (0, FIN));
+        // Drop the FIN and the specified data segments. The round trip is 1 ms.
+        let mut now = 2000;
+        for (i, p) in data.iter().enumerate() {
+            if holes.contains(&i) { continue; }
+            in_pkt(&mut b, 1500, p); in_pkt(&mut a, now, &tx(&mut b, 1500));
+        }
+        assert!(a.congestion.in_recovery() && a.sack_recovery.is_some() == sack && a.prr.is_some() == prr);
+        for &i in holes {
+            let repair = tx(&mut a, now);
+            assert_eq!((repair.seq(), repair.len(), repair.flags() & FIN), (data[i].seq(), 128, 0));
+            in_pkt(&mut b, now + 500, &repair); now += 1000;
+            in_pkt(&mut a, now, &tx(&mut b, now - 500));
+        }
+        assert_eq!((a.snd_una.0, a.flight(), a.data_flight()), (fin.seq(), 1, 0));
+        let retry = drain_pkts(&mut a, now);
+        assert_eq!(retry.len(), 1, "no FIN on the last data ACK, sack={sack} prr={prr} holes={holes:?}");
+        assert_eq!((retry[0].seq(), retry[0].len(), retry[0].flags() & FIN), (fin.seq(), 0, FIN));
+        assert!(a.congestion.in_recovery());
+        in_pkt(&mut b, now + 500, &retry[0]); in_pkt(&mut a, now + 1000, &tx(&mut b, now + 500));
+        assert_eq!((a.state(), a.flight(), a.cold.loss_events.timeouts), (State::FinWait2, 0, 0));
+        assert_eq!(a.cold.loss_events.reno_recoveries + a.cold.loss_events.sack_recoveries, 1);
+        assert!(!a.congestion.in_recovery() && a.sack_recovery.is_none() && a.prr.is_none());
+    }
+}
+
+#[test]
+fn fin_recovery_one_loss_with_sack() { recover_lost_fin(true, &[0]); }
+#[test]
+fn fin_recovery_one_loss_without_sack() { recover_lost_fin(false, &[0]); }
+#[test]
+fn fin_recovery_several_losses_with_sack() { recover_lost_fin(true, &[0, 2]); }
+#[test]
+fn fin_recovery_several_losses_without_sack() { recover_lost_fin(false, &[0, 2]); }
+
+#[test]
+fn fin_recovery_skips_a_received_fin_or_one_first_sent_during_recovery() {
+    for sack in [false, true] {
+        for late in [false, true] {
+            let cfg = ConnectionConfig { sack, initial_window: InitialWindow::Iw10, ..sack_config(128) };
+            let (mut a, mut b) = primed_pair(cfg, 100);
+            a.write(&[7; 1024]).unwrap(); let mut sent = drain_pkts(&mut a, 40);
+            let end = a.snd_nxt;
+            if !late { a.shutdown().unwrap(); sent.push(tx(&mut a, 40)); }
+            for p in &sent[1..] { in_pkt(&mut b, 50, p); del_p(&mut b, &mut a, 50); }
+            let repair = tx(&mut a, 50); assert_eq!((repair.seq(), repair.len()), (sent[0].seq(), 128));
+            assert!(a.congestion.in_recovery());
+            if late { a.shutdown().unwrap(); sent.push(tx(&mut a, 50)); }
+            let fin = sent.last().unwrap(); assert_eq!((fin.seq(), fin.flags() & FIN), (end.0, FIN));
+            no_tx(&mut a, 50); in_pkt(&mut b, 60, &repair); del_p(&mut b, &mut a, 60);
+            assert_eq!(a.snd_una, if late { end } else { a.snd_nxt });
+            assert!(!a.congestion.in_recovery() && a.sack_recovery.is_none()); no_tx(&mut a, 60);
+            if late { in_pkt(&mut b, 70, fin); del_p(&mut b, &mut a, 70); }
+            assert_eq!(a.state(), State::FinWait2); no_tx(&mut a, 70);
+        }
+    }
+}
+
 #[test]
 fn sack_fin_and_ecn_recovery_boundaries() {
     let mut a = sack_flight(128, 100, 8); a.shutdown().unwrap();
     let fin = tx(&mut a, 150); assert!(fin.flags() & FIN == FIN && fin.p.is_empty());
     let (una, end) = (a.snd_una, a.fin_sequence.unwrap());
     sack_ack(&mut a, 200, una, &[(s_u(una, 128), s_u(end, 1))]); assert!(a.sack_recovery.is_none());
-    sack_ack(&mut a, 201, una, &[(s_u(una, 128), end.0)]); assert_eq!(a.sack_recovery.unwrap().recovery_point, end);
+    sack_ack(&mut a, 201, una, &[(s_u(una, 128), end.0)]); assert_eq!(a.sack_recovery.unwrap().recovery_point, s_add(end, 1));
     assert_eq!(tx(&mut a, 202).flags() & FIN, 0);
-    sack_ack(&mut a, 203, end, &[]); assert!(a.sack_recovery.is_none() && (a.send.len(), a.flight()) == (0, 1));
-    for now in 204..208 { sack_ack(&mut a, now, end, &[(end.0, s_u(end, 1))]); }
-    assert!(a.sack_recovery.is_none());
+    sack_ack(&mut a, 203, end, &[]); assert!(a.sack_recovery.is_some() && (a.send.len(), a.flight()) == (0, 1));
+    let retry = tx(&mut a, 203); assert_eq!((retry.seq(), retry.len(), retry.flags() & FIN), (end.0, 0, FIN));
+    // Lose the retry too. A SACK for the FIN cannot trigger another one.
+    for now in 204..208 { sack_ack(&mut a, now, end, &[(end.0, s_u(end, 1))]); no_tx(&mut a, now); }
+    assert!(a.sack_recovery.is_some() && a.scoreboard.is_empty());
     let dl = fire_rto(&mut a); let f2 = tx(&mut a, dl); assert_eq!((f2.seq(), f2.flags() & FIN), (end.0, FIN));
     sack_ack(&mut a, dl + 1, s_add(end, 1), &[]); assert_eq!(a.state, State::FinWait2);
     let mut a = sack_flight(128, 100, 8);

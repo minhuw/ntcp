@@ -623,7 +623,7 @@
       "section": "5",
       "quote": "(4.1) RecoveryPoint = HighData When the TCP sender receives a cumulative ACK for this data octet, the loss recovery phase is terminated.",
       "status": "covered",
-      "reason": "Negotiated SACK (rack=false, prr=false): start_sack_recovery records recovery_point = self.data_high() (exclusive HighData + 1) and process_recovery_ack terminates sack_recovery when snd_una.at_or_after(recovery_point); sack_multiloss_selective_recovery_and_transactional_entry verifies fixed boundary and termination on cumulative ACK at point.",
+      "reason": "Negotiated SACK (rack=false, prr=false): start_sack_recovery records recovery_point = self.snd_nxt (exclusive HighData + 1, with a FIN that was sent, as it takes a sequence number) and process_recovery_ack terminates sack_recovery when snd_una.at_or_after(recovery_point); sack_multiloss_selective_recovery_and_transactional_entry verifies fixed boundary and termination on cumulative ACK at point, sack_fin_and_ecn_recovery_boundaries the boundary behind a FIN.",
       "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn start_sack_recovery(",

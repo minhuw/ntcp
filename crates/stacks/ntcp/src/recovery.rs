@@ -2484,7 +2484,8 @@ impl Congestion {
         if self.retransmitted_end.is_some_and(|end| ack.at_or_after(end)) { self.retransmitted_end = None; }
         if !DRAINED {
             self.observe_ack(ack);
-            if acked == 0 { return false; }
+            // The ACK of a FIN can complete recovery without acknowledging any payload.
+            if acked == 0 && !(self.in_recovery() && self.recover == Some(ack)) { return false; }
         }
         self.reset_duplicate_acks();
         self.timeout_retransmitted = false;

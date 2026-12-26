@@ -3952,7 +3952,7 @@ impl Connection {
     //# However, the congestion control algorithms present in the de facto standard
     //# TCP implementations MUST be preserved [Stevens94].
     //= https://www.rfc-editor.org/rfc/rfc6675#section-5
-    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Entry records fixed data_high boundary; cumulative ACK at exclusive boundary ends recovery.
+    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Entry records SND.NXT including any FIN already sent. A cumulative ACK at that exclusive boundary ends recovery.
     //# (4.1) RecoveryPoint = HighData When the TCP sender receives a cumulative ACK
     //# for this data octet, the loss recovery phase is terminated.
     //= https://www.rfc-editor.org/rfc/rfc6675#section-5
@@ -4016,7 +4016,7 @@ impl Connection {
             let mut u = self.congestion.save_undo_boxed(
                 self.data_flight().saturating_sub(self.limited_sent),
                 self.snd_una,
-                self.data_high(),
+                self.snd_nxt,
                 false,
                 true,
                 alloc::vec::Vec::new(),
@@ -4028,7 +4028,7 @@ impl Connection {
         if !self.congestion.on_sack_recovery_with_probe(
             self.snd_una,
             self.data_flight().saturating_sub(self.limited_sent),
-            self.data_high(),
+            self.snd_nxt,
             probe,
         ) {
             return false;
@@ -4042,7 +4042,7 @@ impl Connection {
         self.note_iw_loss(self.snd_una);
         self.reset_tlp();
         self.sack_recovery = Some(SackRecovery {
-            recovery_point: self.data_high(),
+            recovery_point: self.snd_nxt,
             high_rxt: self.snd_una,
             rescue_rxt: None,
             entry_pending: true,
@@ -14465,6 +14465,10 @@ impl Connection {
                 self.prr = None;
                 recovery_exited = true;
             } else {
+                if advancing && self.cold.fin_sequence == Some(ack) {
+                    // Late originals can draw this ACK while the FIN is still on its way, costing one extra FIN.
+                    self.retx_pending = true;
+                }
                 recovery.pipe = self.recovery_pipe(recovery.high_rxt);
                 self.sack_recovery = Some(recovery);
             }
@@ -14688,7 +14692,7 @@ impl Connection {
                     let mut u = self.congestion.save_undo_boxed(
                         self.data_flight().saturating_sub(self.limited_sent),
                         self.snd_una,
-                        self.data_high(),
+                        self.snd_nxt,
                         false,
                         true,
                         alloc::vec::Vec::new(),
@@ -14719,7 +14723,7 @@ impl Connection {
                 if self.congestion.on_duplicate_ack_with_probe(
                     ack,
                     self.data_flight().saturating_sub(self.limited_sent),
-                    self.data_high(),
+                    self.snd_nxt,
                     ece,
                     probe,
                 ) {
@@ -16793,7 +16797,7 @@ impl Connection {
     //# SACK option), the data sender will skip that segment during any later
     //# retransmission.
     //= https://www.rfc-editor.org/rfc/rfc6675#section-2
-    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. data_high is the exclusive transmitted data edge; new output advances snd_nxt but excludes FIN.
+    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. SND.NXT includes the FIN for recovery. The scoreboard stops at data_high, the exclusive payload edge.
     //# "HighData" is the highest sequence number transmitted at a given point.
     //= https://www.rfc-editor.org/rfc/rfc6675#section-2
     //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. high_rxt is exclusive; only successful nonrescue retransmissions advance it.
