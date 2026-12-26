@@ -1190,6 +1190,51 @@ fn allow(pool: &TestChunkPool, chunks: usize) { pool.limit.store(chunks, Orderin
 
 fn is_dry(pool: &TestChunkPool) -> bool { pool.live() >= pool.limit.load(Ordering::Acquire) }
 
+#[test]
+fn tx_chunk_refusals_count_each_pool_that_finds_the_device_dry() {
+    let data = [7; 8_192];
+    let (mut h, pairs, pool) = pairs_with_chunks(2, 8_122, data.len(), |_| {}, |_| {});
+    let counts = |h: &FastPathHarness| {
+        let c = h.server.stack_counters();
+        (c.fast_path_tx_chunk_refusals, c.stack_tx_chunk_refusals)
+    };
+
+    // Reclaim supplies the only chunk, which stays in flight on the other connection.
+    allow(&pool, 1);
+    h.server.io.reclaimable_chunks.push(pool.try_alloc_chunk().unwrap());
+    let holder = pairs[1].1;
+    send(&mut h, holder, &data);
+    assert!(is_dry(&pool) && h.server_stats.reclaimed_chunks.get() == 1);
+    assert_eq!(counts(&h), (0, 0));
+
+    // This time the fast path fails again after reclaim, then the stack asks once.
+    let write = h.server.try_write(h.s, &data, WriteOptions::default());
+    assert!(matches!(write, Err(Error::WouldBlock(BlockReason::SendBuffer))));
+    assert_eq!(counts(&h), (1, 1));
+
+    let admission = h.server.endpoint.prepare_write_admission(h.server_core(), data.len(), None, Default::default());
+    assert_eq!(admission, Err(ntcp::Error::WouldBlock.into()));
+    assert_eq!(counts(&h), (1, 2));
+
+    // The stack counts the refusal even though the heap takes the flight.
+    let core = h.server.open_core(holder).unwrap();
+    assert!(h.server.sync_fast_path_conn_to_cold(core));
+    assert_eq!(counts(&h), (1, 3));
+}
+
+#[test]
+fn a_full_buffer_budget_does_not_count_as_a_tx_chunk_refusal() {
+    let (mut h, _, pool) = pairs_with_chunks(1, 8_123, 8_192, |_| {}, full_budget);
+    allow(&pool, 1);
+    leave_room(&mut h, 0);
+    let write = h.server.try_write(h.s, &[7; 8_192], WriteOptions::default());
+    assert!(matches!(write, Err(Error::WouldBlock(BlockReason::SendBuffer))));
+    let c = h.server.stack_counters();
+    assert_eq!(c.memory_throttled_writes, 1);
+    assert_eq!((c.fast_path_tx_chunk_refusals, c.stack_tx_chunk_refusals), (0, 0));
+    assert_eq!(pool.refusals.load(Ordering::Relaxed), 0);
+}
+
 /// How a sender comes to leave the fast path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Exit {

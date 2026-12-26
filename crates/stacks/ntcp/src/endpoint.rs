@@ -9483,6 +9483,9 @@ impl Endpoint {
     pub fn memory_throttled_writes(&self) -> u64 {
         self.memory_throttled_writes
     }
+    pub fn tx_chunk_refusals(&self) -> u64 {
+        u64::from(self.tx_pool.refusals)
+    }
     pub fn time_wait_connections(&self) -> usize {
         debug_assert_eq!(
             self.time_wait_slots,

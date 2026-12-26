@@ -132,6 +132,7 @@ pub(crate) struct TxPool {
     takes_over: bool,
     chunk_bytes: usize,
     storage_bytes: usize,
+    pub(crate) refusals: u32,
 }
 
 impl fmt::Debug for TxPool {
@@ -155,6 +156,7 @@ impl TxPool {
             takes_over: false,
             chunk_bytes: 0,
             storage_bytes: 0,
+            refusals: 0,
         }
     }
 
@@ -312,7 +314,10 @@ impl TxPool {
         while !bytes.is_empty() {
             let mut private = false;
             if self.tail.is_none() {
-                let chunk = self.source.allocate_for_write(bytes.len()).or_else(|| self.chunk_to_take_over());
+                let chunk = self.source.allocate_for_write(bytes.len()).or_else(|| {
+                    self.refusals = self.refusals.saturating_add(1);
+                    self.chunk_to_take_over()
+                });
                 let Some(chunk) = chunk else { break };
                 let rem = chunk.remaining() as u32;
                 if rem == 0 {
@@ -381,7 +386,10 @@ impl TxPool {
         if needed == 0 || self.tail_remaining() >= needed {
             return true;
         }
-        let Some(chunk) = self.source.allocate() else { return false };
+        let Some(chunk) = self.source.allocate() else {
+            self.refusals = self.refusals.saturating_add(1);
+            return false;
+        };
         let rem = chunk.remaining();
         if rem < needed {
             return false;

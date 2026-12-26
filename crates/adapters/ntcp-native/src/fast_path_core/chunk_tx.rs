@@ -36,6 +36,7 @@ pub(crate) struct FastPathChunkPool {
     source: Option<Box<dyn TxChunkSource>>,
     tail: Option<ChunkRef>,
     tail_remaining: u32,
+    pub(crate) refusals: u32,
 }
 
 impl Default for FastPathChunkPool {
@@ -47,7 +48,7 @@ impl Default for FastPathChunkPool {
 impl FastPathChunkPool {
     #[inline]
     pub(crate) fn new() -> Self {
-        Self { arena: ChunkArena::new(), source: None, tail: None, tail_remaining: 0 }
+        Self { arena: ChunkArena::new(), source: None, tail: None, tail_remaining: 0, refusals: 0 }
     }
     #[inline]
     pub(crate) fn ensure_source(&mut self, make_source: impl FnOnce() -> Box<dyn TxChunkSource>) {
@@ -111,7 +112,10 @@ impl FastPathChunkPool {
                 let _ = reclaim().map_err(ChunkAllocError::Io)?;
                 match self.source.as_mut().expect("source installed").allocate() {
                     Some(c) => c,
-                    None => return Err(ChunkAllocError::Exhausted),
+                    None => {
+                        self.refusals = self.refusals.saturating_add(1);
+                        return Err(ChunkAllocError::Exhausted);
+                    }
                 }
             }
         };
