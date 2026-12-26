@@ -8259,7 +8259,12 @@ impl Connection {
                 self.congestion.end_ecn_prr();
                 self.prr = None;
                 self.congestion.cancel_prr_recovery();
-                self.reset_limited_transmit();
+                if self.sack_receive && self.sack_send {
+                    self.reset_limited_transmit();
+                } else {
+                    // The count stays until SND.UNA moves, here as in Congestion.
+                    self.limited_pending = false;
+                }
             }
             self.rack.deadline = None;
             if self.persist_interval == 0 {
@@ -14646,7 +14651,7 @@ impl Connection {
                 //# or not it is presently in the fast recovery procedure.
 
                 //= https://www.rfc-editor.org/rfc/rfc6582#section-6
-                //= reason=Active fast recovery is checked via Congestion::in_fast_recovery() rather than duplicate_acks so resets on window updates, OOO/duplex ACKs, and partial ACKs never re-arm Limited Transmit or probe-loss detection.
+                //= reason=Active fast recovery is checked via Congestion::in_fast_recovery() rather than duplicate_acks so the reset on partial ACKs never re-arms Limited Transmit or probe-loss detection. Without SACK, window updates and OOO/duplex ACKs leave the count alone.
                 //# The use of
                 //# the value of the duplicate acknowledgment counter for this purpose is
                 //# not reliable, because it can be reset upon window updates and out-of-
@@ -14654,7 +14659,7 @@ impl Connection {
                 if !self.congestion.in_fast_recovery() {
                     self.duplicate_acks = self.duplicate_acks.saturating_add(1);
                     //= https://www.rfc-editor.org/rfc/rfc3042#section-2
-                    //= reason=Non-SACK first two consecutive duplicates grant fresh output; advancing/ineligible ACKs reset the epoch. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
+                    //= reason=Non-SACK first two consecutive duplicates grant fresh output; an advancing ACK resets the epoch, an ineligible one leaves it. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
                     //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
                     //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
                     //# arrival of the first two consecutive duplicate ACKs when the following conditions are
@@ -14684,7 +14689,7 @@ impl Connection {
                 })
                 .flatten();
                 //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
-                //= reason=Counts consecutive eligible duplicate ACKs (resetting on advancing or non-duplicate ACKs) and invokes on_duplicate_ack_with_probe to retransmit SND.UNA on the third duplicate ACK without waiting for RTO.
+                //= reason=Counts eligible duplicate ACKs until SND.UNA advances, whatever other ACKs of SND.UNA lie between them, and invokes on_duplicate_ack_with_probe to retransmit SND.UNA on the third duplicate ACK without waiting for RTO.
                 //# The fast
                 //# retransmit algorithm uses the arrival of 3 duplicate ACKs (as defined
                 //# in section 2, without any intervening ACKs which move SND.UNA) as an
@@ -14734,9 +14739,16 @@ impl Connection {
                 self.congestion.observe_ack(ack);
             }
         } else if !advancing {
-            self.duplicate_acks = 0;
-            self.limited_pending = false;
-            self.congestion.reset_duplicate_acks();
+            // Data, a window update or an old ACK. Without SACK it doesn't count and clears nothing: Linux's
+            // `sacked_out` stays until SND.UNA moves (`tcp_input.c:4041-4047`, `:3144-3147`), and goes on
+            // making room for what the duplicates before it have granted. ECN-Echo takes that room.
+            if self.sack_receive && self.sack_send {
+                self.duplicate_acks = 0;
+                self.limited_pending = false;
+                self.congestion.reset_duplicate_acks();
+            } else if ece {
+                self.limited_pending = false;
+            }
         }
         if frto_fallback {
             self.limited_pending = false;
@@ -14974,7 +14986,7 @@ impl Connection {
     }
 
     //= https://www.rfc-editor.org/rfc/rfc3042#section-2
-    //= reason=Reset consecutive duplicate/grant state on advancing or ineligible ACKs, ECN/RTO and SACK overflow. duplicate_ack_eligibility_and_intervening_advancement_reset asserts no premature third-ACK repair; outstanding limited_sent retention after partial cumulative ACK is separately RFC5681 evidence.
+    //= reason=Reset consecutive duplicate/grant state on advancing ACKs, ECN/RTO and SACK overflow. duplicate_ack_eligibility_and_intervening_advancement_reset asserts no premature third-ACK repair; outstanding limited_sent retention after partial cumulative ACK is separately RFC5681 evidence.
     //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
     //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
     //# arrival of the first two consecutive duplicate ACKs when the following conditions are
@@ -23184,12 +23196,12 @@ impl Connection {
             self.retire_fast_congestion_undo(hot_snd_una, tx_crossed);
             self.prune_prior_retrans(hot_snd_una, tx_crossed);
             self.advance_iw_epoch_ack(hot_snd_una, tx_crossed, true);
+            // SND.UNA has moved, which ends the count of duplicate ACKs, as in `accept_ack_inner`.
+            self.duplicate_acks = 0;
+            self.limited_pending = false;
+            self.congestion.reset_duplicate_acks();
             if self.limited_sent != 0 || self.limited_end.is_some() {
                 self.prune_limited_transmit(hot_snd_una, tx_crossed);
-                if self.limited_sent == 0 {
-                    self.duplicate_acks = 0;
-                    self.limited_pending = false;
-                }
             }
             if self
                 .sack_guard

@@ -8,6 +8,8 @@ mod driver;
 mod flows;
 pub mod gro;
 #[cfg(test)]
+mod fast_path_duplicate_count_tests;
+#[cfg(test)]
 mod fast_path_tests;
 #[cfg(test)]
 mod fast_path_unread_tests;

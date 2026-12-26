@@ -468,6 +468,9 @@ mod pto_margin;
 #[path = "connection_tlp_sack_tests.rs"]
 mod tlp_sack_tests;
 
+#[path = "connection_duplicate_count_tests.rs"]
+mod duplicate_count;
+
 #[path = "connection_adaptive_ack_tests.rs"]
 mod adaptive_ack_tests;
 
@@ -993,7 +996,7 @@ fn congestion_avoidance_rtt_flights_resist_delayed_and_divided_acks() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc5681#section-2
 //= type=test
-//= reason=Integrated outstanding-data, empty-payload, SYN/FIN, cumulative-equality and unchanged/nonzero-window predicate matrix; advancing and data-bearing ACKs reset duplicate count, and the third eligible duplicate repairs current UNA.
+//= reason=Integrated outstanding-data, empty-payload, SYN/FIN, cumulative-equality and unchanged/nonzero-window predicate matrix; an advancing ACK resets the duplicate count, a data-bearing one leaves it, and the third eligible duplicate repairs current UNA.
 //# DUPLICATE ACKNOWLEDGMENT: An acknowledgment is considered a "duplicate" in the following
 //# algorithms when (a) the receiver of the ACK has outstanding data, (b) the incoming
 //# acknowledgment carries no data, (c) the SYN and FIN bits are both off, (d) the acknowledgment
@@ -1002,7 +1005,7 @@ fn congestion_avoidance_rtt_flights_resist_delayed_and_divided_acks() {
 //# window in the last incoming acknowledgment.
 //= https://www.rfc-editor.org/rfc/rfc5681#section-3.2
 //= type=test
-//= reason=Integrated advancing/ineligible ACK reset trace denies premature retransmission and checks repair sequence at the third eligible duplicate after reset. Initial NewReno guard is separately asserted, not waived as a duplicate-eligibility exception.
+//= reason=Integrated advancing ACK reset trace denies premature retransmission and checks repair sequence at the third eligible duplicate after reset, with an ineligible ACK of the same UNA between them. Initial NewReno guard is separately asserted, not waived as a duplicate-eligibility exception.
 //# The fast retransmit algorithm uses the arrival of 3 duplicate ACKs (as defined in section 2,
 //# without any intervening ACKs which move SND.UNA) as an indication that a segment has been lost.
 //# After receiving 3 duplicate ACKs, TCP performs a retransmission of what appears to be the
@@ -1024,8 +1027,8 @@ fn duplicate_ack_eligibility_and_intervening_advancement_reset() {
     for _ in 0..2 { ack_a(&mut a, 50, una, 128); }
     ack_off(&mut a, 60, una, 1, 128); assert_eq!(a.duplicate_acks, 0);
     for _ in 0..2 { ack_off(&mut a, 70, una, 1, 128); }
-    assert!(!a.retx_pending); inject(&mut a, 71, seq, s_add(una, 1), ACK, 128, b"x"); assert_eq!(a.duplicate_acks, 0);
-    for c in 1..=3 { ack_off(&mut a, 80, una, 1, 128); assert_eq!(a.retx_pending, c == 3); }
+    inject(&mut a, 71, seq, s_add(una, 1), ACK, 128, b"x"); assert!(!a.retx_pending && a.duplicate_acks == 2);
+    ack_off(&mut a, 80, una, 1, 128); assert!(a.retx_pending);
     assert_eq!(tx(&mut a, 81).seq(), s_u(una, 1));
 }
 
@@ -1405,7 +1408,7 @@ fn newreno_partial_ack_wire_timer_and_exit_boundaries() {
 
 //= https://www.rfc-editor.org/rfc/rfc6582#section-6
 //= type=test
-//= reason=Injects window updates, duplex data ACKs, and OOO ACKs that reset duplicate_acks = 0 during active Reno and NewReno fast recovery and verifies subsequent duplicate ACKs never re-arm Limited Transmit or re-enter fast retransmit.
+//= reason=Injects window updates, duplex data ACKs, OOO ACKs, and partial ACKs (which reset duplicate_acks = 0) during active Reno and NewReno fast recovery and verifies subsequent duplicate ACKs never re-arm Limited Transmit or re-enter fast retransmit.
 //# The use of
 //# the value of the duplicate acknowledgment counter for this purpose is
 //# not reliable, because it can be reset upon window updates and out-of-
@@ -1445,7 +1448,7 @@ fn fast_recovery_post_reset_dupacks_never_rearm_limited_transmit_or_overshoot_cw
                 assert_eq!((retx.seq(), &retx.p[..], a.flight()), (base.0, &data[..4], 40));
                 no_tx(&mut a, 55);
 
-                // Inject an intervening non-duplicate ACK that resets duplicate_acks = 0.
+                // Inject an intervening non-duplicate ACK, which leaves duplicate_acks = 3.
                 let rcv_nxt = a.receive.next();
                 let cur_wnd = match reset_kind {
                     0 => {
@@ -1467,31 +1470,31 @@ fn fast_recovery_post_reset_dupacks_never_rearm_limited_transmit_or_overshoot_cw
                     }
                 };
                 assert!(a.congestion.in_fast_recovery());
-                assert_eq!((a.duplicate_acks, a.limited_pending, a.congestion.cwnd()), (0, false, 32));
+                assert_eq!((a.duplicate_acks, a.limited_pending, a.congestion.cwnd()), (3, false, 32));
                 no_tx(&mut a, 60);
 
-                // 1st post-reset dupACK: cwnd 32 -> 36, flight == 40 > cwnd -> MUST NOT send.
+                // 1st dupACK after it: cwnd 32 -> 36, flight == 40 > cwnd -> MUST NOT send.
                 ack_a(&mut a, 65, base, cur_wnd);
                 assert_eq!(
                     (a.congestion.in_fast_recovery(), a.duplicate_acks, a.limited_pending, a.limited_sent, a.congestion.cwnd()),
-                    (true, 0, false, 0, 36)
+                    (true, 3, false, 0, 36)
                 );
                 no_tx(&mut a, 65);
 
-                // 2nd post-reset dupACK: cwnd 36 -> 40, flight == 40 == cwnd -> MUST NOT send.
+                // 2nd dupACK after it: cwnd 36 -> 40, flight == 40 == cwnd -> MUST NOT send.
                 ack_a(&mut a, 66, base, cur_wnd);
                 assert_eq!(
                     (a.congestion.in_fast_recovery(), a.duplicate_acks, a.limited_pending, a.limited_sent, a.congestion.cwnd()),
-                    (true, 0, false, 0, 40)
+                    (true, 3, false, 0, 40)
                 );
                 no_tx(&mut a, 66);
 
-                // 3rd post-reset dupACK: cwnd 40 -> 44, flight == 40 < cwnd -> exactly 1*SMSS allowed,
+                // 3rd dupACK after it: cwnd 40 -> 44, flight == 40 < cwnd -> exactly 1*SMSS allowed,
                 // no second ssthresh cut, no re-entry retx, no Limited Transmit accounting.
                 ack_a(&mut a, 67, base, cur_wnd);
                 assert_eq!(
                     (a.congestion.in_fast_recovery(), a.congestion.ssthresh(), a.retx_pending, a.duplicate_acks, a.limited_pending, a.congestion.cwnd()),
-                    (true, 20, false, 0, false, 44)
+                    (true, 20, false, 3, false, 44)
                 );
                 let fresh = tx(&mut a, 67);
                 assert_eq!((fresh.seq(), &fresh.p[..], a.flight(), a.limited_sent), (s_u(base, 40), &data[40..44], 44, 0));
@@ -6617,7 +6620,7 @@ fn read_credit_ack_triggers_fin_and_eof_silence() {
 //# Further, the TCP sender MUST NOT change cwnd to reflect these two segments [RFC3042].
 //= https://www.rfc-editor.org/rfc/rfc3042#section-2
 //= type=test
-//= reason=Non-SACK first two consecutive duplicates grant fresh output; advancing/ineligible ACKs reset the epoch. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
+//= reason=Non-SACK first two consecutive duplicates grant fresh output; an advancing ACK resets the epoch, an ineligible one leaves it. Wire tests assert fresh sequence, one packet per grant, cwnd invariance, and denial with exhausted window or queue. Negotiated SACK uses RFC6675 SetPipe, not a claim of one output packet per SACK ACK.
 //# When a TCP sender has previously unsent data queued for transmission it SHOULD use the
 //# Limited Transmit algorithm, which calls for a TCP sender to transmit new data upon the
 //# arrival of the first two consecutive duplicate ACKs when the following conditions are
@@ -6690,22 +6693,18 @@ fn non_sack_limited_transmit_excluded_from_ssthresh_after_window_update_duplex_a
                 }
                 assert_eq!((a.flight(), a.limited_sent, a.congestion.cwnd()), (48, 8, 40));
                 let cur_wnd = if intervening == 0 {
-                    // Window update 128 -> 124 resets duplicate_acks but MUST preserve limited_sent = 8.
+                    // Window update 128 -> 124 leaves the count and MUST preserve limited_sent = 8.
                     ack_a(&mut a, 55, base, 124);
                     124u16
                 } else {
-                    // Duplex data ACK resets duplicate_acks but MUST preserve limited_sent = 8.
+                    // Duplex data ACK leaves the count and MUST preserve limited_sent = 8.
                     let rcv_nxt = a.receive.next();
                     inject(&mut a, 55, rcv_nxt, base, ACK, 128, b"x");
                     128u16
                 };
-                assert_eq!((a.duplicate_acks, a.limited_pending, a.limited_sent), (0, false, 8));
-                for d in 1..=3u64 {
-                    ack_a(&mut a, 60 + d, base, cur_wnd);
-                    if d < 3 {
-                        no_tx(&mut a, 60 + d);
-                    }
-                }
+                assert_eq!((a.duplicate_acks, a.limited_pending, a.limited_sent), (2, false, 8));
+                no_tx(&mut a, 55);
+                ack_a(&mut a, 61, base, cur_wnd);
                 // Eligible FlightSize = 48 - 8 = 40 -> ssthresh = 20 (NOT 48 / 2 = 24), cwnd = 20 + 12 = 32.
                 assert!(a.congestion.in_fast_recovery() && a.retx_pending);
                 assert_eq!((a.limited_sent, a.congestion.ssthresh(), a.congestion.cwnd()), (8, 20, 32));

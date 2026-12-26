@@ -3825,11 +3825,11 @@ fn frto_step2_falls_back_when_local_send_space_or_ledger_full() {
 }
 
 #[test]
-fn non_sack_ecn_non_duplicate_ack_resets_connection_duplicate_acks() {
+fn non_sack_ecn_non_duplicate_ack_keeps_connection_duplicate_acks() {
     // Regression [Astra P2 #6]: on non-SACK ECN connections, a non-advancing
-    // non-duplicate ACK (e.g., window update with ECE) resets CC's dupack count
-    // and MUST also reset Connection::duplicate_acks so subsequent Limited Transmit
-    // and PRR do not see an inflated dupack count.
+    // non-duplicate ACK (e.g., window update with ECE) MUST leave CC's dupack count
+    // and Connection::duplicate_acks in step, so subsequent Limited Transmit and PRR
+    // see the count that CC sees. It doesn't move SND.UNA, so both keep theirs.
     let cfg = ConnectionConfig {
         sack: false,
         rack: false,
@@ -3860,27 +3860,17 @@ fn non_sack_ecn_non_duplicate_ack_resets_connection_duplicate_acks() {
     assert!(a.limited_pending);
     let _ = tx(&mut a, 53);
 
-    // Non-advancing, NON-duplicate ACK (window update) carrying ECE:
-    // CC resets dupacks to 0; Connection::duplicate_acks MUST also reset to 0!
+    // Non-advancing, NON-duplicate ACK (window update) carrying ECE.
     let next = a.receive.next();
     let w_smaller = w_init.saturating_sub(1);
     inject(&mut a, 60, next, base, ACK | ECE, w_smaller, &[]);
-    assert_eq!(
-        a.duplicate_acks, 0,
-        "non-SACK ECN non-duplicate ACK MUST reset Connection::duplicate_acks alongside CC"
-    );
-    assert!(!a.limited_pending);
+    assert_eq!(a.duplicate_acks, 2, "only an ACK that moves SND.UNA ends the count");
+    assert!(!a.limited_pending && !a.congestion.in_recovery());
 
-    // Subsequent duplicate ACKs must count 1, 2, 3 cleanly (with Limited Transmit on 1 & 2,
-    // and fast recovery entry on 3 with exact 2 prior duplicates for PRR).
+    // The next duplicate ACK is the third in both counts: fast recovery entry with exact
+    // 2 prior duplicates for PRR.
     a.write(&[0x63; 2000]).unwrap();
     ack_a(&mut a, 70, base, w_smaller);
-    assert_eq!(a.duplicate_acks, 1);
-    assert!(a.limited_pending, "1st fresh dupack after reset MUST grant Limited Transmit");
-    ack_a(&mut a, 71, base, w_smaller);
-    assert_eq!(a.duplicate_acks, 2);
-    assert!(a.limited_pending, "2nd fresh dupack after reset MUST grant Limited Transmit");
-    ack_a(&mut a, 72, base, w_smaller);
     assert_eq!(a.duplicate_acks, 3);
     assert!(a.congestion.in_recovery());
 }
