@@ -14421,6 +14421,7 @@ impl Connection {
                 .min(self.data_flight());
         }
         let mut sack_fresh_entry = false;
+        let mut reno_fresh_entry = false;
         let dsack_blocks_new_loss = dsack_undone_recover.is_some() && self.scoreboard.is_empty();
         if dsack_blocks_new_loss {
             // D-SACK undo just confirmed all retransmissions in the previous
@@ -14590,14 +14591,17 @@ impl Connection {
                     self.cold.loss_events.reno_recoveries += 1;
                     self.refresh_work = true;
                     if self.config.prr && self.rack.valid() {
-                        let mut prr = Prr::new(self.rack.diagnostic_packet_counts().unacked);
+                        let ledger = self.rack.diagnostic_packet_counts();
+                        let mut prr = Prr::new(ledger.unacked);
                         if !self.sack_recovery_enabled() {
                             // This ACK's duplicate is its delivery estimate below.
                             prr.include_prior_duplicates(
                                 u32::from(self.duplicate_acks).saturating_sub(1),
+                                ledger,
                             );
                         }
                         self.prr = Some(prr);
+                        reno_fresh_entry = true;
                     }
                     self.note_iw_loss(self.snd_una);
                     self.note_probe_loss(self.snd_una, false);
@@ -14665,9 +14669,13 @@ impl Connection {
         if let Some(mut prr) = self.prr {
             let sack_accounting = self.sack_recovery_enabled();
             let delivered = if !sack_accounting {
-                let cumulative =
-                    unacked_before.saturating_sub(self.rack.diagnostic_packet_counts().unacked);
-                prr.non_sack_delivery(cumulative, duplicate)
+                let ledger = self.rack.diagnostic_packet_counts();
+                let cumulative = unacked_before.saturating_sub(ledger.unacked);
+                // The duplicate that starts the recovery delivers a packet even if it can't raise the
+                // count, or the resend would have no credit: with three packets out the count ends at
+                // two, and the ledger holds no FIN, while Linux's packets_out does.
+                prr.non_sack_delivery(cumulative, duplicate, ledger)
+                    .max(u32::from(reno_fresh_entry))
             } else {
                 unsacked_before.saturating_sub(self.prr_unsacked())
             };

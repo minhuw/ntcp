@@ -23,9 +23,16 @@ With SACK, DeliveredData can be computed precisely as the change in SND.UNA, plu
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc9937#section-6.2"
-reason = "Deliberate Linux-compatible deviation: without SACK, each duplicate ACK estimates one delivered packet (Linux tcp_add_reno_sack), and a cumulative ACK delivers the hole it fills plus what its packets exceed the earlier estimates by, at least one packet; the rest consume estimates (Linux tcp_remove_reno_sacks: one ACK acked the hole, the rest eat duplicate ACKs). Delivery stays capped by RecoverFS as section 6.2 requires."
+reason = "Deliberate Linux-compatible deviation: without SACK, each duplicate ACK estimates one delivered packet (Linux tcp_add_reno_sack), and a cumulative ACK delivers the hole it fills plus what its packets exceed the earlier estimates by, at least one packet; the rest consume estimates (Linux tcp_remove_reno_sacks: one ACK acked the hole, the rest eat duplicate ACKs). A duplicate ACK beyond the packets out less the holes delivers nothing (Linux tcp_limit_reno_sacked), except the one that starts the recovery: the resend needs its packet, and ntcp's packets out don't include a FIN, while Linux's packets_out does. RecoverFS does not cap delivery, see the exception for that sentence of section 6.2."
 quote = '''
 In recovery without SACK, DeliveredData is estimated to be 1 SMSS on each received duplicate ACK (i.e., SND.UNA did not change). When SND.UNA advances (i.e., a full or partial ACK), DeliveredData is the change in SND.UNA, minus 1 SMSS for each preceding duplicate ACK.
+'''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc9937#section-6.2"
+reason = "Deliberate Linux-compatible deviation (maintainer's decision, 2026-12-26): without SACK, DeliveredData does not stop at RecoverFS. New data that duplicate ACKs let out during recovery is delivered as well and uses RecoverFS up while holes are open; SndCnt then stays 0, the next partial ACK resends nothing and recovery waits for the RTO. Instead the count of duplicate ACKs stops at the packets out less those marked lost, at least one, and a duplicate beyond that delivers nothing (Linux tcp_limit_reno_sacked), except the one that starts the recovery. A receiver that sends extraneous duplicate ACKs [Savage99] can therefore draw new data beyond RecoverFS, up to the window it offers, as from Linux."
+quote = '''
+As a mitigation, if not using SACK, then PRR disallows incrementing DeliveredData when the total bytes delivered in a PRR episode would exceed the estimated data outstanding upon entering recovery (RecoverFS).
 '''
 
 [[exception]]
@@ -37,7 +44,7 @@ SACK-enabled connections using RACK-TLP loss detection [RFC8985] or other loss d
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc9937#section-6.2"
-reason = "Deliberate Linux-compatible deviation: without SACK, inflight subtracts one packet per duplicate ACK, including the duplicates before the episode that triggered fast retransmit, capped by RecoverFS, as Linux's reno sacked_out counts every duplicate ACK (tcp_add_reno_sack) and enters tcp_packets_in_flight. Those packets left the network (RFC 5681 section 3.2 step 4 inflates cwnd by them). With only the episode's duplicates, inflight equals the packet target when every packet beyond a hole was delivered, and recovery waits for a timer."
+reason = "Deliberate Linux-compatible deviation from this MUST (maintainer's decision, 2026-12-26): without SACK, inflight subtracts one packet per duplicate ACK, including the duplicates before the episode that triggered fast retransmit, and without the min() with RecoverFS, as Linux's reno sacked_out counts every duplicate ACK (tcp_add_reno_sack) and enters tcp_packets_in_flight. The count stops at the packets out less the holes instead (Linux tcp_limit_reno_sacked). Those packets left the network (RFC 5681 section 3.2 step 4 inflates cwnd by them). With only the episode's duplicates, inflight equals the packet target when every packet beyond a hole was delivered, and recovery waits for a timer. With the min(), inflight stops falling after RecoverFS duplicate ACKs, and no new data follows the later ones."
 quote = '''
 For non-SACK-enabled connections, instead of subtracting out bytes SACKed in the SACK scoreboard, senders MUST subtract out: min(RecoverFS, 1 SMSS for each preceding duplicate ACK in the fast recovery episode); the min() with RecoverFS is to protect against misbehaving receivers [Savage99].
 '''

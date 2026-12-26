@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::cmp::Ordering;
-use crate::{connection::CallerTimebase, cubic::Cubic, hystart::{HyStart, StartupAck}, seq::Seq};
+use crate::{connection::CallerTimebase, cubic::Cubic, hystart::{HyStart, StartupAck}, rack::Counts, seq::Seq};
 
 const MIN_RTO: u64 = 1_000_000;
 pub(crate) const MAX_RTO: u64 = 60_000_000;
@@ -3291,29 +3291,31 @@ impl Prr {
     //# recovery, PRR initializes RecoverFS, and RecoverFS remains constant
     //# during a given fast recovery episode.
     pub(crate) fn include_entry_delivery(&mut self, delivered: u32) { self.recover_fs = self.recover_fs.saturating_add(delivered); }
-    pub(crate) fn include_prior_duplicates(&mut self, count: u32) { self.dupacks = self.dupacks.saturating_add(count).min(self.recover_fs); }
+    pub(crate) fn include_prior_duplicates(&mut self, count: u32, ledger: Counts) { self.count_duplicates(self.dupacks.saturating_add(count), ledger); }
 
-    //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
-    //= reason=Repeated extraneous duplicates cannot increase delivered above the 10-packet episode RecoverFS; capped ACK preserves counters, credit and cwnd, through wrap.
-    //# As a mitigation, if not using SACK, then PRR
-    //# disallows incrementing DeliveredData when the total bytes delivered
-    //# in a PRR episode would exceed the estimated data outstanding upon
-    //# entering recovery (RecoverFS).
-    pub(crate) fn non_sack_delivery(&mut self, cumulative: u32, duplicate: bool) -> u32 {
-        let delivered = if cumulative != 0 {
-            let d = cumulative.saturating_sub(self.dupacks).max(1);
-            self.dupacks = self.dupacks.saturating_sub(cumulative - 1);
-            d
+    // Linux's tcp_limit_reno_sacked: each duplicate ACK stands for a packet that arrived, so no more count
+    // than packets are out less the holes, of which there is at least one.
+    fn count_duplicates(&mut self, count: u32, ledger: Counts) { self.dupacks = count.min(ledger.unacked.saturating_sub(ledger.lost.max(1))); }
+
+    // Packets that an ACK without SACK shows as delivered, as in Linux's tcp_remove_reno_sacks and
+    // tcp_add_reno_sack. RFC 9937 section 6.2 would stop at RecoverFS, here and in the pipe below, but then new
+    // data sent during recovery uses that up and the next hole waits for the RTO (see duvet/rfc9937-todos.toml).
+    // `ledger` is as this ACK left it, before the next hole is marked lost.
+    pub(crate) fn non_sack_delivery(&mut self, cumulative: u32, duplicate: bool, ledger: Counts) -> u32 {
+        let before = self.dupacks;
+        if cumulative != 0 {
+            // One packet filled the hole, the others had their duplicate ACKs.
+            self.count_duplicates(before.saturating_sub(cumulative - 1), ledger);
+            cumulative.saturating_sub(before).max(1)
         } else if duplicate {
-            self.dupacks = self.dupacks.saturating_add(1).min(self.recover_fs);
-            1
-        } else { 0 };
-        delivered.min(self.recover_fs.saturating_sub(self.delivered.min(u64::from(u32::MAX)) as u32))
+            self.count_duplicates(before.saturating_add(1), ledger);
+            self.dupacks.saturating_sub(before)
+        } else { 0 }
     }
 
-    // RFC 9937 §6.2 non-SACK inflight (Linux packet-unit deviation; see duvet/rfc9937-todos.toml).
+    // Linux's tcp_packets_in_flight without SACK: what the duplicate ACKs stand for isn't in flight.
     pub(crate) fn non_sack_pipe(&self, pipe_without_delivery_estimates: u32) -> u32 {
-        pipe_without_delivery_estimates.saturating_sub(self.dupacks.min(self.recover_fs))
+        pipe_without_delivery_estimates.saturating_sub(self.dupacks)
     }
 
     //= https://www.rfc-editor.org/rfc/rfc8985#section-9.3
@@ -3327,7 +3329,7 @@ impl Prr {
     //# if (DeliveredData is 0)
     //#    Return
     //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
-    //= reason=Packet counters accumulate the current ACK's newly delivered packets only (Linux prr_delivered += newly_acked_sacked); independent per-ACK oracle and wire traces cover signed SACK trimming and no-SACK capped delivery.
+    //= reason=Packet counters accumulate the current ACK's newly delivered packets only (Linux prr_delivered += newly_acked_sacked); independent per-ACK oracle and wire traces cover signed SACK trimming and delivery without SACK.
     //# prr_delivered += DeliveredData
     //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
     //= reason=Widened packet multiplication with ceil division (Linux div_u64(ssthresh * prr_delivered + d - 1, d)); threshold equality selects reduction branch. Large integer overflow vector in rfc9937_safe_unsafe_zero_delivery_and_forced_first_transmit and independent wire oracle supplement the vectors.
@@ -3356,7 +3358,7 @@ impl Prr {
     //#    SndCnt = SMSS
     //# }
     //= https://www.rfc-editor.org/rfc/rfc9937#section-13
-    //= reason=PRR counts packets, as Linux: a packet counts as delivered only once all of it is cumulatively acknowledged or SACKed (RACK's packet tally), so ACKs that split a segment deliver nothing until its last byte is covered. no-SACK artificial delivery is independently capped.
+    //= reason=PRR counts packets, as Linux: a packet counts as delivered only once all of it is cumulatively acknowledged or SACKed (RACK's packet tally), so ACKs that split a segment deliver nothing until its last byte is covered. Without SACK, duplicate ACKs count up to the packets out less the holes.
     //# Implementers that change PRR from counting bytes to segments have to
     //# be cautious about the effects of ACK splitting attacks [Savage99],
     //# where the receiver acknowledges partial segments for the purpose of
@@ -3458,21 +3460,24 @@ mod tests {
 
     #[test]
     fn rfc9937_non_sack_estimates_cap_delivery_and_deduct_prior_duplicates() {
+        let ledger = |unacked, lost| Counts { unacked, lost, ..Counts::default() };
         let mut p = Prr::new(5);
         for i in 1..=2 {
-            let (d, pipe) = (p.non_sack_delivery(0, true), p.non_sack_pipe(4));
+            let (d, pipe) = (p.non_sack_delivery(0, true, ledger(5, 1)), p.non_sack_pipe(4));
             assert_eq!((d, pipe), (1, 5 - i - 1));
             p.acknowledge(d, pipe, 2, false);
         }
-        for (cum, pipe) in [(1, 1), (2, 2)] {
-            assert_eq!((p.non_sack_delivery(cum, false), p.non_sack_pipe(3)), (1, pipe));
+        for (cum, pipe, out) in [(1, 1, 4), (2, 2, 2)] {
+            assert_eq!((p.non_sack_delivery(cum, false, ledger(out, 0)), p.non_sack_pipe(3)), (1, pipe));
             p.acknowledge(1, pipe, 2, false);
         }
-        for _ in 0..20 { let d = p.non_sack_delivery(0, true); p.acknowledge(d, p.non_sack_pipe(2), 2, false); }
-        assert_eq!((p.counters().1, p.non_sack_delivery(5, false)), (5, 0));
+        // Two are out, one of them the hole and one counted already: no further duplicate delivers.
+        for _ in 0..20 { let d = p.non_sack_delivery(0, true, ledger(2, 1)); p.acknowledge(d, p.non_sack_pipe(2), 2, false); }
+        assert_eq!((p.counters().1, p.non_sack_delivery(2, false, ledger(0, 0))), (4, 1));
         let mut p = Prr::new(5);
-        p.include_prior_duplicates(2); assert_eq!((p.non_sack_pipe(4), p.counters()), (2, (5, 0, 0)));
-        p.include_prior_duplicates(10); assert_eq!((p.non_sack_pipe(9), p.non_sack_pipe(0)), (4, 0));
+        p.include_prior_duplicates(2, ledger(5, 0)); assert_eq!((p.non_sack_pipe(4), p.counters()), (2, (5, 0, 0)));
+        p.include_prior_duplicates(10, ledger(5, 0)); assert_eq!((p.non_sack_pipe(9), p.non_sack_pipe(0)), (5, 0));
+        p.include_prior_duplicates(0, ledger(5, 3)); assert_eq!(p.non_sack_pipe(9), 7);
     }
 
     #[test]
@@ -3552,7 +3557,7 @@ mod tests {
     #[test]
     //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
     //= type=test
-    //= reason=Packet counters accumulate current ACK only; independent per-ACK oracle and wire traces cover signed SACK trimming and no-SACK capped delivery.
+    //= reason=Packet counters accumulate current ACK only; independent per-ACK oracle and wire traces cover signed SACK trimming and delivery without SACK.
     //# prr_delivered += DeliveredData
     //= https://www.rfc-editor.org/rfc/rfc9937#section-6.2
     //= type=test
