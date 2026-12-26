@@ -1,4 +1,17 @@
 //! Pure-Rust ConnectX-5 / ConnectX-6 Dx / ConnectX-7 (`mlx5` DevX) packet I/O backend for `ntcp`.
+//!
+//! Transmit chunks: a queue has a fixed number of them ([`PortConfig::tx_chunks_per_queue`], of
+//! [`PortConfig::tx_chunk_size`] octets each), and all its connections share them. What is
+//! written stays in them until the peer acknowledges it. Don't use this backend as it is where
+//! peers may stop reading, or vanish without closing: they keep their chunks for as long as the
+//! connection lasts, and once they hold all of a queue's, nobody else on it can write more than a
+//! segment at a time. `try_write_shared` still can, as it leaves the data in the caller's memory.
+//!
+//! Raise the number of chunks first and their size second, as one octet keeps a chunk of any size.
+//! Together a queue's should hold at least rate times round trip, and on top what peers that stop
+//! can keep. Their send buffers don't bound that: a peer that gets many short writes beside busy
+//! senders can keep a chunk for each. If writes are very short, no practical setting is sure to be
+//! enough.
 
 pub(crate) mod cqe;
 #[cfg(any(feature = "native", test))]
@@ -99,7 +112,8 @@ pub struct PortConfig {
     pub tx_chunk_size: usize,
     /// What is written lies in these chunks until the peer acknowledges it, sent or not. All of them
     /// together should hold at least rate times round trip. A peer that stops reading keeps its chunks:
-    /// once such peers hold all of a queue's, nobody else on it can write more than a segment at a time.
+    /// once such peers hold all of a queue's, nobody else on it can write more than a segment at a
+    /// time, except with `try_write_shared`. The top of the crate says what helps.
     pub tx_chunks_per_queue: usize,
     pub tx_bounce_buffers_per_queue: usize,
     pub tx_bounce_buf_size: usize,
