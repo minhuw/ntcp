@@ -7,6 +7,10 @@
 //! connection lasts, and once they hold all of a queue's, nobody else on it can write more than a
 //! segment at a time. `try_write_shared` still can, as it leaves the data in the caller's memory.
 //!
+//! Busy senders that share too few chunks with replies longer than a segment hold those up as well:
+//! a write that finds no chunk waits, and the busy ones may take each chunk that comes back. Such
+//! replies can come late or not at all.
+//!
 //! Raise the number of chunks first and their size second, as one octet keeps a chunk of any size.
 //! Together a queue's should hold at least rate times round trip, and on top what peers that stop
 //! can keep. Their send buffers don't bound that: a peer that gets many short writes beside busy
