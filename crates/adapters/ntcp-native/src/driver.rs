@@ -789,6 +789,8 @@ pub(super) struct RetainedInput {
     envelope: Option<ProcessedEnvelope>,
     icmp: Option<DeferredIcmp>,
     metadata: ntcp::RxPacketMetadata,
+    #[cfg(feature = "arrival-log")]
+    stamp: Option<u32>,
 }
 
 impl RetainedInput {
@@ -1614,6 +1616,8 @@ impl<P: PacketIo> Network<P> {
                 fast_tx_subs,
             );
             self.rx = rx;
+            #[cfg(feature = "arrival-log")]
+            self.arrival.publish();
             received?;
         }
         if FAST_PATH && self.drive_promote_due_fast_path_pto(now) {
@@ -1881,6 +1885,11 @@ impl<P: PacketIo> Network<P> {
                         }
                     } else {
                         let cookies_before = self.endpoint.cookie_opens();
+                        #[cfg(feature = "arrival-log")]
+                        let arriving = {
+                            self.arrival.set_stamp(item.stamp);
+                            self.arriving(processed.bytes())
+                        };
                         let failed = match self.input_datagram(processed, item.metadata, &mut held) {
                             Ok(_) => false,
                             Err(error) => {
@@ -1888,6 +1897,8 @@ impl<P: PacketIo> Network<P> {
                                 true
                             }
                         };
+                        #[cfg(feature = "arrival-log")]
+                        self.arrived(arriving);
                         if self.endpoint.cookie_opens() != cookies_before {
                             self.on_retained_cookie_open_cold(item.owner, processed.bytes(), failed);
                         }
@@ -2061,6 +2072,8 @@ impl<P: PacketIo> Network<P> {
             // A connection that has left the fast path may still have unread
             // data here, which must reach the stack before any newer input.
             // `try_deliver_plain_eth_tcp` sees to that, this branch doesn't.
+            #[cfg(feature = "arrival-log")]
+            let borrowed_mac = borrowed_mac.filter(|_| self.arrival.log.is_none());
             if ETHERNET
                 && !FAST_PATH
                 && let Some(local_mac) = borrowed_mac
@@ -2164,6 +2177,8 @@ impl<P: PacketIo> Network<P> {
             };
             receive_work += 1;
             report.received += 1;
+            #[cfg(feature = "arrival-log")]
+            self.arrival.set_packet_stamp(packet);
             #[allow(unsafe_code)]
             let bytes: &[u8] = match &arrival {
                 // SAFETY: an RxFrame's bytes stay valid and unchanged until
@@ -2893,15 +2908,19 @@ impl<P: PacketIo> Network<P> {
                 return false;
             }
             let rss_hash = rss_opt.unwrap_or(0);
+            #[cfg(feature = "arrival-log")]
+            let arriving = self.arriving(tcp.bytes());
             if self.has_fast_path_drive_work() {
                 core::hint::cold_path();
                 if self.fast_path_sync_or_drop_cold_tcp(tcp, rss_hash) {
                     let _ = arrival.take();
+                    #[cfg(feature = "arrival-log")]
+                    self.arrived(arriving);
                     return true;
                 }
             }
             let metadata = make_metadata(self);
-            return Self::deliver_plain_tcp_parts(
+            let delivered = Self::deliver_plain_tcp_parts(
                 &mut self.endpoint,
                 &mut self.host,
                 self.flows.as_ref(),
@@ -2916,6 +2935,12 @@ impl<P: PacketIo> Network<P> {
                 metadata,
                 rss_hash,
             );
+            // One that isn't delivered goes through `input`.
+            #[cfg(feature = "arrival-log")]
+            if delivered {
+                self.arrived(arriving);
+            }
+            return delivered;
         }
         if !has_inlet && header[12..] == ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes() {
             let parsed = if HEADER_ONLY {
@@ -2925,6 +2950,8 @@ impl<P: PacketIo> Network<P> {
             };
             if let Some(tcp6) = parsed {
                 let metadata = make_metadata(self);
+                #[cfg(feature = "arrival-log")]
+                let arriving = self.arriving(ip);
                 Self::deliver_plain_tcp6_parts(
                     &mut self.endpoint,
                     &mut self.host,
@@ -2939,6 +2966,8 @@ impl<P: PacketIo> Network<P> {
                     metadata,
                     ip,
                 );
+                #[cfg(feature = "arrival-log")]
+                self.arrived(arriving);
                 return true;
             }
         }
@@ -3008,6 +3037,8 @@ impl<P: PacketIo> Network<P> {
                 *receive_work += 1;
                 report.received += 1;
                 i += 1;
+                #[cfg(feature = "arrival-log")]
+                self.arrival.set_stamp(self.io.rx_slot_stamp(slot.slot_token));
                 if !slot.data.is_null() {
                     #[allow(unsafe_code)]
                     // SAFETY: `slot.data` owns `slot.len` initialized bytes until `release_rx_burst`.
@@ -3047,6 +3078,8 @@ impl<P: PacketIo> Network<P> {
         if self.endpoint.reclaimed() != self.reclaimed {
             let _ = self.host.collect(&self.endpoint);
         }
+        #[cfg(feature = "arrival-log")]
+        let arriving = self.arriving_together(batch);
         match self.endpoint.input_batch_with_path_provider(
             now,
             self.ingress.link(),
@@ -3062,6 +3095,8 @@ impl<P: PacketIo> Network<P> {
                 self.input_failed(&Error::Host(error), &[]);
             }
         }
+        #[cfg(feature = "arrival-log")]
+        self.arrived_together(arriving);
         self.host.take_endpoint_progress(&mut self.endpoint);
     }
 
@@ -3071,6 +3106,8 @@ impl<P: PacketIo> Network<P> {
         slots: &[RxBurstSlot],
         now: Instant,
     ) -> Result<usize> {
+        #[cfg(feature = "arrival-log")]
+        self.note_arrival_stamps(slots);
         let mut batch = BatchSegments::new();
         for &slot in slots {
             enum SlotAbort<'a> {
@@ -3254,6 +3291,8 @@ impl<P: PacketIo> Network<P> {
                 }
                 let count = batch.len();
                 if count < 2 { return Ok(0); }
+                #[cfg(feature = "arrival-log")]
+                self.note_arrival_stamps(&slots[start..start + count]);
                 self.flush_input_batch(now, batch.as_mut_slice());
                 return Ok(count);
             }
@@ -3454,6 +3493,22 @@ impl<P: PacketIo> Network<P> {
     // `fragment`: a member of shared flows keyed the packet as a fragment.
     // `held`: the frame `frame` lies in, if the backend handed one over.
     fn input(
+        &mut self,
+        frame: &[u8],
+        packet: &ReceivedPacket,
+        fragment: bool,
+        held: &mut Option<RxFrame>,
+    ) -> Result<()> {
+        #[cfg(feature = "arrival-log")]
+        let arriving = self.arriving(frame);
+        let result = self.input_frame(frame, packet, fragment, held);
+        #[cfg(feature = "arrival-log")]
+        self.arrived(arriving);
+        result
+    }
+
+    #[inline(always)]
+    fn input_frame(
         &mut self,
         frame: &[u8],
         packet: &ReceivedPacket,
@@ -4253,6 +4308,8 @@ impl<P: PacketIo> Network<P> {
             tcp_segment_size: handoff.tcp_segment_size,
             l4_checksum: RxChecksum::Unknown,
         };
+        #[cfg(feature = "arrival-log")]
+        self.arrival.set_packet_stamp(&packet);
         if handoff.pending_cookie {
             return self.take_pending_cookie_handoff(bytes, handoff, &packet, held);
         }
@@ -4882,6 +4939,8 @@ impl<P: PacketIo> Network<P> {
             envelope: processed.map(|p| p.envelope()),
             icmp,
             metadata,
+            #[cfg(feature = "arrival-log")]
+            stamp: self.arrival.stamp(),
         };
         if let Some(returned) = self.retained.push(owner, item) {
             self.receive_free.push(returned.bytes);
@@ -5820,7 +5879,11 @@ mod tests {
 
     fn push(queue: &mut RetainedQueue, owner: ntcp::ConnectionId) {
         let metadata = ntcp::RxPacketMetadata::default();
-        let item = RetainedInput { bytes: Vec::new(), len: 0, frame: None, owner, envelope: None, icmp: None, metadata };
+        let item = RetainedInput {
+            bytes: Vec::new(), len: 0, frame: None, owner, envelope: None, icmp: None, metadata,
+            #[cfg(feature = "arrival-log")]
+            stamp: None,
+        };
         assert!(queue.push(owner, item).is_none());
     }
 

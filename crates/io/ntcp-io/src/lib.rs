@@ -925,6 +925,13 @@ pub trait PacketIo {
     // `receive_rx_burst` (e.g., via one bulk mbuf free).
     fn release_rx_burst(&mut self, _count: usize) {}
 
+    /// The low 32 bits of the device's receive stamp of a slot of the active burst that has not
+    /// been promoted. `None` if the frame has none or the backend reads none.
+    #[inline(always)]
+    fn rx_slot_stamp(&self, _slot_token: u32) -> Option<u32> {
+        None
+    }
+
     // Promote one slot from the active RX burst into an owned `RxFrame` for
     // slow-path or out-of-order handling.
     fn promote_rx_slot(&mut self, _slot_token: u32) -> io::Result<Option<RxFrame>> {
@@ -1080,6 +1087,7 @@ macro_rules! __delegate_packet_io_core {
         fn consume_unannotated_frame(&mut self, consume: impl ::core::ops::FnOnce(&[u8], $crate::RxChecksum) -> bool) -> $crate::BorrowedFrame { self.$field.consume_unannotated_frame(consume) }
         fn consume_unannotated_frame_with_rss(&mut self, consume: impl ::core::ops::FnOnce(&[u8], $crate::RxChecksum, ::core::option::Option<u32>) -> bool) -> $crate::BorrowedFrame { self.$field.consume_unannotated_frame_with_rss(consume) }
         #[inline] fn last_rx_rss_hash(&self) -> ::core::option::Option<u32> { self.$field.last_rx_rss_hash() }
+        #[inline(always)] fn rx_slot_stamp(&self, slot_token: u32) -> ::core::option::Option<u32> { self.$field.rx_slot_stamp(slot_token) }
         #[inline] fn rx_rss_toeplitz_key(&self) -> ::core::option::Option<&[u8]> { self.$field.rx_rss_toeplitz_key() }
         #[inline] fn rx_lro_enabled(&self) -> bool { self.$field.rx_lro_enabled() }
         #[inline] fn rx_frame_budget(&self) -> ::core::option::Option<usize> { self.$field.rx_frame_budget() }

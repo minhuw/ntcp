@@ -1265,6 +1265,9 @@ pub(crate) struct FastPathState {
     pub(crate) active_fast_rx_count: usize,
     /// Unconsumed entries remaining in `fast_rx_slots` for the current RX burst.
     pub(crate) active_fast_rx_live: usize,
+    /// Every data frame the fast path took, to compare the arrival log with.
+    #[cfg(feature = "arrival-log")]
+    pub(crate) data_frames: u64,
     /// Number of slots currently held in the backend's active RX burst.
     pub(crate) active_rx_burst_len: usize,
     /// Exact caller-tick timestamp of the currently active RX burst (for deferred A3 delack).
@@ -1335,6 +1338,12 @@ fn try_vec_with<T>(len: usize, f: impl FnMut() -> T) -> Result<Vec<T>> {
 }
 
 impl FastPathState {
+    /// What has been read of `conn_slot`'s stream and isn't in its `read_cursor` yet.
+    #[cfg(feature = "arrival-log")]
+    pub(crate) fn read_cursor_delta(&self, conn_slot: usize) -> u64 {
+        self.native_to_core[conn_slot].read_cursor_delta
+    }
+
     pub(crate) fn try_new(
         max_connections: usize,
         conn_cfg: &ntcp::ConnectionConfig,
@@ -1384,6 +1393,8 @@ impl FastPathState {
             active_fast_rx: [ActiveFastRx::default(); RX_BURST_MAX],
             active_fast_rx_count: 0,
             active_fast_rx_live: 0,
+            #[cfg(feature = "arrival-log")]
+            data_frames: 0,
             active_rx_burst_len: 0,
             burst_now_instant: 0,
             burst_replied_mask: 0,
@@ -5424,6 +5435,10 @@ impl<P: PacketIo> Network<P> {
             frame_payload_off: frame_payload_off as u16,
         };
         fp.active_fast_rx_live += 1;
+        #[cfg(feature = "arrival-log")]
+        {
+            fp.data_frames += 1;
+        }
         let existing_bidx = fp.native_to_core[conn_slot].burst_idx;
         let bidx = if existing_bidx == u8::MAX {
             let b = fp.active_fast_rx_count;
@@ -5473,6 +5488,8 @@ impl<P: PacketIo> Network<P> {
                 #[allow(unsafe_code)]
                 // SAFETY: the caller has just read the frame from this slot of the active burst.
                 let frame = unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
+                #[cfg(feature = "arrival-log")]
+                self.arrival_refused(frame, self.io.rx_slot_stamp(slot.slot_token));
                 self.drop_received(ntcp::DropReason::FastPathSyncPending, frame);
                 self.take_ack_for_parked(core_slot, frame.get(14..).unwrap_or_default());
                 return Ok(true);
@@ -5849,6 +5866,16 @@ impl<P: PacketIo> Network<P> {
                                         {
                                             return (i, Err(err));
                                         }
+                                        #[cfg(feature = "arrival-log")]
+                                        if let Some(log) = &mut self.arrival.log {
+                                            let tcp = l2l3.tcp_bytes;
+                                            let start = u16::from_be_bytes([tcp[6], tcp[7]]);
+                                            log.short(
+                                                self.io.rx_slot_stamp(slot.slot_token),
+                                                conn_slot as u16,
+                                                start.wrapping_add(payload_len),
+                                            );
+                                        }
                                         Self::write_active_fast_rx_slot(
                                             self.fast_path.as_deref_mut().unwrap(),
                                             conn_slot,
@@ -5951,6 +5978,8 @@ impl<P: PacketIo> Network<P> {
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
             fast_path.egress_valid = false;
         }
+        #[cfg(feature = "arrival-log")]
+        self.arrival.set_stamp(self.io.rx_slot_stamp(slot.slot_token));
         let (mut promoted, mut packet) =
             match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
                 Ok(Some(pair)) => pair,
@@ -5991,6 +6020,8 @@ impl<P: PacketIo> Network<P> {
             {
                 // Cold handoff blocked: drop the incoming frame rather than
                 // delivering it to an unsynced cold `Connection`.
+                #[cfg(feature = "arrival-log")]
+                self.arrival_refused(&promoted, self.arrival.stamp());
                 self.drop_received(ntcp::DropReason::FastPathSyncPending, &promoted);
                 self.take_ack_for_parked(core_slot, promoted.get(14..).unwrap_or_default());
                 return Ok(());

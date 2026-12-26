@@ -3094,6 +3094,8 @@ impl Connection {
     pub(crate) fn set_zone(&mut self, zone: Option<ntcp_path::LinkId>) {
         self.cold.zone = zone;
     }
+    #[cfg(feature = "arrival-log")]
+    pub(crate) fn irs(&self) -> Option<Seq> { self.cold.irs }
     #[cfg(test)]
     pub(crate) fn isns(&self) -> (u32, Option<u32>) { (self.iss.0, self.irs.map(|s| s.0)) }
     pub(crate) fn state(&self) -> State {

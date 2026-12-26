@@ -10,6 +10,8 @@ use crate::{
     BlockReason, ConnId, Error, EthernetNextHop, Event, Link, ListenerId, Network, NetworkConfig,
     PacketIo, WorkBudget, WriteOptions,
 };
+#[cfg(feature = "arrival-log")]
+use ntcp_io::ReceivedPacket;
 use ntcp_io::{
     BorrowedFrame, FastPathTxFlags, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxChecksum, RxFrame,
     TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest, TransmitError, TransmitRequest, TxChunk,
@@ -502,9 +504,19 @@ pub(crate) struct TestIoStats {
     pub(crate) gso_refuse_remaining: Cell<usize>,
     pub(crate) fast_flush_cap: Cell<usize>,
     pub(crate) pkt_flush_cap: Cell<usize>,
+    /// The receive stamp of the next frame, which counts frames; none if the device has none.
+    #[cfg(feature = "arrival-log")]
+    pub(crate) next_stamp: Cell<Option<u32>>,
 }
 
 impl TestIoStats {
+    #[cfg(feature = "arrival-log")]
+    fn stamp(&self) -> Option<u32> {
+        let stamp = self.next_stamp.get()?;
+        self.next_stamp.set(Some(stamp.wrapping_add(1)));
+        Some(stamp)
+    }
+
     pub(crate) fn new() -> Rc<Self> {
         Rc::new(Self {
             fast_flush_cap: Cell::new(usize::MAX),
@@ -532,6 +544,8 @@ pub(crate) struct TestIo {
     pub(crate) incoming: Queue,
     pub(crate) outgoing: Queue,
     pub(crate) active_burst: Vec<Option<Box<[u8]>>>,
+    #[cfg(feature = "arrival-log")]
+    burst_stamps: Vec<Option<u32>>,
     tx_stage: Vec<Vec<u8>>,
     pkt_tx_stage: Vec<Vec<u8>>,
     pub(crate) stats: Rc<TestIoStats>,
@@ -561,6 +575,8 @@ impl TestIo {
             incoming: incoming.clone(),
             outgoing: outgoing.clone(),
             active_burst: Vec::new(),
+            #[cfg(feature = "arrival-log")]
+            burst_stamps: Vec::new(),
             tx_stage: Vec::new(),
             pkt_tx_stage: Vec::new(),
             stats,
@@ -859,6 +875,8 @@ impl PacketIo for TestIo {
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
         inc(&self.stats.rx_burst_calls, 1);
         self.active_burst.clear();
+        #[cfg(feature = "arrival-log")]
+        self.burst_stamps.clear();
         let cap = out.len().min(RX_BURST_MAX);
         let mut n = 0;
         while n < cap {
@@ -878,9 +896,31 @@ impl PacketIo for TestIo {
                 fdir_mark,
             };
             self.active_burst.push(Some(boxed));
+            #[cfg(feature = "arrival-log")]
+            self.burst_stamps.push(self.stats.stamp());
             n += 1;
         }
         Ok(n)
+    }
+    #[cfg(feature = "arrival-log")]
+    fn rx_slot_stamp(&self, slot_token: u32) -> Option<u32> {
+        assert!(self.active_burst[slot_token as usize].is_some(), "a stamp of a promoted slot");
+        self.burst_stamps[slot_token as usize]
+    }
+    #[cfg(feature = "arrival-log")]
+    fn receive_with_metadata(&mut self, out: &mut [u8]) -> io::Result<Option<ReceivedPacket>> {
+        let Some(len) = self.receive(out)? else { return Ok(None) };
+        let hardware = self.stats.stamp().map(|stamp| ntcp_io::PacketTimestamp {
+            value: 7 << 32 | u64::from(stamp),
+            source: ntcp_io::TimestampSource::Hardware,
+            point: ntcp_io::TimestampPoint::DeviceReceive,
+            clock: ntcp_io::ClockDescriptor {
+                domain: ntcp_io::ClockDomain::Device(0),
+                unit: ntcp_io::TimestampUnit::RawTicks { identity: 1 },
+            },
+        });
+        let timestamps = ntcp_io::PacketTimestamps { software: None, hardware };
+        Ok(Some(ReceivedPacket { len, timestamps, tcp_segment_size: None, l4_checksum: RxChecksum::Unknown }))
     }
     fn release_rx_burst(&mut self, count: usize) {
         inc(&self.stats.rx_release_calls, 1);

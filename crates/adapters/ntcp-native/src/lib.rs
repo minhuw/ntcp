@@ -3,6 +3,8 @@
 // each, with its SAFETY argument).
 #![deny(unsafe_code)]
 
+#[cfg(feature = "arrival-log")]
+mod arrival;
 mod config;
 mod driver;
 mod flows;
@@ -31,6 +33,10 @@ mod fast_path_core;
 mod shared;
 mod toeplitz;
 mod types;
+#[cfg(feature = "arrival-log")]
+pub use arrival::{
+    Arrival, ArrivalBase, ArrivalCounts, ArrivalReader, ArrivalWriter, arrival_ring, decode,
+};
 pub use config::{EthernetNextHop, Link, NetworkConfig};
 pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};
 pub use ntcp::{
@@ -538,6 +544,8 @@ pub struct Network<P: PacketIo> {
     frames_handed_out: usize,
     fast_path: Option<Box<fast_path::FastPathState>>,
     rx_burst_slots: Option<Box<[ntcp_io::RxBurstSlot; ntcp_io::RX_BURST_MAX]>>,
+    #[cfg(feature = "arrival-log")]
+    arrival: arrival::Arrivals,
     // Last: drop everything holding backend RxFrames before `io`.
     io: P,
 }
@@ -1175,6 +1183,8 @@ impl<P: PacketIo> Network<P> {
             frames_handed_out: 0,
             fast_path,
             rx_burst_slots,
+            #[cfg(feature = "arrival-log")]
+            arrival: Default::default(),
             io,
         })
     }

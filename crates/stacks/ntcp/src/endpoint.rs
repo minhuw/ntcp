@@ -9237,6 +9237,20 @@ impl Endpoint {
     }
     /// `connection_id` for a scoped identity: identical link-local tuples on
     /// two links name two connections.
+    /// The sequence number of the peer's first octet of data and the next one expected, wherever
+    /// the connection is now. `None` before the peer's SYN.
+    #[cfg(feature = "arrival-log")]
+    pub fn receive_numbers(&self, id: ConnectionId) -> Option<(u32, u32)> {
+        let connection = &self.slot(id).ok()?.connection;
+        let first = connection.irs()?.wrapping_add(1).0;
+        let slot = id.index() as u32;
+        let next = match self.fast_path_slot_hot(slot) {
+            Some(hot) if hot.fast_ok() || self.fast_path_slot_sync_pending(slot) => hot.rcv_nxt,
+            _ => connection.batch_rcv_nxt().0,
+        };
+        Some((first, next))
+    }
+
     pub fn scoped_connection_id(&self, tuple: ScopedTuple) -> Option<ConnectionId> {
         self.tuples
             .find(self.hash(tuple), tuple, &self.slots)

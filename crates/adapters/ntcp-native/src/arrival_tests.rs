@@ -1,0 +1,434 @@
+//! The arrival log against the wire: the test device stamps each frame with its number, so an
+//! entry's stamp names the frame that it must describe.
+
+use super::*;
+use crate::WriteOptions;
+use crate::test_support::{BUDGET, FastPathHarness, Stepped, drain_all_events, read_all_len};
+use std::collections::{BTreeMap, HashMap};
+
+fn ring(words: usize) -> (crate::ArrivalWriter, ArrivalReader) {
+    arrival_ring(Box::leak((0..words).map(|_| AtomicU64::new(0)).collect())).unwrap()
+}
+
+/// A data frame on the wire: the client's port, sequence number and payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Data { port: u16, seq: u32, payload: Vec<u8> }
+
+fn data(frame: &[u8]) -> Option<Data> {
+    let long = |at: usize| usize::from(u16::from_be_bytes([frame[at], frame[at + 1]]));
+    let (tcp, end) = match frame[12..14] {
+        [0x08, 0x00] if frame[23] == 6 => (14 + usize::from(frame[14] & 0xf) * 4, 14 + long(16)),
+        [0x86, 0xdd] if frame[20] == 6 => (54, 54 + long(18)),
+        _ => return None,
+    };
+    let payload = frame[tcp + usize::from(frame[tcp + 12] >> 4) * 4..end].to_vec();
+    (!payload.is_empty()).then(|| Data {
+        port: long(tcp) as u16,
+        seq: u32::from_be_bytes(frame[tcp + 4..tcp + 8].try_into().unwrap()),
+        payload,
+    })
+}
+
+/// What a recorder does with the log: it knows only the bases and the words.
+struct Recorder { reader: ArrivalReader, tail: Vec<u64>, expected: HashMap<u16, u32> }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Seen { stamp: u32, connection: u16, seq: u32, len: u32, fast: bool, in_order: bool }
+
+impl Recorder {
+    fn new(reader: ArrivalReader) -> Self { Self { reader, tail: Vec::new(), expected: HashMap::new() } }
+    fn base(&mut self, base: ArrivalBase) { self.expected.insert(base.connection, base.next); }
+    fn words(&mut self) -> &[u64] {
+        // Seven at a time, so that entries are cut, too.
+        let mut out = [0; 7];
+        loop {
+            match self.reader.read(&mut out) {
+                0 => return &self.tail,
+                n => self.tail.extend_from_slice(&out[..n]),
+            }
+        }
+    }
+    fn entries(&mut self) -> Vec<Arrival> {
+        self.words();
+        let (mut at, mut entries) = (0, Vec::new());
+        while let Some((entry, words)) = decode(&self.tail[at..]) {
+            entries.push(entry);
+            at += words;
+        }
+        self.tail.drain(..at);
+        entries
+    }
+    fn seen(&mut self) -> Vec<Seen> {
+        let entries = self.entries();
+        entries.into_iter().map(|entry| match entry {
+            Arrival::Short { stamp, connection, end } => {
+                let expected = self.expected.get_mut(&connection).expect("a base for the connection");
+                let (seq, len) = (*expected, u32::from(end.wrapping_sub(*expected as u16)));
+                *expected = seq.wrapping_add(len);
+                Seen { stamp, connection, seq, len, fast: true, in_order: true }
+            }
+            Arrival::Long { stamp, connection, seq, len, in_order, next } => {
+                let expected = self.expected.insert(connection, next).expect("a base for the connection");
+                assert_eq!(in_order, seq == expected, "{entry:?}");
+                Seen { stamp, connection, seq, len: u32::from(len), fast: false, in_order }
+            }
+        }).collect()
+    }
+}
+
+/// A harness whose server logs, and the frames it got since, by their stamps.
+struct Log { h: FastPathHarness, recorder: Recorder, frames: BTreeMap<u32, Data>, stamp: u32 }
+
+impl Log {
+    fn new(mut h: FastPathHarness, words: usize) -> Self {
+        let (writer, reader) = ring(words);
+        h.server_stats.next_stamp.set(Some(1));
+        assert!(h.server.set_arrival_log(Some(writer)).unwrap().is_none());
+        let mut recorder = Recorder::new(reader);
+        recorder.base(h.server.arrival_base(h.s).unwrap());
+        Self { h, recorder, frames: BTreeMap::new(), stamp: 1 }
+    }
+    fn fast(words: usize) -> Self { Self::new(FastPathHarness::graduated(|_| {}, |_| {}, false, 7100), words) }
+
+    fn send(&mut self, id: ConnId, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.h.client.write_whole(id, bytes, WriteOptions::default());
+        let now = self.h.tick(10);
+        self.h.client.drive_step(now, BUDGET);
+        self.h.to_server.borrow_mut().drain(..).collect()
+    }
+    /// Gives the server these frames, as one burst if it has places for all of them.
+    fn deliver(&mut self, frames: Vec<Vec<u8>>) {
+        for frame in &frames {
+            if let Some(data) = data(frame) { self.frames.insert(self.stamp, data); }
+            self.stamp += 1;
+        }
+        self.h.to_server.borrow_mut().extend(frames);
+        let now = self.h.tick(10);
+        loop {
+            self.h.server.drive_step(now, BUDGET);
+            if self.h.to_server.borrow().is_empty() { break; }
+        }
+        assert_eq!(self.h.server_stats.next_stamp.get(), Some(self.stamp));
+    }
+    fn answer(&mut self) {
+        let now = self.h.tick(10);
+        self.h.client.drive_step(now, BUDGET);
+        let frames = self.h.to_server.borrow_mut().drain(..).collect();
+        self.deliver(frames);
+    }
+    /// The entries since the last call, each checked against its frame.
+    fn seen(&mut self) -> Vec<Seen> {
+        let seen = self.recorder.seen();
+        for s in &seen {
+            let frame = &self.frames[&s.stamp];
+            assert_eq!((s.seq, s.len as usize), (frame.seq, frame.payload.len()), "{s:?}");
+        }
+        seen
+    }
+    fn counts(&self) -> ArrivalCounts { self.h.server.arrival_counts() }
+}
+
+fn kinds(seen: &[Seen]) -> Vec<(u32, bool, bool)> { seen.iter().map(|s| (s.stamp, s.fast, s.in_order)).collect() }
+
+#[test]
+fn a_ring_takes_a_power_of_two_of_words() {
+    for (words, good) in [(0, false), (32, false), (64, true), (96, false), (128, true)] {
+        let words: &'static [AtomicU64] = Box::leak((0..words).map(|_| AtomicU64::new(0)).collect());
+        assert_eq!(arrival_ring(words).is_ok(), good, "{}", words.len());
+    }
+}
+
+#[test]
+fn an_entry_has_the_announced_bits() {
+    let (mut writer, mut reader) = ring(64);
+    writer.short(Some(0x89ab_cdef), 0x1234, 0x5678);
+    writer.publish();
+    let mut words = [0; 4];
+    assert_eq!((reader.read(&mut words), words[0]), (1, 0x5678_1234_89ab_cdef));
+    writer.long(Some(0x89ab_cdef), 0x1234, 0xfedc_ba98, 0x5678, true, 0x7654_3210);
+    writer.publish();
+    assert_eq!(reader.read(&mut words), 3);
+    assert_eq!(words[..3], [0x5678_ffff_89ab_cdef, 0x0001_1234_fedc_ba98, 0x0000_0000_7654_3210]);
+    let long = Arrival::Long {
+        stamp: 0x89ab_cdef, connection: 0x1234, seq: 0xfedc_ba98, len: 0x5678, in_order: true, next: 0x7654_3210,
+    };
+    assert_eq!(decode(&words), Some((long, 3)));
+    assert_eq!((decode(&words[..2]), decode(&[])), (None, None));
+}
+
+#[test]
+fn a_frame_on_the_fast_path_gives_one_word() {
+    let mut log = Log::fast(64);
+    for (i, bytes) in [&b"ping"[..], b"a longer request"].into_iter().enumerate() {
+        let frames = log.send(log.h.c, bytes);
+        log.deliver(frames);
+        assert_eq!(log.h.server.arrival_position(), i as u64 + 1);
+        assert_eq!(kinds(&log.seen()), [(i as u32 + 1, true, true)]);
+        assert_eq!(log.h.read_server_str(), bytes);
+    }
+    assert_eq!(log.counts(), ArrivalCounts { data_frames: 2, dropped: 0, unstamped: 0 });
+}
+
+#[test]
+fn a_frame_without_a_stamp_is_counted() {
+    let mut log = Log::fast(64);
+    log.h.server_stats.next_stamp.set(None);
+    let frames = log.send(log.h.c, b"ping");
+    log.h.to_server.borrow_mut().extend(frames);
+    let now = log.h.tick(10);
+    log.h.server.drive_step(now, BUDGET);
+    assert!(matches!(log.recorder.entries()[..], [Arrival::Short { stamp: 0, .. }]));
+    assert_eq!(log.counts(), ArrivalCounts { data_frames: 1, dropped: 0, unstamped: 1 });
+}
+
+#[test]
+fn a_gap_its_filling_and_a_duplicate_give_long_entries() {
+    let mut log = Log::fast(256);
+    let first = log.send(log.h.c, b"first");
+    let second = log.send(log.h.c, b"second");
+    let third = log.send(log.h.c, b"third");
+    let base = log.h.server.arrival_base(log.h.s).unwrap();
+    log.deliver(second.clone());
+    assert_eq!(kinds(&log.seen()), [(1, false, false)]);
+    assert_eq!(log.recorder.expected[&base.connection], base.next);
+    log.deliver(first);
+    assert_eq!(kinds(&log.seen()), [(2, false, true)]);
+    assert_eq!(log.recorder.expected[&base.connection], base.next + 11, "the early data counts now");
+    log.deliver(second);
+    assert_eq!(kinds(&log.seen()), [(3, false, false)]);
+    log.deliver(third);
+    assert!(log.seen()[0].in_order);
+    assert_eq!(log.h.read_server_str(), b"firstsecondthird");
+    // Back on the fast path, the next short entry starts where the long ones ended.
+    for _ in 0..4 {
+        let frames = log.send(log.h.c, b"more");
+        log.deliver(frames);
+        assert_eq!(log.h.read_server_str(), b"more");
+        log.answer();
+    }
+    let seen = log.seen();
+    assert!(seen.len() == 4 && seen[3].fast, "{seen:?}");
+}
+
+#[test]
+fn off_the_fast_path_each_frame_of_a_burst_gives_a_long_entry() {
+    // Taken one by one, and in bursts, of which the stack gets several frames together.
+    for harness in [FastPathHarness::builder().burst(false), FastPathHarness::builder().ipv6()] {
+        let mut log = Log::new(harness.build(), 1024);
+        assert!(log.h.server.fast_path.is_none());
+        log.h.client.set_nodelay(log.h.c, true).unwrap();
+        let mut frames = Vec::new();
+        for i in 0..5 { frames.extend(log.send(log.h.c, &[i; 700])); }
+        let sent = frames.len();
+        log.deliver(frames);
+        let seen = log.seen();
+        assert_eq!(seen.len(), sent);
+        assert!(seen.iter().all(|s| !s.fast && s.in_order), "{seen:?}");
+        assert_eq!(log.h.server.arrival_position(), 3 * sent as u64);
+        assert_eq!(log.h.read_server_str().len(), 3500);
+        assert_eq!(log.counts().data_frames, sent as u64);
+        assert_eq!(log.recorder.expected[&0], log.h.server.arrival_base(log.h.s).unwrap().next);
+    }
+}
+
+#[test]
+fn two_connections_in_one_burst_keep_their_numbers() {
+    let mut log = Log::fast(256);
+    let (c, s) = log.h.connect_extra();
+    log.h.client.set_nodelay(c, true).unwrap();
+    log.h.server.set_nodelay(s, true).unwrap();
+    log.recorder.entries();
+    log.stamp = log.h.server_stats.next_stamp.get().unwrap();
+    for _ in 0..3 {
+        for (c, s) in [(c, s), (log.h.c, log.h.s)] {
+            let frames = log.send(c, b"warm");
+            log.deliver(frames);
+            read_all_len(&mut log.h.server, s);
+            log.answer();
+        }
+    }
+    log.recorder.entries();
+    for id in [log.h.s, s] { let base = log.h.server.arrival_base(id).unwrap(); log.recorder.base(base); }
+    let mut frames = log.send(log.h.c, b"one");
+    frames.extend(log.send(c, b"two!"));
+    frames.extend(log.send(log.h.c, b"three"));
+    log.deliver(frames);
+    let seen = log.seen();
+    let numbers: Vec<_> = seen.iter().map(|x| usize::from(x.connection)).collect();
+    assert_eq!(numbers, [log.h.s.slot(), s.slot(), log.h.s.slot()]);
+    assert_eq!(seen.iter().map(|x| x.len).collect::<Vec<_>>(), [3, 4, 5]);
+    assert!(seen.iter().all(|x| x.fast), "{seen:?}");
+}
+
+#[test]
+fn a_full_ring_drops_and_counts() {
+    let mut log = Log::fast(64);
+    for _ in 0..70 {
+        let frames = log.send(log.h.c, b"ping");
+        log.deliver(frames);
+        log.h.read_server_str();
+    }
+    assert_eq!(log.h.server.arrival_position(), 64);
+    assert_eq!(log.counts(), ArrivalCounts { data_frames: 70, dropped: 6, unstamped: 0 });
+    assert_eq!(log.seen().len(), 64);
+    // Room again: the writer finds it by itself.
+    let base = log.h.server.arrival_base(log.h.s).unwrap();
+    log.recorder.base(base);
+    let frames = log.send(log.h.c, b"ping");
+    log.deliver(frames);
+    assert_eq!(kinds(&log.seen()), [(71, true, true)]);
+    assert_eq!(log.counts().dropped, 6);
+}
+
+#[test]
+fn a_long_entry_is_written_whole_or_not_at_all() {
+    let (mut writer, mut reader) = ring(64);
+    for _ in 0..62 { writer.short(Some(1), 1, 1); }
+    writer.long(Some(2), 1, 1, 1, true, 2);
+    writer.short(Some(3), 1, 1);
+    writer.publish();
+    assert_eq!((writer.at, writer.dropped), (63, 1));
+    assert_eq!(reader.read(&mut [0; 63]), 63);
+    writer.long(Some(4), 1, 1, 1, true, 2);
+    writer.publish();
+    let mut words = [0; 3];
+    assert_eq!(reader.read(&mut words), 3);
+    assert!(matches!(decode(&words), Some((Arrival::Long { stamp: 4, .. }, 3))), "across the ring's end");
+}
+
+#[test]
+fn a_log_taken_out_and_set_again_goes_on() {
+    let mut log = Log::fast(64);
+    let frames = log.send(log.h.c, b"one");
+    log.deliver(frames);
+    let writer = log.h.server.set_arrival_log(None).unwrap();
+    assert_eq!((log.h.server.arrival_position(), log.counts().data_frames), (0, 1));
+    let frames = log.send(log.h.c, b"unlogged");
+    log.deliver(frames);
+    assert_eq!(log.counts().data_frames, 1);
+    log.h.server.set_arrival_log(writer).unwrap();
+    assert_eq!(log.h.server.arrival_position(), 1);
+    log.seen();
+    let base = log.h.server.arrival_base(log.h.s).unwrap();
+    log.recorder.base(base);
+    let frames = log.send(log.h.c, b"two");
+    log.deliver(frames);
+    assert_eq!(kinds(&log.seen()), [(3, true, true)]);
+    assert_eq!(log.counts(), ArrivalCounts { data_frames: 2, dropped: 0, unstamped: 0 });
+}
+
+#[test]
+fn the_base_ties_sequence_numbers_to_the_applications_positions() {
+    let mut log = Log::fast(64);
+    let start = log.h.server.arrival_base(log.h.s).unwrap();
+    assert_eq!(start.connection, log.h.s.slot() as u16);
+    // Read on the fast path, partly, and not at all.
+    let frames = log.send(log.h.c, b"0123456789");
+    let seq = data(&frames[0]).unwrap().seq;
+    log.deliver(frames);
+    let mut out = [0; 4];
+    assert_eq!(log.h.server.try_read_len(log.h.s, &mut out).unwrap(), 4);
+    let base = log.h.server.arrival_base(log.h.s).unwrap();
+    assert_eq!((base.first, base.next, base.read), (start.first, start.next + 10, start.read + 4));
+    let position = |s: u32| base.read as i64 + i64::from(s.wrapping_sub(base.first.wrapping_add(base.read as u32)) as i32);
+    assert_eq!(position(seq), start.read as i64);
+    let crate::ReadOutcome::Data { range, .. } = log.h.server.try_read(log.h.s, &mut [0; 64]).unwrap() else { panic!() };
+    assert_eq!((position(seq + 4), position(base.next)), (range.start as i64, range.end as i64));
+    let c = log.h.client.connect(log.h.peer_addr).unwrap();
+    assert!(log.h.client.arrival_base(c).is_err_and(|e| e.is_would_block()), "no number before the handshake");
+}
+
+/// Random loads over a wire that loses, repeats and reorders. From the log and the bases alone
+/// each frame's place in its stream follows; the payloads put there must be what was read.
+#[test]
+fn the_log_rebuilds_the_streams_of_random_loads() {
+    let (mut shorts, mut longs, mut early) = (0, 0, 0);
+    for seed in 0..40u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut random = move |n: u64| {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            (state >> 11) % n
+        };
+        let mut log = Log::fast(4096);
+        let mut pairs = vec![(log.h.c, log.h.s)];
+        for _ in 0..random(3) { let pair = log.h.connect_extra(); pairs.push(pair); }
+        log.recorder.entries();
+        log.stamp = log.h.server_stats.next_stamp.get().unwrap();
+        let mut bases = HashMap::new();
+        let mut streams: HashMap<u16, (u64, Vec<u8>)> = HashMap::new();
+        for &(_, s) in &pairs {
+            read_all_len(&mut log.h.server, s);
+            let base = log.h.server.arrival_base(s).unwrap();
+            log.recorder.base(base);
+            bases.insert(base.connection, base);
+            streams.insert(base.connection, (base.read, Vec::new()));
+        }
+        let before = log.counts().data_frames;
+        let loss = [0, 2, 10][random(3) as usize];
+        let mut wire: Vec<Vec<u8>> = Vec::new();
+        let mut octet = 0u32;
+        for step in 0..400 {
+            let calm = step >= 250;
+            if !calm {
+                for &(c, _) in &pairs {
+                    if random(3) != 0 { continue; }
+                    let len = [1, 40, 1400, 5000][random(4) as usize];
+                    let bytes: Vec<u8> = (0..len).map(|_| { octet = octet.wrapping_mul(1_103_515_245).wrapping_add(12_345); (octet >> 16) as u8 }).collect();
+                    let _ = log.h.client.try_write(c, &bytes, WriteOptions::default());
+                    let now = log.h.now;
+                    let _ = log.h.client.push(c, now);
+                }
+            }
+            let now = log.h.tick(if calm { 20_000 } else { 50 });
+            log.h.client.drive_step(now, BUDGET);
+            for frame in log.h.to_server.borrow_mut().drain(..) {
+                if !calm && random(100) < loss { continue; }
+                if !calm && random(100) < loss { wire.push(frame.clone()); }
+                let at = if !calm && random(100) < loss { random(wire.len() as u64 + 1) as usize } else { wire.len() };
+                wire.insert(at, frame);
+            }
+            let count = if calm { wire.len() } else { random(wire.len() as u64 + 1) as usize };
+            let burst = wire.drain(..count).collect();
+            log.deliver(burst);
+            for &(_, s) in &pairs {
+                if calm || random(2) == 0 {
+                    let limit = if calm { 65_536 } else { [100, 3000, 65_536][random(3) as usize] };
+                    let mut out = vec![0; limit];
+                    if let Ok(n) = log.h.server.try_read_len(s, &mut out) {
+                        streams.get_mut(&(s.slot() as u16)).unwrap().1.extend_from_slice(&out[..n]);
+                    }
+                    if random(2) == 0 { log.h.server.write_whole(s, b"answer", WriteOptions::default()); }
+                }
+            }
+            for &(c, _) in &pairs { read_all_len(&mut log.h.client, c); }
+            drain_all_events(&mut log.h.server);
+            drain_all_events(&mut log.h.client);
+        }
+        let seen = log.seen();
+        assert_eq!(seen.iter().map(|s| s.stamp).collect::<Vec<_>>(), log.frames.keys().copied().collect::<Vec<_>>(), "seed {seed}: each data frame once, in order");
+        let counts = log.counts();
+        assert_eq!((counts.data_frames - before, counts.dropped), (seen.len() as u64, 0), "seed {seed}");
+        let mut rebuilt: HashMap<u16, Vec<Option<u8>>> = streams.iter().map(|(&k, (_, read))| (k, vec![None; read.len()])).collect();
+        for s in &seen {
+            let base = bases[&s.connection];
+            let start = base.read as i64 + i64::from(s.seq.wrapping_sub(base.first.wrapping_add(base.read as u32)) as i32);
+            let stream = rebuilt.get_mut(&s.connection).unwrap();
+            for (i, &octet) in log.frames[&s.stamp].payload.iter().enumerate() {
+                let at = (start - streams[&s.connection].0 as i64) as usize + i;
+                assert_eq!(stream[at].get_or_insert(octet), &octet, "seed {seed}");
+            }
+            if s.fast { shorts += 1 } else { longs += 1 }
+            early += usize::from(!s.in_order);
+        }
+        for &(c, s) in &pairs {
+            let number = s.slot() as u16;
+            let rebuilt: Option<Vec<u8>> = rebuilt.remove(&number).unwrap().into_iter().collect();
+            assert!(rebuilt.as_ref() == Some(&streams[&number].1), "seed {seed}: connection {number}");
+            assert_eq!(log.h.client.transport_info(c).unwrap().unacked, 0, "seed {seed}: all arrived");
+            let end = log.h.server.arrival_base(s).unwrap();
+            assert_eq!((end.next, end.read), (log.recorder.expected[&number], streams[&number].0 + streams[&number].1.len() as u64));
+        }
+    }
+    println!("{shorts} short, {longs} long, {early} of them not in order");
+    assert!(shorts > 5000 && longs > 1000 && early > 500, "{shorts} {longs} {early}");
+}

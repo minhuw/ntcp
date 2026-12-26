@@ -12,6 +12,8 @@ categories = ["network-programming"]
 include = ["/src/**", "/examples/**", "/tests/**", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [features]
+# The sequence numbers of the receive side, for ntcp-native's arrival log.
+arrival-log = []
 tfo-linux-cookie = ["dep:subtle"]
 
 [dependencies]
