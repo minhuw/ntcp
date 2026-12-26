@@ -14535,6 +14535,8 @@ mod tests {
         };
         let mut h = FastPathHarness::bulk(wide, wide, None, 7411);
         let big = WorkBudget::new(1024, 1024, 1024, 1024);
+        // Without HyStart each ACK opens the window by one segment, so it takes many of them.
+        let few = WorkBudget::new(9, 1024, 1024, 1024);
         let answer = |h: &mut FastPathHarness, len: usize| {
             let data = make_pattern(len, 31, 7);
             assert_eq!(h.server.try_write(h.s, &data, WriteOptions::default()).unwrap().accepted, len);
@@ -14543,7 +14545,7 @@ mod tests {
             for _ in 0..2_000 {
                 let now = h.tick(50);
                 h.server.drive_step(now, big);
-                h.client.drive_step(now, big);
+                h.client.drive_step(now, few);
                 got.extend(h.read_client_str());
                 if got.len() == len && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
             }

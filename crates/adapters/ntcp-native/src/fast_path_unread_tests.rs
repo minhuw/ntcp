@@ -78,7 +78,8 @@ fn pair_with_closed_window(port: u16) -> (FastPathHarness, Vec<u8>) {
     );
     let data = make_pattern(40_000, 7, 3);
     assert_eq!(h.client.try_write(h.c, &data, WriteOptions::default()).unwrap().accepted, data.len());
-    for _ in 0..40 {
+    // The ACK of the last segment may be a delayed one.
+    for _ in 0..40 + DELACK_US / 100 {
         let now = h.tick(100);
         h.client.push_step(h.c, now);
         h.client.drive_step(now, BUDGET);

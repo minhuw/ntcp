@@ -49,6 +49,8 @@ impl<P: PacketIo> Stepped for Network<P> {
 pub(crate) const CLIENT_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x11];
 pub(crate) const SERVER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x22];
 pub(crate) const BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
+/// For a receiver that takes in few frames per drive, and so sends an ACK for every few segments.
+pub(crate) const FEW_FRAMES: WorkBudget = WorkBudget::new(9, 64, 64, 64);
 
 pub(crate) type Queue = Rc<RefCell<VecDeque<Vec<u8>>>>;
 pub(crate) type StagedTxRecord = (Vec<u8>, FastPathTxFlags);
@@ -765,7 +767,10 @@ impl PacketIo for TestIo {
                 self.transmit(&frame).map_err(TransmitError::Other)
             };
         }
-        assert!(self.tx_stage.is_empty(), "staged scalar frames must flush before transmit_packet");
+        // What was staged before goes out first, as on every device.
+        if !self.tx_stage.is_empty() && self.flush_fast_path_staged().map_err(TransmitError::Other)? != 0 {
+            return Ok(TxOutcome::WouldBlock);
+        }
         assert!(packet.payload.len() <= MAX_FAST_PATH_TX_PARTS);
         inc(&self.stats.tx_packet_calls, 1);
         let (mut has_chunk, mut foreign) = (false, false);
@@ -1517,6 +1522,7 @@ impl FastPathHarness {
         pairs
     }
 
+    /// Many ACKs, as slow start counts only so many octets of each.
     pub(crate) fn warm_cwnd(&mut self, target_cwnd: u32, both_sides: bool) {
         let chunk = vec![0xA5u8; 64 * 1024];
         for spin in 0..2000 {
@@ -1532,7 +1538,9 @@ impl FastPathHarness {
                 let _ = self.client.try_write(self.c, &chunk, WriteOptions::default());
                 let _ = self.client.push(self.c, self.now);
             }
-            self.step(200);
+            let now = self.tick(200);
+            self.client.drive_step(now, FEW_FRAMES);
+            self.server.drive_step(now, FEW_FRAMES);
             let _ = self.read_client_str();
             let _ = self.read_server_str();
         }

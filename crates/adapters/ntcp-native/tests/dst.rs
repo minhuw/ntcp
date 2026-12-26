@@ -1094,7 +1094,8 @@ fn simlink_backpressure_small_chunks_and_oom_handoff() {
             let io_cfg = SimIoConfig::ethernet_burst(1500);
 
             // Measure exact Client `buffer_bytes` with 2 connections + 32 KiB unread RX held in c2,
-            // so `cap = held_bytes + 512` lets c2 accept & ACK all 32 KiB cleanly (0 drops, 0 timers!)
+            // so `cap = held_bytes + 1448` lets c2 accept & ACK all 32 KiB cleanly (0 drops, 0 timers!)
+            // even if its rings grow frame by frame here and in one step in the probe,
             // while leaving < 2896 B headroom so c1's 2896 B fast-path pending_tx handoff hits OOM!
             let filler = vec![0xAAu8; 32 * 1024];
             let (base_bytes, held_bytes) = {
@@ -1159,7 +1160,7 @@ fn simlink_backpressure_small_chunks_and_oom_handoff() {
                 (base, probe.client.net.stack_counters().buffer_bytes)
             };
 
-            let cap = held_bytes + 512;
+            let cap = held_bytes + 1448;
             c_cfg.tcp.max_buffer_bytes = cap;
             c_cfg.tcp.buffer_pressure_bytes = Some(cap);
             c_cfg.tcp.buffer_low_bytes = Some(base_bytes.min(cap - 2).max(1));
@@ -1272,7 +1273,7 @@ fn simlink_backpressure_small_chunks_and_oom_handoff() {
             );
 
             // Queue 2 x 1448 B (2896 B) into fast-path c1's pre-allocated `pending_tx_bufs`
-            // (NO wire TX -> still ZERO armed TX flight, and exceeds the 512 B headroom in `cap`!).
+            // (NO wire TX -> still ZERO armed TX flight, and exceeds the headroom in `cap`!).
             let mut handoff_payload = vec![0u8; 2 * 1448];
             cluster.rng.fill_bytes(&mut handoff_payload);
             let wr1 = cluster

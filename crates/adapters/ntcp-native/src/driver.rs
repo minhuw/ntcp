@@ -1918,8 +1918,9 @@ impl<P: PacketIo> Network<P> {
         if budget.transmit != 0 {
             self.link_watch.offered = now;
         }
-        // `drive_receive` takes bursts while no output is reserved, as large as
-        // the places that are free, and would never end without one.
+        // Without a free place `drive_receive` takes in nothing. A place comes
+        // free once an output isn't reserved any more: with none reserved,
+        // reception would wait for good.
         assert!(
             budget.receive == 0 || !self.receive_free.is_empty() || self.endpoint.has_output_reservations(),
             "a retained packet keeps the last place though nothing holds its connection's output",
@@ -2004,16 +2005,16 @@ impl<P: PacketIo> Network<P> {
         let mut drained = false;
         while receive_work < budget.receive && (self.has_place(&mut waiting_slot) || link_still) {
             if ETHERNET && use_burst_rx && !self.endpoint.has_output_reservations() {
-                // At least 1: see the end of `replay_and_watch_link`.
-                let cap = (budget.receive - receive_work)
-                    .min(self.receive_free.len())
-                    .min(RX_BURST_MAX);
+                // Not limited by the free places: a packet needs one only if its
+                // connection's output is reserved, and input reserves none.
+                let cap = (budget.receive - receive_work).min(RX_BURST_MAX);
                 if FAST_PATH && self.has_active_fast_path_flows() {
                     let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
                     // `offered` is what the backend polled for, at most `cap`:
                     // only a burst short of it found the device empty.
                     let (received, offered, fast_segs, fast_subs) =
                         self.drive_rx_burst_fast_path(now, cap, rem_tx, &mut receive_work, report)?;
+                    debug_assert!(!self.endpoint.has_output_reservations(), "input reserved an output");
                     report.transmitted += fast_segs;
                     *fast_tx_segs += fast_segs;
                     *fast_tx_subs += fast_subs;
@@ -2038,7 +2039,9 @@ impl<P: PacketIo> Network<P> {
                             break;
                         }
                         Some(run) if run >= 2 => {
-                            if self.drive_rx_burst(now, run, &mut receive_work, report)? == 0 {
+                            let received = self.drive_rx_burst(now, run, &mut receive_work, report)?;
+                            debug_assert!(!self.endpoint.has_output_reservations(), "input reserved an output");
+                            if received == 0 {
                                 drained = true;
                                 break;
                             }

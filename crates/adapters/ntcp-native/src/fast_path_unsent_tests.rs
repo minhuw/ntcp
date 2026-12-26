@@ -103,12 +103,24 @@ fn timeouts(h: &FastPathHarness) -> (u64, u64) {
 /// Steps on until each client has all of `data`, of which it has read `got`. That must not take a
 /// timeout.
 #[track_caller]
-fn finish(h: &mut FastPathHarness, pairs: &[(ConnId, ConnId)], data: &[u8], mut got: Vec<Vec<u8>>) {
+fn finish(h: &mut FastPathHarness, pairs: &[(ConnId, ConnId)], data: &[u8], got: Vec<Vec<u8>>) {
+    finish_with(BUDGET, h, pairs, data, got);
+}
+
+/// `finish`, where the clients drive with `budget`.
+#[track_caller]
+fn finish_with(
+    budget: WorkBudget,
+    h: &mut FastPathHarness,
+    pairs: &[(ConnId, ConnId)],
+    data: &[u8],
+    mut got: Vec<Vec<u8>>,
+) {
     let before = timeouts(h);
     got.resize(pairs.len(), Vec::new());
     for _ in 0..400 {
         let now = h.tick(100);
-        h.client.drive_step(now, BUDGET);
+        h.client.drive_step(now, budget);
         for (&(c, _), got) in pairs.iter().zip(&mut got) {
             got.extend(read_all_len(&mut h.client, c));
         }
@@ -183,7 +195,8 @@ fn a_window_update_brings_a_waiting_sender_back() {
 
     let later = std::mem::replace(&mut *h.to_client.borrow_mut(), on_the_way);
     h.to_client.borrow_mut().extend(later);
-    finish(&mut h, &pairs, &data, vec![got]);
+    // An ACK for the whole window at once would announce less than a segment, which ends the fast path.
+    finish_with(WorkBudget::new(2, 64, 64, 64), &mut h, &pairs, &data, vec![got]);
     assert_eq!(exits(&h), exits0);
 }
 

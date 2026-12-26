@@ -42,6 +42,8 @@ pub struct NetworkConfig {
     /// taken, packets that wait for an address give theirs up. While all are taken by packets that
     /// wait for the backend, the network receives nothing. Once the backend has stood still for 4 ms
     /// it goes on, and drops what finds no place. Both count as `DropReason::SocketBacklog`.
+    /// While no frame waits, the number of places limits nothing: how many packets a drive takes in is
+    /// up to `WorkBudget::receive`.
     pub retained_receive_packets: Option<usize>,
     /// Dynamic ARP entry limit for `EthernetNextHop::Arp`.
     pub neighbor_entries: usize,

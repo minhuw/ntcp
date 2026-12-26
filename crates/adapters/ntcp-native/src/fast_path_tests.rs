@@ -3,10 +3,10 @@
 // offer_fresh/TSO egress, and lazy scratch restoration on receive error.
 use super::*;
 use crate::test_support::{
-    BUDGET, CLIENT_MAC, FastPathHarness, SERVER_MAC, Stepped, TestIo, dpdk_tso_caps, drain_all_events,
+    BUDGET, CLIENT_MAC, FEW_FRAMES, FastPathHarness, SERVER_MAC, Stepped, TestIo, dpdk_tso_caps, drain_all_events,
     make_pattern, ones_complement_checksum, parse_eth_ipv4_tcp, read_all_len, tight_buffer_memory, tso_caps,
 };
-use ntcp_io::PacketLayer;
+use ntcp_io::{PacketLayer, RX_BURST_MAX, TxCompletion};
 use std::collections::VecDeque;
 
 fn ip_pair(add_nop_opts: bool) -> FastPathHarness {
@@ -967,7 +967,9 @@ fn send_buffer_growth_in_a_write_wakes_the_waiting_writer() {
     for _ in 0..12 {
         assert_eq!(h.server.try_write(h.s, &block[..65_000], WriteOptions::default()).unwrap().accepted, 65_000);
         for _ in 0..12 {
-            h.step(200);
+            let now = h.tick(200);
+            h.client.drive_step(now, FEW_FRAMES);
+            h.server.drive_step(now, BUDGET);
             h.read_client_str();
         }
     }
@@ -1056,6 +1058,8 @@ fn small_reply_that_regraduates_a_burst_leaves_it_repairable() {
             |cfg| {
                 cfg.tcp.connection.send_capacity = 262_144;
                 cfg.tcp.connection.send_capacity_max = 0;
+                // Due well before the burst's tail probe.
+                (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 10_000);
             },
         );
         h.client.set_nodelay(h.c, true).unwrap();
@@ -1708,4 +1712,44 @@ fn a_connection_is_not_probed_for_the_one_before_it() {
     h.server.drive_step(old, BUDGET);
     assert!(h.server_fast_ok() && h.server.fast_path_stats().pto_promotions == before);
     assert_probed_at(&mut h, due);
+}
+
+/// The number of places for packets that wait limits neither a burst nor what one ACK covers.
+#[test]
+fn a_network_with_few_connections_takes_whole_bursts() {
+    const CONNS: usize = 3;
+    for (places, completion) in [
+        (None, TxCompletion::NextPoll),
+        (None, TxCompletion::Synchronous),
+        (Some(1), TxCompletion::NextPoll),
+    ] {
+        let mut h = FastPathHarness::builder().connect(false).port(7065).server_completion(completion).build_with(
+            |cfg| cfg.tcp.max_connections = CONNS,
+            |cfg| (cfg.tcp.max_connections, cfg.retained_receive_packets) = (CONNS, places),
+        );
+        let pairs = h.connect_n(CONNS, true);
+        let (now, bursts) = (h.tick(100), h.server_stats.rx_burst_calls.get());
+        for i in 0..RX_BURST_MAX {
+            let sent = h.client.write_turn(pairs[i % CONNS].0, &[i as u8; 100], true, || now).unwrap();
+            assert_eq!((sent.0, h.to_server.borrow().len()), (100, i + 1));
+        }
+
+        assert_eq!(h.server.drive(now, BUDGET).unwrap().received, RX_BURST_MAX);
+        assert_eq!(h.server_stats.rx_burst_calls.get(), bursts + 1);
+        for (n, &(_, s)) in pairs.iter().enumerate() {
+            let sent: Vec<u8> = (n..RX_BURST_MAX).step_by(CONNS).flat_map(|i| [i as u8; 100]).collect();
+            assert_eq!(read_all_len(&mut h.server, s), sent);
+        }
+        // Behind a device that sends at the next poll, the ACKs wait for a reply until then.
+        h.server.drive_step(now, BUDGET);
+        let mut acked: Vec<_> = h.to_client.borrow().iter().map(|f| f[36..38].to_vec()).collect();
+        acked.sort();
+        assert_eq!(acked.len(), CONNS, "one ACK per connection: {acked:?}");
+        acked.dedup();
+        assert_eq!(acked.len(), CONNS);
+        h.client.drive_step(now, BUDGET);
+        for &(c, _) in &pairs {
+            assert_eq!(h.client.transport_info(c).unwrap().unacked, 0);
+        }
+    }
 }
