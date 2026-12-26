@@ -647,7 +647,7 @@
       "section": "3.2",
       "quote": "The fast retransmit algorithm uses the arrival of 3 duplicate ACKs (as defined in section 2, without any intervening ACKs which move SND.UNA) as an indication that a segment has been lost. After receiving 3 duplicate ACKs, TCP performs a retransmission of what appears to be the missing segment, without waiting for the retransmission timer to expire.",
       "status": "covered",
-      "reason": "Connection::process_recovery_ack counts consecutive eligible duplicate ACKs (resetting on advancing or non-duplicate ACKs) and invokes on_duplicate_ack_with_probe to set retx_pending on the 3rd duplicate ACK; duplicate_ack_eligibility_and_intervening_advancement_reset asserts reset on advancing/data ACKs and repair of SND.UNA on the 3rd consecutive duplicate ACK.",
+      "reason": "Connection::process_recovery_ack counts eligible duplicate ACKs until SND.UNA advances, whatever other ACKs of SND.UNA lie between them, and invokes on_duplicate_ack_with_probe to set retx_pending on the 3rd duplicate ACK; duplicate_ack_eligibility_and_intervening_advancement_reset asserts reset on an advancing ACK and repair of SND.UNA on the 3rd duplicate ACK with a data ACK between them.",
       "target": "https://www.rfc-editor.org/rfc/rfc5681#section-3.2",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if self.congestion.on_duplicate_ack_with_probe(",
