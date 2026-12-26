@@ -1505,6 +1505,7 @@ fn an_exit_or_an_end_with_payloads_in_chunks() {
     for (i, way) in ["exit", "return", "close", "abort", "peer's FIN", "peer's reset"].into_iter().enumerate() {
         let mut h = pair_with_device_frames(65_536, 7525 + i as u16);
         let data = make_pattern(4_000, 9, i);
+        let idle = h.server.endpoint.buffer_bytes();
         assert_eq!(unread_requests(&mut h, &data[..3_900], 50), 3_900, "{way}");
         assert_eq!((unread_in(&h), h.server_fast_ok()), ((0, 3_900), true), "{way}");
         assert!(h.server.readiness(h.s).unwrap().readable, "{way}");
@@ -1516,7 +1517,8 @@ fn an_exit_or_an_end_with_payloads_in_chunks() {
                 leave(&mut h);
                 assert_eq!(unread_in(&h), (3_900, 0));
                 assert_eq!(segment_size(&h), before, "a chunk was taken for a segment");
-                assert!(h.server.endpoint.buffer_bytes() >= base + 3_900, "not charged by the stack");
+                let charged = h.server.endpoint.buffer_bytes();
+                assert!((idle + 3_900..=base).contains(&charged), "{idle} {base} {charged}: not charged once");
                 if way == "return" {
                     reply(&mut h, b"back");
                     assert!(h.server_fast_ok(), "refused: {:?}", last_reject(&h));
@@ -2364,5 +2366,196 @@ fn a_fin_does_not_wait_for_the_reader_of_small_segments() {
             assert_eq!(sent_by_server(&h).iter().map(|&(_, len)| len).collect::<Vec<_>>(), [0], "{case}");
             assert_eq!(h.read_server_str(), b"first second", "{case}");
         }
+    }
+}
+
+/// What one unread device frame counts against the budget.
+const EACH: usize = FRAME as usize + ntcp::FAST_PATH_RX_ENTRY_TRUESIZE;
+
+/// What waits with the adapter counts against the budget from the end of its burst until it is read,
+/// or gone with its connection. The stack counts no more for it.
+#[test]
+fn unread_data_is_charged_until_it_is_read_or_gone() {
+    for (i, way) in ["read", "frames", "in parts", "leave", "close", "abort"].into_iter().enumerate() {
+        let mut h = pair_with_device_frames(262_144, 8_110 + i as u16);
+        let charged = |h: &FastPathHarness| h.server.endpoint.buffer_bytes();
+        let base = charged(&h);
+        let data = make_pattern(900, 7, 5);
+        assert_eq!(unread_requests(&mut h, &data, 300), 900, "{way}");
+        assert_eq!((unread_in(&h), charged(&h)), ((0, 900), base + 3 * EACH), "{way}");
+        match way {
+            "read" => assert!(h.read_server_str() == data),
+            "frames" => assert!(read_all_frames(&mut h.server, h.s) == data),
+            "in parts" => {
+                for (octets, left) in [(100, 3), (300, 2), (200, 1), (299, 1), (1, 0)] {
+                    assert_eq!(h.server.try_read_len(h.s, &mut vec![0; octets]).unwrap(), octets);
+                    assert_eq!(charged(&h), base + left * EACH, "after {octets}");
+                }
+            }
+            "leave" => {
+                leave(&mut h);
+                assert_eq!(unread_in(&h), (900, 0));
+                let now = charged(&h);
+                assert!((base + 3 * FRAME as usize..=base + 3 * EACH).contains(&now), "{base} {now}");
+                continue;
+            }
+            _ => {
+                if way == "close" { h.server.close(h.s).unwrap() } else { h.server.abort(h.s).unwrap() }
+                let now = h.tick(10);
+                h.server.drive_step(now, BUDGET);
+                assert!(charged(&h) <= base, "{way}: {base} {}", charged(&h));
+                continue;
+            }
+        }
+        assert_eq!(charged(&h), base, "{way}");
+    }
+}
+
+/// A pair on the fast path whose server has a budget of 1 MiB, with pressure only at its end, so that
+/// nothing but the budget itself keeps the connection from receiving.
+fn pair_with_a_full_budget(connections: usize, port: u16) -> (FastPathHarness, Vec<(ConnId, ConnId)>) {
+    let mut h = FastPathHarness::builder().port(port).server_rx_truesize(FRAME).build_with(
+        |_| {},
+        |cfg| {
+            (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (262_144, 0);
+            cfg.tcp.max_buffer_bytes = LIMIT;
+            (cfg.tcp.buffer_low_bytes, cfg.tcp.buffer_pressure_bytes) = (Some(LIMIT - 1), Some(LIMIT));
+        },
+    );
+    h.graduate_adaptive_ack();
+    let mut pairs = vec![(h.c, h.s)];
+    for _ in 1..connections {
+        let pair = h.connect_extra();
+        h.graduate_zero_cold_tx(&[pair]);
+        pairs.push(pair);
+    }
+    let fast = |id: ConnId| {
+        let core = h.server.connections[id.slot()].value.as_ref().unwrap().core;
+        h.server.endpoint.fast_path_slot_hot(core.index() as u32).is_some_and(|hot| hot.fast_ok())
+    };
+    assert!(pairs.iter().all(|&(_, s)| fast(s)));
+    (h, pairs)
+}
+
+const LIMIT: usize = 1 << 20;
+
+/// Leaves room for `octets` in the server's budget.
+fn leave_room(h: &mut FastPathHarness, octets: usize) {
+    h.server.endpoint.set_embedding_charge(0);
+    let room = LIMIT - h.server.endpoint.buffer_bytes();
+    h.server.endpoint.set_embedding_charge(room - octets);
+    assert_eq!(h.server.endpoint.buffer_room(), octets);
+}
+
+/// `count` segments of 300 octets of `data` leave the client of `pair` at once.
+fn segments_at_once(h: &mut FastPathHarness, c: ConnId, data: &[u8]) {
+    let now = h.now;
+    h.client.set_nodelay(c, true).unwrap();
+    for part in data.chunks(300) {
+        assert_eq!(h.client.write_turn(c, part, true, || now).unwrap().0, part.len());
+    }
+    assert_eq!(h.client.transport_info(c).unwrap().notsent_bytes, 0);
+}
+
+/// Of a burst that doesn't fit, the server takes what there is room for, and the first segment in any
+/// case. It acknowledges no octet that it doesn't keep, so the peer sends the others again.
+#[test]
+fn a_burst_at_the_limit_loses_nothing_that_was_acknowledged() {
+    for (i, frames) in [0, 1, 2, 5, 8, 12].into_iter().enumerate() {
+        for less in [0, 1] {
+            let (mut h, _) = pair_with_a_full_budget(1, 8_120 + 2 * i as u16 + less as u16);
+            let room = (frames * EACH).saturating_sub(less);
+            let fit = room / EACH;
+            leave_room(&mut h, room);
+            let acknowledged = |h: &FastPathHarness| {
+                let core = h.client.connections[h.c.slot()].value.as_ref().unwrap().core;
+                h.client.endpoint.acknowledged(core).unwrap()
+            };
+            let before = acknowledged(&h);
+            let data = make_pattern(8 * 300, 7, 5);
+            h.tick(1_000);
+            let c = h.c;
+            segments_at_once(&mut h, c, &data);
+            for step in 0..4 {
+                let now = h.tick(if step == 0 { 0 } else { 100 });
+                h.server.drive_step(now, BUDGET);
+                h.client.drive_step(now, BUDGET);
+                let charged = h.server.endpoint.buffer_bytes();
+                assert!(charged <= LIMIT + EACH, "room for {room}: {} beyond", charged - LIMIT);
+                let (stack, adapter) = unread_in(&h);
+                assert!(acknowledged(&h) - before <= (stack + adapter) as u64, "room for {room}");
+                assert!(stack + adapter >= fit.clamp(1, 8) * 300, "room for {room}: {stack} + {adapter}");
+            }
+            leave_room(&mut h, LIMIT / 2);
+            let mut got = Vec::new();
+            for _ in 0..200 {
+                got.extend(h.read_server_str());
+                if got.len() >= data.len() { break; }
+                h.step(20_000);
+            }
+            assert!(got == data, "room for {room}: {} of {}", got.len(), data.len());
+        }
+    }
+}
+
+/// Each connection with nothing unread gets its one segment at a full limit, whatever the others of
+/// the burst took before, and none gets a second one. The first refusal takes all of them off the fast
+/// path, where the stack keeps to the same rule.
+#[test]
+fn at_the_limit_each_connection_gets_one_segment() {
+    for (i, (segments, refused)) in [(1, 0), (3, 1)].into_iter().enumerate() {
+        let (mut h, pairs) = pair_with_a_full_budget(3, 8_134 + i as u16);
+        leave_room(&mut h, 0);
+        h.tick(1_000);
+        let data = make_pattern(segments * 300, 7, 5);
+        for &(c, _) in &pairs {
+            segments_at_once(&mut h, c, &data);
+        }
+        for _ in 0..2 {
+            let now = h.tick(10);
+            h.server.drive_step(now, BUDGET);
+        }
+        for &(_, s) in &pairs {
+            assert_eq!(read_all_len(&mut h.server, s), data[..300], "{segments} segments");
+        }
+        let no_memory = FastPathRxFallbackReason::NoMemory.index();
+        assert_eq!(h.server.fast_path_stats().rx_fallbacks[no_memory], refused, "{segments} segments");
+    }
+}
+
+/// A segment without data needs no memory, and is taken as ever.
+#[test]
+fn an_ack_at_the_limit_stays_on_the_fast_path() {
+    let (mut h, _) = pair_with_a_full_budget(1, 8_136);
+    let now = h.tick(1_000);
+    h.server.write_turn(h.s, b"reply", true, || now).unwrap();
+    h.client.drive_step(now, BUDGET);
+    leave_room(&mut h, 0);
+    assert_eq!(h.read_client_str(), b"reply");
+    let now = h.tick(300_000);
+    h.client.drive_step(now, BUDGET);
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((h.server.transport_info(h.s).unwrap().unacked, h.server_fast_ok()), (0, true));
+    assert_eq!(h.server.fast_path_stats().rx_fallbacks[FastPathRxFallbackReason::NoMemory.index()], 0);
+}
+
+/// Until its end, what a burst brought keeps its room: nobody can take it between the drive and the
+/// charge. What was read by then is free again, and a writer that waits for it hears of it.
+#[test]
+fn a_burst_keeps_its_room_until_its_end() {
+    for (i, read) in [false, true].into_iter().enumerate() {
+        let (mut h, _) = pair_with_a_full_budget(1, 8_137 + i as u16);
+        leave_room(&mut h, 5 * EACH);
+        h.tick(1_000);
+        let c = h.c;
+        segments_at_once(&mut h, c, &make_pattern(4 * 300, 7, 5));
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(h.server.endpoint.buffer_room(), EACH, "read {read}");
+        if read { assert_eq!(h.read_server_str().len(), 1_200); }
+        assert_eq!(h.server.endpoint.buffer_room(), EACH, "read {read}");
+        let now = h.tick(10);
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(h.server.endpoint.buffer_room(), if read { 5 * EACH } else { EACH }, "read {read}");
     }
 }

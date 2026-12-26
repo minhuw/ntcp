@@ -1287,6 +1287,8 @@ pub(crate) struct FastPathState {
     /// Exact count of native `conn_slot`s with unread bytes in `small_rx` and/or
     /// `pending_fast_rx`.
     pub(crate) pending_fast_rx_count: usize,
+    /// What was charged for unread data that is gone with its connection, and not given back yet.
+    pub(crate) unread_returned: usize,
     /// Replies staged via `transmit_fast_path_copy_staged` since the last flush.
     pub(crate) tx_staged_since_flush: usize,
     /// GSO / jumbo-scalar packets submitted via `io.transmit_packet` since the last flush.
@@ -1311,6 +1313,8 @@ pub(crate) struct FastPathState {
     pub(crate) extract_payload_scratch: Vec<u8>,
     /// Cached backend fixed RX frame truesize (`0` = use payload length).
     pub(crate) rx_frame_truesize: u32,
+    /// The most that one received segment can add to the charge of unread data.
+    pub(crate) rx_frame_charge: u32,
     /// Cumulative cold-path eviction/promotion/flow-mark/fallback counters.
     pub(crate) stats: FastPathStats,
     /// Cached `[base, next)` windows for `burst_now_us` and `burst_ts_tick`.
@@ -1402,6 +1406,7 @@ impl FastPathState {
             small_rx_pool: SmallRxPool::try_new()?,
             pending_fast_rx: try_vec_with(max_connections, PendingFastRx::default)?,
             pending_fast_rx_count: 0,
+            unread_returned: 0,
             tx_staged_since_flush: 0,
             tx_packet_staged: 0,
             tx_flush_threshold: FAST_PATH_TX_AUTO_FLUSH_THRESHOLD,
@@ -1421,6 +1426,11 @@ impl FastPathState {
             extract_flights_scratch: Vec::new(),
             extract_payload_scratch: Vec::new(),
             rx_frame_truesize,
+            // Without a fixed size a frame holds the segment as it came. A small payload may open a chunk.
+            rx_frame_charge: rx_frame_truesize
+                .max(u32::from(conn_cfg.advertised_mss.unwrap_or(conn_cfg.mss)) + FAST_PATH_ETH_IPV4_LEN as u32 + 32)
+                .max(SMALL_RX_BYTES as u32)
+                + ntcp::FAST_PATH_RX_ENTRY_TRUESIZE as u32,
             stats: FastPathStats::default(),
             clock_cache: FastPathClockCache::new(),
             cold_write_result: None,
@@ -2228,6 +2238,7 @@ impl FastPathState {
         }
         let _ = self.pending_fast_rx[conn_slot].clear();
         self.pending_fast_rx[conn_slot].ack_waits = false;
+        self.unread_returned += core::mem::take(&mut self.pending_fast_rx[conn_slot].charged);
         self.clear_long_read(conn_slot);
         if was_active {
             self.pending_fast_rx_count -= 1;
@@ -3855,6 +3866,7 @@ impl<P: PacketIo> Network<P> {
                 } else {
                     let fast_path = self.fast_path.as_deref_mut().unwrap();
                     let _ = fast_path.clear_conn_pending_rx(conn_slot);
+                    self.return_unread();
                     (None, false)
                 }
             } else {
@@ -4242,6 +4254,7 @@ impl<P: PacketIo> Network<P> {
             }
             let _ = fast_path.clear_conn_pending_rx(conn_slot);
         }
+        self.return_unread();
         // `#263` §3.3: release active RX burst mbufs immediately if the last
         // borrowed slot just cleared.
         self.maybe_release_empty_fast_path_rx_burst();
@@ -5204,9 +5217,29 @@ impl<P: PacketIo> Network<P> {
                     break;
                 }
                 freed += queue.collapse_device(goal - freed);
+                let memory = queue.memory();
+                self.endpoint.fast_path_charge_unread(core::mem::replace(&mut queue.charged, memory), memory);
             }
         }
         freed
+    }
+
+    /// Tells the budget what `conn_slot` holds unread here by now. What a burst brings is told at its
+    /// end, once for all of its connections; this is for what is read, and for the rest of a frame.
+    #[inline]
+    fn settle_unread(&mut self, conn_slot: usize) {
+        let queue = &mut self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot];
+        let memory = queue.memory();
+        if memory != queue.charged {
+            self.endpoint.fast_path_charge_unread(core::mem::replace(&mut queue.charged, memory), memory);
+        }
+    }
+
+    /// Gives back what was charged for the unread data of connections that are gone.
+    pub(crate) fn return_unread(&mut self) {
+        if let Some(fast_path) = self.fast_path.as_deref_mut() && fast_path.unread_returned != 0 {
+            self.endpoint.fast_path_charge_unread(core::mem::take(&mut fast_path.unread_returned), 0);
+        }
     }
 
     /// Internal: drain any active/queued fast-RX bytes for `(conn_slot, generation)`
@@ -5276,6 +5309,7 @@ impl<P: PacketIo> Network<P> {
                 if last && ack_waits {
                     self.ack_after_read(conn_slot);
                 }
+                self.settle_unread(conn_slot);
                 self.clear_empty_reader_slot(conn_slot);
                 return Ok(Some(frame));
             }
@@ -5513,9 +5547,11 @@ impl<P: PacketIo> Network<P> {
             return Ok(false);
         }
         let mut frames = fast_path.pending_fast_rx[conn_slot].drain_to_options();
-        let outcome = self.endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames, now);
+        let charged = core::mem::take(&mut fast_path.pending_fast_rx[conn_slot].charged);
+        let outcome = self.endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames, charged, now);
         if outcome == FastPathInjectOutcome::NoMemory {
             fast_path.pending_fast_rx[conn_slot].restore_from_options(frames);
+            fast_path.pending_fast_rx[conn_slot].charged = charged;
             return Ok(false);
         }
         fast_path.mark_long_read(conn_slot);
@@ -5602,6 +5638,10 @@ impl<P: PacketIo> Network<P> {
             }
         }
 
+        // One look for the whole burst. Only if it doesn't fit, each segment with data asks, before it
+        // is accepted: what is acknowledged is never dropped.
+        let mut taken = 0usize;
+        let mut fits = self.promise_unread(received);
         let mut staged_idx: usize = usize::MAX;
         let mut staged_key = FastPathDemuxKey::default();
         let mut staged_core_slot: Option<u32> = None;
@@ -5749,14 +5789,19 @@ impl<P: PacketIo> Network<P> {
                                     Ok(stays) => !stays,
                                     Err(err) => return (i, Err(err)),
                                 };
-                            if queue_full {
+                            if queue_full
+                                || !fits && self.no_room_for_data(conn_slot, l2l3.tcp_bytes, taken)
+                            {
                                 core::hint::cold_path();
-                                let skip = match self.handle_rx_fast_fallback_cold(
-                                    core_slot,
-                                    FastPathRxFallbackReason::RxQueueDepthLimit,
-                                    now,
-                                    &slots[i],
-                                ) {
+                                self.promise_unread(taken);
+                                let reason = if queue_full {
+                                    FastPathRxFallbackReason::RxQueueDepthLimit
+                                } else {
+                                    FastPathRxFallbackReason::NoMemory
+                                };
+                                let skip = match self
+                                    .handle_rx_fast_fallback_cold(core_slot, reason, now, &slots[i])
+                                {
                                     Ok(skip) => skip,
                                     Err(err) => return (i, Err(err)),
                                 };
@@ -5765,6 +5810,7 @@ impl<P: PacketIo> Network<P> {
                                     empty_reader_slot =
                                         self.empty_reader.map_or(usize::MAX, |id| id.slot);
                                     i += 1;
+                                    fits = self.promise_unread(taken + received - i);
                                     continue;
                                 }
                             } else {
@@ -5806,6 +5852,7 @@ impl<P: PacketIo> Network<P> {
                                     }
                                     FastPathPipeRxOutcome::SlowPath(reason) => {
                                         core::hint::cold_path();
+                                        self.promise_unread(taken);
                                         let skip = match self
                                             .handle_rx_fast_fallback_cold(core_slot, reason, now, &slots[i])
                                         {
@@ -5817,6 +5864,7 @@ impl<P: PacketIo> Network<P> {
                                             empty_reader_slot =
                                                 self.empty_reader.map_or(usize::MAX, |id| id.slot);
                                             i += 1;
+                                            fits = self.promise_unread(taken + received - i);
                                             continue;
                                         }
                                         None
@@ -5890,6 +5938,7 @@ impl<P: PacketIo> Network<P> {
                                             payload_len,
                                             need_immediate_ack,
                                         );
+                                        taken += 1;
                                         if let Some(conn) = self.connections[conn_slot].value.as_mut()
                                         {
                                             conn.pending_events |= READABLE;
@@ -5915,14 +5964,43 @@ impl<P: PacketIo> Network<P> {
             if !rx_classified {
                 self.fast_path.as_deref_mut().unwrap().stats.rx_native_non_fast += 1;
             }
+            // The stack asks for its own segments, and may take the room the rest of the burst had.
+            self.promise_unread(taken);
             let consumed = match self.drive_fast_path_slow_from_burst_inner(slots, i, now) {
                 Ok(consumed) => consumed,
                 Err(err) => return (i, Err(err)),
             };
             empty_reader_slot = self.empty_reader.map_or(usize::MAX, |id| id.slot);
             i += consumed;
+            fits = self.promise_unread(taken + received - i);
         }
+        self.promise_unread(taken);
         (i, Ok(()))
+    }
+
+    /// Keeps room in the budget for the data of `segments` segments of the burst, until its end charges
+    /// what is still unread by then. False if there isn't that much.
+    #[inline(always)]
+    fn promise_unread(&mut self, segments: usize) -> bool {
+        let each = self.fast_path.as_ref().unwrap().rx_frame_charge as usize;
+        self.endpoint.fast_path_promise(segments * each)
+    }
+
+    /// Whether the budget is too full for the data in `tcp`, beside the `taken` segments the burst has
+    /// brought so far. A connection with nothing unread gets one segment even then, as on the general
+    /// path and in Linux (`tcp_data_queue`): without it, its application would have nothing to read,
+    /// and nothing would ever free the memory it waits for.
+    #[cold]
+    #[inline(never)]
+    fn no_room_for_data(&mut self, conn_slot: usize, tcp: &[u8], taken: usize) -> bool {
+        if tcp.len() <= usize::from(tcp[12] >> 4) * 4
+            || self.promise_unread(taken + 1)
+            || !self.has_pending_fast_rx_slot(conn_slot)
+        {
+            return false;
+        }
+        self.promise_unread(taken);
+        true
     }
 
     /// Out-of-line slow/bulk RX fallback: tries consecutive same-flow batching
@@ -6239,6 +6317,7 @@ impl<P: PacketIo> Network<P> {
         };
         if copied_tail {
             self.maybe_release_empty_fast_path_rx_burst();
+            self.settle_unread(conn_slot);
             return true;
         }
         let tail = self.promote_partial_fast_rx_frame(slot, consumed);
@@ -6252,6 +6331,7 @@ impl<P: PacketIo> Network<P> {
                 .as_deref_mut()
                 .unwrap()
                 .push_pending_fast_rx_frame(conn_slot, frame);
+            self.settle_unread(conn_slot);
             return true;
         }
         false
@@ -6356,6 +6436,7 @@ impl<P: PacketIo> Network<P> {
         if copied == 0 {
             return None;
         }
+        self.settle_unread(conn_slot);
         let still_unread = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             fast_path.native_to_core[conn_slot].read_cursor_delta += copied as u64;
@@ -7578,12 +7659,14 @@ impl<P: PacketIo> Network<P> {
             }
             return Ok(subs);
         }
+        let (mut charged, mut memory) = (0, 0);
         if self.fast_path.as_ref().unwrap().active_fast_rx_live != 0
             || self.fast_path.as_ref().unwrap().pending_fast_rx_count != 0
         {
             core::hint::cold_path();
-            self.promote_unconsumed_fast_rx_slots()?;
+            (charged, memory) = self.promote_unconsumed_fast_rx_slots()?;
         }
+        self.endpoint.fast_path_end_burst(charged, memory);
         let count = self.fast_path.as_ref().unwrap().active_fast_rx_count;
         if count != 0 {
             let full_mask = if count >= 64 {
@@ -8065,16 +8148,21 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Promote unconsumed active `FastRxSlot`s at burst finish into owned
-    /// `small_rx` / `pending_fast_rx` queues, keeping `FAST_PATH_OK` armed.
+    /// `small_rx` / `pending_fast_rx` queues, keeping `FAST_PATH_OK` armed. Gives what was charged for
+    /// these queues, and what they take now.
     #[inline(never)]
-    fn promote_unconsumed_fast_rx_slots(&mut self) -> Result<()> {
+    fn promote_unconsumed_fast_rx_slots(&mut self) -> Result<(usize, usize)> {
         let count = self.fast_path.as_ref().unwrap().active_fast_rx_count;
+        let (mut charged, mut memory) = (0, 0);
         for i in 0..count {
             let conn_slot = self.fast_path.as_ref().unwrap().active_fast_rx[i].conn_slot as usize;
             if self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot].is_active() {
                 self.move_active_fast_rx_to_pending(conn_slot)?;
             }
             if self.fast_path.as_ref().unwrap().conn_has_pending_rx(conn_slot) {
+                let queue = &mut self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot];
+                let new = queue.memory();
+                (charged, memory) = (charged + core::mem::replace(&mut queue.charged, new), memory + new);
                 if let Some(conn) = self.connections[conn_slot].value.as_mut()
                     && conn.read_waiting
                 {
@@ -8084,7 +8172,7 @@ impl<P: PacketIo> Network<P> {
                 self.clear_empty_reader_slot(conn_slot);
             }
         }
-        Ok(())
+        Ok((charged, memory))
     }
 
     // =========================================================================
@@ -8209,6 +8297,7 @@ impl<P: PacketIo> Network<P> {
                 .as_deref_mut()
                 .unwrap()
                 .take_and_reset_active_rx_burst();
+            self.promise_unread(0);
             if release_len != 0 {
                 self.io.release_rx_burst(release_len);
             }

@@ -5836,6 +5836,7 @@ impl<P: PacketIo> Network<P> {
             }
         }
         self.reclaimed = reclaimed;
+        self.return_unread();
         if !self.time_wait_flows.due.is_empty() {
             self.maintain_time_wait_flows();
         }

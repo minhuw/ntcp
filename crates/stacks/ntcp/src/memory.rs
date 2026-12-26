@@ -210,6 +210,10 @@ pub(crate) struct Budget {
     charged: usize,
     sockets: usize,
     shared_counts: bool,
+    /// Room this owner sets aside until it charges the unread data at the end of the burst.
+    /// Other owners of a shared budget can still take that room. The promises can therefore
+    /// overshoot the limit by at most one burst per owner.
+    promised: u32,
     pressure_since: Option<Instant>,
     pressures: u64,
     pressure_ticks: u64,
@@ -222,6 +226,7 @@ impl Budget {
             charged: 0,
             sockets: 0,
             shared_counts: false,
+            promised: 0,
             pressure_since: None,
             pressures: 0,
             pressure_ticks: 0,
@@ -294,11 +299,12 @@ impl Budget {
     }
 
     pub(crate) fn allocated(&self) -> usize {
+        let own = self.promised as usize;
         if !self.shared_counts {
-            return self.charged;
+            return self.charged + own;
         }
         let s = self.share.as_ref().unwrap();
-        s.group.allocated.load(Ordering::Relaxed).saturating_add_signed(s.reserve)
+        s.group.allocated.load(Ordering::Relaxed).saturating_add_signed(s.reserve) + own
     }
 
     #[inline]
@@ -307,7 +313,13 @@ impl Budget {
             return 0;
         }
         let low = self.share.as_ref().map_or_else(own_low, |s| s.limits.low);
-        low.saturating_sub(self.charged)
+        low.saturating_sub(self.charged + self.promised as usize)
+    }
+
+    #[inline]
+    pub(crate) fn promise(&mut self, bytes: usize) {
+        debug_assert!(bytes <= u32::MAX as usize);
+        self.promised = bytes as u32;
     }
 
     pub(crate) fn sockets(&self) -> usize {

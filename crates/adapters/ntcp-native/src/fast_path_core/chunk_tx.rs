@@ -1326,9 +1326,11 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
     // The unread data goes first: the sync, which the flights bring along, needs all of it.
     if let Some(pending) = pending_rx && !pending.is_empty() {
         let mut frames = pending.drain_to_options();
-        match endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames, now) {
+        let charged = core::mem::take(&mut pending.charged);
+        match endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames, charged, now) {
             FastPathInjectOutcome::NoMemory => {
                 pending.restore_from_options(frames);
+                pending.charged = charged;
                 handoff.mark_pending(core_slot, false, false);
                 return HandoffOutcome::Blocked;
             }

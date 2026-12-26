@@ -3608,6 +3608,33 @@ impl Endpoint {
         self.budget.high(self.config.max_buffer_bytes).saturating_sub(self.budget.allocated())
     }
 
+    /// Keeps `bytes` of the budget for what a burst brings, in place of what was kept before, until
+    /// [`Self::fast_path_end_burst`] charges it. False if there isn't that much room.
+    #[inline]
+    pub fn fast_path_promise(&mut self, bytes: usize) -> bool {
+        self.budget.promise(bytes);
+        self.budget.allocated() <= self.budget.high(self.config.max_buffer_bytes)
+    }
+
+    /// Charge `new` unread octets in place of `old` and release this owner's promise. Other owners
+    /// sharing the budget may have taken the room in the meantime, so these charges can exceed the
+    /// limit by up to one burst per owner. The charge may take every connection off the fast path.
+    #[inline]
+    pub fn fast_path_end_burst(&mut self, old: usize, new: usize) {
+        let kept_waiting = !self.memory_waiters.is_empty() && self.first_waiter_lacks_room();
+        self.budget.promise(0);
+        if old != new { self.recharge(old, new); }
+        if kept_waiting { self.wake_memory_waiters(); }
+    }
+
+    /// Whether the budget is what the first waiting writer waits for, and not a chunk of the device.
+    #[cold]
+    #[inline(never)]
+    fn first_waiter_lacks_room(&self) -> bool {
+        let first = self.memory_waiters.iter().next().and_then(|index| self.slots[index].as_ref());
+        first.is_some_and(|slot| self.send_growth_fit(&slot.connection, 0).is_none())
+    }
+
     fn memory(&self) -> crate::BufferMemory {
         self.budget.memory(self.config.buffer_memory())
     }
@@ -13861,6 +13888,25 @@ mod memory_wait_tests {
         assert!(a.write(waiter, &long_data()) == Ok(room) && a.memory_waiters.contains(waiter.slot) && retry_at(&a, waiter).is_some());
         a.stop_memory_wait(waiter.slot);
         assert!(!a.memory_waiters.contains(waiter.slot) && retry_at(&a, waiter).is_none());
+
+        // 6) What a burst is promised is no room for writers. Its end wakes the one it kept waiting, and no other.
+        const FREE: usize = 1 << 20;
+        let (mut a, mut b, l) = endpoints();
+        let (waiter, _) = connect(&mut a, &mut b, l, 40017);
+        writable(&mut a, waiter);
+        a.config.max_buffer_bytes = a.buffer_bytes() + FREE;
+        assert!(!a.fast_path_promise(FREE + 1) && a.fast_path_promise(FREE) && a.buffer_room() == 0);
+        assert!(a.write(waiter, &[7; 9]) == Err(Error::WouldBlock.into()) && a.memory_waiters.contains(waiter.slot));
+        let before = a.buffer_bytes();
+        a.fast_path_end_burst(0, 100);
+        assert_eq!((a.buffer_bytes(), a.buffer_room()), (before + 100, FREE - 100));
+        assert!(a.memory_waiters.is_empty() && writable(&mut a, waiter));
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        assert!(a.write(waiter, &[7; 9]) == Err(Error::WouldBlock.into()));
+        a.config.max_buffer_bytes += FREE;
+        a.fast_path_promise(100);
+        a.fast_path_end_burst(0, 0);
+        assert!(a.memory_waiters.contains(waiter.slot) && !writable(&mut a, waiter));
     }
 }
 

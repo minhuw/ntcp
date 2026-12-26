@@ -328,6 +328,8 @@ pub(crate) struct PendingFastRx {
     pub(crate) frames: VecDeque<RxFrame>,
     pub(crate) bytes: usize,
     pub(crate) truesize: u32,
+    /// How much of `memory` the budget has been told of. What a burst brings is told at its end.
+    pub(crate) charged: usize,
     /// The connection's next read goes the long way, for what only a few reads have to look at (see
     /// `FastPathState::mark_long_read`).
     pub(crate) long_read: bool,
@@ -340,6 +342,12 @@ impl PendingFastRx {
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.frames.is_empty()
+    }
+    /// What it counts against the budget. The stack's queue counts no more for the same frames, so
+    /// handing them over doesn't raise the charge.
+    #[inline(always)]
+    pub(crate) fn memory(&self) -> usize {
+        self.truesize as usize + self.frames.len() * ntcp::FAST_PATH_RX_ENTRY_TRUESIZE
     }
     #[inline(always)]
     pub(crate) fn push_back(&mut self, frame: RxFrame) {

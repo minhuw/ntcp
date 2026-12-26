@@ -5,6 +5,8 @@ pub const FAST_PATH_NONE_U16: u16 = u16::MAX;
 pub const FAST_PATH_MAX_PIPE_FLIGHT: u16 = 1024;
 pub(crate) const FAST_PATH_RETX_SLOT_BYTES: u16 = 1460;
 pub const FAST_PATH_MIN_RTT_COLD: u16 = u16::MAX;
+/// What an unread frame counts beside its truesize, in the adapter as in the stack's own queue.
+pub const FAST_PATH_RX_ENTRY_TRUESIZE: usize = crate::rx_queue::RX_ENTRY_TRUESIZE;
 
 #[inline(always)]
 pub(crate) const fn fast_path_allows_gso_flights(eff_mss: u16, max_payload_per_flight: u16) -> bool {
@@ -253,7 +255,7 @@ macro_rules! reason_enum {
 
 reason_enum! {
     /// Structured fallback reason for `Endpoint::fast_path_rx_accept_pipelined`.
-    pub enum FastPathRxFallbackReason(15) {
+    pub enum FastPathRxFallbackReason(16) {
         SlotNotFast = 0 => "slot_not_fast",
         TupleMismatch = 1 => "tuple_mismatch",
         HeaderFlagsOrOptions = 2 => "header_flags_or_options",
@@ -269,6 +271,7 @@ reason_enum! {
         AdaptiveAckImmediate = 12 => "adaptive_ack_immediate",
         RttRangeOrClock = 13 => "rtt_range_or_clock",
         DelayedAckThreshold = 14 => "delayed_ack_threshold",
+        NoMemory = 15 => "no_memory",
     }
 }
 
@@ -3313,19 +3316,29 @@ impl Endpoint {
         FastPathInjectOutcome::Contradiction
     }
 
-    /// Appends `frames`, which the adapter holds unread, to the unread data of `slot`. It comes before
+    /// What the adapter holds unread of a connection counts against the budget, as in the stack's own
+    /// queue: `new` octets by now, `old` of them already. It is never refused, because it is
+    /// acknowledged: room was asked for with [`Self::fast_path_promise`] before that.
+    pub fn fast_path_charge_unread(&mut self, old: usize, new: usize) { self.recharge(old, new); }
+
+    /// Appends `frames`, which the adapter holds unread and has charged `charged` octets for, to the
+    /// unread data of `slot`. Their charge goes along. It comes before
     /// the flights and the sync, which need the queue to reach the fast `rcv_nxt`; the connection
-    /// itself stays where it is, or is parked if there is no memory.
+    /// itself stays where it is, or is parked if there is no memory, and then the charge stays, too.
     #[cold]
     #[inline(never)]
     pub fn fast_path_inject_unread_rx_batch(
         &mut self,
         slot: u32,
         frames: &mut [Option<crate::RxFrame>],
+        charged: usize,
         now: Instant,
     ) -> FastPathInjectOutcome {
         let idx = slot as usize;
-        if frames.is_empty() || self.fast_path_slot_is_closed(slot) { return FastPathInjectOutcome::Done; }
+        if frames.is_empty() || self.fast_path_slot_is_closed(slot) {
+            self.recharge(charged, 0);
+            return FastPathInjectOutcome::Done;
+        }
         let _ = self.clock(now.max(self.now));
         let hot = self.hot_fast_path[idx];
         let live = (hot.fast_ok() || self.fast_path_cold_meta[idx].sync_pending).then(|| {
@@ -3342,6 +3355,7 @@ impl Endpoint {
         if connection.read_closed() {
             // As on the general path (RFC 9293, SHLD-3).
             self.fast_path_abort_unread(idx, crate::DropReason::TcpAbortOnData);
+            self.recharge(charged, 0);
             return FastPathInjectOutcome::Done;
         }
         match connection.fast_path_inject_unread_rx_batch(frames, live) {
@@ -3353,7 +3367,8 @@ impl Endpoint {
                     (meta.enter_rcv_nxt, meta.rx_wrap_hi) = (hot.rcv_nxt, 0);
                     self.events.push(idx);
                 }
-                if let Some((old, new)) = charge { self.recharge(old, new); }
+                let (old, new) = charge.unwrap_or((0, 0));
+                self.recharge(old + charged, new);
                 if live.is_none() { self.refresh(idx); }
                 FastPathInjectOutcome::Done
             }
@@ -3363,6 +3378,7 @@ impl Endpoint {
             }
             Err(FastPathAppendError::Contradiction) => {
                 self.fast_path_abort_unread(idx, crate::DropReason::FastPathRxRewind);
+                self.recharge(charged, 0);
                 FastPathInjectOutcome::Contradiction
             }
         }
@@ -5149,7 +5165,7 @@ mod tests {
         assert_eq!((srv.fast_path_sync_pending, srv.acknowledged(sid_a).unwrap()), (1, 32));
         assert!(!srv.fast_path_promote_timeout(slot_a, now + 50_000));
         let mut unread: Vec<_> = (0..2).map(|_| Some(crate::RxFrame::copy_from_slice(b"pipe"))).collect();
-        assert!(srv.fast_path_inject_unread_rx_batch(slot_a, &mut unread, now) == FastPathInjectOutcome::Done && unread[0].is_none());
+        assert!(srv.fast_path_inject_unread_rx_batch(slot_a, &mut unread, 0, now) == FastPathInjectOutcome::Done && unread[0].is_none());
         assert_eq!(srv.fast_path_unread(slot_a), 8);
         assert_eq!((srv.fast_path_invalidate_slot(slot_a), srv.fast_path_egress_armed, srv.fast_path_sync_pending, srv.acknowledged(sid_a).unwrap()), (None, 0, 1, 32));
         now += 50_000;
@@ -5295,7 +5311,7 @@ mod tests {
         let tx_insts: Vec<Instant> = fx.meta().pipe_flights.iter().map(|m| m.tx_instant).collect();
         let slices: Vec<_> = (0..32).map(|k| flight(ends[992 + k].wrapping_sub(64), ends[992 + k], tx_insts[k], &payloads[k], 0)).collect();
         assert!(fx.srv.fast_path_inject_flights(fx.slot, &slices) == Done && !fx.hot().fast_ok() && !fx.hot().has_flight());
-        assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t), Done);
+        assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, 0, fx.t), Done);
         assert!(unread.iter().all(Option::is_none));
         assert_eq!((fx.conn().fast_path_test_pipe_state().2, fx.conn().fast_path_test_pipe_state().3), (32 * 64, 32));
         let mut got = [0u8; 256];
@@ -7340,7 +7356,7 @@ mod tests {
             let before = fx.conn().fast_path_test_measured();
             assert_eq!(before.0, 536, "{case}");
             let mut unread: Vec<_> = unread.into_iter().map(Some).collect();
-            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t), Done, "{case}");
+            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, 0, fx.t), Done, "{case}");
             assert_eq!(fx.conn().fast_path_test_measured(), expected.unwrap_or(before), "{case}");
         }
     }
@@ -7458,7 +7474,7 @@ mod tests {
 
                 // The append alone moves nobody, and what is unread can be read at once.
                 let charged = fx.srv.buffer_bytes();
-                assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(&[b"second ", b"third, "]), fx.t), Done);
+                assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(&[b"second ", b"third, "]), 0, fx.t), Done);
                 assert_eq!((fx.hot().fast_ok(), fx.srv.fast_path_slot_sync_pending(fx.slot)), (!parked, parked));
                 assert!(fx.srv.buffer_bytes() > charged && fx.srv.fast_path_unread(fx.slot) == 20);
                 let mut got = [0u8; 64];
@@ -7500,11 +7516,11 @@ mod tests {
                 fx.conn().fast_path_test_window_state().1, fx.srv.buffer_bytes(), fx.meta().enter_rcv_nxt,
             );
             let before = state(&fx);
-            let refused = crate::allocation_tests::fail_after(0, || fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t));
+            let refused = crate::allocation_tests::fail_after(0, || fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, 0, fx.t));
             assert_eq!(refused, NoMemory, "over unread data: {over_unread}");
             assert!(fx.srv.fast_path_slot_sync_pending(fx.slot) && unread.iter().all(Option::is_some));
             assert_eq!(state(&fx), before);
-            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, fx.t), Done);
+            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, 0, fx.t), Done);
             assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done && !fx.srv.fast_path_slot_sync_pending(fx.slot));
             let mut got = [0u8; 16];
             let n = fx.srv.read(fx.sid, &mut got).unwrap();
@@ -7519,7 +7535,7 @@ mod tests {
             fx.t += 100;
             assert!(matches!(fx.rx_data(b"second"), FastPathPipeRxOutcome::FastData { .. }));
             let (_, end, _) = fx.tx(64);
-            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(parts), fx.t), Contradiction);
+            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(parts), 0, fx.t), Contradiction);
             assert!(fx.srv.fast_path_slot_is_closed(fx.slot) && !fx.hot().fast_ok() && !fx.hot().has_flight() && fx.srv.fast_path_live == 0);
             assert_eq!(fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind], 1);
             let rst = drain_tx(&mut fx.srv, fx.t + 10).into_iter().find_map(|(ip, b)| {
@@ -7527,7 +7543,7 @@ mod tests {
             });
             assert_eq!(rst, Some(end));
             // It is over, so whatever comes now is dropped.
-            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(parts), fx.t), Done);
+            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(parts), 0, fx.t), Done);
         }
     }
 
@@ -7541,7 +7557,7 @@ mod tests {
         let ts = fx.ts_opt();
         fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, ts, b"newer")).unwrap();
         assert_eq!(fx.srv.stream_state(fx.sid).unwrap().readable_bytes(), 5);
-        assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(&[b"older"]), fx.t), FastPathInjectOutcome::Contradiction);
+        assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut frames(&[b"older"]), 0, fx.t), FastPathInjectOutcome::Contradiction);
         assert_eq!(fx.srv.drop_counts()[crate::DropReason::FastPathRxRewind], 1);
         assert_eq!(fx.srv.stream_state(fx.sid).unwrap().readable_bytes(), 0, "the application reads past a gap");
     }

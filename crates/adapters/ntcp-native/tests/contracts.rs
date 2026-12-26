@@ -475,7 +475,8 @@ fn a_blocked_way_off_the_fast_path_makes_unread_data_due_no_second_time() {
         held
     };
     let held = run(None);
-    assert_eq!(run(Some(held + 512)), held);
+    // Room for a burst, which asks for the most its segments may take, but not for a chunk.
+    assert_eq!(run(Some(held + 2_048)), held);
 }
 
 /// A write is refused for want of room for its timestamps, and `drain_timestamps` makes room. That is due whatever
