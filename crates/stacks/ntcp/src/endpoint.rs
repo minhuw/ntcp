@@ -1261,6 +1261,8 @@ pub(crate) struct Slot {
     cookie_iss: Option<u32>,
     pending_cookie_bucket: u32,
     pending_cookie_next: u32,
+    // Position in the listener's children, valid while listener is set.
+    pub(crate) child_at: u32,
     cookie_min_send_budget: u16,
     passive_irs: u32,
     receive_authority: Option<ListenerId>,
@@ -4274,6 +4276,7 @@ impl Endpoint {
             cookie_iss: None,
             pending_cookie_bucket: CONSUMED_NONE,
             pending_cookie_next: CONSUMED_NONE,
+            child_at: 0,
             cookie_min_send_budget: 0,
             passive_irs: 0,
             received_ipv4_options: None,
@@ -4291,6 +4294,7 @@ impl Endpoint {
         if let Some(parent) = listener {
             let children = &mut self.listeners[parent.slot].as_mut().unwrap().children;
             debug_assert!(children.len() < children.capacity());
+            self.slots[index].as_mut().unwrap().child_at = children.len() as u32;
             children.push(id);
         }
         self.refresh(index);
@@ -5091,16 +5095,24 @@ impl Endpoint {
         self.connect(now, local, remote)
     }
 
-    fn unlink_child(&mut self, parent: ListenerId, id: ConnectionId) {
+    fn unlink_child(&mut self, parent: ListenerId, id: ConnectionId, at: u32, waits: bool) {
         self.unlink_pending_cookie(id.slot);
         if self.listener_generations[parent.slot] != parent.generation {
             return;
         }
         if let Some(listener) = self.listeners[parent.slot].as_mut() {
-            if let Some(pos) = listener.children.iter().position(|child| *child == id) {
+            let pos = at as usize;
+            let child = listener.children.get(pos);
+            debug_assert_eq!(child, Some(&id));
+            if child == Some(&id) {
                 listener.children.swap_remove(pos);
+                if let Some(moved) = listener.children.get(pos) {
+                    self.slots[moved.slot].as_mut().unwrap().child_at = at;
+                }
             }
-            listener.pending.retain(|child| *child != id);
+            if waits {
+                listener.pending.retain(|child| *child != id);
+            }
         }
         self.note_listener_syn_queue_change(parent.slot);
     }
@@ -5126,7 +5138,7 @@ impl Endpoint {
             self.tuples.remove(self.hash(tuple), tuple, index);
         }
         if let Some(parent) = slot.listener {
-            self.unlink_child(parent, id);
+            self.unlink_child(parent, id, slot.child_at, slot.accepted_ready);
         }
         self.output.remove(index);
         self.events.remove(index);
@@ -5465,7 +5477,7 @@ impl Endpoint {
             return;
         }
         if failed_child {
-            self.unlink_child(parent.unwrap(), self.id(index));
+            self.unlink_child(parent.unwrap(), self.id(index), slot.child_at, slot.accepted_ready);
             let slot = self.slots[index].as_mut().unwrap();
             slot.listener = None;
             slot.released = true;
@@ -5501,7 +5513,8 @@ impl Endpoint {
 
     pub fn accept(&mut self, listener: ListenerId) -> Result<ConnectionId, EndpointError> {
         let id = self.listener_mut(listener)?.pending.pop_front().ok_or(Error::WouldBlock)?;
-        self.unlink_child(listener, id);
+        let at = self.slots[id.slot].as_ref().unwrap().child_at;
+        self.unlink_child(listener, id, at, false);
         self.slots[id.slot].as_mut().unwrap().listener = None;
         self.refresh(id.slot);
         Ok(id)
@@ -9325,13 +9338,14 @@ impl Endpoint {
             slot.connection.discard_receive();
         }
         let parent = slot.listener.take();
+        let (at, waits) = (slot.child_at, slot.accepted_ready);
         slot.released = true;
         self.events.remove(id.slot);
         // A released connection writes no more.
         self.stop_memory_wait(id.slot);
         self.uncharge(charge);
         if let Some(parent) = parent {
-            self.unlink_child(parent, id);
+            self.unlink_child(parent, id, at, waits);
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.5
         //# Delete the

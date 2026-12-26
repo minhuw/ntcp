@@ -32,6 +32,37 @@ impl Passive {
 }
 
 #[test]
+fn accept_takes_the_oldest_whoever_left_before() {
+    let half_open = [40002, 40004];
+    for leaving in 40000..=40005 {
+        let mut p = Passive::new(false, 8, false);
+        let mut waiting = Vec::new();
+        let mut remaining = Vec::new();
+        for port in 40000..=40005 {
+            let complete = !half_open.contains(&port);
+            let id = p.connect(port, 0, complete, false, &[]);
+            if port == leaving { continue; }
+            if complete { waiting.push(id); } else { remaining.push(id); }
+        }
+        let id = p.e.connection_id(p.tuple(leaving)).unwrap();
+        p.reset(leaving, 1, 0);
+        if !half_open.contains(&leaving) { p.e.release(id).unwrap(); }
+        packets(&mut p.e, 1);
+
+        let mut waiting = waiting.into_iter();
+        loop {
+            // The children's places are 0, 1, 2 and so on: none is missing, none is taken twice.
+            let mut places: Vec<_> = p.e.slots.iter().flatten().filter(|slot| slot.listener == Some(p.l)).map(|slot| slot.child_at).collect();
+            places.sort_unstable();
+            assert!(places.iter().copied().eq(0..(waiting.len() + remaining.len()) as u32));
+            let Some(expected) = waiting.next() else { break };
+            assert_eq!(p.e.accept(p.l).unwrap(), expected);
+        }
+        assert_eq!(p.e.accept(p.l), Err(Error::WouldBlock.into()));
+    }
+}
+
+#[test]
 fn accept_queue_reset_preserves_terminal_data_backlog_close_and_reservations() {
     for v6 in [false, true] {
         for tfo in [false, true] { for size in [0, 10] { for accept_first in [false, true] {
