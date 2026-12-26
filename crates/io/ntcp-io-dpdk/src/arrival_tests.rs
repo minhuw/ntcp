@@ -27,6 +27,8 @@ pub(super) unsafe fn ring_test(port: u16, new_io: impl Fn() -> Dpdk) {
         assert_eq!(ntcp_test_available(), 1023);
         network_logs_stamps_and_counts_flushes(new_io());
         assert_eq!(ntcp_test_available(), 1023);
+        what_waits_is_flushed_before_an_aggregate(new_io());
+        assert_eq!(ntcp_test_available(), 1023);
         ntcp_test_tx_burst_spy_remove(port);
     }
 }
@@ -149,9 +151,10 @@ unsafe fn each_way_out_counts_a_flush(mut io: Dpdk) {
 struct Pair { net: NetPair, server: ConnId, reader: ArrivalReader, now: u64, stamp: u64, injected: Vec<Option<u32>> }
 
 impl Pair {
-    unsafe fn new(mut io: Dpdk) -> Self {
+    unsafe fn new(mut io: Dpdk, autocorking: bool) -> Self {
         io.enable_arrival_stamps(CLOCK).unwrap();
-        let configs = (net_cfg("10.76.0.1", 1, None, false), net_cfg("10.76.0.2", 2, None, false));
+        let mut configs = (net_cfg("10.76.0.1", 1, None, false), net_cfg("10.76.0.2", 2, None, false));
+        configs.0.tcp.autocorking = autocorking;
         let mut net = NetPair::new(io, configs.0, configs.1, "10.76.0.2", 9000, (1, 2), false);
         assert!(net.a.fast_path_supported());
         let ring: &'static [AtomicU64] = Box::leak((0..256).map(|_| AtomicU64::new(0)).collect());
@@ -247,7 +250,7 @@ impl Pair {
 }
 
 unsafe fn network_logs_stamps_and_counts_flushes(io: Dpdk) {
-    let mut p = unsafe { Pair::new(io) };
+    let mut p = unsafe { Pair::new(io, true) };
     // Frames that the fast path takes, a stamped burst and one without stamps.
     let unstamped = p.net.a.arrival_counts().unstamped;
     p.request(&[b"one", b"two", b"three"], true);
@@ -289,6 +292,32 @@ unsafe fn network_logs_stamps_and_counts_flushes(io: Dpdk) {
     let packets = (p.net.a.backend().tx_burst_packets() - sent) as usize;
     assert!(packets > RING_SLOTS);
     assert_eq!(flushes as usize, packets.div_ceil(RING_SLOTS));
+    let now = p.now + 30_000_000;
+    p.net.drain_residual(now, BUDGET, true);
+}
+
+/// While a frame of the burst is unread, a reply waits in the stage. A large one goes out as an
+/// aggregate, another way to the device, so the fast path flushes what waits before it.
+unsafe fn what_waits_is_flushed_before_an_aggregate(mut io: Dpdk) {
+    (io.tso, io.tso_psh) = (Some(TsoConfig { mtu: 1500, room: 128, max_descriptors: 512 }), true);
+    let mut p = unsafe { Pair::new(io, false) };
+    let client = p.net.client;
+    p.request(&[b"one", b"two", b"three"], true);
+    p.drive();
+    assert_eq!(p.net.a.try_read_len(client, &mut [0; 3]).unwrap(), 3);
+    let packets = p.net.a.backend().tx_burst_packets();
+    assert_eq!(p.flushes(|p| { p.net.a.write_turn(client, b"small", true, || p.now).unwrap(); }), 0);
+    assert_eq!(p.net.a.backend().tx_staged(), 1);
+    // The aggregate waits, too.
+    let large = [8; 2 * 1448];
+    assert_eq!(p.net.a.try_write(client, &large, WriteOptions::default()).unwrap().accepted, large.len());
+    assert_eq!(p.flushes(|p| assert_eq!(p.net.a.push(client, p.now).unwrap().transmitted, 2)), 1);
+    assert_eq!((p.net.a.backend().tx_burst_packets() - packets, p.net.a.backend().tx_staged()), (1, 1));
+    assert_eq!(p.read(), b"twothree");
+    assert_eq!(p.flushes(Pair::drive), 1);
+    let stats = p.net.a.fast_path_stats();
+    assert_eq!((stats.active_flows, stats.exits), (1, [0; 14]), "all on the fast path");
+    p.answer();
     let now = p.now + 30_000_000;
     p.net.drain_residual(now, BUDGET, true);
 }
