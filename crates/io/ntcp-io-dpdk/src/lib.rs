@@ -16,6 +16,20 @@
 //! hugepage memory on the device's NUMA socket (`-m`/`--socket-mem`, or the
 //! hugepages reserved) besides its own.
 //!
+//! Transmit chunks come out of EAL's memory as well, 64 KiB each: what a
+//! Network writes lies in them until the peer acknowledges it. They can take
+//! more than `tcp.max_buffer_bytes` for each Network, as one octet keeps its
+//! whole chunk. They come from the NUMA socket that the Network's thread is
+//! pinned to, not the device's, and from the others once that one has none
+//! left. EAL adds hugepages as they are needed, so `-m` and `--socket-mem`
+//! alone don't cap them. A `--socket-limit` for every socket does, or `-m`
+//! together with `--legacy-mem` or `--no-huge`, and so do the hugepages
+//! reserved. If EAL has no memory left, writes of more than a segment wait
+//! until a chunk comes back (`try_write_shared` needs none), and beside busy
+//! senders such replies can come late or not at all. If the device fails the
+//! check for zero copy (`HostedQueue::zero_copy_error`), chunks come from the
+//! ordinary heap instead.
+//!
 //! Received frames: `Dpdk::receive_frame` hands the mbuf itself over (one
 //! segment of the queue's own pool), released back to the pool from any
 //! thread when the frame drops, also after the adapter and its queue have
