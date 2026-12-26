@@ -620,6 +620,27 @@ fn reserved_delayed_acceptance_time_validation_mtu_advances_and_pacing() {
     }
 }
 
+/// A peer that doesn't answer, on a device that refuses every other frame. Each refusal puts off the timeout of
+/// the application, but not R2. If that timeout is the longer one R2 is raised to it, so the connection still ends.
+#[test]
+fn a_connection_on_a_refusing_device_ends_at_the_longer_timeout_of_the_application() {
+    for (own, end) in [(None, 300_000_001), (Some(600_000_000), 600_000_001)] {
+        let (mut a, _b, id, _) = pair();
+        a.set_application_timeout(id, own).unwrap();
+        a.write(id, &[7; 500]).unwrap();
+        let (mut bytes, mut now, mut refuse) = ([0; 2048], 1, true);
+        while { a.on_timeout(now, 16).unwrap(); a.state(id) == Ok(State::Established) } {
+            while let (PollTransmit { packet: Some(_), .. }, Some(attempt)) = a.poll_reserved_transmit(now, &mut bytes, 16).unwrap() {
+                assert!(if refuse { a.discard_unsubmitted(now, attempt, None, DropReason::BackendRefused) } else { a.accept_transmit(now, attempt) }.unwrap());
+                refuse = !refuse;
+            }
+            now = a.next_deadline().unwrap();
+            assert!(now < 2_000_000_000, "own timeout {own:?}");
+        }
+        assert_eq!((now, a.close_reason(id)), (end, Ok(Some(crate::CloseReason::TimedOut))), "own timeout {own:?}");
+    }
+}
+
 #[test]
 fn pool_two_flows_full_budget_timers_repair_stateless_and_listener() {
     let mut bytes = [0; 2048];

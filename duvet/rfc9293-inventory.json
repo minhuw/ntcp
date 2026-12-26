@@ -2212,7 +2212,7 @@
       "section": "3.8.3",
       "quote": "(a) There are two thresholds R1 and R2 measuring the amount of retransmission that has occurred for the same segment. R1 and R2 might be measured in time units or as a count of retransmissions (with the current RTO and corresponding backoffs as a conversion factor, if needed).",
       "status": "covered",
-      "reason": "Connection tracks R1 as a consecutive retransmission count (consecutive_timeouts == 3) and R2 in time units (user_timeout_us, defaulting to 300 s and floored at 180 s during handshake), verified for both SYN and data in syn_and_data_failures_warn_before_default_r2_expires.",
+      "reason": "Connection tracks R1 as a consecutive retransmission count (consecutive_timeouts == 3) and R2 in time units (user_timeout_us, defaulting to 300 s and floored at 180 s during handshake; the default gives way to a timeout of the application, see 9293-3.8.3-must-21), verified for both SYN and data in syn_and_data_failures_warn_before_default_r2_expires.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if self.consecutive_timeouts == 3 {",
@@ -2248,7 +2248,7 @@
       "section": "3.8.3",
       "quote": "(d) An application MUST (MUST-21) be able to set the value for R2 for a particular connection.",
       "status": "covered",
-      "reason": "Preserved existing MUST-21 obligation and source/test annotations. Connection::set_user_timeout and Endpoint::set_user_timeout configure per-connection R2 (rejecting 0 as InvalidArgument). That holds once the application has closed the connection, too: what somebody has set, with set_user_timeout, as user_timeout_us in the configuration or with set_application_timeout, takes the place of the 102 s of end_orphan (what_moves_the_end_of_an_orphan).",
+      "reason": "Connection::set_user_timeout and Endpoint::set_user_timeout configure per-connection R2 (rejecting 0 as InvalidArgument), and user_timeout_us in the configuration that of all connections. An application of ntcp-socket sets R2 with TCP_USER_TIMEOUT (Endpoint::set_application_timeout), which takes the place of the default of 300 s, shorter or longer (Connection::user_timeout, a_timeout_of_the_application_takes_the_place_of_the_default). If both are set, the earlier one counts. In the handshake it only shortens R2, as in Linux. All of that holds once the application has closed the connection, too: what somebody has set, with set_user_timeout, as user_timeout_us in the configuration or with set_application_timeout, takes the place of the 102 s of end_orphan (what_moves_the_end_of_an_orphan).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::pub(crate) fn set_user_timeout(",
@@ -2329,7 +2329,7 @@
       "section": "3.8.3",
       "quote": "However, the values of R1 and R2 may be different for SYN and data segments.",
       "status": "covered",
-      "reason": "Connection::user_timeout applies a 180 s floor specifically during handshake while honoring per-connection user_timeout_us for data segments (and set_handshake_retransmission_limit permits an explicit SYN limit), verified in handshake_minimum_timeout_warning_and_fresh_app_clock.",
+      "reason": "Connection::user_timeout applies a 180 s floor specifically during handshake while honoring per-connection user_timeout_us for data segments (and set_handshake_retransmission_limit permits an explicit SYN limit), verified in handshake_minimum_timeout_warning_and_fresh_app_clock. A timeout of the application that is longer than the default raises R2 for data segments only (a_timeout_of_the_application_takes_the_place_of_the_default).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn user_timeout(&self) -> u64 {",

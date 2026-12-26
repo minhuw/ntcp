@@ -303,8 +303,8 @@ fn a_lingering_close_has_its_time_and_the_connection_ends_after_it() {
         (150, 0, true, None, 150_000, 162_200),
         (150, 0, true, Some(400), 150_000, 242_200), (150, 0, false, Some(400), 150_000, 182_200),
         (10, 0, true, None, 10_000, 102_200),
-        // What holds whether somebody waits or not: 300 s without an answer, and the application's own timeout.
-        (400, 0, true, None, 300_000, 300_000), (150, 60, true, None, 60_000, 60_000),
+        // What holds whether somebody waits or not: 300 s without an answer, or the application's own timeout.
+        (400, 0, true, None, 300_000, 300_000), (150, 60, true, None, 60_000, 60_000), (400, 600, true, None, 400_000, 600_000),
         (0, 0, true, None, 0, 102_200), (0, 0, true, Some(400), 0, 62_200),
     ] {
         let user_timeout = Op::Set(IPPROTO_TCP, TCP_USER_TIMEOUT, user * 1_000);
@@ -319,6 +319,38 @@ fn a_lingering_close_has_its_time_and_the_connection_ends_after_it() {
             if came_back.is_some() && ended.is_some() { break; }
         }
         assert_eq!((came_back, ended), (Some(back), Some(gone)), "SO_LINGER {linger}, TCP_USER_TIMEOUT {user}, in flight {flying}, closed for {closed_for:?}");
+    }
+}
+
+/// TCP_USER_TIMEOUT below and above the 300 s that hold without it. On an open connection it takes their place,
+/// whether the window is closed or not, and whether the peer answers or not. A connect() it only shortens.
+#[test]
+fn user_timeout_raises_and_lowers_the_time_of_an_open_socket_but_only_lowers_that_of_a_connect() {
+    // Seconds, 0 for none. Then after how many the socket reports ETIMEDOUT.
+    for (user, silent, closed_and_silent, closed_and_answered, connect) in [
+        (0, Some(300_000), Some(300_200), None, 300_000), (60, Some(60_000), Some(60_000), Some(60_000), 60_000),
+        (600, Some(600_000), Some(600_000), Some(600_000), 300_000),
+    ] {
+        let option = Op::Set(IPPROTO_TCP, TCP_USER_TIMEOUT, user * 1_000);
+        for (flying, answers, at) in [(true, false, silent), (true, true, closed_and_answered), (false, false, closed_and_silent), (false, true, closed_and_answered)] {
+            let mut s = Stuck::new(flying, answers, core::slice::from_ref(&option));
+            let ended = (0..1_000_000).step_by(200).find(|_| s.tick());
+            assert_eq!(ended, at, "TCP_USER_TIMEOUT {user}, in flight {flying}, answers {answers}");
+            let error = s.a.owner.execute(s.socket, Op::Get(SOL_SOCKET, SO_ERROR)).unwrap().value;
+            assert_eq!(error, if ended.is_some() { ETIMEDOUT } else { 0 });
+        }
+        let clocks = VirtualClocks::default_virtual();
+        let mut a = Node::ipv4(2, clocks.clone());
+        let c = a.socket(SOCK_NONBLOCK);
+        a.owner.execute(c, option).unwrap();
+        assert_eq!(a.owner.execute(c, Op::Connect("10.73.0.3:8080".parse().unwrap())).unwrap_err(), EINPROGRESS);
+        let ended = (0..1_000_000).step_by(200).find(|_| {
+            a.step();
+            a.drain_sent_ips();
+            clocks.advance_all_us(200_000);
+            a.owner.execute(c, Op::Get(SOL_SOCKET, SO_ERROR)).unwrap().value == ETIMEDOUT
+        });
+        assert_eq!(ended, Some(connect), "TCP_USER_TIMEOUT {user}, connect()");
     }
 }
 

@@ -409,6 +409,59 @@ fn an_orphan_is_kept_for_100_s() {
     assert_eq!((b.now, b.close_reason()), (300_000_010, Some(CloseReason::TimedOut)));
 }
 
+/// When a connection ends whose peer takes nothing, while the application still holds it. By default that is
+/// after 300 s without an answer (R2), and never while the peer answers. A timeout of the application
+/// (TCP_USER_TIMEOUT) takes the place of the default, shorter or longer, and counts whatever the peer says.
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+//= type=test
+//= reason=By its own timeout, below and above the default. In the handshake that only shortens R2, as in Linux.
+//# (d) An application MUST (MUST-21) be able to set the value for R2 for a
+//# particular connection.
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+//= type=test
+//# However, the values of R1 and R2 may be different for SYN and data
+//# segments.
+fn a_timeout_of_the_application_takes_the_place_of_the_default() {
+    const S: Instant = 1_000_000;
+    let end = |a: &Connection| a.close_reason().map(|reason| (a.now, reason));
+    // If somebody has set R2 as well, also to the value of the default, the earlier of the two counts.
+    for (r2, own, silent, answered) in [
+        (None, None, 300, None), (None, Some(60), 60, Some(60)), (None, Some(299), 299, Some(299)), (None, Some(600), 600, Some(600)),
+        (Some(300), Some(600), 300, Some(600)), (Some(400), Some(600), 400, Some(600)), (Some(600), Some(400), 400, Some(400)),
+    ] {
+        for (peer, sent) in [(Vanished, true), (Vanished, false), (Says(0), true), (Says(0), false), (Says(1), true)] {
+            let (mut a, una) = left_behind(500, sent, 200_000, |_| Ok(()));
+            if let Some(r2) = r2 { a.set_user_timeout(r2 * S).unwrap(); }
+            a.set_application_timeout(own.map(|own| own * S)).unwrap();
+            // One that is parked on the fast path takes its end from the same limits.
+            assert_eq!(a.fast_path_parked_end(Some(40), 40), Some(40 + silent * S));
+            play(&mut a, una, peer, 2_000 * S);
+            let at = if let Vanished = peer { Some(silent) } else { answered };
+            // Behind a closed window R2 counts from the first probe that brought no answer.
+            let from = if matches!(peer, Vanished) && !sent && own != at { 200_040 } else { 40 };
+            assert_eq!(end(&a), at.map(|at| (from + at * S, CloseReason::TimedOut)), "{peer:?}, sent {sent}, R2 {r2:?}, own {own:?}");
+        }
+    }
+    // The default is back once the application has taken its timeout back.
+    let (mut a, una) = left_behind(500, true, 200_000, |_| Ok(()));
+    a.set_application_timeout(Some(600 * S)).unwrap(); a.set_application_timeout(None).unwrap(); play(&mut a, una, Vanished, 2_000 * S);
+    assert_eq!(end(&a), Some((40 + 300 * S, CloseReason::TimedOut)));
+    // A SYN has an R2 of its own, which only a shorter timeout moves. FIN-WAIT-2 waits for no acknowledgment.
+    for (own, handshake) in [(None, 300), (Some(60), 60), (Some(600), 300)] {
+        let own = own.map(|own| own * S);
+        let mut a = Connection::active(tuple(), config(1_000, 1_000), 100, 0).unwrap(); a.set_application_timeout(own).unwrap();
+        let syn = packet(&mut a, 0); play(&mut a, Seq(100), Vanished, 2_000 * S);
+        assert_eq!(end(&a), Some((handshake * S, CloseReason::TimedOut)), "SYN-SENT, own {own:?}");
+        let mut b = Connection::passive(reverse(tuple()), config(1_000, 1_000), 900, 10, &seg_a(&syn)).unwrap(); b.set_application_timeout(own).unwrap();
+        play(&mut b, Seq(900), Vanished, 2_000 * S);
+        assert_eq!(end(&b), Some((10 + handshake * S, CloseReason::TimedOut)), "SYN-RECEIVED, own {own:?}");
+        let (mut a, una) = left_behind(0, true, 200_000, Connection::shutdown); a.set_application_timeout(own).unwrap(); packet(&mut a, 40);
+        ack_a(&mut a, 40, una.wrapping_add(1), 1_000); assert_eq!(a.state(), State::FinWait2); play(&mut a, una, Vanished, 2_000 * S);
+        assert_eq!(end(&a), Some((40 + 300 * S, CloseReason::TimedOut)), "FIN-WAIT-2, own {own:?}");
+    }
+}
+
 /// What moves the end of an orphan: the peer takes something, a late close, a flush, somebody who still waits
 /// for the close, and a limit that somebody has set, the application's own timeout (TCP_USER_TIMEOUT) or R2.
 #[test]
@@ -469,11 +522,10 @@ fn what_moves_the_end_of_an_orphan() {
         assert_eq!(a.close_reason(), matches!(peer, Vanished).then_some(CloseReason::TimedOut), "{peer:?}, sent {sent}");
     }
     // The application's own timeout counts if it's shorter, and with something in flight also if it's longer.
-    // A peer that doesn't answer is given up after 300 s at the latest, as without a close.
     for (peer, sent, timeout, at) in [
         (Says(0), true, 60_000_000, None), (Says(0), false, 60_000_000, None), (Vanished, true, 60_000_000, None),
         (Says(0), true, 600_000_000, None), (Says(0), false, 600_000_000, Some(342_200_040)),
-        (Vanished, true, 200_000_000, None), (Vanished, true, 600_000_000, Some(300_000_040)),
+        (Vanished, true, 200_000_000, None), (Vanished, true, 600_000_000, None), (Vanished, false, 600_000_000, Some(342_200_040)),
     ] {
         let (mut a, una) = left_behind(500, sent, rto, Connection::close); a.set_application_timeout(Some(timeout)).unwrap();
         let own = a.application_deadline().unwrap(); assert!(own - timeout <= 40); play(&mut a, una, peer, 2_000_000_000);

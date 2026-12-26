@@ -1303,7 +1303,8 @@ pub(crate) struct ConnectionCold {
     orphan_waits: Option<(Instant, u64, bool)>,
     /// Whether a timeout has found it an orphan already.
     orphan_asked: bool,
-    /// Whether somebody has set R2, `user_timeout_us`. Its default gives way to the limits of `end_orphan`.
+    /// Whether somebody has set R2, `user_timeout_us`. Its default gives way to a longer timeout of the
+    /// application, and to the limits of `end_orphan`.
     r2_set: bool,
     /// See `Endpoint::set_lingering`.
     pub(crate) lingering: bool,
@@ -8062,13 +8063,19 @@ impl Connection {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
     //# However, the values of R1 and R2 may be different for SYN and data
     //# segments.
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
+    //= reason=The default of R2 gives way to a longer timeout of the application (TCP_USER_TIMEOUT), which ends the connection by itself (application_deadline), as a shorter one does. A SYN keeps its own R2, as in Linux. In FIN-WAIT-2 nothing is retransmitted.
+    //# (d) An application MUST (MUST-21) be able to set the value for R2 for a
+    //# particular connection.
     fn user_timeout(&self) -> u64 {
         self.config
             .timebase
             .ticks_from_us(if self.handshake_pending() {
                 self.user_timeout_us.max(180_000_000)
-            } else {
+            } else if self.cold.r2_set || self.state == State::FinWait2 {
                 self.user_timeout_us
+            } else {
+                self.user_timeout_us.max(self.application_timeout_us.unwrap_or(0))
             })
     }
 
