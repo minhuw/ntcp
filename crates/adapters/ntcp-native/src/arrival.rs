@@ -10,10 +10,15 @@
 //! | long | 0 | stamp | `0xFFFF` | octets of data |
 //! | | 1 | sequence number of the first octet | connection | bit 0: the next in order |
 //! | | 2 | the next number expected after the frame | 0 | 0 |
+//! | held | 0 | 0 | `0xFFFF` | octets held |
+//! | | 1 | sequence number of the first octet | connection | bit 1 |
+//! | | 2 | 0 | 0 | 0 |
 //!
 //! The fast path takes only the next frame in order and writes the short entry; any other way
 //! writes the long one. A reader that keeps the next expected number of each connection
 //! therefore knows where a short entry starts, and a long one tells it where the next starts.
+//!
+//! The held entry is of no frame, but of output that autocorking keeps back.
 
 use crate::{BlockReason, ConnId, Error, Network, Result};
 use ntcp_io::{PacketIo, ReceivedPacket, RxBurstSlot};
@@ -24,6 +29,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Stands in place of the connection in the first word of a long entry.
 const LONG: u16 = u16::MAX;
 const LONG_WORDS: u64 = 3;
+// Flags of a long entry.
+const IN_ORDER: u16 = 1;
+const HELD: u16 = 2;
 /// A burst's worth of short entries.
 const MIN_WORDS: usize = ntcp_io::RX_BURST_MAX;
 
@@ -81,11 +89,15 @@ impl ArrivalWriter {
     #[inline(never)]
     fn long(&mut self, stamp: Option<u32>, connection: u16, seq: u32, len: u16, in_order: bool, next: u32) {
         let stamp = stamp.unwrap_or_else(|| self.no_stamp());
+        self.put_long(stamp, connection, seq, len, if in_order { IN_ORDER } else { 0 }, next);
+    }
+
+    fn put_long(&mut self, stamp: u32, connection: u16, seq: u32, len: u16, flags: u16, next: u32) {
         if self.limit - self.at < LONG_WORDS && !self.make_room(LONG_WORDS) {
             return;
         }
         self.put(word(stamp, LONG, len));
-        self.put(word(seq, connection, u16::from(in_order)));
+        self.put(word(seq, connection, flags));
         self.put(u64::from(next));
     }
 
@@ -182,6 +194,16 @@ pub enum Arrival {
         /// adds to the number shows only in the last one's.
         next: u32,
     },
+    /// No frame that arrived, but output that a push or a write with one kept back (autocorking),
+    /// because the device still had some of the connection's. It goes out with what comes next or
+    /// with the next drive. Each push that keeps it back makes an entry of all that is held then.
+    Held {
+        connection: u16,
+        /// The sequence number of the first octet held, in the connection's own stream.
+        seq: u32,
+        /// Octets held.
+        len: u16,
+    },
 }
 
 /// The entry at the start of `words` and the number of its words; `None` if its end isn't there.
@@ -193,7 +215,11 @@ pub fn decode(words: &[u64]) -> Option<(Arrival, usize)> {
     }
     let &[_, second, third, ..] = words else { return None };
     let (seq, connection, flags) = parts(second);
-    let entry = Arrival::Long { stamp, connection, seq, len: high, in_order: flags & 1 != 0, next: third as u32 };
+    let entry = if flags & HELD != 0 {
+        Arrival::Held { connection, seq, len: high }
+    } else {
+        Arrival::Long { stamp, connection, seq, len: high, in_order: flags & IN_ORDER != 0, next: third as u32 }
+    };
     Some((entry, LONG_WORDS as usize))
 }
 
@@ -217,7 +243,7 @@ pub struct ArrivalCounts {
     /// Frames with data, counted apart from the log's entries. Also those of connections that
     /// have no number yet, as nobody has accepted them.
     pub data_frames: u64,
-    /// Entries lost because the ring was full.
+    /// Entries lost because the ring was full, also those of held output.
     pub dropped: u64,
     /// Entries of frames without a stamp.
     pub unstamped: u64,
@@ -411,6 +437,39 @@ impl<P: PacketIo> Network<P> {
         self.arrival.stamp = stamp;
         let arriving = self.arriving(frame.get(14..).unwrap_or_default());
         self.arrived(arriving);
+    }
+
+    /// The fast path holds output of the connection.
+    #[inline(always)]
+    pub(crate) fn fast_output_held(&mut self, slot: usize) {
+        if self.arrival.log.is_some() {
+            self.fast_output_held_cold(slot);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_output_held_cold(&mut self, slot: usize) {
+        let fast_path = self.fast_path.as_ref().expect("it holds output");
+        let meta = &fast_path.native_to_core[slot];
+        let waiting = fast_path.pending_tx_meta.get(usize::from(meta.pending_tx_idx)).map_or(0, |p| usize::from(p.len));
+        let len = fast_path.conn_unsent_tx_len(meta.core_slot) + waiting;
+        let hot = self.endpoint.fast_path_slot_hot(meta.core_slot).expect("a connection on the fast path");
+        self.log_held(slot, hot.snd_nxt, len);
+    }
+
+    /// The general path holds output of the connection.
+    pub(crate) fn output_held(&mut self, slot: usize, core: ntcp::ConnectionId) {
+        if self.arrival.log.is_some() {
+            let (seq, len) = self.endpoint.unsent_numbers(core).expect("a connection with output");
+            self.log_held(slot, seq, len);
+        }
+    }
+
+    fn log_held(&mut self, slot: usize, seq: u32, len: usize) {
+        let len = u16::try_from(len).expect("less than the device takes at once");
+        let log = self.arrival.log.as_mut().expect("checked by the caller");
+        log.put_long(0, slot as u16, seq, len, HELD, 0);
     }
 
     /// The stamps of burst frames to be merged, taken while the backend has them.

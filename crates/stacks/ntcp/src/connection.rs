@@ -3096,6 +3096,12 @@ impl Connection {
     }
     #[cfg(feature = "arrival-log")]
     pub(crate) fn irs(&self) -> Option<Seq> { self.cold.irs }
+    /// The sequence number of the first octet that waits to be sent, and how many wait.
+    #[cfg(feature = "arrival-log")]
+    pub(crate) fn unsent(&self) -> (Seq, usize) {
+        let unsent = self.notsent_bytes();
+        (self.send_base.wrapping_add((self.send.len() - unsent) as u32), unsent)
+    }
     #[cfg(test)]
     pub(crate) fn isns(&self) -> (u32, Option<u32>) { (self.iss.0, self.irs.map(|s| s.0)) }
     pub(crate) fn state(&self) -> State {

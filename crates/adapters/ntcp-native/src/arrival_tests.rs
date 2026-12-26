@@ -72,6 +72,7 @@ impl Recorder {
                 assert_eq!(in_order, seq == expected, "{entry:?}");
                 Seen { stamp, connection, seq, len: u32::from(len), fast: false, in_order }
             }
+            Arrival::Held { .. } => panic!("no output was held: {entry:?}"),
         }).collect()
     }
 }
@@ -455,6 +456,158 @@ fn unread_data_that_moves_to_the_stack_is_not_logged_again() {
     assert_eq!(seen.len(), count as usize);
     assert!(seen.iter().filter(|s| s.fast).count() > 1024, "still on the fast path");
     assert_eq!((log.h.read_server_str().len() as u32, log.counts().data_frames), (300 * count, u64::from(count)));
+}
+
+/// A server that sends to its client; the device has what it got until the next drive.
+struct Sender { log: Log, connection: u16, written: u32, wire: u32, client_read: usize }
+
+impl Sender {
+    fn new(fast: bool, configure: impl FnOnce(&mut crate::NetworkConfig)) -> Self {
+        let mut h = if fast {
+            FastPathHarness::graduated(|_| {}, configure, true, 7102)
+        } else {
+            FastPathHarness::builder().burst(false).server_completion(ntcp_io::TxCompletion::NextPoll)
+                .build_with(|_| {}, |config| { config.tcp.connection.nagle = false; configure(config) })
+        };
+        // The last frame of the server names the next number.
+        h.server.write_whole(h.s, b"!", WriteOptions::default());
+        h.step(100);
+        let last = h.to_client.borrow().iter().rev().find_map(|f| data(f));
+        let next = last.map(|d| d.seq.wrapping_add(d.payload.len() as u32));
+        let next = next.unwrap_or_else(|| {
+            let core = h.server_core();
+            let slot = core.index() as u32;
+            match h.server.endpoint.fast_path_slot_hot(slot) {
+                Some(hot) if hot.fast_ok() => hot.snd_nxt,
+                _ => h.server.endpoint.unsent_numbers(core).unwrap().0,
+            }
+        });
+        for _ in 0..4 { h.step(20_000); }
+        let connection = h.s.slot() as u16;
+        let mut log = Log::new(h, 4096);
+        read_all_len(&mut log.h.client, log.h.c);
+        Self { log, connection, written: next, wire: next, client_read: 0 }
+    }
+    /// The entries of what `act`, a push or a write with one of `len` octets, holds. Each must say
+    /// where the output that is not on the wire starts and ends.
+    fn held(&mut self, len: u32, act: impl FnOnce(&mut FastPathHarness)) -> Vec<Arrival> {
+        self.written = self.written.wrapping_add(len);
+        act(&mut self.log.h);
+        self.wire();
+        self.log.h.server.arrival.publish();
+        let entries = self.log.recorder.entries();
+        for entry in &entries {
+            let whole = self.written.wrapping_sub(self.wire) as u16;
+            assert_eq!(*entry, Arrival::Held { connection: self.connection, seq: self.wire, len: whole });
+        }
+        entries
+    }
+    fn write(&mut self, len: usize) -> Vec<Arrival> {
+        self.held(len as u32, |h| {
+            let now = h.now;
+            assert_eq!(h.server.write_turn(h.s, &vec![7; len], true, || now).unwrap().0, len);
+        })
+    }
+    /// Moves `wire` to the end of what the client gets.
+    fn wire(&mut self) {
+        for frame in self.log.h.to_client.borrow().iter().filter_map(|f| data(f)) {
+            let end = frame.seq.wrapping_add(frame.payload.len() as u32);
+            if end.wrapping_sub(self.wire) as i32 > 0 { self.wire = end; }
+        }
+    }
+    /// The device has sent all it had.
+    fn drive(&mut self) {
+        let now = self.log.h.tick(20);
+        self.log.h.server.drive_step(now, BUDGET);
+        self.wire();
+    }
+    fn client(&mut self) {
+        let now = self.log.h.tick(20);
+        self.log.h.client.drive_step(now, BUDGET);
+        self.client_read += read_all_len(&mut self.log.h.client, self.log.h.c).len();
+    }
+}
+
+/// An answer that is held has an entry that names what the wire shows later, on the fast path and
+/// off it. What isn't held has none.
+#[test]
+fn a_held_answer_gives_an_entry_of_its_own() {
+    for fast in [true, false] {
+        let mut s = Sender::new(fast, |_| {});
+        assert_eq!(s.log.h.server_fast_ok(), fast);
+        assert_eq!(s.write(5), [], "nothing is in the device");
+        assert_eq!(s.write(20).len(), 1);
+        // One more joins it: the entry is of both.
+        assert!(matches!(s.write(300)[..], [Arrival::Held { len: 320, .. }]));
+        // Without a push nothing is decided. A push alone decides again.
+        assert_eq!(s.held(7, |h| h.server.write_whole(h.s, &[7; 7], WriteOptions::default())), []);
+        assert!(matches!(s.held(0, |h| { let _ = h.server.push(h.s, h.now).unwrap(); })[..], [Arrival::Held { len: 327, .. }]));
+        // It goes with the drive, without a further entry.
+        assert_ne!(s.wire, s.written);
+        s.drive();
+        assert_eq!(s.wire, s.written);
+        // When a write fills the frame up, the fast path holds the rest. The general path sends it.
+        assert_eq!(s.write(1000).len(), 1);
+        assert_eq!((s.write(1000).len(), s.wire != s.written), (usize::from(fast), fast));
+        assert_eq!(s.log.counts(), ArrivalCounts::default(), "no frame has come");
+        // Without a log nothing is written.
+        let log = s.log.h.server.set_arrival_log(None).unwrap();
+        s.write(10);
+        assert!(s.log.h.server.set_arrival_log(log).unwrap().is_none());
+        assert_eq!(s.write(10).len(), 1);
+    }
+}
+
+/// Writes and pushes at random, through all ways to hold: a push has one entry if it leaves
+/// output though the window and the ring have room, and else none.
+#[test]
+fn random_pushes_give_an_entry_if_they_hold() {
+    let (mut held, mut sent) = ([0, 0], [0, 0]);
+    for seed in 1..=60u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut random = move |n: u64| {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            (state >> 11) % n
+        };
+        let mut s = Sender::new(seed % 3 != 0, |_| {});
+        for _ in 0..300 {
+            let fast = s.log.h.server_fast_ok();
+            let mut report = None;
+            let entries = match random(8) {
+                0 | 1 => { s.drive(); continue; }
+                2 => { s.client(); continue; }
+                3 => s.held(0, |h| report = Some(h.server.push(h.s, h.now).unwrap())),
+                _ => {
+                    let len = [1, 64, 700, 1448, 3000][random(5) as usize];
+                    let split = random(3) == 0;
+                    s.held(len, |h| {
+                        let (now, data) = (h.now, vec![7; len as usize]);
+                        if split {
+                            h.server.write_whole(h.s, &data, WriteOptions::default());
+                            report = Some(h.server.push(h.s, now).unwrap());
+                        } else {
+                            let (n, push) = h.server.write_turn(h.s, &data, true, || now).unwrap();
+                            assert_eq!(n, data.len());
+                            report = Some(push.unwrap().1.unwrap());
+                        }
+                    })
+                }
+            };
+            let report = report.unwrap();
+            assert!(entries.len() <= 1);
+            if entries.is_empty() {
+                sent[usize::from(fast)] += 1;
+                assert!(s.wire == s.written || !report.more_work || report.more, "seed {seed}: {report:?} without an entry");
+            } else {
+                held[usize::from(fast)] += 1;
+                assert!(s.wire != s.written && report.more_work, "seed {seed}: {report:?}");
+            }
+        }
+        for _ in 0..40 { s.drive(); s.client(); s.log.h.tick(5_000); }
+        assert_eq!(s.wire, s.written, "seed {seed}");
+    }
+    println!("held {held:?}, not held {sent:?} (off the fast path, on it)");
+    assert!(held.iter().chain(&sent).all(|&n| n > 500), "{held:?} {sent:?}");
 }
 
 /// The writer tells the reader of its entries once a drive, but before it drops one, too: a reader

@@ -220,16 +220,17 @@ impl Pair {
         while let Ok(n @ 1..) = self.net.a.try_read_len(self.net.client, &mut out) { got.extend_from_slice(&out[..n]); }
         got
     }
-    /// The entries since the last call: whether each is short, and its stamp.
+    /// The frames logged since the last call: whether each entry is short, and its stamp.
     fn entries(&mut self) -> Vec<(bool, u32)> {
         let (mut words, mut at, mut entries) = ([0; 256], 0, Vec::new());
         let count = self.reader.read(&mut words);
         while let Some((entry, length)) = decode(&words[at..count]) {
             at += length;
-            entries.push(match entry {
-                Arrival::Short { stamp, .. } => (true, stamp),
-                Arrival::Long { stamp, .. } => (false, stamp),
-            });
+            match entry {
+                Arrival::Short { stamp, .. } => entries.push((true, stamp)),
+                Arrival::Long { stamp, .. } => entries.push((false, stamp)),
+                Arrival::Held { .. } => {}
+            }
         }
         assert_eq!(at, count);
         entries

@@ -1035,7 +1035,14 @@ impl<P: PacketIo> Network<P> {
                 self.aggregate_max_len,
                 self.tx_pending,
             ) {
-                Ok(Some(held)) => return Ok((written, Some((now, Ok(held))))),
+                Ok(Some(held)) => {
+                    #[cfg(feature = "arrival-log")]
+                    {
+                        let core = owner.connection.core;
+                        self.output_held(id.slot, core);
+                    }
+                    return Ok((written, Some((now, Ok(held)))));
+                }
                 Err(error) => return Ok((written, Some((now, Err(self.fail_push(error, 0)))))),
                 Ok(None) => {}
             }

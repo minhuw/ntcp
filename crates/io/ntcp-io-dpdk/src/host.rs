@@ -588,8 +588,8 @@ fn query_resized<T>(mut sizes: (u16, u16), mut query: impl FnMut(u16, u16) -> Re
 /// driver. mlx5 without the device argument `tx_pp` (`mlx5_txpp_read_clock`):
 /// - A card that stamps in real time: one load of a 64-bit register through the mapped PCI BAR,
 ///   converted to nanoseconds. It writes nothing, so it doesn't disturb the queues' threads, but the
-///   load goes to the card and back. The mapping is made by `rte_eth_dev_configure` and undone by
-///   `rte_eth_dev_close`; `rte_eth_dev_stop` leaves it.
+///   load goes to the card and back. The mapping is made when the port is probed, made anew by
+///   `rte_eth_dev_configure` and undone by `rte_eth_dev_close`; `rte_eth_dev_stop` leaves it.
 /// - Any other card: `ibv_query_rt_values_ex` of rdma-core, which fails for an isolated port.
 ///
 /// Only assumed: that the card answers such loads in parallel with its queues' work without slowing

@@ -9249,6 +9249,14 @@ impl Endpoint {
         Some((first, next))
     }
 
+    /// The sequence number of the first octet that the general path has yet to send, and how many
+    /// there are.
+    #[cfg(feature = "arrival-log")]
+    pub fn unsent_numbers(&self, id: ConnectionId) -> Option<(u32, usize)> {
+        let (first, unsent) = self.slot(id).ok()?.connection.unsent();
+        Some((first.0, unsent))
+    }
+
     /// `connection_id` for a scoped identity: identical link-local tuples on
     /// two links name two connections.
     pub fn scoped_connection_id(&self, tuple: ScopedTuple) -> Option<ConnectionId> {

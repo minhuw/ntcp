@@ -6538,6 +6538,8 @@ impl<P: PacketIo> Network<P> {
             nmeta.fast_tx_dirty = true;
             self.counters.autocorked += 1;
         }
+        #[cfg(feature = "arrival-log")]
+        self.fast_output_held(conn_slot);
     }
 
     #[inline(always)]
