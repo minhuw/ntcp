@@ -5866,6 +5866,8 @@ impl<P: PacketIo> Network<P> {
                                         {
                                             return (i, Err(err));
                                         }
+                                        // Taken before the log, which would make it be checked again.
+                                        let fp = self.fast_path.as_deref_mut().unwrap();
                                         #[cfg(feature = "arrival-log")]
                                         if let Some(log) = &mut self.arrival.log {
                                             let tcp = l2l3.tcp_bytes;
@@ -5877,7 +5879,7 @@ impl<P: PacketIo> Network<P> {
                                             );
                                         }
                                         Self::write_active_fast_rx_slot(
-                                            self.fast_path.as_deref_mut().unwrap(),
+                                            fp,
                                             conn_slot,
                                             core_slot,
                                             core_meta.generation,
