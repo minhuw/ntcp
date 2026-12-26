@@ -232,7 +232,7 @@ impl Pair {
             match entry {
                 Arrival::Short { stamp, .. } => entries.push((true, stamp)),
                 Arrival::Long { stamp, .. } => entries.push((false, stamp)),
-                Arrival::Held { .. } => {}
+                Arrival::Held { .. } | Arrival::Pruned { .. } => {}
             }
         }
         assert_eq!(at, count);

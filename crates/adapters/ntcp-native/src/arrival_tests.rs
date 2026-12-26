@@ -67,12 +67,12 @@ impl Recorder {
                 *expected = seq.wrapping_add(len);
                 Seen { stamp, connection, seq, len, fast: true, in_order: true }
             }
-            Arrival::Long { stamp, connection, seq, len, in_order, next } => {
+            Arrival::Long { stamp, connection, seq, len, in_order, next, .. } => {
                 let expected = self.expected.insert(connection, next).expect("a base for the connection");
                 assert_eq!(in_order, seq == expected, "{entry:?}");
                 Seen { stamp, connection, seq, len: u32::from(len), fast: false, in_order }
             }
-            Arrival::Held { .. } => panic!("no output was held: {entry:?}"),
+            Arrival::Held { .. } | Arrival::Pruned { .. } => panic!("expected a frame: {entry:?}"),
         }).collect()
     }
 }
@@ -146,15 +146,21 @@ fn an_entry_has_the_announced_bits() {
     writer.publish();
     let mut words = [0; 4];
     assert_eq!((reader.read(&mut words), words[0]), (1, 0x5678_1234_89ab_cdef));
-    writer.long(Some(0x89ab_cdef), 0x1234, 0xfedc_ba98, 0x5678, true, 0x7654_3210);
+    writer.long(Some(0x89ab_cdef), 0x1234, 0xfedc_ba98, 0x5678, IN_ORDER, 0x7654_3210);
     writer.publish();
     assert_eq!(reader.read(&mut words), 3);
     assert_eq!(words[..3], [0x5678_ffff_89ab_cdef, 0x0001_1234_fedc_ba98, 0x0000_0000_7654_3210]);
     let long = Arrival::Long {
-        stamp: 0x89ab_cdef, connection: 0x1234, seq: 0xfedc_ba98, len: 0x5678, in_order: true, next: 0x7654_3210,
+        stamp: 0x89ab_cdef, connection: 0x1234, seq: 0xfedc_ba98, len: 0x5678, in_order: true, next: 0x7654_3210, kept: Kept::All,
     };
     assert_eq!(decode(&words), Some((long, 3)));
     assert_eq!((decode(&words[..2]), decode(&[])), (None, None));
+    words[1] |= 1 << 50;
+    assert!(matches!(decode(&words), Some((Arrival::Long { in_order: true, kept: Kept::Nothing, .. }, 3))));
+    words[1] = 1 << 51;
+    assert!(matches!(decode(&words), Some((Arrival::Long { in_order: false, kept: Kept::Part, .. }, 3))));
+    assert_eq!(decode(&[word(0, LONG, 0), 0x0010_1234_fedc_ba98, 0]),
+        Some((Arrival::Pruned { connection: 0x1234, seq: 0xfedc_ba98 }, 3)));
 }
 
 #[test]
@@ -192,6 +198,7 @@ fn a_gap_its_filling_and_a_duplicate_give_long_entries() {
     log.deliver(second.clone());
     assert_eq!(kinds(&log.seen()), [(1, false, false)]);
     assert_eq!(log.recorder.expected[&base.connection], base.next);
+    assert_eq!(log.h.server.arrival_base(log.h.s).unwrap().early_end, base.next.wrapping_add(11));
     log.deliver(first);
     assert_eq!(kinds(&log.seen()), [(2, false, true)]);
     assert_eq!(log.recorder.expected[&base.connection], base.next + 11, "the early data counts now");
@@ -285,12 +292,12 @@ fn a_full_ring_drops_and_counts() {
 fn a_long_entry_is_written_whole_or_not_at_all() {
     let (mut writer, mut reader) = ring(64);
     for _ in 0..62 { writer.short(Some(1), 1, 1); }
-    writer.long(Some(2), 1, 1, 1, true, 2);
+    writer.long(Some(2), 1, 1, 1, IN_ORDER, 2);
     writer.short(Some(3), 1, 1);
     writer.publish();
     assert_eq!((writer.at, writer.dropped), (63, 1));
     assert_eq!(reader.read(&mut [0; 63]), 63);
-    writer.long(Some(4), 1, 1, 1, true, 2);
+    writer.long(Some(4), 1, 1, 1, IN_ORDER, 2);
     writer.publish();
     let mut words = [0; 3];
     assert_eq!(reader.read(&mut words), 3);
@@ -339,6 +346,131 @@ fn the_base_ties_sequence_numbers_to_the_applications_positions() {
     assert!(log.h.client.arrival_base(c).is_err_and(|e| e.is_would_block()), "no number before the handshake");
 }
 
+// A full segment, then another that can be delivered ahead of it.
+fn early_pair() -> (Log, Vec<u8>, Vec<u8>) {
+    let h = FastPathHarness::builder().build_with(|_| {}, |cfg| {
+        cfg.tcp.max_buffer_bytes = 1 << 20;
+        cfg.tcp.connection.receive_capacity = 4096;
+        cfg.tcp.connection.receive_capacity_max = 0;
+    });
+    let mut log = Log::new(h, 64);
+    log.h.client.set_nodelay(log.h.c, true).unwrap();
+    let [first, second] = log.send(log.h.c, &[7; 2896]).try_into().unwrap();
+    assert_eq!(data(&second).unwrap().payload.len(), 1448);
+    (log, first, second)
+}
+
+// Ethernet, IPv4, TCP with timestamps. Repair the checksum after changing a header field.
+fn change(frame: &mut [u8], at: usize, by: u32) {
+    let field = &mut frame[at..at + 4];
+    let old = u32::from_be_bytes(field.try_into().unwrap());
+    field.copy_from_slice(&old.wrapping_add(by).to_be_bytes());
+    let ip = ntcp::IpMetadata {
+        source: <[u8; 4]>::try_from(&frame[26..30]).unwrap().into(),
+        destination: <[u8; 4]>::try_from(&frame[30..34]).unwrap().into(),
+    };
+    frame[50..52].fill(0);
+    let sum = ntcp::wire::checksum(ip, &frame[34..]).unwrap();
+    frame[50..52].copy_from_slice(&sum.to_be_bytes());
+}
+
+fn refused(mut log: Log, frame: Vec<u8>, why: ntcp::DropReason) {
+    let before = log.h.server.stack_counters().drops[why];
+    let base = log.h.server.arrival_base(log.h.s).unwrap();
+    let seq = data(&frame).unwrap().seq;
+    log.deliver(vec![frame]);
+    assert_eq!(log.h.server.stack_counters().drops[why], before + 1);
+    assert_eq!(log.recorder.words(), [word(1, LONG, 1448), word(seq, base.connection, 4), u64::from(base.next)]);
+}
+
+#[test]
+fn early_refused_for_memory() {
+    let (mut log, _, early) = early_pair();
+    log.h.server.endpoint.set_embedding_charge(log.h.server.config.tcp.max_buffer_bytes);
+    refused(log, early, ntcp::DropReason::ProtoMem);
+}
+
+#[test]
+fn early_refused_by_paws() {
+    let (log, _, mut early) = early_pair();
+    assert_eq!(early[54..58], [1, 1, 8, 10]);
+    change(&mut early, 58, 0u32.wrapping_sub(9000));
+    refused(log, early, ntcp::DropReason::TcpRfc7323Paws);
+}
+
+#[test]
+fn early_refused_for_checksum() {
+    let (mut log, _, mut early) = early_pair();
+    log.h.server.io.rx_l4_good = false;
+    early[50] ^= 1;
+    refused(log, early, ntcp::DropReason::TcpCsum);
+}
+
+#[test]
+fn early_refused_beyond_window() {
+    let (log, _, mut early) = early_pair();
+    change(&mut early, 38, 4096);
+    refused(log, early, ntcp::DropReason::TcpInvalidSequence);
+}
+
+#[test]
+fn early_refused_for_ack_of_unsent_data() {
+    let (log, _, mut early) = early_pair();
+    change(&mut early, 42, 1_000_000);
+    refused(log, early, ntcp::DropReason::TcpAckUnsentData);
+}
+
+#[test]
+fn early_cut_by_window() {
+    let (mut log, _, mut early) = early_pair();
+    change(&mut early, 38, 1448);
+    log.deliver(vec![early]);
+    assert_eq!(log.recorder.words()[1] >> 48, 8);
+}
+
+fn pruned(mut log: Log, first: Vec<u8>, early: Vec<u8>) {
+    let base = log.h.server.arrival_base(log.h.s).unwrap();
+    let seq = data(&early).unwrap().seq;
+    log.deliver(vec![first]);
+    assert_eq!(log.h.server.stack_counters().ofo_pruned, 1);
+    let words = log.recorder.words();
+    assert_eq!(words[3..6], [word(0, LONG, 0), word(seq, base.connection, 16), 0]);
+    assert_eq!(words[6] as u32, 2, "the cut precedes the frame that filled the gap");
+    assert_eq!(log.counts(), ArrivalCounts { data_frames: 2, dropped: 0, unstamped: 0 });
+    log.h.server.endpoint.set_embedding_charge(0);
+    log.deliver(vec![early]);
+    assert_eq!(log.h.read_server_str().len(), 2896);
+}
+
+#[test]
+fn early_pruned_for_receive_memory() {
+    let (mut log, first, early) = early_pair();
+    log.deliver(vec![early.clone()]);
+    log.h.server.endpoint.set_embedding_charge(log.h.server.config.tcp.max_buffer_bytes);
+    pruned(log, first, early);
+}
+
+#[test]
+fn early_pruned_for_device_frames() {
+    let (mut log, first, early) = early_pair();
+    // TestIo normally returns heap frames. Give the same bytes a device's lifetime instead.
+    static DEVICE: ntcp_io::RxFrameVtable = ntcp_io::RxFrameVtable { release: |_, _| {} };
+    let bytes = early.clone().leak();
+    let len = bytes.len();
+    #[allow(unsafe_code)]
+    // SAFETY: only the frame can reach the leaked bytes, and they remain valid forever.
+    let frame = unsafe { ntcp_io::RxFrame::from_raw_parts(
+        std::ptr::NonNull::from(bytes).cast(), len as u32, 2048, &DEVICE, std::ptr::null_mut(), 0,
+    ) };
+    let server = &mut log.h.server;
+    server.arrival.set_stamp(Some(1));
+    server.deliver_promoted_frame(server.now(), &ReceivedPacket { len, ..Default::default() }, &mut Some(frame), 0).unwrap();
+    assert_eq!(server.endpoint.prune_device_frames(1), 1);
+    log.h.server_stats.next_stamp.set(Some(2));
+    log.stamp = 2;
+    pruned(log, first, early);
+}
+
 /// Full segments of one write that come in one burst reach the stack merged into one packet.
 #[test]
 fn merged_frames_give_an_entry_each() {
@@ -347,22 +479,22 @@ fn merged_frames_give_an_entry_each() {
     let full = data(&frames[0]).unwrap().payload.len() as u32;
     assert!(frames.len() == 5 && frames[..4].iter().all(|f| data(f).unwrap().payload.len() as u32 == full));
     let base = log.h.server.arrival_base(log.h.s).unwrap();
-    let entry = |stamp, from: u32, len: u32, in_order, next: u32| Arrival::Long {
+    let entry = |stamp, from: u32, len: u32, in_order, next: u32, kept| Arrival::Long {
         stamp, connection: base.connection, seq: base.next.wrapping_add(from), len: len as u16, in_order,
-        next: base.next.wrapping_add(next),
+        next: base.next.wrapping_add(next), kept,
     };
     // Two that come early leave the next number where it was.
     log.deliver(frames[2..4].to_vec());
-    assert_eq!(log.recorder.entries(), [entry(1, 2 * full, full, false, 0), entry(2, 3 * full, full, false, 0)]);
+    assert_eq!(log.recorder.entries(), [entry(1, 2 * full, full, false, 0, Kept::All), entry(2, 3 * full, full, false, 0, Kept::All)]);
     // Two fill the gap. The first counts for itself, the last for what is there already.
     log.deliver(frames[..2].to_vec());
-    assert_eq!(log.recorder.entries(), [entry(3, 0, full, true, full), entry(4, full, full, true, 4 * full)]);
+    assert_eq!(log.recorder.entries(), [entry(3, 0, full, true, full, Kept::All), entry(4, full, full, true, 4 * full, Kept::All)]);
     // All of it again: the end is new, and the frames before move nothing.
     let rest = 6000 - 4 * full;
     log.deliver(frames);
     let entries = log.recorder.entries();
-    assert_eq!(entries[..4], [0, 1, 2, 3].map(|i| entry(5 + i, i * full, full, false, 4 * full)));
-    assert_eq!(entries[4..], [entry(9, 4 * full, rest, true, 6000)]);
+    assert_eq!(entries[..4], [0, 1, 2, 3].map(|i| entry(5 + i, i * full, full, false, 4 * full, Kept::Nothing)));
+    assert_eq!(entries[4..], [entry(9, 4 * full, rest, true, 6000, Kept::All)]);
     assert_eq!((log.counts().data_frames, log.h.read_server_str().len()), (9, 6000));
 }
 

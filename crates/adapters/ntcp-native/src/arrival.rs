@@ -8,7 +8,7 @@
 //! |---|---|---|---|---|
 //! | short | 0 | stamp | connection | sequence number after the last octet, low 16 bits |
 //! | long | 0 | stamp | `0xFFFF` | octets of data |
-//! | | 1 | sequence number of the first octet | connection | bit 0: the next in order |
+//! | | 1 | sequence number of the first octet | connection | bit 0 in order, 2 nothing kept, 3 part kept |
 //! | | 2 | the next number expected after the frame | 0 | 0 |
 //! | held | 0 | 0 | `0xFFFF` | octets held |
 //! | | 1 | sequence number of the first octet | connection | bit 1 |
@@ -18,7 +18,7 @@
 //! writes the long one. A reader that keeps the next expected number of each connection
 //! therefore knows where a short entry starts, and a long one tells it where the next starts.
 //!
-//! The held entry is of no frame, but of output that autocorking keeps back.
+//! Held output uses bit 1. A prune uses bit 4 with connection and first discarded sequence only.
 
 use crate::{BlockReason, ConnId, Error, Network, Result};
 use ntcp_io::{PacketIo, ReceivedPacket, RxBurstSlot};
@@ -32,6 +32,9 @@ const LONG_WORDS: u64 = 3;
 // Flags of a long entry.
 const IN_ORDER: u16 = 1;
 const HELD: u16 = 2;
+const NOTHING: u16 = 4;
+const PART: u16 = 8;
+const PRUNED: u16 = 16;
 /// A burst's worth of short entries.
 const MIN_WORDS: usize = ntcp_io::RX_BURST_MAX;
 
@@ -87,9 +90,9 @@ impl ArrivalWriter {
 
     #[cold]
     #[inline(never)]
-    fn long(&mut self, stamp: Option<u32>, connection: u16, seq: u32, len: u16, in_order: bool, next: u32) {
+    fn long(&mut self, stamp: Option<u32>, connection: u16, seq: u32, len: u16, flags: u16, next: u32) {
         let stamp = stamp.unwrap_or_else(|| self.no_stamp());
-        self.put_long(stamp, connection, seq, len, if in_order { IN_ORDER } else { 0 }, next);
+        self.put_long(stamp, connection, seq, len, flags, next);
     }
 
     fn put_long(&mut self, stamp: u32, connection: u16, seq: u32, len: u16, flags: u16, next: u32) {
@@ -167,6 +170,10 @@ impl ArrivalReader {
     }
 }
 
+/// Coverage of a frame by the receive queue, including any earlier copies still waiting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kept { All, Nothing, Part }
+
 /// One entry of the log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Arrival {
@@ -193,7 +200,10 @@ pub enum Arrival {
         /// burst merged into one. Each has its entry as if it had come alone, but what early data
         /// adds to the number shows only in the last one's.
         next: u32,
+        kept: Kept,
     },
+    /// Forget pending stamps from `seq` onwards before processing the next long entry.
+    Pruned { connection: u16, seq: u32 },
     /// No frame that arrived, but output that a push or a write with one kept back (autocorking),
     /// because the device still had some of the connection's. It goes out with what comes next or
     /// with the next drive. Each push that keeps it back makes an entry of all that is held then.
@@ -217,8 +227,11 @@ pub fn decode(words: &[u64]) -> Option<(Arrival, usize)> {
     let (seq, connection, flags) = parts(second);
     let entry = if flags & HELD != 0 {
         Arrival::Held { connection, seq, len: high }
+    } else if flags & PRUNED != 0 {
+        Arrival::Pruned { connection, seq }
     } else {
-        Arrival::Long { stamp, connection, seq, len: high, in_order: flags & IN_ORDER != 0, next: third as u32 }
+        let kept = match flags & (NOTHING | PART) { 0 => Kept::All, NOTHING => Kept::Nothing, _ => Kept::Part };
+        Arrival::Long { stamp, connection, seq, len: high, in_order: flags & IN_ORDER != 0, next: third as u32, kept }
     };
     Some((entry, LONG_WORDS as usize))
 }
@@ -233,6 +246,8 @@ pub struct ArrivalBase {
     pub first: u32,
     /// The next number expected. The peer's FIN takes one, too.
     pub next: u32,
+    /// Early data already waiting at this base has unknown stamps up to this exclusive bound.
+    pub early_end: u32,
     /// Octets of the stream the application has read, as [`crate::TxStreamRange`] counts them.
     pub read: u64,
 }
@@ -243,7 +258,7 @@ pub struct ArrivalCounts {
     /// Frames with data, counted apart from the log's entries. Also those of connections that
     /// have no number yet, as nobody has accepted them.
     pub data_frames: u64,
-    /// Entries lost because the ring was full, also those of held output.
+    /// Entries lost because the ring was full, including held output and prunes.
     pub dropped: u64,
     /// Entries of frames without a stamp.
     pub unstamped: u64,
@@ -294,6 +309,18 @@ pub(crate) struct Receiver {
     core: ntcp::ConnectionId,
     number: u16,
     next: u32,
+}
+
+impl Receiver {
+    // A burst has one final frontier. Only beyond it do we need to consult the early runs.
+    fn coverage(self, endpoint: &ntcp::Endpoint, seq: u32, len: u16, end: u32) -> u16 {
+        let old = (self.next.wrapping_sub(seq) as i32).max(0);
+        let through = end.wrapping_sub(seq) as i32;
+        let have = if through < 0 { endpoint.early_octets(self.core, seq) as i32 } else { through };
+        if have <= old || old >= i32::from(len) { NOTHING }
+        else if old > 0 || have < i32::from(len) { PART }
+        else { 0 }
+    }
 }
 
 /// Addresses, sequence number and length of the data in an IP packet that is a TCP segment with
@@ -378,7 +405,8 @@ impl<P: PacketIo> Network<P> {
         let (first, next) = self.endpoint.receive_numbers(connection.core)
             .ok_or(Error::WouldBlock(BlockReason::Connecting))?;
         let unflushed = self.fast_path.as_ref().map_or(0, |f| f.read_cursor_delta(id.slot));
-        Ok(ArrivalBase { connection: id.slot as u16, first, next, read: connection.read_cursor + unflushed })
+        let early_end = self.endpoint.early_end(connection.core).unwrap_or(next);
+        Ok(ArrivalBase { connection: id.slot as u16, first, next, early_end, read: connection.read_cursor + unflushed })
     }
 
     fn fast_data_frames(&self) -> u64 {
@@ -423,10 +451,15 @@ impl<P: PacketIo> Network<P> {
         let next = self.next_expected(receiver);
         let log = self.arrival.log.as_mut().expect("set when the frame arrived");
         let in_order = arriving.seq == receiver.next;
-        log.long(self.arrival.stamp, receiver.number, arriving.seq, arriving.len, in_order, next);
+        let flags = receiver.coverage(&self.endpoint, arriving.seq, arriving.len, next) | u16::from(in_order);
+        log.long(self.arrival.stamp, receiver.number, arriving.seq, arriving.len, flags, next);
     }
 
-    fn next_expected(&self, receiver: Receiver) -> u32 {
+    fn next_expected(&mut self, receiver: Receiver) -> u32 {
+        if let Some(seq) = self.endpoint.take_pruned_from(receiver.core) {
+            let log = self.arrival.log.as_mut().expect("set when the frame arrived");
+            log.put_long(0, receiver.number, seq, 0, PRUNED, 0);
+        }
         self.endpoint.receive_numbers(receiver.core).map_or(receiver.next, |(_, next)| next)
     }
 
@@ -520,7 +553,8 @@ impl<P: PacketIo> Network<P> {
             } else if reaches(next, seq) && reaches(after, next) {
                 next = if reaches(end, after) { after } else { end };
             }
-            log.long(stamps.get(i).copied().flatten(), receiver.number, seq, len, in_order, next);
+            let flags = receiver.coverage(&self.endpoint, seq, len, end) | u16::from(in_order);
+            log.long(stamps.get(i).copied().flatten(), receiver.number, seq, len, flags, next);
         }
         stamps.clear();
     }

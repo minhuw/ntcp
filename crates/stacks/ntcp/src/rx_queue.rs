@@ -324,6 +324,11 @@ impl RxQueue {
     fn run_at(&self, offset: u64) -> Option<(u64, u64)> {
         self.runs.range(..=offset).next_back().filter(|&(_, &end)| end > offset).map(|(&s, &e)| (s, e))
     }
+    #[cfg(feature = "arrival-log")]
+    pub(crate) fn early_octets(&self, seq: Seq) -> u32 {
+        let Some(at) = self.offset(seq) else { return 0 };
+        self.run_at(at).map_or(0, |(_, end)| (end - at) as u32)
+    }
     fn run_from(&self, offset: u64) -> Option<(u64, u64)> {
         self.run_at(offset).or_else(|| self.runs.range(offset..).next().map(|(&s, &e)| (s, e)))
     }
@@ -1105,7 +1110,12 @@ fn run_collapse(sources: Collapsed) -> (Collapsed, u32, usize) {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Pruned { pub frames: u32, pub bytes: usize }
+pub(crate) struct Pruned {
+    pub frames: u32,
+    pub bytes: usize,
+    #[cfg(feature = "arrival-log")]
+    pub from: u32,
+}
 
 impl RxQueue {
     pub(crate) fn incoming_truesize(&self, len: usize) -> usize {
@@ -1240,6 +1250,9 @@ impl RxQueue {
     // Drops the highest out-of-order segment; returns whether it was a heap frame.
     fn prune_ofo_last(&mut self, pruned: &mut Pruned) -> bool {
         let (start, seg) = self.ofo.pop_last().unwrap();
+        // Both pruners work down from the top until the next insertion.
+        #[cfg(feature = "arrival-log")]
+        { pruned.from = self.seq(start).0; }
         let heap = seg.frame.is_heap();
         pruned.frames += 1;
         pruned.bytes += seg.frame.len();

@@ -1335,6 +1335,8 @@ pub(crate) struct ConnectionCold {
     pub(crate) loss_events: crate::LossCounters,
     total_retrans: u64,
     pub(crate) receive_events: crate::memory::ReceiveMemoryEvents,
+    #[cfg(feature = "arrival-log")]
+    pub(crate) pruned_from: Option<u32>,
     /// If the last stay on the fast path ended with all its places taken, the stream offset up to which
     /// the peer has to acknowledge before the next one; else 0.
     pub(crate) fast_path_full_until: u64,
@@ -2198,6 +2200,8 @@ impl Connection {
                 receive_ip_payload_limit, initial_window, pmtud_policy, route_advice_pending: false,
                 send_ptb_charged: 0, loss_events: crate::LossCounters::default(), total_retrans: 0,
                 receive_events: crate::memory::ReceiveMemoryEvents::default(),
+                #[cfg(feature = "arrival-log")]
+                pruned_from: None,
                 fast_path_full_until: 0,
                 send_min: send_sizes.min, send_max: send_sizes.max,
                 receive_min: receive_sizes.min, receive_max: receive_sizes.max,
@@ -2976,7 +2980,7 @@ impl Connection {
         self.receive.holds(bytes)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "arrival-log"))]
     pub(crate) fn receive_queue(&self) -> &RxQueue {
         &self.receive
     }
@@ -10495,6 +10499,8 @@ impl Connection {
             return false;
         }
         self.cold.set_rx_ooo_min(None);
+        #[cfg(feature = "arrival-log")]
+        { self.cold.pruned_from = Some(pruned.from); }
         self.cold.receive_events.ofo_pruned += 1;
         self.cold.receive_events.pruned_frames += u64::from(pruned.frames);
         self.cold.receive_events.pruned_bytes += pruned.bytes as u64;
@@ -10552,6 +10558,8 @@ impl Connection {
         if pruned.frames != 0 {
             self.cold.set_rx_ooo_min(None);
             self.cold.receive_events.prune_called += 1;
+            #[cfg(feature = "arrival-log")]
+            { self.cold.pruned_from = Some(pruned.from); }
             self.cold.receive_events.ofo_pruned += 1;
             self.cold.receive_events.pruned_frames += u64::from(pruned.frames);
             self.cold.receive_events.pruned_bytes += pruned.bytes as u64;

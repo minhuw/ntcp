@@ -35,7 +35,7 @@ mod toeplitz;
 mod types;
 #[cfg(feature = "arrival-log")]
 pub use arrival::{
-    Arrival, ArrivalBase, ArrivalCounts, ArrivalReader, ArrivalWriter, arrival_ring, decode,
+    Arrival, ArrivalBase, ArrivalCounts, ArrivalReader, ArrivalWriter, Kept, arrival_ring, decode,
 };
 pub use config::{EthernetNextHop, Link, NetworkConfig};
 pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};

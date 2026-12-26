@@ -9249,6 +9249,24 @@ impl Endpoint {
         Some((first, next))
     }
 
+    /// First sequence number discarded from the top of the receive queue since the last call.
+    #[cfg(feature = "arrival-log")]
+    pub fn take_pruned_from(&mut self, id: ConnectionId) -> Option<u32> {
+        self.retained_slot_mut(id).ok()?.connection.cold.pruned_from.take()
+    }
+
+    /// Contiguous early data starting at `seq`.
+    #[cfg(feature = "arrival-log")]
+    pub fn early_octets(&self, id: ConnectionId, seq: u32) -> u32 {
+        self.slot(id).map_or(0, |s| s.connection.receive_queue().early_octets(Seq(seq)))
+    }
+
+    /// The end of the last run still waiting for a gap to be filled.
+    #[cfg(feature = "arrival-log")]
+    pub fn early_end(&self, id: ConnectionId) -> Option<u32> {
+        self.slot(id).ok()?.connection.receive_queue().out_of_order_end().map(|s| s.0)
+    }
+
     /// The sequence number of the first octet that the general path has yet to send, and how many
     /// there are.
     #[cfg(feature = "arrival-log")]
