@@ -2523,6 +2523,57 @@ fn a_refused_hand_over_goes_through_as_the_send_buffer_empties() {
     assert!(h.now - start < us_to_ticks(&h.server, 5_000) && !news(&h), "{} of 10 ms", h.now - start);
 }
 
+/// To hand a connection over takes a copy of each flight that lies in several chunks. While the budget has no room for
+/// them, none is made: neither for an ACK of its peer nor for a try after 10 ms.
+#[test]
+fn a_refused_hand_over_copies_nothing() {
+    let data = make_pattern(100_000, 7, 3);
+    let (mut h, pairs, _) = pairs_with_chunks(1, 8_069, 4_096, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = FULL);
+    let (c, s) = pairs[0];
+    send(&mut h, s, &data);
+    h.server.endpoint.set_embedding_charge(FULL);
+    let slot = core_slot(&h, s);
+    let in_flight = |h: &FastPathHarness| h.server.endpoint.fast_path_slot_hot(slot).unwrap().flight_bytes();
+    let (mut flight, mut acks, before) = (in_flight(&h), 0, tries(&h));
+    assert!(flight > 2 * 4_096);
+    for _ in 0..30 {
+        let now = h.tick(1_000);
+        h.client.drive_step(now, WorkBudget { receive: 1, ..BUDGET });
+        read_all_len(&mut h.client, c);
+        h.server.drive_step(now, BUDGET);
+        let left = in_flight(&h);
+        acks += usize::from(left != 0 && left < flight);
+        flight = left;
+        // Where they would be copied to.
+        assert_eq!(h.server.fast_path.as_ref().unwrap().handoff_payload_scratch.capacity(), 0);
+        if left == 0 { break; }
+    }
+    assert!(acks > 1 && tries(&h) - before > acks as u64, "{acks} ACKs, {} tries", tries(&h) - before);
+}
+
+/// If the budget has no room for the chunks that they take, the flights of a parked connection are refused before they
+/// are gathered. That is no stricter than the stack: the connection goes through with the least room at which the stack
+/// itself takes them.
+#[test]
+fn a_refused_hand_over_goes_through_with_the_least_room_that_the_stack_needs() {
+    // All of it is in flight.
+    let data = make_pattern(14_000, 7, 3);
+    let least = [(8_090, false), (8_091, true)].map(|(port, stack)| {
+        let (mut h, _) = senders_without_memory(1, &data, port, true, |_| {});
+        let (slot, now) = (core_slot(&h, h.s), h.now);
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot) && unsent(&h, h.s) == 0);
+        (0..FULL).step_by(64).find(|&room| {
+            leave_room(&mut h, room);
+            if !stack { return h.server.sync_conn_fast_state_to_cold_at(slot, now).unwrap(); }
+            let hot = h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+            let (seq_start, seq_end, seg_mss) = (hot.snd_una, hot.snd_nxt, hot.mss);
+            let flight = ntcp::FastPathFlightSlice { seq_start, seq_end, payload: &data, tx_instant: now, seg_mss };
+            h.server.endpoint.fast_path_inject_flights(slot, &[flight]) == ntcp::FastPathInjectOutcome::Done
+        })
+    });
+    assert!(least[0].is_some() && least[0] == least[1], "{least:?}");
+}
+
 /// The stack fills one chunk after the other for all connections. A writer that finds the last one full, and no other,
 /// is refused. Later another connection's write takes a new chunk, and nobody tells the writer of the room in it. A
 /// read of its own connection finds it ready, and that is due at once, also if the read only meets the end again.

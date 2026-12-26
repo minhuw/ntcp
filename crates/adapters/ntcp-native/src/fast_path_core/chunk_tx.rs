@@ -1200,6 +1200,10 @@ fn inject_conn_tx_to_cold(
     core_slot: u32,
 ) -> FastPathInjectOutcome {
     use FastPathInjectOutcome::NoMemory;
+    // Every ACK of its peer brings a parked connection here, and to gather its flights may take a copy of all.
+    if endpoint.fast_path_parked_without_room(core_slot) {
+        return NoMemory;
+    }
     let has_chunks = chunk_retx.conn_has_flights(core_slot);
     if !has_chunks {
         let (Some(ring), Some(fifo)) = (retx_ring, fifo) else {

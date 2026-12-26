@@ -2789,6 +2789,15 @@ impl Endpoint {
         }]) == FastPathInjectOutcome::Done
     }
 
+    /// Whether `slot` is parked and the budget has no room for the chunks that its flights take at least. Then
+    /// `fast_path_inject_flights` refuses them, so that they needn't be gathered for it. All that it changes is to
+    /// file an old deadline of the stack's again, and the timers of a parked connection are the adapter's.
+    #[inline]
+    pub fn fast_path_parked_without_room(&self, slot: u32) -> bool {
+        self.fast_path_slot_sync_pending(slot)
+            && self.tx_pool.growth_bytes(self.hot_fast_path[slot as usize].flight_bytes() as usize) > self.buffer_room()
+    }
+
     #[cold]
     #[inline(never)]
     pub fn fast_path_inject_flights(&mut self, slot: u32, flights: &[FastPathFlightSlice<'_>]) -> FastPathInjectOutcome {
