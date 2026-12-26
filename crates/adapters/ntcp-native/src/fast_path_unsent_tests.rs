@@ -2457,17 +2457,15 @@ fn a_round_goes_on_past_octets_in_a_slot_that_find_no_memory() {
     assert_eq!((waiting(&h, &pairs), h.server.fast_path.as_ref().unwrap().handoff_retry_at), (0, None));
 }
 
-/// An error can also end the very first hand-over, while nobody else waits. If the stack refused the flights, the
-/// connection is tried again after 10 ms, like any other. If it took them, the connection waits for no hand-over, and
-/// there is no deadline for one.
+/// The very first hand-over can be refused while nobody else waits, and the heap has no block for what the connection has
+/// in a slot. It is tried again after 10 ms, like any other. That is so if the stack refuses the flights, and if it takes
+/// them and only a part of the rest.
 #[test]
-fn a_refused_hand_over_that_ends_in_an_error_has_a_deadline() {
-    let data = make_pattern(20_000, 7, 3);
-    for (port, room, waits) in [(8_088, 1_024, true), (8_089, 100_000, false)] {
-        let (mut h, pairs) = pairs(1, port, |_| {}, |cfg| {
-            (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL));
-        });
-        let (s, slot) = (h.s, core_slot(&h, h.s));
+fn a_refused_hand_over_has_a_deadline_without_memory_for_a_slot() {
+    let data = make_pattern(21_000, 7, 3);
+    for (port, room, parked) in [(8_088, 1_024, true), (8_089, 24_000, false)] {
+        let (mut h, pairs, _) = pairs_with_chunks(1, port, 16_384, |_| {}, full_budget);
+        let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
         // Round trips of 20 ms, so that no probe comes due before.
         for _ in 0..10 {
             send(&mut h, s, b"x");
@@ -2475,22 +2473,25 @@ fn a_refused_hand_over_that_ends_in_an_error_has_a_deadline() {
             h.client.drive_step(now, BUDGET);
             h.server.drive_step(now, BUDGET);
         }
-        // One segment is in flight, more is written, and the octets of a short write wait beside that.
+        assert_eq!(read_all_len(&mut h.client, c), b"xxxxxxxxxx");
+        // One segment is in flight, more is written, and the octets of a short write wait behind that.
         send(&mut h, s, &data[..1_000]);
-        let receipt = h.server.try_write(s, &data, WriteOptions::default()).unwrap();
-        assert_eq!(receipt.accepted, data.len());
+        h.server.write_whole(s, &data[1_000..20_000], WriteOptions::default());
         leave_room(&mut h, room);
         let (now, fast_path) = (h.now, h.server.fast_path.as_deref_mut().unwrap());
         assert!(fast_path.conn_has_unsent_tx(slot));
-        fast_path.try_alloc_and_store_pending_tx(s, slot, &data[..1_000], 1_000, now).unwrap();
+        fast_path.try_alloc_and_store_pending_tx(s, slot, &data[20_000..], 1_000, now).unwrap();
 
         let refused = refuse::during(|size| size == 1_000, || {
-            assert!(matches!(h.server.sync_conn_fast_state_to_cold_at(slot, now), Err(Error::NoMemory)));
+            assert!(!h.server.sync_conn_fast_state_to_cold_at(slot, now).unwrap());
         });
-        assert_eq!((refused, waiting(&h, &pairs)), (1, usize::from(waits)), "{room}");
-        let (due, retry_at) = (h.server.next_deadline(), waits.then(|| now + us_to_ticks(&h.server, 10_000)));
-        assert!(!waits || due == retry_at, "{due:?} instead of {retry_at:?}");
+        assert_eq!((refused, waiting(&h, &pairs), slots(&h)), (1, 1, (1, 0)), "{room}");
+        assert_eq!((h.server.endpoint.fast_path_slot_sync_pending(slot), unsent(&h, s) != 0), (parked, true), "{room}");
+        let retry_at = Some(now + us_to_ticks(&h.server, 10_000));
         assert_eq!(h.server.fast_path.as_ref().unwrap().handoff_retry_at, retry_at, "{room}");
+        assert!(h.server.next_deadline() <= retry_at && (!parked || h.server.next_deadline() == retry_at), "{room}");
+        h.server.endpoint.set_embedding_charge(0);
+        finish(&mut h, &pairs, &data, vec![Vec::new()]);
     }
 }
 
@@ -2834,23 +2835,32 @@ fn a_write_joins_the_octets_in_a_slot_that_find_no_memory() {
     assert!(drain_all_events(&mut h.server).contains(&Event::Writable(s)));
 }
 
+const SLOTS: usize = crate::fast_path::FAST_PATH_PENDING_TX_SLOTS;
+const WIDE: WorkBudget = WorkBudget::new(1_024, 1_024, 1_024, 1_024);
+
+/// All slots are held, by as many connections with a full cwnd of `data` in flight, which is given as well, and 1,000
+/// octets more. The last pair has nothing to send.
+fn hold_every_slot(port: u16, data: &[u8]) -> (FastPathHarness, Pairs, usize) {
+    let limit = 4 << 20;
+    let (mut h, pairs) = pairs(SLOTS + 1, port, |_| {}, |cfg| {
+        (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes, cfg.tcp.autocorking) = (limit, Some(limit), true);
+    });
+    let sent = pairs[..SLOTS].iter().map(|&(_, s)| fill_cwnd(&mut h, s, data)).max().unwrap();
+    h.server.endpoint.set_embedding_charge(h.server.endpoint.buffer_room() - 1_024);
+    for &(_, s) in &pairs[..SLOTS] { h.server.write_whole(s, &data[sent..sent + 1_000], WriteOptions::default()); }
+    let now = h.now;
+    refuse::during(|size| size == 1_000, || h.server.drive_step(now, WIDE));
+    assert_eq!(slots(&h), (SLOTS as u32, 0));
+    (h, pairs, sent)
+}
+
 /// Slots whose octets find no memory are missing to everybody else. If they are all, a write that would wait in one goes
 /// out at once.
 #[test]
 fn a_write_goes_out_at_once_while_no_slot_is_free() {
-    const SLOTS: usize = crate::fast_path::FAST_PATH_PENDING_TX_SLOTS;
-    const WIDE: WorkBudget = WorkBudget::new(1_024, 1_024, 1_024, 1_024);
-    let (data, limit) = (make_pattern(20_000, 7, 3), 4 << 20);
-    let (mut h, mut pairs) = pairs(SLOTS + 1, 8_108, |_| {}, |cfg| {
-        (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes, cfg.tcp.autocorking) = (limit, Some(limit), true);
-    });
-    let (c, s) = pairs.pop().unwrap();
-    let sent = pairs.iter().map(|&(_, s)| fill_cwnd(&mut h, s, &data)).max().unwrap();
-    h.server.endpoint.set_embedding_charge(h.server.endpoint.buffer_room() - 1_024);
-    for &(_, s) in &pairs { h.server.write_whole(s, &data[sent..sent + 1_000], WriteOptions::default()); }
-    let now = h.now;
-    refuse::during(|size| size == 1_000, || h.server.drive_step(now, WIDE));
-    assert_eq!(slots(&h), (SLOTS as u32, 0));
+    let data = make_pattern(20_000, 7, 3);
+    let (mut h, mut pairs, sent) = hold_every_slot(8_108, &data);
+    let ((c, s), now) = (pairs.pop().unwrap(), h.now);
 
     // There is memory again, but no hand-over has been tried since. The device still has the first of these.
     h.server.endpoint.set_embedding_charge(0);
@@ -2878,12 +2888,13 @@ fn a_write_goes_out_at_once_while_no_slot_is_free() {
     assert!(got.iter().all(|got| *got == data[..sent + 1_000]) && other == data[..300] && slots(&h) == (0, 0), "{:?} {}", slots(&h), other.len());
 }
 
-/// A short write never goes past an older one that waits in a slot, and neither is lost, whether the heap has a block
-/// for the older one again at once or goes on refusing.
+/// A short write never goes past an older one that waits in a slot, and neither is lost, whichever of the two the heap has
+/// no block for, and whether it has one again at once or goes on refusing.
 #[test]
 fn a_write_does_not_pass_the_octets_in_a_slot() {
     let data = make_pattern(20_000, 7, 3);
-    for (i, ms) in [0, 30].into_iter().enumerate() {
+    let refusals: [fn(usize) -> bool; 2] = [|size| size == 1_000, |size| size == 700];
+    for (i, (hit, ms)) in refusals.into_iter().flat_map(|hit| [(hit, 0), (hit, 30)]).enumerate() {
         let (mut h, pairs) = pairs(1, 8_110 + i as u16, |_| {}, full_budget);
         let s = h.s;
         let sent = fill_cwnd_far_away(&mut h, s, &data);
@@ -2891,19 +2902,154 @@ fn a_write_does_not_pass_the_octets_in_a_slot() {
         leave_room(&mut h, 1_024);
         h.server.write_whole(s, &data[sent..sent + 1_000], WriteOptions::default());
         let now = h.now;
-        // The heap has a block for the younger octets, but not for the older.
-        let refused = refuse::during(|size| size == 1_000, || {
+        let refused = refuse::during(hit, || {
             let (written, pushed) = h.server.write_turn(s, &data[sent + 1_000..sent + 1_700], true, || now).unwrap();
-            assert!(written == 700 && pushed.unwrap().1.unwrap().tx_blocked);
+            assert!(written == 700 && pushed.unwrap().1.unwrap().tx_blocked, "{i}");
         });
         assert_eq!(refused, 1);
 
         let mut got = vec![Vec::new()];
-        for _ in 0..ms { step_without(&mut h, |size| matches!(size, 1_000 | 1_700), &pairs, &mut got); }
+        for _ in 0..ms { step_without(&mut h, |size| matches!(size, 700 | 1_000 | 1_700), &pairs, &mut got); }
         h.server.endpoint.set_embedding_charge(0);
         for _ in 0..30 { step_without(&mut h, |_| false, &pairs, &mut got); }
-        assert!(got[0] == whole, "refused for {ms} ms: {} of {} octets, the first wrong one at {:?}", got[0].len(), whole.len(),
+        assert!(got[0] == whole, "{i}: {} of {} octets, the first wrong one at {:?}", got[0].len(), whole.len(),
             got[0].iter().zip(&whole).position(|(a, b)| a != b));
-        assert_eq!((slots(&h), waiting(&h, &pairs)), ((0, 0), 0), "{ms}");
+        assert_eq!((slots(&h), waiting(&h, &pairs)), ((0, 0), 0), "{i}");
+    }
+}
+
+/// Octets in a slot, behind others in the queue, outlast a hand-over that is refused, whatever it is refused for: what the
+/// application hasn't read, the flights, the rest of the queue, or these octets themselves. No drive and no push ends in
+/// an error, and once there is memory all of them arrive.
+#[test]
+fn octets_in_a_slot_outlast_a_refused_hand_over() {
+    let data = make_pattern(20_000, 7, 3);
+    // Of the queue and of the slot, what is left after the first try. Chunks of 15,000 have room for the flights and little more.
+    for (i, (why, chunk, room, left)) in [
+        ("unread", 16_384, 1_024, (1_400, 1_448)),
+        ("flights", 16_384, 1_024, (1_400, 1_448)),
+        ("queue", 15_000, 22_000, (880, 1_448)),
+        ("slot", 16_384, 24_000, (0, 944)),
+    ].into_iter().enumerate() {
+        let (mut h, pairs, _) = pairs_with_chunks(1, 8_114 + i as u16, chunk, |_| {}, full_budget);
+        let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
+        if why == "unread" {
+            let now = h.now;
+            h.client.write_whole(c, &[7; 37], WriteOptions::default());
+            h.client.push_step(c, now);
+            h.server.drive_step(now, BUDGET);
+        }
+        let sent = fill_cwnd_far_away(&mut h, s, &data);
+        let whole = [&b"xxxxxxxxxx"[..], &data[..sent + 2_848]].concat();
+        leave_room(&mut h, 1_024);
+        h.server.write_whole(s, &data[sent..sent + 1_400], WriteOptions::default());
+        let now = h.now;
+        // The heap has a block for the older octets only, and none for the 37 that wait to be read.
+        let each = 1 + usize::from(why == "unread");
+        let refused = refuse::during(|size| matches!(size, 37 | 1_448), || {
+            let (written, pushed) = h.server.write_turn(s, &data[sent + 1_400..sent + 2_848], true, || now).unwrap();
+            assert!(written == 1_448 && pushed.unwrap().1.unwrap().tx_blocked, "{why}");
+        });
+        assert_eq!((refused, unsent(&h, s), slots(&h)), (each, 1_400, (1, 0)), "{why}");
+
+        leave_room(&mut h, room);
+        let before = tries(&h);
+        // The peer is silent, so nothing makes room.
+        let refused = refuse::during(|size| matches!(size, 37 | 944 | 1_448), || for _ in 0..3 {
+            let now = h.tick(10_000);
+            h.server.drive_step(now, BUDGET);
+            let pushed = h.server.push(s, now).unwrap();
+            assert!(pushed.tx_blocked && pushed.more_work, "{why}");
+            let queued = unsent(&h, s);
+            let held = h.server.fast_path_pending_tx_bytes(s, slot) - queued;
+            assert_eq!((queued, held, slots(&h)), (left.0, left.1, (1, 0)), "{why}");
+        });
+        assert!(refused >= 6 * each && tries(&h) - before >= 6, "{why}: {refused}, {}", tries(&h) - before);
+        // Without memory for what is unread, the stack isn't even asked.
+        assert_eq!(h.server.endpoint.fast_path_slot_sync_pending(slot), why == "flights", "{why}");
+
+        h.server.endpoint.set_embedding_charge(0);
+        let mut got = vec![Vec::new()];
+        for _ in 0..30 { step_without(&mut h, |_| false, &pairs, &mut got); }
+        assert!(got[0] == whole && slots(&h) == (0, 0), "{why}: {} of {}", got[0].len(), whole.len());
+        assert_eq!(h.read_server_str().len(), if why == "unread" { 37 } else { 0 });
+    }
+}
+
+/// In one turn the stack can take the older octets of a short write and have no room for all of the younger ones. What is
+/// left is tried again after 10 ms, though the hand-over itself went through.
+#[test]
+fn a_write_that_the_stack_takes_in_part_is_tried_again() {
+    let data = make_pattern(20_000, 7, 3);
+    let (mut h, pairs, pool) = pairs_with_chunks(1, 8_121, 16_384, |_| {}, full_budget);
+    let (s, slot) = (h.s, core_slot(&h, h.s));
+    let sent = fill_cwnd_far_away(&mut h, s, &data);
+    let whole = [&b"xxxxxxxxxx"[..], &data[..sent + 2_400]].concat();
+    // Without a chunk of the device the older ones can't wait here, so the stack gets them on their own.
+    allow(&pool, 0);
+    // Room for one chunk: what is in flight, the older octets, and some of the younger ones.
+    leave_room(&mut h, 24_000);
+    h.server.write_whole(s, &data[sent..sent + 1_000], WriteOptions::default());
+    let now = h.now;
+    let (written, pushed) = h.server.write_turn(s, &data[sent + 1_000..sent + 2_400], true, || now).unwrap();
+    assert!(written == 1_400 && pushed.unwrap().1.unwrap().tx_blocked);
+    assert!(hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot) && unsent(&h, s) != 0);
+    let retry_at = Some(now + us_to_ticks(&h.server, 10_000));
+    assert_eq!(h.server.fast_path.as_ref().unwrap().handoff_retry_at, retry_at);
+    h.server.endpoint.set_embedding_charge(0);
+    finish(&mut h, &pairs, &whole, vec![Vec::new()]);
+}
+
+/// If the device fails in the middle of a hand-over, the network ends. What the connection has in a slot still counts as
+/// written then, so an application that asks how far it got hears the right number.
+#[test]
+fn octets_in_a_slot_count_after_the_device_has_failed() {
+    let (mut h, _) = pairs(1, 8_119, |_| {}, |_| {});
+    let (c, s, slot, now) = (h.c, h.s, core_slot(&h, h.s), h.now);
+    // The frame stays with the device until it is read, or a hand-over takes it along.
+    h.client.write_whole(c, &[7; 1_000], WriteOptions::default());
+    h.client.push_step(c, now);
+    h.server.drive_step(now, BUDGET);
+    h.server.write_whole(s, &[1; 700], WriteOptions::default());
+    let written = h.server.send_progress(s).unwrap();
+    assert_eq!((written.queued_end - written.acknowledged, slots(&h)), (700, (1, 1)));
+    h.server_stats.fail_promote_slot.set(Some(0));
+    assert!(matches!(h.server.sync_conn_fast_state_to_cold_at(slot, now), Err(Error::Backend(_))));
+    assert_eq!(h.server.send_progress(s).unwrap(), written);
+}
+
+/// If slots that are held leave none free, and the heap has no block either, a short write that can't go out has no place.
+/// So it is refused, and nothing of it is taken. Its writer hears of it when there is room.
+#[test]
+fn a_write_that_finds_no_place_is_refused() {
+    let data = make_pattern(20_000, 7, 3);
+    // Also if the clock went back, so that the push would have failed in any case.
+    for (port, back) in [(8_118, 0), (8_120, 1)] {
+        let (mut h, mut pairs, sent) = hold_every_slot(port, &data);
+        let (c, s) = pairs.pop().unwrap();
+        assert_eq!(fill_cwnd(&mut h, s, &data), sent);
+        let now = h.now;
+        let refused = refuse::during(|size| matches!(size, 100 | 1_000), || {
+            assert!(matches!(h.server.write_turn(s, &data[sent..sent + 100], true, || now - back), Err(Error::WouldBlock(_))));
+        });
+        let queued = h.server.send_progress(s).unwrap();
+        assert_eq!((refused, (queued.queued_end - queued.acknowledged) as usize), (1, sent));
+        assert!(!drain_all_events(&mut h.server).contains(&Event::Writable(s)));
+
+        h.server.endpoint.set_embedding_charge(0);
+        let (mut got, mut other, mut told) = (vec![Vec::new(); pairs.len()], Vec::new(), false);
+        for _ in 0..50 {
+            let now = h.tick(1_000);
+            h.client.drive_step(now, WIDE);
+            h.server.drive_step(now, WIDE);
+            if !told && drain_all_events(&mut h.server).contains(&Event::Writable(s)) {
+                told = true;
+                send(&mut h, s, &data[sent..sent + 100]);
+            }
+            for (&(c, _), got) in pairs.iter().zip(&mut got) { got.extend(read_all_len(&mut h.client, c)); }
+            other.extend(read_all_len(&mut h.client, c));
+        }
+        assert!(told && other == data[..sent + 100], "{told} {} of {}", other.len(), sent + 100);
+        assert!(got.iter().all(|got| *got == data[..sent + 1_000]) && slots(&h) == (0, 0), "{:?}", slots(&h));
     }
 }
