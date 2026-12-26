@@ -2511,19 +2511,17 @@ impl Endpoint {
             return cfg.rto_min_us.max(1_000).min(u64::from(u32::MAX)) as u32;
         };
         let rto_us = cfg.timebase.us_from_ticks(self.fast_path_rto_ticks_for(hot));
-        let pto_us = if (hot.hot_flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
-            let srtt_us = cfg.timebase.us_from_ticks(u64::from(hot.srtt_ticks));
-            let meta = self.fast_path_cold_meta.get(slot as usize);
-            let multi = pipe_slot_cc_active(hot) && meta.map_or(pipe_slot_in_flight(hot) > 1, |m| m.in_flight_wire_segs > 1);
-            if multi {
-                srtt_us.saturating_mul(2).saturating_add(cfg.tlp_timer_margin_us)
-            } else {
-                srtt_us.saturating_mul(2).saturating_add(cfg.peer_max_ack_delay_us)
-            }
-        } else {
-            1_000_000
-        };
-        pto_us.min(rto_us).clamp(1, u64::from(u32::MAX)) as u32
+        self.fast_path_pto_us(hot, self.fast_path_cold_meta.get(slot as usize)).min(rto_us).min(u64::from(u32::MAX)) as u32
+    }
+
+    /// The PTO of `hot`, which its RTO may still shorten.
+    #[inline(always)]
+    fn fast_path_pto_us(&self, hot: &HotFastPathConn, meta: Option<&FastPathSlotMeta>) -> u64 {
+        if (hot.hot_flags & FAST_PATH_FLAG_HAS_SRTT) == 0 { return 1_000_000; }
+        let cfg = &self.config.connection;
+        let multi = pipe_slot_cc_active(hot) && meta.map_or(pipe_slot_in_flight(hot) > 1, |m| m.in_flight_wire_segs > 1);
+        let delay = if multi { cfg.tlp_timer_margin_us } else { cfg.peer_max_ack_delay_us };
+        cfg.timebase.us_from_ticks(u64::from(hot.srtt_ticks)).saturating_mul(2).saturating_add(delay).max(1)
     }
 
     #[inline]
@@ -2536,9 +2534,15 @@ impl Endpoint {
         let last_tx = meta.instant_from_us32(hot.last_tx_us, tb);
         let first_tx = meta.pipe_flights.front().map_or(last_tx, |f| f.tx_instant);
         let last_ack = meta.last_ack_progress_instant;
-        let rto_dl = first_tx.max(last_ack).saturating_add(self.fast_path_rto_ticks_for(hot));
-        let tlp_dl = last_tx.max(last_ack).saturating_add(tb.ticks_from_us(u64::from(self.fast_path_effective_pto_us(slot))));
-        Some(tlp_dl.min(rto_dl))
+        let (rto_from, pto_from) = (first_tx.max(last_ack), last_tx.max(last_ack));
+        let (pto_us, least_rto) = (self.fast_path_pto_us(hot, Some(meta)), self.fast_path_min_rto);
+        let pto = tb.ticks_from_us(pto_us);
+        let tlp_dl = pto_from.saturating_add(pto);
+        // Whatever the RTO is, it neither shortens such a PTO nor comes before it.
+        if pto <= least_rto && tlp_dl <= rto_from.saturating_add(least_rto) { return Some(tlp_dl); }
+        let rto = self.fast_path_rto_ticks_for(hot);
+        let tlp_dl = pto_from.saturating_add(tb.ticks_from_us(pto_us.min(tb.us_from_ticks(rto))));
+        Some(tlp_dl.min(rto_from.saturating_add(rto)))
     }
 
     /// No RTO is shorter, in microseconds. Before the first RTT sample it is kept in units of 16 us.
@@ -9264,6 +9268,37 @@ mod tests {
                     rtos.push(m.srv.fast_path_rto_ticks_for(&m.srv.hot_fast_path[slot]));
                 }
                 assert!(rtos.iter().all(|&rto| rto >= least), "{us}, {rto_min}: {rtos:?} against {least}");
+            }
+        }
+    }
+
+    /// Also where the PTO is just as long as the least RTO, and where the RTO of an older flight comes just before it.
+    #[test]
+    fn a_flight_is_due_at_its_pto_unless_an_rto_comes_first() {
+        for us in [1, 1_000] {
+            let mut m = Many::with(1, |c| {
+                c.timebase.units_per_second = us * 1_000_000;
+                (c.peer_max_ack_delay_us, c.tlp_timer_margin_us, c.rto_min_us) = (499_999, 2_000, 5_008);
+            });
+            assert!(m.send(0));
+            let (slot, last) = (m.slot(0), m.now + 1_000_000 * us);
+            // Segments in flight, SRTT, its variance, how long before the last flight the first was sent, and when the flight is due.
+            for (segments, srtt, var, before, due) in [
+                (2, 1_000, 0, 0, 4_000), (2, 1_000, 0, 1_008, 4_000), (2, 1_000, 0, 1_009, 3_999), (2, 1_000, 0, 5_008, 0),
+                (2, 1_504, 0, 0, 5_008), (2, 1_504, 0, 1, 5_007), (2, 1_505, 0, 0, 5_008), (2, 2_000, 1_000, 0, 6_000), (2, 2_000, 900, 0, 5_600),
+                (2, 2_000, 1_000, 1, 5_999), (1, 1_000, 0, 0, 5_008), (1, 100_000, 100_000, 0, 500_000), (1, 100_000, 200_000, 0, 699_999),
+            ] {
+                // The last send is known to the microsecond, a flight's time to the tick.
+                let firsts = if before == 0 { [last, last + us - 1] } else { [last - before * us; 2] };
+                for first in firsts {
+                    let (hot, meta) = (&mut m.srv.hot_fast_path[slot as usize], &mut m.srv.fast_path_cold_meta[slot as usize]);
+                    (hot.last_tx_us, hot.tx_slot, hot.hot_flags) = ((last / us) as u32, PIPE_SLOT_CC_ACTIVE | segments, hot.hot_flags | FAST_PATH_FLAG_HAS_SRTT);
+                    (hot.srtt_ticks, hot.rttvar_ticks) = ((srtt * us) as u32, (var * us) as u32);
+                    (meta.in_flight_wire_segs, meta.last_ack_progress_instant) = (u32::from(segments), 0);
+                    meta.pipe_flights.clear();
+                    meta.pipe_flights.push_back(FastPathPipeFlightMeta { seq_start: 0, seq_end: 64, tx_instant: first, seg_mss: 64, seg_count: 1, ip_len: 116, tail_ip_len: 116 });
+                    assert_eq!(m.pto(0), Some(last + due * us), "{us}: {segments} segments, {srtt} +- {var}, sent from {first} to {last}");
+                }
             }
         }
     }
