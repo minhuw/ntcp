@@ -610,6 +610,54 @@ fn random_pushes_give_an_entry_if_they_hold() {
     assert!(held.iter().chain(&sent).all(|&n| n > 500), "{held:?} {sent:?}");
 }
 
+/// Two networks share their flows, and frames of a connection come to the one that doesn't have it.
+/// The one that has it logs them, once, with the stamp of the device they came to.
+#[test]
+fn a_frame_that_another_network_hands_over_is_logged_by_its_owner_alone() {
+    use crate::test_support::{Queue, TestIo, TestIoStats};
+    for burst in [true, false] {
+        let limits = crate::SharedFlowLimits::new(2, 64, 2_048, 64);
+        let flows = crate::SharedFlows::new(crate::FlowOwnership::ByAddress, limits).unwrap();
+        let h = FastPathHarness::builder().port(7103).warmup_rpc(true).assert_graduated(true).server_flows(Some(flows.clone())).build();
+        let mut log = Log::new(h, 256);
+        let (incoming, stats) = (Queue::default(), TestIoStats::new());
+        let mut io = TestIo::new(&incoming, &Queue::default(), stats.clone());
+        io.burst_supported = burst;
+        let config = crate::NetworkConfig { local_address: [10, 99, 0, 3].into(), ..log.h.server.config.clone() };
+        let mut other = Network::with_shared_flows(config, io, [5; 32], 0, None, &flows, 1).unwrap();
+        let (writer, reader) = ring(256);
+        other.set_arrival_log(Some(writer)).unwrap();
+        let mut others = Recorder::new(reader);
+        let mut stamp = 1000;
+        stats.next_stamp.set(Some(stamp));
+
+        let own = log.send(log.h.c, b"own ");
+        log.deliver(own);
+        assert_eq!(kinds(&log.seen()), [(1, true, true)]);
+        // In order, then with a gap, its filling and a duplicate.
+        let mut frames: Vec<_> = [&b"one "[..], b"two ", b"three "].into_iter().flat_map(|text| log.send(log.h.c, text)).collect();
+        assert_eq!(frames.len(), 3);
+        frames.swap(1, 2);
+        frames.push(frames[0].clone());
+        for frame in frames {
+            log.frames.insert(stamp, data(&frame).unwrap());
+            stamp += 1;
+            incoming.borrow_mut().push_back(frame);
+        }
+        let now = log.h.tick(10);
+        other.drive_step(now, BUDGET);
+        assert!(incoming.borrow().is_empty());
+        log.deliver(vec![]);
+        assert_eq!(kinds(&log.seen()), [(1000, false, true), (1001, false, false), (1002, false, true), (1003, false, false)], "burst {burst}");
+        let last = log.send(log.h.c, b"last");
+        log.deliver(last);
+        assert_eq!(kinds(&log.seen()), [(2, false, true)]);
+        assert_eq!((log.h.read_server_str(), log.counts().data_frames, log.counts().unstamped), (b"own one two three last".to_vec(), 6, 0));
+        assert_eq!((others.entries(), other.arrival_counts()), (vec![], ArrivalCounts::default()));
+        assert_eq!((other.stack_counters().handed_off, log.h.server.stack_counters().handoffs_received), (4, 4));
+    }
+}
+
 /// The writer tells the reader of its entries once a drive, but before it drops one, too: a reader
 /// that empties the ring meanwhile makes room.
 #[test]

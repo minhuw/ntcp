@@ -650,6 +650,21 @@ impl TestIo {
     }
 }
 
+#[cfg(feature = "arrival-log")]
+fn stamped_packet(len: usize, stamp: Option<u32>) -> ReceivedPacket {
+    let hardware = stamp.map(|stamp| ntcp_io::PacketTimestamp {
+        value: 7 << 32 | u64::from(stamp),
+        source: ntcp_io::TimestampSource::Hardware,
+        point: ntcp_io::TimestampPoint::DeviceReceive,
+        clock: ntcp_io::ClockDescriptor {
+            domain: ntcp_io::ClockDomain::Device(0),
+            unit: ntcp_io::TimestampUnit::RawTicks { identity: 1 },
+        },
+    });
+    let timestamps = ntcp_io::PacketTimestamps { software: None, hardware };
+    ReceivedPacket { len, timestamps, tcp_segment_size: None, l4_checksum: RxChecksum::Unknown }
+}
+
 fn inc(cell: &Cell<usize>, n: usize) { cell.set(cell.get() + n); }
 
 impl PacketIo for TestIo {
@@ -910,17 +925,15 @@ impl PacketIo for TestIo {
     #[cfg(feature = "arrival-log")]
     fn receive_with_metadata(&mut self, out: &mut [u8]) -> io::Result<Option<ReceivedPacket>> {
         let Some(len) = self.receive(out)? else { return Ok(None) };
-        let hardware = self.stats.stamp().map(|stamp| ntcp_io::PacketTimestamp {
-            value: 7 << 32 | u64::from(stamp),
-            source: ntcp_io::TimestampSource::Hardware,
-            point: ntcp_io::TimestampPoint::DeviceReceive,
-            clock: ntcp_io::ClockDescriptor {
-                domain: ntcp_io::ClockDomain::Device(0),
-                unit: ntcp_io::TimestampUnit::RawTicks { identity: 1 },
-            },
-        });
-        let timestamps = ntcp_io::PacketTimestamps { software: None, hardware };
-        Ok(Some(ReceivedPacket { len, timestamps, tcp_segment_size: None, l4_checksum: RxChecksum::Unknown }))
+        Ok(Some(stamped_packet(len, self.stats.stamp())))
+    }
+    #[cfg(feature = "arrival-log")]
+    fn promote_rx_slot_with_metadata(&mut self, slot_token: u32) -> io::Result<Option<(RxFrame, ReceivedPacket)>> {
+        let stamp = self.burst_stamps.get(slot_token as usize).copied().flatten();
+        Ok(self.promote_rx_slot(slot_token)?.map(|frame| {
+            let packet = stamped_packet(frame.len(), stamp);
+            (frame, packet)
+        }))
     }
     fn release_rx_burst(&mut self, count: usize) {
         inc(&self.stats.rx_release_calls, 1);
