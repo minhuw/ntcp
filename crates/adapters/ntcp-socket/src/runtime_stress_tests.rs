@@ -8,7 +8,7 @@ use crate::test_support::mock_abi::{LOCAL_IP, LOCAL_MAC, PEER_IP, PEER_MAC};
 use crate::test_support::{MockIo, MockIoState, eth_frame, run_child, sockaddr_v4};
 use ntcp_io::{PacketIo, PacketLayer, ReceivedPacket, TimestampCapabilities, TxOutcome, TxTimestampCompletion, TxTimestampRequest, ZeroCopyCapabilities};
 use std::collections::VecDeque;
-use std::sync::{Arc, Barrier, Condvar, Mutex, atomic::AtomicBool};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
 struct EventRing {
@@ -135,7 +135,7 @@ impl EchoPeer {
     fn start(
         state: Arc<Mutex<MockIoState>>,
         cv: Arc<Condvar>,
-        echo_back: bool,
+        mut before_first_echo: Option<Arc<OnceLock<()>>>,
         ring: Arc<EventRing>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -185,13 +185,14 @@ impl EchoPeer {
                             match ep.read(*cid, &mut rx_buf) {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => {
-                                    if echo_back {
-                                        pending.extend(&rx_buf[..n]);
+                                    if let Some(blocked) = before_first_echo.take() {
+                                        blocked.wait();
                                     }
+                                    pending.extend(&rx_buf[..n]);
                                 }
                             }
                         }
-                        if echo_back && !pending.is_empty() {
+                        if !pending.is_empty() {
                             let slice = pending.make_contiguous();
                             if let Ok(written) = ep.write(*cid, slice) {
                                 pending.drain(..written);
@@ -295,7 +296,7 @@ fn l2b_concurrent_dup_alias_read_write_close_and_ancillary_faults() {
     let ring = EventRing::new();
     let _watchdog = Watchdog::start(Duration::from_secs(15), ring.clone(), "l2b_alias_stress");
     let (state, cv) = start_stress_runtime(u32::MAX, None);
-    let _peer = EchoPeer::start(state, cv, true, ring.clone());
+    let _peer = EchoPeer::start(state, cv, None, ring.clone());
 
     const CONNS: usize = 4;
     const CHUNK_SIZE: usize = 256;
@@ -480,7 +481,7 @@ fn l2b_concurrent_dup_alias_read_write_close_and_ancillary_faults() {
     }
 }
 
-/// L2b Stress Test 2: real `Runtime` with 16 KiB `TxChunkSlab` backpressure (2 chunks) and
+/// L2b Stress Test 2: real `Runtime` with 16 KiB `TxChunkSlab` backpressure (3 chunks) and
 /// `TCP_NOTSENT_LOWAT = 4000`, driving multi-alias `EPOLLET` wakeups (WITHOUT calling `poll()`)
 /// concurrently with 48 KiB blocking & nonblocking writes across 3 connections.
 #[test]
@@ -493,10 +494,13 @@ fn l2b_16k_tx_chunk_backpressure_and_multi_alias_epollet_wakeups() {
     }
     let ring = EventRing::new();
     let _watchdog = Watchdog::start(Duration::from_secs(15), ring.clone(), "l2b_16k_epollet_stress");
-    let (state, cv) = start_stress_runtime(4000, Some(3));
-    let _peer = EchoPeer::start(state, cv, true, ring.clone());
-
     const CONNS: usize = 3;
+    let (state, cv) = start_stress_runtime(4000, Some(CONNS));
+    // Hold the first data ACK until the first writer hits TCP_NOTSENT_LOWAT.
+    // Otherwise a fast peer can drain all writes without a single EAGAIN.
+    let backpressure = Arc::new(OnceLock::new());
+    let _peer = EchoPeer::start(state, cv, Some(backpressure.clone()), ring.clone());
+
     const PAYLOAD_LEN: usize = 48 * 1024; // 3x the 16 KiB TX chunk size!
     let tags: [u8; CONNS] = [0xA1, 0xB2, 0xC3];
     let total_epollet_out_events = Arc::new(AtomicUsize::new(0));
@@ -529,11 +533,18 @@ fn l2b_16k_tx_chunk_backpressure_and_multi_alias_epollet_wakeups() {
             {
                 let b = barrier.clone();
                 let r = ring.clone();
+                let blocked = backpressure.clone();
                 let out_cnt = total_epollet_out_events.clone();
                 let dual_cnt = total_dual_alias_wakeups.clone();
                 joins.push(std::thread::spawn(move || {
                     b.wait();
                     let payload = vec![tag; PAYLOAD_LEN];
+                    // Let one connection fill its own send queue before the others
+                    // compete for chunks. An empty socket can be writable even when
+                    // the slab cannot supply its first chunk.
+                    if idx != 0 {
+                        blocked.wait();
+                    }
                     let mut sent = 0usize;
                     let mut eagain_waits = 0usize;
                     let mut out_wakeups = 0usize;
@@ -548,10 +559,21 @@ fn l2b_16k_tx_chunk_backpressure_and_multi_alias_epollet_wakeups() {
                         let e = errno();
                         assert_eq!(e, EAGAIN, "conn {idx} nonblocking write err={e}\n{}", r.dump());
                         eagain_waits += 1;
-                        // Wait on EPOLLET directly WITHOUT calling poll()!
+                        // The writer that releases the peer must consume a writable edge
+                        // before retrying send, even if the echo becomes readable first.
+                        let first = idx == 0 && eagain_waits == 1;
+                        if first {
+                            r.log("nb-writer", format!("conn={idx} blocked after {sent} bytes"));
+                            blocked.set(()).unwrap();
+                        }
                         let mut evs = [epoll_event { events: 0, u64: 0 }; 2];
-                        let k = readiness::epoll_wait(epfd, evs.as_mut_ptr(), 2, 20);
-                        assert!(k >= 0, "epoll_wait failed: {}\n{}", errno(), r.dump());
+                        let k = loop {
+                            let k = readiness::epoll_wait(epfd, evs.as_mut_ptr(), 2, if first { -1 } else { 20 });
+                            assert!(k >= 0, "epoll_wait failed: {}\n{}", errno(), r.dump());
+                            if !first || evs[..k as usize].iter().any(|ev| ev.events & EPOLLOUT as u32 != 0) {
+                                break k;
+                            }
+                        };
                         let mut saw_fd = false;
                         let mut saw_alias = false;
                         for ev in &evs[..k as usize] {
@@ -567,6 +589,7 @@ fn l2b_16k_tx_chunk_backpressure_and_multi_alias_epollet_wakeups() {
                             dual_cnt.fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                    assert!(idx != 0 || eagain_waits != 0, "first writer never blocked\n{}", r.dump());
                     out_cnt.fetch_add(out_wakeups, Ordering::Relaxed);
                     r.log("nb-writer", format!("conn={idx} sent={sent} eagain_waits={eagain_waits} out_wakeups={out_wakeups}"));
                     // Also drive a blocking 32 KiB write (> 16 KiB slab chunk) across alias under contention!
