@@ -1135,6 +1135,7 @@ impl Endpoint {
                 &mut self.fast_path_cold_meta[idx],
                 self.slots.get_mut(idx).and_then(Option::as_mut),
                 &self.config.connection,
+                self.fast_path_min_rto,
                 burst_now_us,
                 rem_wnd,
             );
@@ -3934,6 +3935,7 @@ impl Endpoint {
         meta: &mut FastPathSlotMeta,
         slot: Option<&mut crate::endpoint::Slot>,
         cfg: &crate::ConnectionConfig,
+        min_rto: u64,
         burst_now_us: u32,
         remaining_wnd: u32,
     ) -> (bool, bool) {
@@ -3943,7 +3945,9 @@ impl Endpoint {
             meta.instant_from_us32(prev_rx_us, tb),
             meta.instant_from_us32(burst_now_us, tb),
         );
-        let rto_ticks = Self::fast_path_rto_ticks_with_cfg(cfg, hot);
+        // Only a pause longer than the RTO counts, and no RTO is shorter than `min_rto`.
+        let short = now_inst.saturating_sub(prev_rx_inst) <= min_rto;
+        let rto_ticks = if short { u64::MAX } else { Self::fast_path_rto_ticks_with_cfg(cfg, hot) };
         let Some(s) = slot else { return (true, false); };
         let res = s.connection.fast_path_adaptive_receive_pipelined_at(prev_rx_inst, now_inst, rto_ticks, remaining_wnd);
         meta.last_rx_us = burst_now_us;
@@ -9242,6 +9246,26 @@ mod tests {
         assert_eq!(m.srv.fast_path_due_pto(own), Some(slot));
         m.srv.abort(m.peers[0].id).unwrap();
         assert_eq!((m.srv.fast_path_due_pto(own), m.next_pto()), (None, None));
+    }
+
+    /// A pause between two requests is compared with the RTO only if it is longer than this.
+    #[test]
+    fn no_rto_is_shorter_than_the_least() {
+        for us in [1, 1_000] {
+            for rto_min in [1, 15, 17, 5_000, 200_007, 1_000_000] {
+                let mut m = Many::with(1, |c| (c.timebase.units_per_second, c.rto_min_us) = (us * 1_000_000, rto_min));
+                let slot = m.slot(0) as usize;
+                let (least, hot) = (m.srv.fast_path_min_rto, &mut m.srv.hot_fast_path[slot]);
+                (hot.srtt_ticks, hot.rttvar_ticks, hot.hot_flags) = (0, 0, hot.hot_flags | FAST_PATH_FLAG_HAS_SRTT);
+                let mut rtos = alloc::vec![m.srv.fast_path_rto_ticks_for(&m.srv.hot_fast_path[slot])];
+                m.srv.hot_fast_path[slot].hot_flags &= !FAST_PATH_FLAG_HAS_SRTT;
+                for rto_16us in [m.srv.hot_fast_path[slot].rto_16us, m.srv.fast_path_rto_min_16us, 0] {
+                    m.srv.hot_fast_path[slot].rto_16us = rto_16us;
+                    rtos.push(m.srv.fast_path_rto_ticks_for(&m.srv.hot_fast_path[slot]));
+                }
+                assert!(rtos.iter().all(|&rto| rto >= least), "{us}, {rto_min}: {rtos:?} against {least}");
+            }
+        }
     }
 
     /// The timer is armed by a lower bound of the PTO. It must be one for every clock, delay and RTT,
