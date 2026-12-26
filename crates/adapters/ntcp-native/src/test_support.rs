@@ -1590,8 +1590,11 @@ pub(crate) mod refuse {
         static REFUSED: Cell<usize> = const { Cell::new(0) };
     }
 
+    /// Whoever asks without end gets the block at last, so that its test fails instead of going on for ever.
+    const MOST: usize = 1_000;
+
     fn refused(size: usize) -> bool {
-        let hit = ARMED.try_with(Cell::get).ok().flatten().is_some_and(|hit| hit(size));
+        let hit = ARMED.try_with(Cell::get).ok().flatten().is_some_and(|hit| hit(size)) && REFUSED.get() < MOST;
         if hit {
             REFUSED.with(|n| n.set(n.get() + 1));
         }

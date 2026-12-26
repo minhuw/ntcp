@@ -751,6 +751,8 @@ pub(crate) struct FastCoreMeta {
     pub(crate) generation: u64,
     pub(crate) conn_slot: u32,
     pub(crate) active: bool,
+    /// The slot in `FastPathState::pending_tx_{meta,bufs}` that is held for it (`FastPathState::hold_tx`).
+    pub(crate) held_tx_idx: Option<u8>,
 }
 
 /// Hot 32-byte mapping from native `conn_slot` to endpoint `core_slot`,
@@ -817,6 +819,8 @@ pub(crate) struct PendingTxMeta {
     pub(crate) core_slot: u32,
     pub(crate) len: u16,
     pub(crate) max_len: u16,
+    /// How many octets are in a slot that is held (`FastPathState::hold_tx`). Its `len` is 0.
+    pub(crate) held_len: u16,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -1533,6 +1537,7 @@ impl FastPathState {
         self.handoff.is_pending(core_slot)
     }
 
+    /// The first slot that is taken, if any has something to flush. This one may be held.
     #[inline(always)]
     pub(crate) fn first_live_pending_tx_slot(&self) -> Option<usize> {
         if self.pending_tx_live == 0 {
@@ -1586,6 +1591,7 @@ impl FastPathState {
             core_slot,
             len: data.len() as u16,
             max_len: max_len as u16,
+            ..self.pending_tx_meta[slot_idx]
         };
         self.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
         self.pending_tx_live += 1;
@@ -1654,6 +1660,54 @@ impl FastPathState {
     #[inline(always)]
     pub(crate) fn conn_has_pending_tx(&self, core_slot: u32) -> bool {
         self.pending_tx_slot_for_core(core_slot).is_some()
+    }
+
+    /// The slot that is held for `core_slot`, and how many octets are in it.
+    #[inline]
+    fn held_tx_slot(&self, core_slot: u32) -> Option<(usize, usize)> {
+        let slot_idx = usize::from(self.core_to_native[core_slot as usize].held_tx_idx?);
+        Some((slot_idx, usize::from(self.pending_tx_meta[slot_idx].held_len)))
+    }
+
+    /// Frees the slot of `core_slot`, held or not. Gives which one it was and how many octets are in it.
+    #[inline]
+    fn free_tx_slot(&mut self, core_slot: u32) -> Option<(usize, usize)> {
+        if let Some(held) = self.held_tx_slot(core_slot) {
+            self.core_to_native[core_slot as usize].held_tx_idx = None;
+            self.pending_tx_mask[held.0 >> 6] &= !(1u64 << (held.0 & 63));
+            return Some(held);
+        }
+        let slot_idx = self.pending_tx_slot_for_core(core_slot)?;
+        let len = usize::from(self.pending_tx_meta[slot_idx].len);
+        self.clear_pending_tx_slot(slot_idx);
+        Some((slot_idx, len))
+    }
+
+    /// Keeps `bytes` in a slot, behind what is held there already, until the hand-over of `core_slot` is
+    /// through: neither the stack nor the heap has memory for them. The slot is taken, but has the `len` 0,
+    /// so writes and flushes pass it by, and `pending_tx_live` doesn't count it. False if there is no room.
+    #[cold]
+    #[inline(never)]
+    fn hold_tx(&mut self, id: ConnId, core_slot: u32, bytes: &[u8]) -> bool {
+        let free = || Some((self.alloc_free_pending_tx_slot()?, 0));
+        let Some((slot_idx, held)) = self.held_tx_slot(core_slot).or_else(free) else {
+            return false;
+        };
+        let Some(room) = self.pending_tx_bufs[slot_idx].get_mut(held..held + bytes.len()) else {
+            return false;
+        };
+        room.copy_from_slice(bytes);
+        self.core_to_native[core_slot as usize].held_tx_idx = Some(slot_idx as u8);
+        self.pending_tx_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
+        self.pending_tx_meta[slot_idx] = PendingTxMeta {
+            generation: id.generation,
+            conn_slot: id.slot as u32,
+            core_slot,
+            held_len: (held + bytes.len()) as u16,
+            ..Default::default()
+        };
+        self.mark_handoff_pending(core_slot, false, false);
+        true
     }
 
     #[inline]
@@ -1998,9 +2052,7 @@ impl FastPathState {
 
     #[inline]
     pub(crate) fn discard_pending_tx_for_core(&mut self, core_slot: u32) {
-        if let Some(slot_idx) = self.pending_tx_slot_for_core(core_slot) {
-            self.clear_pending_tx_slot(slot_idx);
-        }
+        let _ = self.free_tx_slot(core_slot);
         self.discard_unsent_tx_for_core(core_slot);
     }
 
@@ -2885,7 +2937,8 @@ impl<P: PacketIo> Network<P> {
 
     /// The full-scan form of who has unsent data, for tests: each such connection either takes
     /// turns or is counted as waiting, and nobody waits who could send, or has to leave the fast
-    /// path to send.
+    /// path to send. A slot that is taken belongs to a connection, and one that is held to its
+    /// pending hand-over.
     #[cfg(test)]
     pub(crate) fn check_unsent_turns(&self) {
         let Some(fast_path) = self.fast_path.as_deref() else {
@@ -2894,6 +2947,22 @@ impl<P: PacketIo> Network<P> {
         if self.stopped {
             return;
         }
+        let (mut live, mut held) = (0, 0);
+        for (slot_idx, meta) in fast_path.pending_tx_meta.iter().enumerate() {
+            if (fast_path.pending_tx_mask[slot_idx >> 6] & (1u64 << (slot_idx & 63))) == 0 {
+                assert_eq!(meta.len, 0, "slot {slot_idx} is free");
+                continue;
+            }
+            let entry = &self.connections[meta.conn_slot as usize];
+            let core = entry.value.as_ref().filter(|_| entry.generation == meta.generation).map(|c| c.core.index());
+            assert_eq!(core, Some(meta.core_slot as usize), "slot {slot_idx} outlives its connection");
+            let is_held = meta.len == 0;
+            assert_eq!(fast_path.held_tx_slot(meta.core_slot), is_held.then_some((slot_idx, usize::from(meta.held_len))));
+            assert!(!is_held || fast_path.is_handoff_pending(meta.core_slot), "nobody will look at slot {slot_idx}");
+            (live, held) = (live + u8::from(!is_held), held + usize::from(is_held));
+        }
+        let holders = fast_path.core_to_native.iter().filter(|meta| meta.held_tx_idx.is_some()).count();
+        assert_eq!((fast_path.pending_tx_live, holders), (live, held));
         let has_unsent = |flags: u16| (flags & FAST_PATH_CONN_HAS_UNSENT) != 0;
         let (mut taking_turns, mut waiting, mut bytes) = (0usize, 0usize, 0usize);
         if fast_path.conn_fast_path_flags.iter().any(|&f| has_unsent(f)) {
@@ -2978,6 +3047,7 @@ impl<P: PacketIo> Network<P> {
             return 0;
         };
         fast_path.conn_pending_tx_bytes(id.slot, id.generation, core_slot)
+            + fast_path.held_tx_slot(core_slot).map_or(0, |(_, len)| len)
     }
 
     /// Internal: update cached `conn_send_cap` for `core` after `set_send_buffer`.
@@ -3065,6 +3135,7 @@ impl<P: PacketIo> Network<P> {
             generation,
             conn_slot: conn_slot as u32,
             active: true,
+            held_tx_idx: None,
         };
         fast_path.conn_egress_epoch[core_slot as usize] = 0;
         let init_flags = if !self.config.tcp.connection.nagle {
@@ -3230,8 +3301,8 @@ impl<P: PacketIo> Network<P> {
 
     /// Whether `core_slot` still holds unsynced fast-path TCP state (`pending_tx`,
     /// `conn_tx_fifo`, active/queued fast-RX, or `HotFastPathConn::{fast_ok,has_flight}`),
-    /// as distinct from `conn_unsent_tx` cold-spill bytes waiting only on cold
-    /// `SendBuffer` room (which must not cause incoming ACKs to be dropped).
+    /// as distinct from bytes in `conn_unsent_tx` or a held slot that wait only for room
+    /// in the cold `SendBuffer` (which must not cause incoming ACKs to be dropped).
     #[inline]
     pub(crate) fn fast_path_state_unsynced(&self, core_slot: u32) -> bool {
         if self
@@ -3734,14 +3805,14 @@ impl<P: PacketIo> Network<P> {
         let mut pending_local = core::mem::MaybeUninit::<[u8; FAST_PATH_PENDING_TX_BUF_BYTES]>::uninit();
         let mut pending_len = 0usize;
         let mut pending_id = ConnId { instance: 0, slot: 0, generation: 0 };
-        if let Some(slot_idx) = self
+        if let Some((slot_idx, len)) = self
             .fast_path
-            .as_ref()
-            .and_then(|r| r.pending_tx_slot_for_core(core_slot))
+            .as_deref_mut()
+            .and_then(|r| r.free_tx_slot(core_slot))
         {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             let pmeta = fast_path.pending_tx_meta[slot_idx];
-            pending_len = usize::from(pmeta.len);
+            pending_len = len;
             pending_id = ConnId {
                 instance: self.instance,
                 slot: pmeta.conn_slot as usize,
@@ -3756,7 +3827,6 @@ impl<P: PacketIo> Network<P> {
                     pending_len,
                 );
             }
-            fast_path.clear_pending_tx_slot(slot_idx);
         }
         #[allow(unsafe_code)]
         // SAFETY: `pending_local[..pending_len]` was initialized when `pending_len != 0`.
@@ -7040,10 +7110,25 @@ impl<P: PacketIo> Network<P> {
                 FastTxEmit::QueuedUnsent(n) | FastTxEmit::HandedOffToCold { emitted: n, .. } => {
                     emitted += n;
                 }
-                FastTxEmit::FallbackToCold => {}
+                FastTxEmit::FallbackToCold => emitted += self.flush_behind_held_slots()?,
             }
         }
         Ok(emitted)
+    }
+
+    /// The first slot is held, so the first one that isn't has its turn.
+    #[cold]
+    #[inline(never)]
+    fn flush_behind_held_slots(&mut self) -> Result<usize> {
+        let live = self.fast_path.as_ref().and_then(|r| r.pending_tx_meta.iter().position(|meta| meta.len != 0));
+        let Some(slot_idx) = live else {
+            return Ok(0);
+        };
+        Ok(match self.flush_pending_fast_path_tx_slot_outcome(slot_idx)? {
+            FastTxEmit::Submitted => 1,
+            FastTxEmit::QueuedUnsent(n) | FastTxEmit::HandedOffToCold { emitted: n, .. } => n,
+            FastTxEmit::FallbackToCold => 0,
+        })
     }
 
     #[inline(never)]
@@ -7053,13 +7138,10 @@ impl<P: PacketIo> Network<P> {
             let Some(fast_path) = self.fast_path.as_deref_mut() else {
                 return Ok(FastTxEmit::FallbackToCold);
             };
-            if (fast_path.pending_tx_mask[slot_idx >> 6] & (1u64 << (slot_idx & 63))) == 0 {
-                return Ok(FastTxEmit::FallbackToCold);
-            }
             let pmeta = fast_path.pending_tx_meta[slot_idx];
             let len = usize::from(pmeta.len);
+            // It is free, or held.
             if len == 0 {
-                fast_path.clear_pending_tx_slot(slot_idx);
                 return Ok(FastTxEmit::FallbackToCold);
             }
             let id = ConnId {
@@ -7285,28 +7367,9 @@ impl<P: PacketIo> Network<P> {
         let now = self.now;
         let spilled = {
             let fp = self.fast_path.as_deref_mut().unwrap();
-            match fp.push_unsent_tx_cold_spill(id, core_slot, bytes) {
-                Ok(()) => true,
-                Err(_) => {
-                    if !fp.conn_has_unsent_tx(core_slot)
-                        && bytes.len() <= FAST_PATH_PENDING_TX_BUF_BYTES
-                        && fp
-                            .try_alloc_and_store_pending_tx(
-                                id,
-                                core_slot,
-                                bytes,
-                                FAST_PATH_PENDING_TX_BUF_BYTES,
-                                now,
-                            )
-                            .is_some()
-                    {
-                        fp.mark_handoff_pending(core_slot, false, false);
-                        true
-                    } else {
-                        false
-                    }
-                }
-            }
+            // Nothing goes past what is held.
+            (fp.held_tx_slot(core_slot).is_none() && fp.push_unsent_tx_cold_spill(id, core_slot, bytes).is_ok())
+                || (!fp.conn_has_unsent_tx(core_slot) && fp.hold_tx(id, core_slot, bytes))
         };
         if !spilled {
             // The error ends the hand-over before its caller records that it was refused.
@@ -8683,10 +8746,14 @@ impl<P: PacketIo> Network<P> {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             if pending_idx != u8::MAX {
                 fast_path.append_pending_tx_slot(usize::from(pending_idx), data, max_coalesce, t);
-            } else {
-                fast_path
-                    .try_alloc_and_store_pending_tx(id, core_slot, data, max_coalesce, t)
-                    .expect("checked pending_tx_live < FAST_PATH_PENDING_TX_SLOTS above");
+            } else if fast_path.try_alloc_and_store_pending_tx(id, core_slot, data, max_coalesce, t).is_none() {
+                // Slots that are held leave none free, so this doesn't wait for more.
+                core::hint::cold_path();
+                let emit = self.emit_fast_path_tx_outcome(id, core_slot, data, t);
+                let push_res = emit.and_then(|emit| {
+                    self.finish_write_turn_emit(id, core_slot, Some(data), 0, emit, false, false, false, t)
+                });
+                return self.pack_fast_write_push_res(data.len(), t, push_res);
             }
             fast_path.stats.tx_fast_writes += 1;
         }
