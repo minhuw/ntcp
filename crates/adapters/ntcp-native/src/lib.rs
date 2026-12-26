@@ -2471,7 +2471,7 @@ impl<P: PacketIo> Network<P> {
             c.pending_events = (c.pending_events & !READABLE) | (u8::from(more_fast) * READABLE);
             let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
             if has_pending || (has_writer && self.slot_write_waiting_ready(slot)) {
-                self.queue_after_read(slot, total);
+                self.queue_after_read(slot, total != 0 && more_fast, has_writer);
             }
             return match fast_path::FastReadOutcome::fast_frames(frames, total, cursor) {
                 Some(outcome) => outcome,
@@ -2547,9 +2547,10 @@ impl<P: PacketIo> Network<P> {
             c.read_waiting = true;
             c.pending_events = (c.pending_events & !READABLE) | (u8::from(more_fast || more_core) * READABLE);
         }
+        let left = total != 0 && c.pending_events & READABLE != 0;
         let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
         if has_pending || (has_writer && self.slot_write_waiting_ready(id.slot)) {
-            self.queue_after_read(id.slot, total);
+            self.queue_after_read(id.slot, left, has_writer);
         }
         if core_read && self.flows.is_some() {
             self.wake_members_for_memory();
@@ -2623,7 +2624,8 @@ impl<P: PacketIo> Network<P> {
                     }
                     Err(EndpointError::InvalidHandle) => {
                         if c.pending_events != 0 {
-                            self.queue_after_read(id.slot, 0);
+                            let has_writer = c.write_waiting.is_some();
+                            self.queue_after_read(id.slot, false, has_writer);
                         }
                         return Err(EndpointError::InvalidHandle.into());
                     }
@@ -2659,9 +2661,10 @@ impl<P: PacketIo> Network<P> {
                 c.refresh_after_read(Seen { state, reason, unread });
             }
             let (cursor, core) = (c.read_cursor, c.core);
+            let left = len != 0 && c.pending_events & READABLE != 0;
             let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
             if has_pending || (has_writer && self.slot_write_waiting_ready(id.slot)) {
-                self.queue_after_read(id.slot, len);
+                self.queue_after_read(id.slot, left, has_writer);
             }
             if error.is_none() && len > 0 && self.flows.is_some() {
                 self.wake_members_for_memory();
@@ -2688,21 +2691,26 @@ impl<P: PacketIo> Network<P> {
         let c = self.connections[id.slot].value.as_mut().unwrap();
         let (has_pending, has_writer) = (c.pending_events != 0, c.write_waiting.is_some());
         if has_pending || (has_writer && self.slot_write_waiting_ready_with_stream(id.slot, false, stream)) {
-            self.queue_after_read(id.slot, 0);
+            self.queue_after_read(id.slot, false, has_writer);
         }
         Err(error.into())
     }
-    // Queues a connection that has an event after a read of `len` octets. News is what the read
-    // left. A read of nothing leaves none: its caller knows of the end or the error it met, and one
-    // who asks for it again and again may sleep. News is also a writer that is ready while its
-    // connection isn't queued: the stack may have told of none, as when another one's write took a
-    // chunk that has room for both.
-    fn queue_after_read(&mut self, slot: usize, len: usize) {
-        let c = self.connections[slot].value.as_ref().unwrap();
-        let left = len != 0 && c.pending_events & READABLE != 0;
-        let news = left
-            || c.write_waiting.is_some() && !self.ready.contains(slot) && self.slot_write_waiting_ready(slot);
+    // Queues a connection that has an event after a read. News is what the read left. A read of
+    // nothing leaves none: its caller knows of the end or the error it met, and one who asks for it
+    // again and again may sleep. News is also a waiting writer that is ready, see `unqueued_writer`.
+    // A server that reads its requests in parts comes here with each of them, so this is inlined
+    // and asks only for what its caller doesn't know.
+    #[inline(always)]
+    fn queue_after_read(&mut self, slot: usize, left: bool, has_writer: bool) {
+        let news = left || has_writer && self.unqueued_writer(slot);
         self.ready.push_as(slot, news);
+    }
+    // Whether a writer is ready while its connection isn't queued: the stack may have told of none,
+    // as when another one's write took a chunk that has room for both.
+    #[cold]
+    #[inline(never)]
+    fn unqueued_writer(&self, slot: usize) -> bool {
+        !self.ready.contains(slot) && self.slot_write_waiting_ready(slot)
     }
     #[cold]
     #[inline(never)]
