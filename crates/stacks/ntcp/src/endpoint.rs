@@ -1944,6 +1944,7 @@ pub struct Endpoint {
     pub(crate) fast_path_pto_delay: [u64; 2],
     pub(crate) fast_path_min_rto: u64,
     pub(crate) fast_path_rx_frame_truesize: u32,
+    pub(crate) fast_path_pipe_delay: u32,
     pub(crate) fast_path_diag: crate::fast_path::FastPathEndpointDiag,
 }
 
@@ -2125,7 +2126,11 @@ impl Endpoint {
         let fast_path_default_delayed_ack_ticks =
             Self::compute_fast_path_default_delayed_ack_ticks(&config.connection);
         let fast_path_pto_timers = crate::wheel::TimerHeap::new(count).map_err(|_| Error::NoMemory)?;
-        let fast_path_min_pto = Self::compute_fast_path_min_pto(&config.connection);
+        // Without a delay to go by, each send files the timer at once, and it is moved as it comes up.
+        let (fast_path_pipe_delay, fast_path_min_pto) = match Self::compute_fast_path_pipe_delay(&config.connection) {
+            Some(delay) => (delay, Self::compute_fast_path_min_pto(&config.connection)),
+            None => (0, 0),
+        };
         let fast_path_pto_delay = Self::compute_fast_path_pto_delay(&config.connection);
         let fast_path_min_rto = Self::compute_fast_path_min_rto(&config.connection);
         let fast_path_has_pmtud = config.connection.pmtud.is_some();
@@ -2250,6 +2255,7 @@ impl Endpoint {
             fast_path_default_delayed_ack_ticks,
             fast_path_pto_timers: core::cell::RefCell::new(fast_path_pto_timers),
             fast_path_min_pto,
+            fast_path_pipe_delay,
             fast_path_pto_delay,
             fast_path_min_rto,
             fast_path_rx_frame_truesize: 0,

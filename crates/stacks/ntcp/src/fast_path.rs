@@ -1581,7 +1581,7 @@ impl Endpoint {
         } else if in_flight_segs <= 2 {
             // With two flights before it, a send changes nothing that the deadline depends on but the
             // time of the last send, and that puts it off.
-            self.fast_path_arm_pto(idx, self.fast_path_least_pto(idx));
+            self.fast_path_arm_pto(idx, self.fast_path_pipe_pto(self.hot_fast_path[idx].srtt_ticks));
         }
         debug_assert!(self.fast_path_pto_timer_is_in_time(idx), "the PTO timer of slot {idx} is late");
         FastPathPipeTxOutcome::Fast { tcp_header_len, neigh_id, ipv4_dst_be, seq_start, seq_end, in_flight_segs }
@@ -2565,6 +2565,21 @@ impl Endpoint {
         [c.peer_max_ack_delay_us, c.tlp_timer_margin_us].map(|us| c.timebase.ticks_from_us(us.min(1_000_000)))
     }
 
+    /// What `fast_path_pipe_pto` adds to twice the SRTT, in ticks: the delay with more than one segment
+    /// in flight, less the 3 us of `fast_path_least_pto`. None if it is shorter than that.
+    pub(crate) fn compute_fast_path_pipe_delay(c: &crate::ConnectionConfig) -> Option<u32> {
+        let [_, more] = Self::compute_fast_path_pto_delay(c);
+        more.checked_sub(c.timebase.ticks_from_us(3)).map(|delay| delay as u32)
+    }
+
+    /// No pipe is due within this after a send or an ACK at `self.now`. A single segment and the RTO take
+    /// no less than `fast_path_min_pto`, more segments no less than the sum or the RTO. It is what
+    /// `fast_path_least_pto` returns for them, unless the RTO decides.
+    #[inline(always)]
+    fn fast_path_pipe_pto(&self, srtt_ticks: u32) -> u64 {
+        (2 * u64::from(srtt_ticks) + u64::from(self.fast_path_pipe_delay)).min(self.fast_path_min_pto)
+    }
+
     /// The PTO that starts at `self.now` with an ACK that leaves flights, or with a send that starts a
     /// flight or adds a second one; or up to 3 us less. The deadline counts in whole microseconds, so it
     /// loses less than one of `self.now`, and less than one of the RTO or, twice, of the SRTT.
@@ -2577,19 +2592,22 @@ impl Endpoint {
         pto.saturating_sub(self.config.connection.timebase.ticks_from_us(3))
     }
 
-    /// Sees to it that the PTO timer of `idx` fires no later than `pto` from `self.now` on. The flight is
-    /// not due before, unless by the RTO of an older segment, which a send does not change: for that the
-    /// timer was in time already. A timer that fires earlier stays: by then the flight is mostly
+    /// Sees to it that the PTO timer of `idx` is in time after a send or an ACK at `self.now`. The flight is
+    /// not due within `pto` from then on, unless by the RTO of an older segment, which a send does not change:
+    /// for that the timer was in time already. A timer that fires earlier stays: by then the flight is mostly
     /// acknowledged, and `fast_path_first_pto` drops the timer or moves it to where it belongs by then.
     #[inline(always)]
     fn fast_path_arm_pto(&mut self, idx: usize, pto: u64) {
-        let at = self.now.saturating_add(pto);
-        if self.fast_path_pto_timers.get_mut().deadline(idx as u32) > at { self.fast_path_arm_pto_slow(idx, at); }
+        // One that is not armed counts as late here, and so does one that is due already.
+        if self.fast_path_pto_timers.get_mut().deadline(idx as u32).wrapping_sub(self.now) > pto { self.fast_path_arm_pto_slow(idx); }
     }
 
+    #[cold]
     #[inline(never)]
-    fn fast_path_arm_pto_slow(&mut self, idx: usize, at: Instant) {
-        self.fast_path_pto_timers.get_mut().set(idx as u32, Some(at));
+    fn fast_path_arm_pto_slow(&mut self, idx: usize) {
+        let pto = if pipe_slot_cc_active(&self.hot_fast_path[idx]) { self.fast_path_least_pto(idx) } else { self.fast_path_min_pto };
+        let (at, timers) = (self.now.saturating_add(pto), self.fast_path_pto_timers.get_mut());
+        if timers.deadline(idx as u32) > at { timers.set(idx as u32, Some(at)); }
     }
 
     fn fast_path_pto_timer_is_in_time(&self, idx: usize) -> bool {
@@ -3754,7 +3772,8 @@ impl Endpoint {
         if rem_flights != 0 {
             // The deadline is earlier now if the RTT estimate fell by more than the ACK put it off, or
             // if a single segment is left and its ACK is delayed by less than the TLP margin.
-            self.fast_path_arm_pto(idx, self.fast_path_least_pto(idx));
+            let srtt = hot.srtt_ticks;
+            self.fast_path_arm_pto(idx, self.fast_path_pipe_pto(srtt));
             debug_assert!(self.fast_path_pto_timer_is_in_time(idx), "the PTO timer of slot {idx} is late");
         }
         (rem_flights, tx_wrapped, 0, acked_segs, retired_flights, partial_trimmed)
@@ -9347,6 +9366,44 @@ mod tests {
                             assert!(least <= due, "{case:?}: {least} is after {due}");
                             assert!(!sampled || delays.0 > 1_000_000 || due - least <= 3 * us, "{case:?}: {least} is long before {due}");
                             assert!(segments > 1 || now + m.srv.fast_path_min_pto <= due, "{case:?}: a single segment is due at {due}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A send or an ACK leaves a timer alone that fires within `fast_path_pipe_pto`, so no flight may be due
+    /// before. And that is the PTO itself while a single segment's is no shorter, or sends ask in vain.
+    /// Without an RTT sample the SRTT is 0, and the PTO a second, unless the RTO is shorter.
+    #[test]
+    fn a_timer_that_a_send_leaves_alone_is_in_time() {
+        for us in [1, 1_000u64] {
+            for (single, more) in [(499_999, 2_000), (500, 2_000), (3, 3), (2, 2_000), (499_999, 0)] {
+                for rto_min in [1, 5_000, 200_000] {
+                    let mut m = Many::with(1, |c| {
+                        c.timebase.units_per_second = us * 1_000_000;
+                        (c.peer_max_ack_delay_us, c.tlp_timer_margin_us, c.rto_min_us) = (single, more, rto_min);
+                    });
+                    assert!(m.send(0));
+                    let (slot, longest) = (m.slot(0) as usize, single.min(rto_min / 16 * 16) * us);
+                    let srtts = [0, 1, us - 1, 2 * us - 1, 999 * us + us / 2, 1_496 * us, 99_000 * us - 1, 99_000 * us + 1, 150_000 * us, 1_000_000 * us];
+                    let states = srtts.into_iter().map(|srtt| (srtt, true)).chain([(0, false)]);
+                    for (srtt, sampled, segments, rest) in states.flat_map(|(srtt, sampled)| [(1, 0), (1, us - 1), (2, 0), (2, us - 1)].map(|(n, rest)| (srtt, sampled, n, rest))) {
+                        // The last send and the last ACK are known to the microsecond.
+                        let now = 2_000_000 * us + rest;
+                        m.srv.now = now;
+                        let (hot, meta) = (&mut m.srv.hot_fast_path[slot], &mut m.srv.fast_path_cold_meta[slot]);
+                        (hot.last_tx_us, hot.tx_slot) = ((now / us) as u32, PIPE_SLOT_CC_ACTIVE | segments);
+                        (hot.srtt_ticks, hot.rttvar_ticks, hot.rto_16us) = (srtt as u32, 0, m.srv.fast_path_rto_min_16us);
+                        hot.hot_flags = hot.hot_flags & !FAST_PATH_FLAG_HAS_SRTT | if sampled { FAST_PATH_FLAG_HAS_SRTT } else { 0 };
+                        (meta.in_flight_wire_segs, meta.last_ack_progress_instant) = (u32::from(segments), now / us * us);
+                        let (due, asked) = (m.pto(0).unwrap(), m.srv.fast_path_pipe_pto(srtt as u32));
+                        let case = (us, single, more, rto_min, srtt, sampled, segments, rest);
+                        if !sampled { assert_eq!(due, now / us * us + u64::from(m.srv.fast_path_rto_min_16us) * 16 * us, "{case:?}"); }
+                        assert!(now + asked <= due, "{case:?}: asks for {asked}, due after {}", due - now);
+                        if segments == 2 && more >= 3 && 2 * srtt + more * us <= longest {
+                            assert_eq!(asked, m.srv.fast_path_least_pto(slot), "{case:?}");
                         }
                     }
                 }
