@@ -1011,7 +1011,7 @@ fn write_cut_short_by_memory_fills_the_storage_it_was_granted() {
             assert_eq!(h.server.try_write_shared(h.s, &mut Payload::from_vec(vec![1])).unwrap().accepted, 1);
             drain_all_events(&mut h.server);
             let high = h.server.endpoint.buffer_bytes() + spare;
-            h.server.endpoint.share_buffer_memory(&tight_buffer_memory(0, high - 1, high, high), 0).unwrap();
+            h.server.endpoint.share_buffer_memory(&tight_buffer_memory(h.server.endpoint.reserve_bytes(), high - 1, high, high), 0).unwrap();
             let write = |h: &mut FastPathHarness, data: &[u8]| {
                 if !shared { return h.server.try_write(h.s, data, WriteOptions::default()); }
                 h.server.try_write_shared(h.s, &mut Payload::from_vec(data.to_vec()))
@@ -1133,7 +1133,7 @@ fn writer_waiting_on_a_blocked_handoff_is_woken_when_it_is_through() {
         h.server.push_step(s, h.now);
         h.to_client.borrow_mut().clear();
         let base = h.server.endpoint.buffer_bytes();
-        let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+        let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base + 512, base + 1_024, base + 2_048);
         h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
         for _ in 0..400 {
             if h.server.is_fast_path_handoff_pending(core_slot) { break; }
@@ -1204,7 +1204,7 @@ fn shutdown_write_waits_for_a_blocked_handoff() {
         let now = h.now;
         assert_eq!(h.server.write_turn(s, &[7; 1_000], true, || now).unwrap().0, 1_000);
         let base = h.server.endpoint.buffer_bytes();
-        let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+        let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base + 512, base + 1_024, base + 2_048);
         h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
         assert!(matches!(h.server.set_nodelay(s, true), Err(Error::NoMemory)));
         assert!(h.server.is_fast_path_handoff_pending(core_slot));
@@ -1449,7 +1449,7 @@ fn a_lent_fin_does_not_overtake_unread_fast_path_data() {
     h.server.drive_step(now, BUDGET);
     assert_eq!(h.server.fast_path_unread_rx_bytes(h.s.slot()), 7);
     let base = h.server.endpoint.buffer_bytes();
-    let shared = tight_buffer_memory(base, base / 4, base / 2, base + (1 << 20));
+    let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base / 4, base / 2, base + (1 << 20));
     h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
     assert!(h.server.endpoint.memory_pressure() && h.server_fast_ok());
     let _ = h.server.endpoint.fast_path_invalidate_slot(h.server_core_slot());
@@ -1507,7 +1507,7 @@ fn newer_input_is_dropped_and_counted_while_the_handoff_of_unread_data_waits() {
     deliver(&mut h, frames[1].clone());
     assert_eq!(h.server.fast_path_unread_rx_bytes(h.s.slot()), one.len());
     let base = h.server.endpoint.buffer_bytes();
-    let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+    let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base + 512, base + 1_024, base + 2_048);
     h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
     for _ in 0..400 {
         if h.server.is_fast_path_handoff_pending(h.server_core_slot()) { break; }

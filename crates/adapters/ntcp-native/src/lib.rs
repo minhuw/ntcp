@@ -788,6 +788,9 @@ pub(crate) fn entropy() -> ntcp_host::Entropy {
 impl<P: PacketIo> Drop for Network<P> {
     fn drop(&mut self) {
         self.drop_fast_path();
+        // What this member holds goes before others can use its room.
+        self.fast_path = None;
+        self.endpoint.free_buffers();
         if self.endpoint.leave_buffer_memory()
             && let Some(flows) = &self.flows
         {
@@ -1326,7 +1329,14 @@ impl<P: PacketIo> Network<P> {
         self.io.device_counters()
     }
 
-    /// Counts again what is charged, and panics if the count differs or, but in a group, passes the limit.
+    /// What this member has taken from the limit of its shared flows. All members' shares add up to its count.
+    #[doc(hidden)]
+    pub fn buffer_share(&self) -> usize {
+        self.endpoint.buffer_share()
+    }
+
+    /// Counts again what is charged, and panics if the count differs or, but in a group without a limit of its
+    /// own, passes the limit.
     #[doc(hidden)]
     pub fn assert_charge_balanced(&self) {
         let (adapter_charged, burst_active) = match self.fast_path.as_ref() {

@@ -771,7 +771,8 @@ pub struct SharedFlowLimits {
     pub redirected_flows: usize,
     /// Shared buffer-memory thresholds; `None` sums active members' thresholds.
     pub buffer_memory: Option<ntcp::BufferMemory>,
-    /// Per-member reserve batch size (1 MiB default; `0` disables shared buffer memory).
+    /// The most that a member takes of the shared memory in advance (1 MiB default; `0` disables shared
+    /// buffer memory). Under a set `buffer_memory` all members together take less than an eighth of it.
     pub memory_batch_bytes: usize,
 }
 

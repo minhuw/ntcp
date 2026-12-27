@@ -862,7 +862,7 @@ fn shared_memory_lan(extra: usize, memory: Option<ntcp::BufferMemory>) -> (Lan, 
     let members = (0..2).map(|k| Station::build(PacketLayer::Ethernet, |w| {
         let mut c = eth_arp_config(ADDRESS, PORT_MAC, None);
         c.tcp.max_connections = 24;
-        // A group sets no reserves aside, so they'd be more room.
+        // A group without a limit of its own sets no reserves aside, so they'd be more room.
         let reserves = ntcp::EndpointConfig::network_reserve() + c.tcp.connection_reserve(0);
         c.tcp.max_buffer_bytes = c.buffer_budget(1, &w).unwrap() - reserves + extra;
         Network::with_shared_flows(c, w, SECRET, 0, Some(&table), &flows, k)
@@ -889,8 +889,11 @@ fn shared_buffer_memory_defaults_and_wakes() {
         let base = mem.buffer_bytes(); assert_eq!(mem.connections(), 2);
         write_ok(lan.network(0), ids[0], &data); (base, mem.buffer_bytes() - base)
     };
-    let high = charged + cost * 3 / 2;
-    let mem_cfg = Some(ntcp::BufferMemory { low: charged / 2, pressure: high, high });
+    let pressure = charged + cost * 3 / 2;
+    // With a limit the group sets aside what each member's connection may need.
+    let tcp = eth_arp_config(ADDRESS, PORT_MAC, None).tcp;
+    let reserves = 2 * (ntcp::EndpointConfig::network_reserve() + tcp.connection_reserve(0));
+    let mem_cfg = Some(ntcp::BufferMemory { low: charged / 2, pressure, high: pressure + reserves });
 
     let (mut lan, flows, ids) = shared_memory_lan(1 << 30, mem_cfg);
     let mem = flows.buffer_memory().unwrap().clone();
@@ -950,14 +953,16 @@ fn shared_buffer_memory_defaults_and_wakes() {
         };
         let (lan, flows, _) = build_refused(None);
         // Leave less than a segment, so even an exact block is refused.
-        let high = flows.buffer_memory().unwrap().buffer_bytes() + 1024; drop((lan, flows));
-        let (mut lan, flows, id) = build_refused(Some(ntcp::BufferMemory { low: high / 2, pressure: high, high }));
+        let pressure = flows.buffer_memory().unwrap().buffer_bytes() + 1024; drop((lan, flows));
+        let set_aside = reserves / 2;
+        let (mut lan, flows, id) = build_refused(Some(ntcp::BufferMemory { low: pressure / 2, pressure, high: pressure + set_aside }));
         let (mem, wake) = (flows.buffer_memory().unwrap().clone(), WakeFd::new());
         lan.network(1).set_neighbor_wake_fd(wake.clone_fd()).unwrap();
         assert!(matches!(lan.network(1).try_write(id, &vec![5u8; 4096], WriteOptions::default()), Err(Error::WouldBlock(_))));
         lan.step(); drain_events(lan.network(1)); wake.poll_and_reset(0);
         assert!(matches!(lan.network(0).connect(SocketAddr::new(PEER.into(), 7000)), Err(Error::NoMemory)));
-        assert!(wake.poll_and_reset(0) && lan.network(0).stack_counters().memory_refused_opens == 1 && mem.buffer_bytes() == lan.network(0).stack_counters().buffer_bytes + lan.network(1).stack_counters().buffer_bytes);
+        // Its reserve finds no room, so nothing was taken that could come back.
+        assert!(!wake.poll_and_reset(0) && lan.network(0).stack_counters().memory_refused_opens == 1 && mem.buffer_bytes() == lan.network(0).stack_counters().buffer_bytes + lan.network(1).stack_counters().buffer_bytes + set_aside);
     }
 }
 
@@ -1381,4 +1386,382 @@ fn handed_over_packets_without_a_place_go_on_once_the_link_stands_still() {
         at_server.len() >= 3 && at_client.len() >= 4
     });
     assert_eq!((&at_server[..], &at_client[..]), (&b"123"[..], &b"held"[..]));
+}
+
+struct Party { net: Network<BurstWire>, rx: Queue, tx: Queue }
+impl Party {
+    fn new(make: impl FnOnce(BurstWire) -> Result<Network<BurstWire>>) -> Result<Self> {
+        let (rx, tx) = (Queue::default(), Queue::default());
+        Ok(Self { net: make(BurstWire::new(rx.clone(), tx.clone(), 1500))?, rx, tx })
+    }
+}
+/// A connection of a member (end 0) with the peer (end 1), and how much each end has sent and received.
+struct Pair { member: usize, ends: [Option<ConnId>; 2], live: bool, sent: [usize; 2], got: [usize; 2] }
+fn octet(pair: usize, end: usize, at: usize) -> u8 { (at.wrapping_mul(31) ^ (pair * 131 + end * 17) ^ (at >> 8)) as u8 }
+
+/// Members that share a limit, with one peer. After each drive their shares are counted again.
+struct Sharers {
+    members: Vec<Option<Party>>, asleep: Vec<bool>, listeners: Vec<Option<ListenerId>>, peer: Party, peer_listener: ListenerId,
+    flows: SharedFlows, table: SharedNeighbors, config: NetworkConfig, dispatch: Dispatch,
+    pairs: Vec<Pair>, ports: std::collections::HashMap<(u16, u16), usize>, next_port: u16, now: u64, seed: u64, loss: u64, budget: WorkBudget,
+}
+impl Sharers {
+    fn new(n: usize, limits: SharedFlowLimits, dispatch: Dispatch, config: NetworkConfig) -> Self {
+        let flows = SharedFlows::new(hash_ownership(n, TABLE), limits).unwrap();
+        let mut c = config.clone();
+        (c.local_address, c.tcp.max_connections, c.tcp.max_buffer_bytes) = (PEER.into(), 256, 1 << 30);
+        c.link = Link::Ethernet { local_mac: PEER_MAC, next_hop: EthernetNextHop::Arp { prefix_len: 24, gateway: None } };
+        let mut peer = Party::new(|w| Network::new(c, w, [9; 32], 0)).unwrap();
+        let peer_listener = peer.net.listen(7000, 64).unwrap();
+        let mut all = Self {
+            members: (0..n).map(|_| None).collect(), asleep: vec![false; n], listeners: vec![None; n], peer, peer_listener, flows, table: neighbors_for(n), config, dispatch,
+            pairs: Vec::new(), ports: Default::default(), next_port: 20_000, now: 0, seed: 1, loss: 0, budget: BUDGET,
+        };
+        for k in 0..n { all.join(k).unwrap(); }
+        all
+    }
+    fn join(&mut self, k: usize) -> Result<()> {
+        let mut member = Party::new(|w| Network::with_shared_flows(self.config.clone(), w, SECRET, self.now, Some(&self.table), &self.flows, k))?;
+        self.listeners[k] = Some(member.net.listen(LISTEN, 64)?);
+        self.members[k] = Some(member);
+        self.check();
+        Ok(())
+    }
+    /// The member goes with all it has, and the peer gives up its ends.
+    fn leave(&mut self, k: usize) {
+        self.members[k] = None;
+        for i in 0..self.pairs.len() { if self.pairs[i].member == k { self.abort(i); } }
+        self.check();
+    }
+    fn memory(&self) -> &ntcp::SharedBufferMemory { self.flows.buffer_memory().unwrap() }
+    fn check(&self) {
+        let shares: usize = self.members.iter().flatten().map(|m| { m.net.assert_charge_balanced(); m.net.buffer_share() }).sum();
+        let (count, limit) = (self.memory().buffer_bytes(), self.memory().buffer_memory().high);
+        if self.members.len() > 1 { assert_eq!(shares, count, "the shares and the group's count"); }
+        assert!(count <= limit, "{count} octets held at a limit of {limit}");
+    }
+    fn random(&mut self, below: usize) -> usize { xorshift(&mut self.seed) as usize % below }
+    fn lost(&mut self, frame: &[u8]) -> bool { self.loss != 0 && l3(frame).is_some() && self.random(1000) < self.loss as usize }
+    fn step(&mut self) {
+        let (mut busy, mut next) = (false, u64::MAX);
+        for k in 0..self.members.len() {
+            let Some(m) = self.members[k].as_mut().filter(|_| !self.asleep[k]) else { continue };
+            busy |= m.net.drive(self.now, self.budget).unwrap().more_work;
+            next = next.min(m.net.next_deadline().unwrap_or(u64::MAX));
+            drain_events(&mut m.net);
+            for frame in m.tx.drain() { busy = true; if !self.lost(&frame) { self.peer.rx.push(frame); } }
+            self.check();
+        }
+        busy |= self.peer.net.drive(self.now, self.budget).unwrap().more_work;
+        next = next.min(self.peer.net.next_deadline().unwrap_or(u64::MAX));
+        drain_events(&mut self.peer.net);
+        for frame in self.peer.tx.drain() {
+            busy = true;
+            let to = self.dispatch.queue(&frame, self.members.len());
+            if self.lost(&frame) { continue; }
+            // What a member that has left would get goes to the next one.
+            let n = self.members.len();
+            if let Some(m) = (to..to + n).find_map(|k| self.members[k % n].as_ref()) { m.rx.push(frame); }
+        }
+        self.accept();
+        self.now = if busy { self.now + TICK } else { next.clamp(self.now + TICK, self.now + 10_000) };
+    }
+    fn accept(&mut self) {
+        for k in 0..self.members.len() {
+            let Some(m) = self.members[k].as_mut().filter(|_| !self.asleep[k]) else { continue };
+            while let Ok(id) = m.net.accept(self.listeners[k].unwrap()) {
+                let port = m.net.connection_info(id).unwrap().peer.port();
+                match self.ports.get(&(LISTEN, port)).filter(|&&i| self.pairs[i].live) {
+                    Some(&i) => (self.pairs[i].member, self.pairs[i].ends[0]) = (k, Some(id)),
+                    None => m.net.abort(id).unwrap(),
+                }
+            }
+        }
+        while let Ok(id) = self.peer.net.accept(self.peer_listener) {
+            let port = self.peer.net.connection_info(id).unwrap().peer.port();
+            match self.ports.get(&(port, 7000)).filter(|&&i| self.pairs[i].live && self.pairs[i].ends[1].is_none()) {
+                Some(&i) => self.pairs[i].ends[1] = Some(id),
+                None => self.peer.net.abort(id).unwrap(),
+            }
+        }
+    }
+    /// The peer opens a connection to the member the hash gives it to, if any member is there.
+    fn open_from_peer(&mut self) -> Option<usize> {
+        self.next_port += 1;
+        let (port, to) = (self.next_port, SocketAddr::new(ADDRESS.into(), LISTEN));
+        let member = self.flows.owner(SocketAddrV4::new(ADDRESS, LISTEN), SocketAddrV4::new(PEER, port))?;
+        let id = self.peer.net.connect_from(to, Some(port)).unwrap();
+        self.ports.insert((LISTEN, port), self.pairs.len());
+        self.pairs.push(Pair { member, ends: [None, Some(id)], live: true, sent: [0; 2], got: [0; 2] });
+        Some(self.pairs.len() - 1)
+    }
+    /// A member opens one, if there is room for it.
+    fn open_from(&mut self, k: usize) -> Option<usize> {
+        let net = &mut self.members[k].as_mut()?.net;
+        let id = match net.connect(SocketAddr::new(PEER.into(), 7000)) { Ok(id) => id, Err(Error::NoMemory) => return None, Err(e) => panic!("{e:?}") };
+        let port = net.connection_info(id).unwrap().local.port();
+        self.ports.insert((port, 7000), self.pairs.len());
+        self.pairs.push(Pair { member: k, ends: [Some(id), None], live: true, sent: [0; 2], got: [0; 2] });
+        self.check();
+        Some(self.pairs.len() - 1)
+    }
+    fn end(&mut self, i: usize, end: usize) -> Option<(&mut Network<BurstWire>, ConnId)> {
+        let pair = &self.pairs[i];
+        let net = if end == 1 { &mut self.peer.net } else { &mut self.members[pair.member].as_mut()?.net };
+        Some((net, pair.ends[end].filter(|_| pair.live)?))
+    }
+    fn write(&mut self, i: usize, end: usize, len: usize) -> usize {
+        let at = self.pairs[i].sent[end];
+        let data: Vec<u8> = (at..at + len).map(|at| octet(i, end, at)).collect();
+        let Some((net, id)) = self.end(i, end) else { return 0 };
+        let taken = write_all(net, id, &data);
+        self.pairs[i].sent[end] += taken;
+        self.check();
+        taken
+    }
+    fn read(&mut self, i: usize, end: usize) {
+        let Some((net, id)) = self.end(i, end) else { return };
+        let info = net.connection_info(id).unwrap();
+        if info.reason.is_some() { self.tell(); panic!("pair {i}, end {end} at {}: {info:?}", self.now); }
+        let data = read_all(net, id);
+        let at = self.pairs[i].got[end];
+        assert!(data.iter().enumerate().all(|(n, &b)| b == octet(i, 1 - end, at + n)), "pair {i}, end {end}, from {at}");
+        self.pairs[i].got[end] += data.len();
+        self.check();
+    }
+    /// All that was accepted has arrived.
+    fn arrived(&self, i: usize) -> bool { let p = &self.pairs[i]; !p.live || p.ends.iter().all(Option::is_some) && p.got == [p.sent[1], p.sent[0]] }
+    fn close(&mut self, i: usize, abort: bool) {
+        for end in 0..2 {
+            if let Some((net, id)) = self.end(i, end) { if abort { net.abort(id).unwrap(); } else { net.close(id).unwrap(); } }
+        }
+        self.pairs[i].live = false;
+        self.check();
+    }
+    fn abort(&mut self, i: usize) { self.close(i, true) }
+    /// Runs until `done`, which gets one call after each step. Nobody stands still for `limit`.
+    fn until(&mut self, limit: u64, what: &str, mut done: impl FnMut(&mut Self) -> bool) {
+        let end = self.now + limit;
+        loop {
+            self.step();
+            if done(self) { return; }
+            if self.now >= end {
+                self.tell();
+                panic!("{what}: stood still, {} of {:?} used", self.memory().buffer_bytes(), self.memory().buffer_memory());
+            }
+        }
+    }
+    fn tell(&self) {
+                for (i, p) in self.pairs.iter().enumerate().filter(|(i, _)| !self.arrived(*i)) {
+                    eprintln!("pair {i} of member {}: ends {:?}, sent {:?}, got {:?}", p.member, p.ends.map(|e| e.is_some()), p.sent, p.got);
+                    for end in 0..2 { let net = if end == 1 { &self.peer.net } else if let Some(m) = &self.members[p.member] { &m.net } else { continue }; if let Some(id) = p.ends[end] { eprintln!("  end {end}: {:?}", net.transport_info(id)); } }
+                }
+                for (k, m) in self.members.iter().enumerate() { if let Some(m) = m { eprintln!("member {k}: share {}, {:?}", m.net.buffer_share(), m.net.stack_counters()); } }
+    }
+    /// Both ends of `pairs` send `len` octets, and read all that comes.
+    fn exchange(&mut self, pairs: &[usize], len: usize, limit: u64, what: &str) {
+        let goal: Vec<[usize; 2]> = pairs.iter().map(|&i| self.pairs[i].sent.map(|s| s + len)).collect();
+        self.until(limit, what, |all| {
+            for (&i, goal) in pairs.iter().zip(&goal) {
+                for end in 0..2 {
+                    let left = goal[end] - all.pairs[i].sent[end];
+                    if left != 0 { all.write(i, end, left); }
+                    all.read(i, end);
+                }
+            }
+            pairs.iter().zip(&goal).all(|(&i, goal)| all.pairs[i].sent == *goal && all.arrived(i))
+        });
+    }
+    fn connect_all(&mut self, pairs: &[usize]) {
+        self.until(100 * SECOND, "opens", |all| pairs.iter().all(|&i| all.arrived(i)));
+    }
+}
+fn sharing(members: usize, high: usize, pressure: usize, batch: usize) -> SharedFlowLimits {
+    SharedFlowLimits { memory_batch_bytes: batch, buffer_memory: Some(ntcp::BufferMemory { low: pressure / 2, pressure, high }), ..flow_limits(members, 64) }
+}
+/// What a Network of this group holds and sets aside with `n` connections that have no data.
+fn at_rest(c: &NetworkConfig, n: usize) -> usize { c.buffer_budget(n, &BurstWire::new(Queue::default(), Queue::default(), 1500)).unwrap() }
+
+#[test]
+fn random_runs_of_members_that_share_a_small_limit() {
+    const MEMBERS: usize = 4;
+    const PAIRS: usize = 12;
+    let config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+    let (mut full, mut handed, mut left, mut refused, mut opened) = (0, 0, 0, 0, 0);
+    for seed in 1..=200u64 {
+        eprintln!("seed {seed}");
+        let mut seeds = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let batch = [1, 700, 3_000][xorshift(&mut seeds) as usize % 3];
+        // Reserves, batches and three segments.
+        let high = MEMBERS * at_rest(&config, 1) + (PAIRS - MEMBERS) * (at_rest(&config, 2) - at_rest(&config, 1)) + MEMBERS * batch + 3 * 2_560;
+        let pressure = if seed % 2 == 0 { high } else { high / 3 * 2 };
+        let dispatch = if seed % 3 == 0 { Dispatch::Scatter(seeds) } else { Dispatch::rss(MEMBERS) };
+        let mut all = Sharers::new(MEMBERS, sharing(MEMBERS, high, pressure, batch), dispatch, config.clone());
+        (all.seed, all.loss) = (seeds | 1, 30);
+        for _ in 0..300 {
+            let live: Vec<usize> = (0..all.pairs.len()).filter(|&i| all.pairs[i].live).collect();
+            let (what, k, end) = (all.random(64), all.random(MEMBERS), all.random(2));
+            let some = if live.is_empty() { None } else { Some(live[all.random(live.len())]) };
+            match what {
+                0..=5 if live.len() < PAIRS => { all.open_from_peer(); }
+                6..=11 if live.len() < PAIRS => { all.open_from(k); }
+                12..=35 => if let Some(i) = some { let len = 1 + all.random(8_000); all.write(i, end, len); },
+                36..=55 => if let Some(i) = some { all.read(i, end); },
+                56..=57 => if let Some(i) = some { let abort = !all.arrived(i); all.close(i, abort); },
+                58 if all.members[k].is_some() => { all.leave(k); left += 1; }
+                // There may be no room for it now.
+                59..=61 if all.members[k].is_none() => if !matches!(all.join(k), Err(Error::NoMemory)) { assert!(all.members[k].is_some()); },
+                _ => {}
+            }
+            all.step();
+        }
+        full += all.members.iter().flatten().map(|m| m.net.stack_counters().memory_refused_growths).sum::<u64>();
+        handed += all.members.iter().flatten().map(|m| m.net.stack_counters().handed_off).sum::<u64>();
+        // Now all read. Whatever was accepted arrives, and everybody can go on. Only an open or a join can be refused
+        // for longer: the lists that connections keep without data are more than the limit has room for besides.
+        all.loss = 0;
+        let end = all.now + 3 * SECOND;
+        while all.now < end { for i in 0..all.pairs.len() { all.read(i, 0); all.read(i, 1); } all.step(); }
+        for i in 0..all.pairs.len() { if all.pairs[i].ends.iter().any(Option::is_none) && all.pairs[i].live { all.abort(i); refused += 1; } }
+        let live: Vec<usize> = (0..all.pairs.len()).filter(|&i| all.pairs[i].live).collect();
+        opened += live.len();
+        all.until(400 * SECOND, "the rest", |all| { for &i in &live { all.read(i, 0); all.read(i, 1); } live.iter().all(|&i| all.arrived(i)) });
+        all.exchange(&live, 5_000, 400 * SECOND, "once more");
+        // Without them there is room for everybody again.
+        for &i in &live { all.abort(i); }
+        let end = all.now + SECOND;
+        while all.now < end { all.step(); }
+        for k in 0..MEMBERS { if all.members[k].is_none() { all.join(k).unwrap(); } }
+        let new: Vec<usize> = (0..MEMBERS).map(|k| all.open_from(k).unwrap()).collect();
+        all.connect_all(&new);
+        all.exchange(&new, 5_000, 400 * SECOND, "all members");
+        for k in 0..MEMBERS { all.leave(k); }
+        assert_eq!((all.memory().buffer_bytes(), all.memory().connections()), (0, 0));
+    }
+    eprintln!("growths refused {full}, handed over {handed}, left {left}, opens refused {refused}, open {opened}");
+    assert!(full != 0 && handed != 0 && left != 0 && opened > 5 * refused);
+}
+
+/// Three members. Member 0 fills the whole limit for peers that don't read, and sleeps from then on. The packets of
+/// member 2 come through member 1. Returns the others' connections.
+fn one_sleeps_on_all_the_room(loss: u64) -> (Sharers, Vec<usize>) {
+    let mut config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+    (config.tcp.connection.send_capacity, config.tcp.connection.receive_capacity) = (1 << 20, 1 << 18);
+    let through = Dispatch::Rss { key: DEFAULT_FLOW_KEY.to_vec(), reta: round_robin(3, TABLE).into_iter().map(|k| k.min(1)).collect() };
+    let mut all = Sharers::new(3, sharing(3, 2 << 20, 2 << 20, 1 << 20), through, config);
+    let hoard: Vec<usize> = (0..6).map(|_| all.open_from(0).unwrap()).collect();
+    let mut others: Vec<usize> = (0..8).map(|i| all.open_from(1 + i % 2).unwrap()).collect();
+    while others.len() < 12 {
+        let i = all.open_from_peer().unwrap();
+        if all.pairs[i].member == 0 { all.abort(i); } else { others.push(i); }
+    }
+    let (first, second) = (hoard.clone(), others.clone());
+    all.connect_all(&first); all.connect_all(&second);
+    all.exchange(&others, 3_000, 100 * SECOND, "before");
+    // Under pressure a buffer that nobody has set gets smaller.
+    for &i in &hoard { let (net, id) = all.end(i, 0).unwrap(); net.set_send_buffer(id, 1 << 20).unwrap(); }
+    for round in 0..200 {
+        for &i in &hoard { while all.write(i, 0, if round < 199 { 100_000 } else { 100 }) != 0 {} }
+        if round < 199 { all.step(); }
+    }
+    if !all.memory().waiting(0) { all.tell(); panic!("{} of {:?}", all.memory().buffer_bytes(), all.memory().buffer_memory()); }
+    all.asleep[0] = true;
+    all.loss = loss;
+    (all, others)
+}
+
+#[test]
+fn connections_go_on_while_a_sleeping_member_holds_all_the_room() {
+    let (mut all, others) = one_sleeps_on_all_the_room(20);
+    let (limit, held) = (all.memory().buffer_memory().high, all.members[0].as_ref().unwrap().net.buffer_share());
+    let left = limit - all.memory().buffer_bytes();
+    assert!(held > limit / 4 * 3 && left < 1_448, "{held} of {limit}, {left} left");
+    // Bulk both ways, and then questions with answers.
+    all.exchange(&others, 100_000, 100 * SECOND, "bulk");
+    eprintln!("the bulk took {} us", all.now);
+    for _ in 0..20 { all.exchange(&others, 300, 100 * SECOND, "replies"); }
+    let counters: Vec<_> = all.members.iter().flatten().map(|m| m.net.stack_counters()).collect();
+    assert!(counters[1].handed_off != 0 && counters[2].handoffs_received != 0 && counters[1].retransmitted_segments != 0 && counters[2].retransmitted_segments != 0);
+    assert_eq!(all.members[0].as_ref().unwrap().net.buffer_share(), held);
+}
+
+#[test]
+fn one_member_of_eight_writes_much_while_the_others_hold_an_octet() {
+    let mut config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+    config.tcp.connection.send_capacity = 8 << 20;
+    let mut all = Sharers::new(8, sharing(8, 8 << 20, 8 << 20, 1 << 20), Dispatch::rss(8), config);
+    let pairs: Vec<usize> = (0..8).map(|k| all.open_from(k).unwrap()).collect();
+    all.connect_all(&pairs);
+    for &i in &pairs { assert_eq!(all.write(i, 0, 1), 1); }
+    assert_eq!(all.write(pairs[0], 0, 6 << 20), 6 << 20);
+}
+
+#[test]
+fn buffers_in_a_group_grow_as_those_of_a_network_alone() {
+    let grown = |members: usize| {
+        let mut config = NetworkConfig::new(ADDRESS.into(), 1500);
+        config.link = Link::Ethernet { local_mac: PORT_MAC, next_hop: EthernetNextHop::Arp { prefix_len: 24, gateway: None } };
+        config.tcp.max_connections = MEMBER_CONNS;
+        // A group of one keeps what a Network without a group does.
+        let mut all = Sharers::new(members, sharing(members, 64 << 20, 48 << 20, 1 << 20), Dispatch::Queue0, config);
+        let one = all.open_from(0).unwrap();
+        if members > 1 { let idle = all.open_from(1).unwrap(); all.connect_all(&[idle]); }
+        all.connect_all(&[one]);
+        all.budget = WorkBudget::new(1024, 1024, 1024, 1024);
+        let mut sizes = Vec::new();
+        for _ in 0..4 {
+            all.exchange(&[one], 1_500_000, 100 * SECOND, "growth");
+            let (net, id) = all.end(one, 0).unwrap();
+            let info = net.transport_info(id).unwrap();
+            sizes.push((info.send_capacity, info.receive_capacity));
+        }
+        assert!(all.memory().buffer_bytes() < (64 << 20) / 10);
+        sizes
+    };
+    let (alone, shared) = (grown(1), grown(2));
+    assert!(alone[3].0 > alone[0].0 && alone[3].1 > alone[0].1, "{alone:?} didn't grow");
+    assert_eq!(shared, alone);
+}
+
+#[test]
+fn a_full_group_builds_no_member() {
+    let config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+    let high = 2 * at_rest(&config, 0) + (at_rest(&config, 1) - at_rest(&config, 0)) + 30_000;
+    let mut all = Sharers::new(2, sharing(2, high, high, 1), Dispatch::rss(2), config);
+    all.leave(1);
+    let one = all.open_from(0).unwrap();
+    all.connect_all(&[one]);
+    while all.write(one, 0, 1_000) != 0 {}
+    let before = all.memory().buffer_bytes();
+    assert!(high - before < at_rest(&all.config, 0), "{before} of {high}");
+    assert!(matches!(all.join(1), Err(Error::NoMemory)));
+    assert_eq!((all.memory().buffer_bytes(), all.memory().connections()), (before, 1));
+    // Its place is free, for as soon as there is room.
+    all.exchange(&[one], 0, SECOND, "drained");
+    for _ in 0..50 { all.step(); }
+    all.join(1).unwrap();
+    let two = all.open_from(1).unwrap();
+    all.exchange(&[two, one], 50_000, 100 * SECOND, "both");
+    all.leave(0); all.leave(1);
+    assert_eq!((all.memory().buffer_bytes(), all.memory().connections()), (0, 0));
+}
+
+#[test]
+fn pressure_ends_when_others_give_back() {
+    let mut config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+    config.tcp.connection.send_capacity = 1 << 20;
+    let mut all = Sharers::new(2, sharing(2, 1 << 20, 1 << 20, 1 << 20), Dispatch::rss(2), config);
+    let pairs = [all.open_from(0).unwrap(), all.open_from(1).unwrap()];
+    all.connect_all(&pairs);
+    assert_eq!(all.write(pairs[0], 0, 700_000), 700_000);
+    // A refused write is pressure for the group, even with a threshold that can't be passed.
+    while all.write(pairs[1], 0, 100_000) != 0 {}
+    assert!(all.memory().memory_pressure() && all.memory().waiting(1));
+    // Member 1 isn't driven any more. What member 0 gets rid of ends the pressure for it, too.
+    all.asleep[1] = true;
+    all.exchange(&pairs[..1], 0, 100 * SECOND, "one empties");
+    let net = &mut all.members[1].as_mut().unwrap().net;
+    assert!(!net.stack_counters().memory_pressure && !all.memory().memory_pressure());
+    all.asleep[1] = false;
+    all.exchange(&pairs[1..], 100_000, 100 * SECOND, "the other goes on");
 }

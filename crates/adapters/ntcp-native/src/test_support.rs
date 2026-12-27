@@ -383,13 +383,14 @@ pub(crate) fn read_all_frames<P: PacketIo>(net: &mut Network<P>, id: ConnId) -> 
     out
 }
 
+/// A limit for a group whose only member holds nearly all of it. `set_aside` are that member's reserves.
 pub(crate) fn tight_buffer_memory(
-    _base: usize,
+    set_aside: usize,
     low: usize,
     pressure: usize,
     high: usize,
 ) -> ntcp::SharedBufferMemory {
-    ntcp::SharedBufferMemory::new(2, Some(ntcp::BufferMemory { low, pressure, high }), 1).unwrap()
+    ntcp::SharedBufferMemory::new(2, Some(ntcp::BufferMemory { low, pressure, high: high + set_aside }), 1).unwrap()
 }
 
 pub(crate) fn make_pattern(len: usize, mul: usize, add: usize) -> Vec<u8> {
@@ -1390,14 +1391,16 @@ impl FastPathHarness {
         self.server.drive_step(now, BUDGET);
     }
     /// Fills the server's budget for as long as the result holds its charge: another member of a group has all of the
-    /// limit and more, so that what the server gives back makes no room.
+    /// limit and more, so that what the server gives back makes no room. Only a group without a limit of its own lets
+    /// it. If the other member leaves, the server has its own limit again.
     pub(crate) fn fill_for_good(&mut self) -> ntcp::Endpoint {
-        let memory = self.server.config.tcp.buffer_memory();
-        let group = ntcp::SharedBufferMemory::new(2, Some(memory), 1).unwrap();
+        let config = ntcp::EndpointConfig::default();
+        let both = self.server.config.tcp.buffer_memory().high + config.buffer_memory().high;
+        let group = ntcp::SharedBufferMemory::new(2, None, 1).unwrap();
         self.server.endpoint.share_buffer_memory(&group, 0).unwrap();
-        let mut other = ntcp::Endpoint::new(Default::default(), [6; 32], 0, |_| true).unwrap();
+        let mut other = ntcp::Endpoint::new(config, [6; 32], 0, |_| true).unwrap();
         other.share_buffer_memory(&group, 1).unwrap();
-        other.set_embedding_charge(2 * memory.high);
+        other.set_embedding_charge(2 * both);
         other
     }
     /// The same for a server alone, for which nobody else can hold the limit: charges what it has given back since

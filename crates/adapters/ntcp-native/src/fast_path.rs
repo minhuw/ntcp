@@ -11705,7 +11705,7 @@ mod tests {
             }
 
             let base = h.server.endpoint.buffer_bytes();
-            let shared = tight_buffer_memory(base, base + 1, base + 2, base + 3);
+            let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base + 1, base + 2, base + 3);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
             for i in 0..20u8 {
                 let now = h.tick(1_000);
@@ -12433,7 +12433,7 @@ mod tests {
             assert_eq!(h.server.endpoint.path_mtu_info(core_id).unwrap().unwrap().current_mtu, 1500);
 
             let base = h.server.endpoint.buffer_bytes();
-            let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+            let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base + 512, base + 1_024, base + 2_048);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
             for mtu in [1400u16, 1280, 1350] {
                 h.to_server.borrow_mut().push_back(build_eth_icmpv4_ptb_frame(SERVER_MAC, CLIENT_MAC, [10, 99, 0, 254], [10, 99, 0, 2], mtu, &dropped));
@@ -12842,7 +12842,7 @@ mod tests {
             let orig_slot = h.server.fast_path.as_ref().unwrap().conn_tx_fifo[cs1 as usize].head;
 
             let base = h.server.endpoint.buffer_bytes();
-            let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+            let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base + 512, base + 1_024, base + 2_048);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
 
             let pto1 = h.server.endpoint.fast_path_flight_pto_deadline(cs1).unwrap();
@@ -12959,7 +12959,7 @@ mod tests {
             assert!(!h.to_server.borrow().is_empty());
 
             let base = h.server.endpoint.buffer_bytes();
-            let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+            let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base + 512, base + 1_024, base + 2_048);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
             h.server.drive_step(h.now, BUDGET);
             assert!(h.server.is_fast_path_handoff_pending(cs) && h.server.fast_path.as_ref().unwrap().retx_ring.live_count() == PIPE_DEPTH as u16);
@@ -13116,7 +13116,7 @@ mod tests {
             let (pad, _) = store.append_to_tail_and_dup(b"p");
             store.arena_mut().release_drop(pad);
             let base = h.server.endpoint.buffer_bytes();
-            let shared = tight_buffer_memory(base, base / 2, base, base);
+            let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base / 2, base, base);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
             let now = h.tick(5_000_000);
             h.server.drive_step(now, BUDGET);
@@ -13211,7 +13211,7 @@ mod tests {
                 store.arena_mut().release_drop(pad);
             }
             let base = h.server.endpoint.buffer_bytes();
-            let shared = tight_buffer_memory(base, base / 2, base, base + chunk.len() + tail.len());
+            let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base / 2, base, base + chunk.len() + tail.len());
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
             // Refuse the exact segment so the entire buffered write spills together.
             refuse::during(|n| n == 1_448, || {
@@ -14323,7 +14323,7 @@ mod tests {
             }
             h.server.drive_step(now, WorkBudget::new(0, 64, 64, 64));
             let base = h.server.endpoint.buffer_bytes();
-            let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
+            let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base + 512, base + 1_024, base + 2_048);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
             assert!(!h.server.sync_conn_fast_state_to_cold(cs).unwrap() && h.server.is_fast_path_handoff_pending(cs));
             // The unread data is with the stack already; only the flights wait.

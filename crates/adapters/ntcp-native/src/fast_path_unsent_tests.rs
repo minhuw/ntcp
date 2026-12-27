@@ -511,7 +511,7 @@ fn an_ack_that_was_set_aside_completes_the_handoff() {
     let (pad, _) = store.append_to_tail_and_dup(b"p");
     store.arena_mut().release_drop(pad);
     let base = h.server.endpoint.buffer_bytes();
-    let shared = tight_buffer_memory(base, base / 2, base, base + rest.len());
+    let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base / 2, base, base + rest.len());
     h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
     // The probe comes due, and the link refuses it.
     h.server_stats.tx_blocked.set(true);
@@ -1075,7 +1075,7 @@ fn blocked_handoff_leaves_no_room(alone: bool, port: u16) {
     h.server.endpoint.set_embedding_charge(MEMORY - charged - if alone { 40_000 } else { 80_000 });
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
     // A server alone has room again for what its peer acknowledges. That's too little here for what is left to hand over.
-    let (mut other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
+    let (other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
     let mut got = Vec::new();
     // Withhold TX on the last ACK too: the connection can return and send even under pressure.
     while h.server.transport_info(s).unwrap().send_used != unsent(&h, s) {
@@ -1088,7 +1088,7 @@ fn blocked_handoff_leaves_no_room(alone: bool, port: u16) {
         got.extend(h.read_client_str());
         assert!(h.now < us_to_ticks(&h.server, 10_000_000), "stands still at {}", got.len());
     }
-    if let Some(other) = &mut other { other.set_embedding_charge(0); }
+    drop(other);
     h.server.endpoint.set_embedding_charge(0);
     let charged = h.server.endpoint.buffer_bytes();
     h.server.endpoint.set_embedding_charge(MEMORY - charged);

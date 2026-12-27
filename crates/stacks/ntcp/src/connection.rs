@@ -9337,7 +9337,7 @@ impl Connection {
         self.storage_growth_cost(entries, ledger, ledger, chunk)
     }
 
-    fn send_growth_cost_in(
+    pub(crate) fn send_growth_cost_in(
         &self,
         pool: &TxPool,
         bytes: usize,
@@ -10973,6 +10973,11 @@ impl Connection {
         }
         self.arm_work();
         marked
+    }
+
+    /// What the end of a record can cost in [`Self::finish_send_in`].
+    pub(crate) fn send_mark_cost(&self) -> usize {
+        self.send.entry_growth_bytes(1).unwrap_or(0)
     }
 
     fn release_corked(&mut self) {
@@ -23722,6 +23727,22 @@ impl Connection {
         true
     }
 
+    fn fast_path_flights_growth(&self, pool: &TxPool, bytes: usize, wire_segs: usize) -> (Option<usize>, usize, usize, usize) {
+        let (byte_wanted, byte_target) = self.ledger_growth(bytes);
+        let flight_needed = wire_segs.saturating_add(SPARE);
+        let wanted = byte_wanted.max(flight_needed);
+        let target = byte_target.max(flight_needed.checked_next_power_of_two().unwrap_or(flight_needed));
+        let needed_entries = self.send.needed_entries_for_copy(pool, bytes);
+        let entries = (!self.send.has_entry_room(needed_entries)).then(|| self.send.entry_target(needed_entries));
+        (entries, wanted, target, pool.growth_bytes(bytes))
+    }
+
+    /// What [`Self::fast_path_stage_flights`] asks for.
+    pub(crate) fn fast_path_flights_cost(&self, pool: &TxPool, bytes: usize, wire_segs: usize) -> usize {
+        let (entries, wanted, target, chunk_cost) = self.fast_path_flights_growth(pool, bytes, wire_segs);
+        self.storage_growth_cost(entries, wanted, target, chunk_cost).unwrap_or(usize::MAX)
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn fast_path_stage_flights(
@@ -23763,13 +23784,7 @@ impl Connection {
         {
             return Err(Contradiction);
         }
-        let (byte_wanted, byte_target) = self.ledger_growth(total_bytes);
-        let flight_needed = total_wire_segs.saturating_add(SPARE);
-        let wanted = byte_wanted.max(flight_needed);
-        let target = byte_target.max(flight_needed.checked_next_power_of_two().unwrap_or(flight_needed));
-        let chunk_cost = pool.growth_bytes(total_bytes);
-        let needed_entries = self.send.needed_entries_for_copy(pool, total_bytes);
-        let entries = (!self.send.has_entry_room(needed_entries)).then(|| self.send.entry_target(needed_entries));
+        let (entries, wanted, target, chunk_cost) = self.fast_path_flights_growth(pool, total_bytes, total_wire_segs);
         if self
             .grow_ledgers_and_entries(entries, wanted, target, chunk_cost, max_additional_budget)
             .is_err()

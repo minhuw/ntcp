@@ -308,6 +308,11 @@ impl CredentialRegistry {
         self.records.capacity() * core::mem::size_of::<CredentialRecord>()
     }
 
+    /// What [`Self::register`] can allocate.
+    pub fn growth_bytes(&self) -> usize {
+        (self.records.len() + 1) * core::mem::size_of::<CredentialRecord>()
+    }
+
     #[cfg(test)]
     pub fn constraints(&self, key: &FastOpenServerKey) -> Option<(u64, Instant, Option<FastOpenKeyLease>)> {
         let fp = key.fingerprint();

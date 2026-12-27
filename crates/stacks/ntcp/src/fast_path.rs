@@ -2900,7 +2900,9 @@ impl Endpoint {
             return self.fast_path_abort_flight_mismatch(idx);
         }
 
-        let room = self.buffer_room();
+        let segments = flights.iter().map(FastPathFlightSlice::wire_seg_count).fold(0, usize::saturating_add);
+        self.want(self.slots[idx].as_ref().unwrap().connection.fast_path_flights_cost(&self.tx_pool, total_bytes, segments));
+        let room = self.room(false);
         let taken = self.take_rest(false);
         self.tx_pool.set_takes_over(true);
         let staged = self.slots[idx].as_mut().unwrap().connection
@@ -3357,7 +3359,10 @@ impl Endpoint {
             self.recharge(charged, 0);
             return FastPathInjectOutcome::Done;
         }
-        let room = self.buffer_room().saturating_add(charged);
+        let frame_bytes = frames.iter().flatten().map(crate::RxFrame::truesize).fold(0, usize::saturating_add);
+        let lists = self.slots[idx].as_ref().unwrap().connection.receive_inorder_insert_overhead(frames.len());
+        self.want(frame_bytes.saturating_add(lists).saturating_sub(charged));
+        let room = self.room(false).saturating_add(charged);
         let taken = self.take_rest(false);
         let connection = &mut self.slots[idx].as_mut().unwrap().connection;
         let injected = connection.fast_path_inject_unread_rx_batch(frames, live, room);
@@ -4828,7 +4833,8 @@ mod tests {
 
         fn share_tight(&mut self, low: usize, press: usize, high: usize) -> usize {
             let base = self.srv.buffer_bytes();
-            let shared = crate::SharedBufferMemory::new(2, Some(crate::BufferMemory { low: base + low, pressure: base + press, high: base + high }), 1).unwrap();
+            let limit = base + self.srv.reserve_bytes() + high;
+            let shared = crate::SharedBufferMemory::new(2, Some(crate::BufferMemory { low: base + low, pressure: base + press, high: limit }), 1).unwrap();
             self.srv.share_buffer_memory(&shared, 0).unwrap();
             base
         }
