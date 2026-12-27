@@ -1,7 +1,7 @@
 use crate::{EndpointConfig, Error, Result, fast_path::FAST_PATH_STORE_BYTES};
 use ntcp_io::{PacketIo, PacketLayer};
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::RangeInclusive,
 };
 
@@ -124,6 +124,61 @@ impl NetworkConfig {
             .checked_add(reassembly.buffered_bytes)?
             .checked_add(RECEIVE_BYTES + datagram + 2 * whole + icmp)?
             .checked_add(fast_path)
+    }
+    /// The limit, `buffer_bytes` of [`Self::new`], with which `connections` connections can all have full
+    /// buffers of `send` and `receive` octets at the same time: at the default thresholds no write waits
+    /// for memory, and the network doesn't come under memory pressure. `connections` is what
+    /// `tcp.max_connections` allows, and the rest of the configuration is as `new` makes it.
+    ///
+    /// This holds if peers use `mtu` as well, and if writes are whole chunks long, those of
+    /// `io.tx_chunk_source()`, or much longer than one. Where in a chunk they start doesn't matter: data to
+    /// send counts twice, because a write that starts within a chunk lies in one chunk more, and a slow
+    /// connection keeps them all. The longer the writes, the less of that is used.
+    ///
+    /// It doesn't hold for short writes, or short parts taken of long ones, that take turns with those of
+    /// other connections. Each can keep a whole chunk, and together they can need far more than this.
+    ///
+    /// The sum has all that connections and the network keep: ntcp's own buffers and the reserve of each
+    /// connection are in `buffer_budget`. The limit is twice the sum, because buffers that tune themselves grow
+    /// only while less than half of what ntcp's own buffers leave is in use. The other half has room for what
+    /// comes on top for a moment:
+    /// - Up to 1 MiB for chunks that the fast path has taken in advance, and one burst of received frames.
+    /// - Two copies of what one connection has on its way, when it leaves the fast path. If `connections` is 1,
+    ///   `send` above 24 MiB and `receive` far less, they can bring pressure for that moment.
+    /// - Chunks that the device keeps after the peer has acknowledged their data. The driver's options bound
+    ///   them, on DPDK 64 MiB for the default 1,024 descriptors. A device that keeps so many can bring pressure
+    ///   if the limit is less than 360 MiB.
+    ///
+    /// `None` if the sum doesn't fit in a `usize`, or if there is no such MTU.
+    pub fn memory_for(
+        mtu: u32,
+        connections: usize,
+        send: usize,
+        receive: usize,
+        io: &impl PacketIo,
+    ) -> Option<usize> {
+        let charge = |address: IpAddr| {
+            let mut config = Self::new(address, mtu, 0);
+            config.tcp.max_connections = connections;
+            if io.layer() == PacketLayer::Ethernet {
+                // Only the kind of link counts here, not who is on it.
+                config.link = Link::Ethernet { local_mac: [0; 6], next_hop: EthernetNextHop::Fixed([0; 6]) };
+            }
+            let frame = io.rx_frame_truesize().unwrap_or(0) as usize;
+            let icmp = config.icmp_output();
+            config
+                .tcp
+                .full_buffers_charge(connections, send, receive, frame, io.tx_chunk_source())?
+                .checked_add(config.buffer_budget(connections, io)?)?
+                .checked_add(icmp.messages.checked_mul(icmp.message_bytes)?)
+        };
+        // IPv4 can take the fast path, which has stores of its own; IPv6 has the smaller segments.
+        let all = match mtu {
+            68..1280 => charge(Ipv4Addr::LOCALHOST.into())?,
+            1280..=65535 => charge(Ipv4Addr::LOCALHOST.into())?.max(charge(Ipv6Addr::LOCALHOST.into())?),
+            _ => return None,
+        };
+        all.checked_mul(2)
     }
     /// Linux `tcp_init_mem` buffer thresholds `(low, pressure, max)` in bytes for `memory_bytes`.
     pub fn memory_cap_for(memory_bytes: usize) -> (usize, usize, usize) {
@@ -347,6 +402,10 @@ fn station(address: Ipv4Addr, local: Ipv4Addr, prefix_len: u8) -> bool {
 fn valid_mac(mac: [u8; 6]) -> bool {
     mac != [0; 6] && mac[0] & 1 == 0
 }
+
+#[cfg(test)]
+#[path = "config_memory_tests.rs"]
+mod memory_tests;
 
 #[cfg(test)]
 mod tests {

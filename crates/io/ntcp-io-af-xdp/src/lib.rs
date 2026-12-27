@@ -473,6 +473,7 @@ impl PacketIo for AfXdp {
     fn max_packet_len(&self) -> Option<usize> { Some((self.config.mtu + 14) as usize) }
     fn layer(&self) -> PacketLayer { PacketLayer::Ethernet }
     fn rx_frame_budget(&self) -> Option<usize> { Some((self.config.frame_count - 2 * self.config.ring_size) as usize) }
+    fn rx_frame_truesize(&self) -> Option<u32> { Some(self.config.frame_size) }
     fn rx_frames_outstanding(&self) -> Option<usize> { Some((self.umem.taken - self.umem.returns().count.released()) as usize) }
 
     fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
@@ -590,6 +591,7 @@ mod tests {
         let frame = a.receive_held().unwrap().unwrap();
         assert_eq!((frame.as_slice(), frame.as_ptr(), frame.truesize(), frame.is_heap()),
             (&[42; 100][..], a.umem.ptr().wrapping_add(a.data_offset() as usize).cast_const(), 4096, false));
+        assert_eq!(a.rx_frame_truesize(), Some(4096));
         assert!(a.frames[0] == Frame::Held && fill_frames(&mut a) == [7] && a.frames[7] == Frame::Rx);
         assert_eq!((&a.free[..], a.rx_frames_outstanding()), (&[2, 3, 4, 5, 6][..], Some(1)));
         assert!(a.receive_held().unwrap().is_none());

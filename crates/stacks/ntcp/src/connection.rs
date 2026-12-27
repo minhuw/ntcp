@@ -686,7 +686,7 @@ pub(crate) const SEND_RING_RESERVE: usize = 4096;
 
 pub(crate) const RECEIVE_FORWARD: usize = 4096;
 
-const LEDGER_INITIAL_SEGMENTS: usize = 10;
+pub(crate) const LEDGER_INITIAL_SEGMENTS: usize = 10;
 
 fn rounded_send_space(capacity: usize, quantum: usize) -> usize {
     if capacity < quantum {

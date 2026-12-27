@@ -1209,6 +1209,7 @@ pub(crate) struct HarnessBuilder {
     connect: bool,
     warmup_rpc: bool,
     assert_graduated: bool,
+    whole_limit: bool,
 }
 
 impl Default for HarnessBuilder {
@@ -1239,6 +1240,7 @@ impl Default for HarnessBuilder {
             connect: true,
             warmup_rpc: false,
             assert_graduated: false,
+            whole_limit: false,
         }
     }
 }
@@ -1280,6 +1282,8 @@ impl HarnessBuilder {
     pub(crate) fn connect(mut self, enabled: bool) -> Self { self.connect = enabled; self }
     pub(crate) fn warmup_rpc(mut self, enabled: bool) -> Self { self.warmup_rpc = enabled; self }
     pub(crate) fn assert_graduated(mut self, enabled: bool) -> Self { self.assert_graduated = enabled; self }
+    /// The limits are for the fixed stores, too, instead of [`beside_stores`].
+    pub(crate) fn whole_limit(mut self) -> Self { self.whole_limit = true; self }
 
     pub(crate) fn build_with(
         self,
@@ -1358,8 +1362,10 @@ impl HarnessBuilder {
             p
         });
 
-        beside_stores(&mut client_cfg, &client_io);
-        beside_stores(&mut server_cfg, &server_io);
+        if !self.whole_limit {
+            beside_stores(&mut client_cfg, &client_io);
+            beside_stores(&mut server_cfg, &server_io);
+        }
         let client = Network::new(client_cfg, client_io, [3; 32], 0).unwrap();
         let mut server = match &self.server_flows {
             Some(flows) => Network::with_shared_flows(server_cfg, server_io, [4; 32], 0, None, flows, 0),
