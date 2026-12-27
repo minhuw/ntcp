@@ -10200,6 +10200,13 @@ impl Endpoint {
         self.budget.share_bytes()
     }
 
+    /// Goes on with the room that another member of the group took for a packet it handed over
+    /// ([`crate::SharedBufferMemory::take_packet`]). For a frame before it is received, so that one that is kept is
+    /// paid for already, and for a copy once it is freed.
+    pub fn take_over_packet(&mut self, taken: usize) {
+        self.budget.take_over(taken);
+    }
+
     /// Counts again what is charged, and panics if the count differs or passes the limit. A group without a limit
     /// of its own can pass that.
     #[doc(hidden)]

@@ -198,6 +198,15 @@ impl<M: Copy + Send> Inbox<M> {
     pub(crate) fn is_empty(&self) -> bool {
         self.tail.0.load(Ordering::Acquire) == self.head.0.load(Ordering::Relaxed)
     }
+    /// Adds up `f` over all that waits here. Exact only while nobody pushes or drains.
+    pub(crate) fn sum(&self, f: impl Fn(&M) -> usize) -> usize {
+        let (mut at, tail, mut sum) = (self.head.0.load(Ordering::Acquire), self.tail.0.load(Ordering::Acquire), 0);
+        while at != tail {
+            sum += self.slot(at).packet.lock().unwrap_or_else(PoisonError::into_inner).meta.as_ref().map_or(0, &f);
+            at = self.next(at);
+        }
+        sum
+    }
     #[cfg(test)]
     pub(crate) fn snapshot_items(&self) -> Vec<(Vec<u8>, M)> {
         let head = self.head.0.load(Ordering::Acquire);

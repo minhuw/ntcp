@@ -4509,13 +4509,16 @@ impl<P: PacketIo> Network<P> {
                 left if link_still => left,
                 _ => break true,
             };
-            let drained = inlet.drain(count, |packet, handoff| match packet {
+            let mut copies = 0;
+            let drained = inlet.drain(count, |packet, (handoff, taken)| match packet {
                 Handed::Bytes(packet) => {
+                    copies += taken;
                     if let Err(error) = self.take_handoff(packet, handoff, &mut None) {
                         self.input_failed(&error, packet);
                     }
                 }
                 Handed::Frame(frame) => {
+                    self.endpoint.take_over_packet(taken);
                     let mut held = Some(frame);
                     // SAFETY: `frame` is dropped after last use of `packet` or moved into Host/retain.
                     #[allow(unsafe_code)]
@@ -4529,6 +4532,8 @@ impl<P: PacketIo> Network<P> {
                     drop(held);
                 }
             });
+            // The inbox has freed them by now.
+            self.endpoint.take_over_packet(copies);
             taken += drained;
             if drained < count {
                 break false;
@@ -4554,11 +4559,11 @@ impl<P: PacketIo> Network<P> {
         #[cfg(debug_assertions)]
         let device = !frame.is_heap();
         match flows.hand_off_frame(owner, frame, handoff) {
-            Ok(()) => {
+            Ok(_moved) => {
                 self.counters.handed_off += 1;
                 #[cfg(debug_assertions)]
                 {
-                    self.frames_handed_out += usize::from(device);
+                    self.frames_handed_out += usize::from(device && _moved);
                 }
                 true
             }

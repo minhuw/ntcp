@@ -163,6 +163,27 @@ impl SharedBufferMemory {
     pub fn waiting(&self, owner: usize) -> bool {
         self.group.owners.get(owner).is_some_and(|o| o.waiting.load(Ordering::SeqCst))
     }
+
+    /// Takes room for a packet of `bytes` that one owner hands to another. On its way it counts, but lies in no
+    /// share. Whoever receives it goes on with [`crate::Endpoint::take_over_packet`]; if nobody does, its room goes
+    /// back with [`Self::return_packet`]. Gives what was taken, or `None` if there is less room. Only a
+    /// group of several with a limit of its own counts them.
+    pub fn take_packet(&self, bytes: usize) -> Option<usize> {
+        if self.group.summed || self.group.owners.len() == 1 {
+            return Some(0);
+        }
+        let high = self.group.high.load(Ordering::Relaxed);
+        let taken = self.group.claim(high, |free| if bytes <= free { bytes } else { 0 });
+        (taken == bytes).then_some(taken)
+    }
+
+    /// Gives back what [`Self::take_packet`] took for a packet that has been freed, or stays where it was.
+    pub fn return_packet(&self, taken: usize) {
+        if taken != 0 {
+            self.group.allocated.fetch_sub(taken, Ordering::Release);
+            self.group.returned();
+        }
+    }
 }
 
 impl Group {
@@ -433,6 +454,15 @@ impl Budget {
         });
         s.reserve += got as isize;
         self.look();
+    }
+
+    /// Makes what a packet from another owner has taken a part of this share.
+    pub(crate) fn take_over(&mut self, taken: usize) {
+        if let Some(s) = &mut self.share && taken != 0 {
+            debug_assert!(self.owns_share);
+            s.reserve += taken as isize;
+            self.freed = true;
+        }
     }
 
     /// What the group has free for whoever takes it first. A look, not a claim.

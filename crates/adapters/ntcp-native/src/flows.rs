@@ -926,7 +926,8 @@ struct Slot {
     // a tear window where a lock-free reader sees both counts as zero.
     counts: AtomicU64,
     redirected: Mutex<Redirected>,
-    inbox: Inbox<Handoff>,
+    /// With each packet goes what it has taken of the shared memory.
+    inbox: Inbox<(Handoff, usize)>,
     wake: Wake,
     handoff_memory_waiting: AtomicBool,
     handoff_memory_woken: AtomicBool,
@@ -1489,6 +1490,9 @@ impl SharedFlows {
     pub fn limits(&self) -> SharedFlowLimits { self.shared.limits }
     /// Shared buffer memory for the group, or `None` when `memory_batch_bytes == 0`.
     pub fn buffer_memory(&self) -> Option<&ntcp::SharedBufferMemory> { self.shared.memory.as_ref() }
+    /// What the packets in all inboxes have taken of the shared memory. For tests that stand still meanwhile.
+    #[doc(hidden)]
+    pub fn inbox_bytes(&self) -> usize { self.shared.slots.iter().map(|slot| slot.inbox.sum(|&(_, taken)| taken)).sum() }
     /// Member currently owning the IPv4 TCP flow between `local` and `remote` (including redirects).
     pub fn owner(&self, local: SocketAddrV4, remote: SocketAddrV4) -> Option<usize> {
         self.shared.flow(local, remote, None).map(|(member, _, _)| member)
@@ -1562,7 +1566,7 @@ impl SharedFlows {
                 .inbox
                 .snapshot_items()
                 .into_iter()
-                .map(|(bytes, h)| {
+                .map(|(bytes, (h, _))| {
                     let (k, flags, seq, payload_len) = match key(&bytes) {
                         Key::Flow { local, remote, .. } => {
                             let ihl = bytes.first().map_or(0, |b| usize::from(b & 0x0f) * 4);
@@ -1659,7 +1663,7 @@ impl SharedFlows {
             registry.port_epochs.try_reserve(epoch_cap - epoch_len).map_err(|_| Error::Capacity)?;
         }
         registry.reserved = reserved;
-        slot.inbox.drain_handed(shared.limits.inbox_packets, |_, _| {});
+        shared.empty_inbox(&registry, index);
         slot.wake.woken.store(false, Ordering::Relaxed);
         slot.address.store(word, Ordering::Release);
         Ok(Member {
@@ -1674,6 +1678,32 @@ impl SharedFlows {
 }
 
 impl Shared {
+    /// Room for a packet in an inbox, as [`ntcp::SharedBufferMemory::take_packet`] says.
+    fn take_packet(&self, bytes: usize) -> Option<usize> {
+        self.memory.as_ref().map_or(Some(0), |memory| memory.take_packet(bytes))
+    }
+    fn return_packet(&self, taken: usize) {
+        if let Some(memory) = &self.memory { memory.return_packet(taken); }
+    }
+    /// Frees what lies in the inbox of a member that isn't there, and gives its room back. The registry's lock
+    /// keeps others from doing the same, and a new member from joining meanwhile. True if there was any.
+    #[cold]
+    fn empty_inbox(&self, _registry: &std::sync::MutexGuard<'_, Registry>, index: usize) -> bool {
+        let slot = &self.slots[index];
+        if slot.address.load(Ordering::Relaxed) != 0 { return false; }
+        let (mut frames, mut copies) = (0, 0);
+        slot.inbox.drain_handed(self.limits.inbox_packets, |packet, (_, taken)| match packet {
+            Handed::Frame(frame) => {
+                drop(frame);
+                self.return_packet(taken);
+                frames += taken;
+            }
+            // The inbox frees it after this call.
+            Handed::Bytes(_) => copies += taken,
+        });
+        self.return_packet(copies);
+        frames + copies != 0
+    }
     fn flow_owner(&self, local: SocketAddrV4, remote: SocketAddrV4, me: Option<(usize, Ipv4Addr)>) -> Option<usize> {
         self.route(*local.ip(), me, Some(local.port()), |hash| {
             hash.ipv4_ports(*remote.ip(), *local.ip(), remote.port(), local.port())
@@ -1959,7 +1989,7 @@ impl Inlet {
     #[inline]
     pub(crate) fn pending(&self) -> bool { !self.shared.slots[self.index].inbox.is_empty() }
     #[inline]
-    pub(crate) fn drain(&self, budget: usize, f: impl FnMut(Handed<'_>, Handoff)) -> usize {
+    pub(crate) fn drain(&self, budget: usize, f: impl FnMut(Handed<'_>, (Handoff, usize))) -> usize {
         self.shared.slots[self.index].inbox.drain_handed(budget, f)
     }
 }
@@ -2440,26 +2470,52 @@ impl Member {
     #[inline]
     pub(crate) fn hand_off(&self, to: usize, packet: &[u8], handoff: Handoff) -> bool {
         let slot = &self.shared.slots[to];
-        if slot.address.load(Ordering::Acquire) == 0 || !slot.inbox.push(packet, handoff) {
+        if slot.address.load(Ordering::Acquire) == 0 {
             return false;
         }
-        self.woke(slot);
+        // One that fits lies in the inbox's own storage. For a longer one the inbox allocates.
+        let own = if packet.len() > self.shared.limits.packet_bytes { packet.len() } else { 0 };
+        let Some(taken) = self.shared.take_packet(own) else { return false };
+        if !slot.inbox.push(packet, (handoff, taken)) {
+            self.shared.return_packet(taken);
+            return false;
+        }
+        self.woke(to);
         true
     }
+    /// Says whether the frame itself went. If there is no room for its buffer, a packet that fits the inbox's own
+    /// storage goes there as a copy: with the limit full of what a flow has sent, its ACKs are what makes room.
     #[inline]
-    pub(crate) fn hand_off_frame(&self, to: usize, frame: ntcp::RxFrame, handoff: Handoff) -> core::result::Result<(), ntcp::RxFrame> {
+    pub(crate) fn hand_off_frame(&self, to: usize, frame: ntcp::RxFrame, handoff: Handoff) -> core::result::Result<bool, ntcp::RxFrame> {
         let slot = &self.shared.slots[to];
         if slot.address.load(Ordering::Acquire) == 0 {
             return Err(frame);
         }
-        slot.inbox.push_frame(frame, handoff)?;
-        self.woke(slot);
-        Ok(())
+        let Some(taken) = self.shared.take_packet(frame.truesize()) else {
+            let fits = frame.len() <= self.shared.limits.packet_bytes;
+            return if fits && self.hand_off(to, &frame, handoff) { Ok(false) } else { Err(frame) };
+        };
+        slot.inbox.push_frame(frame, (handoff, taken)).inspect_err(|_| self.shared.return_packet(taken))?;
+        self.woke(to);
+        Ok(true)
     }
     #[inline]
-    fn woke(&self, slot: &Slot) {
+    fn woke(&self, to: usize) {
         fence(Ordering::SeqCst);
+        let slot = &self.shared.slots[to];
+        if slot.address.load(Ordering::Relaxed) == 0 {
+            // It left meanwhile, and may have emptied its inbox before the packet was there.
+            self.left_behind(to);
+        }
         slot.wake.wake();
+    }
+    #[cold]
+    #[inline(never)]
+    fn left_behind(&self, to: usize) {
+        let registry = lock(&self.shared.registry);
+        let returned = self.shared.empty_inbox(&registry, to);
+        drop(registry);
+        if returned { self.wake_memory_waiters(); }
     }
     pub(crate) fn share_buffer_memory(&self, endpoint: &mut ntcp::Endpoint) -> Result<()> {
         if let Some(memory) = &self.shared.memory {
@@ -2607,6 +2663,11 @@ impl Drop for Member {
         slot.address.store(0, Ordering::Release);
         slot.wake.armed.store(false, Ordering::Relaxed);
         *lock(&slot.wake.file) = None;
+        // Whoever pushes a packet after this finds no address any more.
+        fence(Ordering::SeqCst);
+        let returned = self.shared.empty_inbox(&registry, self.index);
+        drop(registry);
+        if returned { self.wake_memory_waiters(); }
     }
 }
 
@@ -3312,5 +3373,108 @@ mod tests {
             !members[1].as_ref().unwrap().has_steered_flows(),
             "dropping retargeted old worker must not leak dangling pending refcount"
         );
+    }
+
+    fn sharing(high: usize, inbox_packets: usize) -> SharedFlows {
+        let buffer_memory = Some(ntcp::BufferMemory { low: 1, pressure: high, high });
+        SharedFlows::new(FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: vec![0, 1] }, SharedFlowLimits { inbox_packets, buffer_memory, ..limits(2) }).unwrap()
+    }
+
+    #[test]
+    fn packets_in_an_inbox_count_until_they_are_freed() {
+        let flows = sharing(10_000, 8);
+        let memory = flows.buffer_memory().unwrap().clone();
+        let mut members = join_all(&flows, 2, 0);
+        let (short, long) = (vec![1; 60], vec![2; MTU + 500]);
+        let frame = |bytes: &[u8]| ntcp::RxFrame::copy_from_slice(bytes);
+        let size = |bytes: &[u8]| frame(bytes).truesize();
+        // One that fits lies in the inbox's own storage. A longer one and a frame have memory of their own.
+        assert!(members[0].hand_off(1, &short, handoff()) && memory.buffer_bytes() == 0);
+        assert!(members[0].hand_off(1, &long, handoff()) && memory.buffer_bytes() == long.len());
+        assert!(matches!(members[0].hand_off_frame(1, frame(&short), handoff()), Ok(true)));
+        let held = long.len() + size(&short);
+        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (held, held));
+
+        // The rest of the limit is used up. There is no room for what would allocate, but an ACK gets through.
+        let rest = memory.take_packet(10_000 - held).unwrap();
+        assert!(!members[0].hand_off(1, &long, handoff()));
+        assert!(matches!(members[0].hand_off_frame(1, frame(&long), handoff()), Err(back) if back[..] == long));
+        assert!(matches!(members[0].hand_off_frame(1, frame(&short), handoff()), Ok(false)));
+        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (10_000, held));
+        memory.return_packet(rest);
+
+        // Whoever takes them out has what they took.
+        let mut got = Vec::new();
+        members[1].inlet().drain(usize::MAX, |packet, (_, taken)| got.push((match packet { Handed::Bytes(b) => b.to_vec(), Handed::Frame(f) => f.to_vec() }, taken)));
+        assert_eq!(got, [(short.clone(), 0), (long.clone(), long.len()), (short.clone(), size(&short)), (short.clone(), 0)]);
+        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (held, 0));
+        memory.return_packet(held);
+
+        // A full inbox takes none, and its room is as before. A member that leaves frees all that it had not taken.
+        while matches!(members[0].hand_off_frame(1, frame(&short), handoff()), Ok(true)) {}
+        assert_eq!(memory.buffer_bytes(), 8 * size(&short));
+        assert!(!members[0].hand_off(1, &long, handoff()) && memory.buffer_bytes() == 8 * size(&short));
+        members.pop();
+        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (0, 0));
+        assert!(!members[0].hand_off(1, &long, handoff()) && memory.buffer_bytes() == 0);
+    }
+
+    /// The sender has seen the member, the member leaves, and only then the packet is there. Nobody drains that inbox any
+    /// more, so the sender does.
+    #[test]
+    fn a_packet_that_comes_too_late_for_a_member_is_freed_by_its_sender() {
+        let flows = sharing(10_000, 8);
+        let memory = flows.buffer_memory().unwrap().clone();
+        let mut members = join_all(&flows, 2, 0);
+        for joined_again in [false, true] {
+            members.truncate(1);
+            for (long, frame) in [(vec![2; MTU + 500], None), (vec![], Some(ntcp::RxFrame::copy_from_slice(&[1; 60])))] {
+                // The second half of `hand_off` and of `hand_off_frame`.
+                let taken = memory.take_packet(frame.as_ref().map_or(long.len(), ntcp::RxFrame::truesize)).unwrap();
+                let inbox = &flows.shared.slots[1].inbox;
+                assert!(match frame { Some(frame) => inbox.push_frame(frame, (handoff(), taken)).is_ok(), None => inbox.push(&long, (handoff(), taken)) });
+                assert!(taken != 0 && memory.buffer_bytes() == taken);
+                // A new member finds nothing of its predecessor's, and the sender leaves the inbox to it.
+                if joined_again { members.push(flows.join(1, LOCAL.into(), MTU, 0).unwrap()); }
+                members[0].woke(1);
+                assert_eq!((memory.buffer_bytes(), flows.inbox_bytes(), flows.shared.slots[1].inbox.is_empty()), (0, 0, true));
+                members.truncate(1);
+            }
+        }
+    }
+
+    /// One member leaves and joins again and again while two threads hand it frames. None is left behind.
+    #[test]
+    fn a_packet_for_a_member_that_leaves_is_freed_by_one_of_both() {
+        const HIGH: usize = 60_000;
+        let flows = sharing(HIGH, 4);
+        let memory = flows.buffer_memory().unwrap().clone();
+        let sender = flows.join(0, LOCAL.into(), MTU, 0).unwrap();
+        let (sent, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            for long in [false, true] {
+                let (sender, sent, stop, memory) = (&sender, &sent, &stop, &memory);
+                scope.spawn(move || {
+                    let bytes = vec![3; if long { MTU + 1 } else { 100 }];
+                    while !stop.load(Ordering::Relaxed) {
+                        let went = if long { sender.hand_off(1, &bytes, handoff()) } else { sender.hand_off_frame(1, ntcp::RxFrame::copy_from_slice(&bytes), handoff()).is_ok() };
+                        sent.fetch_add(usize::from(went), Ordering::Relaxed);
+                        assert!(memory.buffer_bytes() <= HIGH);
+                    }
+                });
+            }
+            for round in 0..3_000 {
+                let member = flows.join(1, LOCAL.into(), MTU, 0).unwrap();
+                for _ in 0..round % 4 {
+                    member.inlet().drain(1, |packet, (_, taken)| { drop(packet); memory.return_packet(taken); });
+                    std::thread::yield_now();
+                }
+                drop(member);
+                if round % 16 == 0 { std::thread::yield_now(); }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(sent.into_inner() > 1_000);
+        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (0, 0));
     }
 }

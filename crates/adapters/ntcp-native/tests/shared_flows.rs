@@ -1437,7 +1437,7 @@ impl Sharers {
     fn check(&self) {
         let shares: usize = self.members.iter().flatten().map(|m| { m.net.assert_charge_balanced(); m.net.buffer_share() }).sum();
         let (count, limit) = (self.memory().buffer_bytes(), self.memory().buffer_memory().high);
-        if self.members.len() > 1 { assert_eq!(shares, count, "the shares and the group's count"); }
+        if self.members.len() > 1 { assert_eq!(shares + self.flows.inbox_bytes(), count, "the shares, the inboxes and the group's count"); }
         assert!(count <= limit, "{count} octets held at a limit of {limit}");
     }
     fn random(&mut self, below: usize) -> usize { xorshift(&mut self.seed) as usize % below }
