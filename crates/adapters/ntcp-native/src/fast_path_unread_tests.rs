@@ -366,6 +366,7 @@ fn a_parked_ack_needs_no_buffer_memory() {
         assert!(hot.has_flight() && hot.hot_flags & ntcp::FAST_PATH_FLAG_ACK_PENDING != 0);
         let limit = h.server.config.tcp.max_buffer_bytes;
         h.server.endpoint.set_embedding_charge(limit - h.server.endpoint.buffer_bytes());
+        assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
         let due = arrival + us_to_ticks(&h.server, DELACK_US);
         while h.now < due && sent_by_server(&h).is_empty() {
             h.now = h.server.next_deadline().map_or(due, |at| at.clamp(h.now + 1, due));
@@ -422,6 +423,7 @@ fn a_parked_ack_uses_the_new_next_hop() {
         let due = h.now + us_to_ticks(&h.server, DELACK_US);
         let limit = h.server.config.tcp.max_buffer_bytes;
         h.server.endpoint.set_embedding_charge(limit - h.server.endpoint.buffer_bytes());
+        assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
         let now = h.tick(100);
         h.server.drive_step(now, BUDGET);
         assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
@@ -578,6 +580,8 @@ fn pending_reply_ack(
         let room = server.config.tcp.max_buffer_bytes - server.endpoint.buffer_bytes();
         server.endpoint.set_embedding_charge(room + server.icmp_charge);
         assert_eq!(server.endpoint.buffer_room(), 0);
+        let core = server.connections[target.1.slot()].value.as_ref().unwrap().core;
+        assert!(matches!(server.endpoint.set_nagle(core, false), Err(EndpointError::FastPathPending)));
     };
     if early { fill(&mut h); }
     let before_call = h.to_client.borrow().len();
@@ -1089,7 +1093,10 @@ fn an_exit_with_data_in_both_places_loses_nothing() {
         match exit {
             "adapter" => leave(&mut h),
             "stack" => assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none()),
-            _ => h.server.endpoint.set_embedding_charge(limit),
+            _ => {
+                h.server.endpoint.set_embedding_charge(limit);
+                assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
+            }
         }
         assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, data.len(), "{exit}");
         let mut got = vec![0; 700];
@@ -1697,14 +1704,14 @@ fn waiting_segments_over_the_memory_limit_leave() {
 }
 
 #[test]
-fn waiting_segments_under_memory_pressure_leave_and_are_kept() {
+fn waiting_segments_under_memory_pressure_stay_and_are_kept() {
     let (mut h, mut data) = pair_with_waiting_segments(1_024, 512, 7387);
     let limit = h.server.config.tcp.max_buffer_bytes;
     h.server.endpoint.set_embedding_charge(limit);
     let part = make_pattern(300, 5, data.len());
     data.extend_from_slice(&part);
     unread_request(&mut h, &part);
-    assert!(!h.server_fast_ok());
+    assert!(h.server.endpoint.memory_pressure() && h.server_fast_ok());
     let kept = 1_024 * 300;
     assert!(unread_in(&h).0 + unread_in(&h).1 >= kept);
     h.server.endpoint.set_embedding_charge(0);
@@ -1975,7 +1982,7 @@ fn what_a_read_leaves_off_the_fast_path_is_due() {
     let slot = h.server_core_slot();
     let limit = h.server.config.tcp.max_buffer_bytes;
     h.server.endpoint.set_embedding_charge(limit);
-    assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
+    assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_some());
     let now = h.now;
     h.server.drive_step(now, BUDGET);
     drain_all_events(&mut h.server);
@@ -2519,11 +2526,11 @@ fn a_burst_at_the_limit_loses_nothing_that_was_acknowledged() {
 }
 
 /// Each connection with nothing unread gets its one segment at a full limit, whatever the others of
-/// the burst took before, and none gets a second one. The first refusal takes all of them off the fast
+/// the burst took before, and none gets a second one. The first refusal takes a connection off the fast
 /// path, where the stack keeps to the same rule.
 #[test]
 fn at_the_limit_each_connection_gets_one_segment() {
-    for (i, (segments, refused)) in [(1, 0), (3, 1)].into_iter().enumerate() {
+    for (i, (segments, refused)) in [(1, 0), (3, 3)].into_iter().enumerate() {
         let (mut h, pairs) = pair_with_a_full_budget(3, 8_134 + i as u16);
         leave_room(&mut h, 0);
         h.tick(1_000);
@@ -2578,4 +2585,51 @@ fn a_burst_keeps_its_room_until_its_end() {
         h.server.drive_step(now, BUDGET);
         assert_eq!(h.server.endpoint.buffer_room(), if read { 5 * EACH } else { EACH }, "read {read}");
     }
+}
+
+/// The adapter holds a short request inline, where it counts nothing. The frame that it becomes on its
+/// way to the stack is counted before the move, which is therefore not refused, however full the budget.
+#[test]
+fn a_small_unread_request_moves_at_a_full_limit() {
+    let mut h = pair(false, true, 7_398);
+    let (core, data) = (h.server_core(), make_pattern(256, 7, 3));
+    unread_request(&mut h, &data);
+    let limit = fill_the_budget(&mut h);
+    assert!(h.server.sync_fast_path_conn_to_cold(core));
+    assert_eq!(unread_in(&h), (data.len(), 0));
+    // The octets, 64 for the frame, and the first four places of the queue at 24 each.
+    assert_eq!(h.server.endpoint.buffer_bytes(), limit + 256 + 64 + 4 * 24);
+    assert_eq!(h.read_server_str(), data);
+}
+
+/// An application may write its reply before it reads what else has come. With nothing queued it always
+/// gets one segment, also if a small request that it leaves unread has to move for that.
+#[test]
+fn a_reply_passes_a_small_unread_request_at_a_full_limit() {
+    let mut h = pair(false, true, 7_399);
+    let (request, reply) = (make_pattern(100, 7, 3), make_pattern(5_000, 5, 9));
+    unread_request(&mut h, &request);
+    fill_the_budget(&mut h);
+    let (mut sent, mut got) = (0, Vec::new());
+    // Four segments, one at a time, each acknowledged after 40 ms at the latest.
+    for _ in 0..200 {
+        if sent < reply.len() && let Ok(write) = h.server.try_write(h.s, &reply[sent..], crate::WriteOptions::default()) {
+            sent += write.accepted;
+        }
+        h.step(1_000);
+        got.extend(h.read_client_str());
+    }
+    assert!(got == reply, "{} of {}", got.len(), reply.len());
+    assert_eq!(h.read_server_str(), request);
+}
+
+/// Leaves no room in the server's budget, not even what a drive gives back. Gives the limit.
+fn fill_the_budget(h: &mut FastPathHarness) -> usize {
+    let now = h.tick(10);
+    h.server.drive_step(now, BUDGET);
+    let limit = h.server.config.tcp.max_buffer_bytes;
+    h.server.endpoint.set_embedding_charge(0);
+    h.server.endpoint.set_embedding_charge(limit - h.server.endpoint.buffer_bytes());
+    assert_eq!(h.server.endpoint.buffer_bytes(), limit);
+    limit
 }

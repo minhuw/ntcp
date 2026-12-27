@@ -8853,8 +8853,8 @@ impl Connection {
         self.send_tuned
     }
 
-    pub(crate) fn send_below_min(&self) -> bool {
-        self.send.len() < self.cold.send_min
+    pub(crate) fn send_below_min(&self, fast_queued: usize) -> bool {
+        self.send.len().saturating_add(fast_queued) < self.cold.send_min
     }
 
     pub(crate) fn moderate_send_in(&mut self, pool: &TxPool, approved: usize) {
@@ -22339,8 +22339,7 @@ impl Connection {
         if self.ip_header_len != 20 {
             return Err(R::NotPlainIpv4);
         }
-        if self.memory_pressure
-            || self.local_resource_active()
+        if self.local_resource_active()
             || self.ack_nomem
             || self.send_backpressured
             || self.send_memory_waiting
@@ -23794,6 +23793,7 @@ impl Connection {
         &mut self,
         frames: &mut [Option<crate::RxFrame>],
         live: Option<crate::fast_path::FastPathReceived>,
+        room: usize,
     ) -> Result<Option<(usize, usize)>, crate::fast_path::FastPathAppendError> {
         use crate::fast_path::FastPathAppendError::{Contradiction, NoMemory};
         let next = self.receive.next();
@@ -23802,11 +23802,19 @@ impl Connection {
             Some(_) => return Err(Contradiction),
             None => (next, 0),
         };
-        let mut total = 0usize;
+        let (mut total, mut storage) = (0usize, 0usize);
         for frame in frames.iter() {
-            total += frame.as_ref().map(|f| f.len()).filter(|&len| len != 0).ok_or(Contradiction)?;
+            let frame = frame.as_ref().filter(|f| !f.is_empty()).ok_or(Contradiction)?;
+            total += frame.len();
+            storage = storage.saturating_add(frame.truesize());
         }
+        // As in RxQueue::commit_frames, the first device frame can sit outside the deque.
         let behind = self.receive.readable() != 0;
+        let inline = !behind && !frames[0].as_ref().unwrap().is_heap();
+        let extra = self.receive_inorder_insert_overhead(frames.len() - usize::from(inline));
+        if storage.saturating_add(extra) > room.saturating_add(self.receive_forward()) {
+            return Err(NoMemory);
+        }
         if !self.receive.can_append()
             || self.cold.deferred_syn.is_some()
             || total >= 1 << 31

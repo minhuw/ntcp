@@ -1991,7 +1991,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     (ca.tcp.connection.send_capacity, ca.tcp.connection.send_capacity_max) = (256 * 1024, 0);
     let cap = ca.buffer_budget(1, &io).unwrap() + 3 * chunk::DEFAULT_DPDK_CHUNK_SIZE;
     ca.tcp.max_buffer_bytes = cap;
-    // Hand over after opening one chunk, while another can still take the queued bytes.
+    // Set the pressure threshold one chunk above the budget for one connection.
     let pressure = cap - 2 * chunk::DEFAULT_DPDK_CHUNK_SIZE;
     ca.tcp.buffer_pressure_bytes = Some(pressure);
     ca.tcp.buffer_low_bytes = Some(pressure - 1);

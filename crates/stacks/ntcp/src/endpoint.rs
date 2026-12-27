@@ -327,15 +327,13 @@ impl WriteSlot<'_> {
     }
 
     #[inline(always)]
-    fn settle_pool_charge(&mut self) -> u8 {
+    fn settle_pool_charge(&mut self) -> bool {
         let new = self.pool.storage_bytes();
         if new == *self.pool_charged {
-            return 0;
+            return false;
         }
         let old = core::mem::replace(self.pool_charged, new);
-        let wake = self.recharge(old, new);
-        let pressure = new > old && self.budget.under_pressure();
-        u8::from(wake) | (u8::from(pressure) << 1)
+        self.recharge(old, new)
     }
 
     fn stop_wait(&mut self, index: usize) {
@@ -346,7 +344,7 @@ impl WriteSlot<'_> {
         let c = &self.slot.connection;
         let used = self.budget.allocated() - *self.pool_charged + self.pool.storage_bytes();
         let room = self.budget.high(self.config.max_buffer_bytes).saturating_sub(used);
-        Endpoint::send_growth_budget(self.config, self.budget, c, own_charge.saturating_add(c.send_chunk_bytes()), room)
+        Endpoint::send_growth_budget(self.config, self.budget, c, own_charge.saturating_add(c.send_chunk_bytes()), room, 0)
     }
 
     #[inline(never)]
@@ -354,7 +352,7 @@ impl WriteSlot<'_> {
         let old_charge = self.slot.connection.buffer_charge();
         let mut available = self.growth_room(old_charge);
         if self.shrink_for_growth(accepted, kind, available) {
-            if (self.settle_pool_charge() & 1) != 0 {
+            if self.settle_pool_charge() {
                 return WriteGrowth::WakeAfterReclaim { old_charge };
             }
             available = self.growth_room(old_charge);
@@ -3653,7 +3651,7 @@ impl Endpoint {
 
     /// Charge `new` unread octets in place of `old` and release this owner's promise. Other owners
     /// sharing the budget may have taken the room in the meantime, so these charges can exceed the
-    /// limit by up to one burst per owner. The charge may take every connection off the fast path.
+    /// limit by up to one burst per owner.
     #[inline]
     pub fn fast_path_end_burst(&mut self, old: usize, new: usize) {
         let kept_waiting = !self.memory_waiters.is_empty() && self.first_waiter_lacks_room();
@@ -3681,7 +3679,28 @@ impl Endpoint {
 
     #[inline]
     pub fn fast_path_tx_memory_ok(&self, copy_bytes: usize) -> bool {
-        !self.budget.under_pressure() && self.tx_pool.growth_bytes(copy_bytes) <= self.buffer_room()
+        self.tx_pool.growth_bytes(copy_bytes) <= self.buffer_room()
+    }
+
+    /// One free arena slot and a chunk below pressure need no per-connection calculation.
+    #[inline(always)]
+    pub fn fast_path_write_has_room(&self, bytes: usize) -> bool {
+        let tail = self.tx_pool.tail_remaining();
+        if bytes <= tail { return true; }
+        if self.budget.under_pressure() { return false; }
+        let chunk = self.tx_pool.chunk_size();
+        bytes - tail <= chunk && self.tx_pool.arena().growth_bytes() == 0
+            && chunk <= self.memory().pressure.saturating_sub(self.budget.allocated())
+    }
+
+    /// `queued` counts unsent data and live flights held by the adapter for this connection.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_write_fits(&self, slot: u32, queued: usize, bytes: usize, unread: usize) -> bool {
+        let growth = self.tx_pool.growth_bytes(bytes);
+        let c = &self.slots[slot as usize].as_ref().unwrap().connection;
+        let charge = c.buffer_charge().saturating_add(c.send_chunk_bytes()).saturating_add(queued).saturating_add(unread);
+        growth <= Self::send_growth_budget(&self.config, &self.budget, c, charge, self.buffer_room(), queued)
     }
 
     fn charge(&mut self, bytes: usize) {
@@ -3696,8 +3715,6 @@ impl Endpoint {
     pub(crate) fn recharge(&mut self, old: usize, new: usize) {
         if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new, &self.tx_pool, &mut self.tx_pool_charged) {
             self.wake_memory_waiters();
-        } else if new > old && self.budget.under_pressure() {
-            self.fast_path_check_memory_pressure();
         }
     }
 
@@ -7743,9 +7760,6 @@ impl Endpoint {
             writer.stop_wait(index);
             grant.approved
         };
-        if self.budget.under_pressure() {
-            self.fast_path_check_memory_pressure();
-        }
         Ok(approved)
     }
 
@@ -7755,14 +7769,10 @@ impl Endpoint {
         &mut self,
         id: ConnectionId,
         settled_wake: bool,
-        settled_pressure: bool,
         short_write: bool,
     ) {
         if settled_wake {
             self.wake_memory_waiters();
-        }
-        if settled_pressure {
-            self.fast_path_check_memory_pressure();
         }
         if short_write
             && let Ok(slot) = id.retained_slot(&self.slots)
@@ -7780,8 +7790,9 @@ impl Endpoint {
         connection: &Connection,
         charge: usize,
         room: usize,
+        fast_queued: usize,
     ) -> usize {
-        if !connection.send_tuned() || connection.send_below_min() {
+        if !connection.send_tuned() || connection.send_below_min(fast_queued) {
             return room;
         }
         let memory = budget.memory(config.buffer_memory());
@@ -7795,7 +7806,7 @@ impl Endpoint {
     }
 
     fn send_growth_room(&self, connection: &Connection, charge: usize) -> usize {
-        Self::send_growth_budget(&self.config, &self.budget, connection, charge, self.buffer_room())
+        Self::send_growth_budget(&self.config, &self.budget, connection, charge, self.buffer_room(), 0)
     }
 
     #[cold]
@@ -8324,18 +8335,13 @@ impl Endpoint {
                 let settled = writer.settle_pool_charge();
                 let short_write =
                     result == Err(Error::WouldBlock) || result.is_ok_and(|count| count < room);
-                if settled != 0
+                if settled
                     || (short_write
                         && writer.slot.connection.send_memory_throttled()
                         && writer.slot.memory_retry.is_none())
                 {
                     drop(writer);
-                    endpoint.write_room_post_copy_slow(
-                        id,
-                        (settled & 1) != 0,
-                        (settled & 2) != 0,
-                        short_write,
-                    );
+                    endpoint.write_room_post_copy_slow(id, settled, short_write);
                     writer = endpoint.write_slot(id).map_err(E::from)?;
                 }
                 let count = result.map_err(EndpointError::from).map_err(E::from)?;
@@ -8553,7 +8559,7 @@ impl Endpoint {
                 .write_urgent_prepared_in(&mut endpoint.tx_pool, bytes, room);
             endpoint.settle_tx_pool_charge();
             if result == Err(Error::WouldBlock) || result.is_ok_and(|count| count < room) {
-                endpoint.write_room_post_copy_slow(id, false, false, true);
+                endpoint.write_room_post_copy_slow(id, false, true);
             }
             let count = result?;
             endpoint.refresh_in_turn(index, finish);
@@ -9668,7 +9674,6 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         let own = self.config.buffer_memory();
         self.budget.share(shared, owner, own, self.now)?;
-        self.fast_path_check_memory_pressure();
         if !self.memory_waiters.is_empty() {
             self.budget.set_waiting(true);
         }
@@ -9684,7 +9689,6 @@ impl Endpoint {
     }
     #[inline(always)]
     pub fn poll_shared_memory(&mut self) -> bool {
-        self.fast_path_check_memory_pressure();
         if !self.budget.poll_returns() {
             return false;
         }

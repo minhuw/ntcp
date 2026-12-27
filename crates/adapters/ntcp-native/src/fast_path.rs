@@ -924,7 +924,9 @@ struct DrainFastTxResult {
 #[derive(Clone, Copy, Debug)]
 enum DrainStep {
     Submitted(usize),
-    GsoRefused,
+    /// The device may still take it in another form: an aggregate as single segments, or the copy of
+    /// a segment out of its chunk.
+    Refused,
     TxBlocked,
     FallbackToCold,
 }
@@ -1244,10 +1246,9 @@ pub(crate) struct FastPathState {
     /// `fast_path_inject_unread_rx_batch`) failed due to memory pressure and must be
     /// retried non-destructively before cold ingress/writes proceed.
     pub(crate) handoff: HandoffTracker,
-    /// The least `Endpoint::buffer_room`, and whether there was memory pressure, when a handoff was blocked
+    /// The least `Endpoint::buffer_room` when a handoff was blocked
     /// since the last try of all of them, plus the deadline of the next one.
     pub(crate) handoff_blocked_room: usize,
-    pub(crate) handoff_blocked_pressure: bool,
     pub(crate) handoff_retry_at: Option<Instant>,
     #[cfg(test)]
     pub(crate) handoff_tries: u64,
@@ -1382,7 +1383,6 @@ impl FastPathState {
             handoff_payload_scratch: Vec::new(),
             handoff,
             handoff_blocked_room: usize::MAX,
-            handoff_blocked_pressure: false,
             handoff_retry_at: None,
             #[cfg(test)]
             handoff_tries: 0,
@@ -2808,7 +2808,6 @@ impl<P: PacketIo> Network<P> {
             return false;
         }
         self.endpoint.buffer_room() > fp.handoff_blocked_room
-            || (fp.handoff_blocked_pressure && !self.endpoint.memory_pressure())
             || self
                 .flows
                 .as_ref()
@@ -2827,11 +2826,9 @@ impl<P: PacketIo> Network<P> {
     #[inline(never)]
     fn record_handoff_blocked(&mut self, now: Instant) {
         let room = self.endpoint.buffer_room();
-        let pressure = self.endpoint.memory_pressure();
         let retry_at = self.next_handoff_retry(now);
         if let Some(fp) = self.fast_path.as_deref_mut() {
             fp.handoff_blocked_room = fp.handoff_blocked_room.min(room);
-            fp.handoff_blocked_pressure |= pressure;
             fp.handoff_retry_at.get_or_insert(retry_at);
         }
         if let Some(flows) = &self.flows {
@@ -2848,7 +2845,6 @@ impl<P: PacketIo> Network<P> {
         if empty {
             if let Some(fp) = self.fast_path.as_deref_mut() {
                 fp.handoff_blocked_room = usize::MAX;
-                fp.handoff_blocked_pressure = false;
                 fp.handoff_retry_at = None;
             }
             if let Some(flows) = &self.flows {
@@ -3648,7 +3644,7 @@ impl<P: PacketIo> Network<P> {
             // The next deadline is set at once, because an error ends the round before all have been tried.
             let retry_at = self.next_handoff_retry(now);
             let fast_path = self.fast_path.as_deref_mut().unwrap();
-            (fast_path.handoff_blocked_room, fast_path.handoff_blocked_pressure) = (usize::MAX, false);
+            fast_path.handoff_blocked_room = usize::MAX;
             fast_path.handoff_retry_at = Some(retry_at);
             if let Some(flows) = &self.flows {
                 let _ = flows.take_handoff_memory_woken();
@@ -3732,7 +3728,7 @@ impl<P: PacketIo> Network<P> {
 
     #[cold]
     #[inline(never)]
-    fn sync_conn_fast_state_to_cold_with_reason(
+    pub(crate) fn sync_conn_fast_state_to_cold_with_reason(
         &mut self,
         core_slot: u32,
         now: Instant,
@@ -3840,6 +3836,9 @@ impl<P: PacketIo> Network<P> {
                         // Leave chunk-backed `conn_unsent_tx[core_slot]` intact in place!
                         return Ok((false, false));
                     }
+                    // A small request is a frame of its own by now. Counted here, what is unread needs
+                    // no more room in the stack.
+                    self.settle_unread(conn_slot);
                     let has_frames = !self.fast_path.as_ref().unwrap().pending_fast_rx[conn_slot].is_empty();
                     (has_frames.then_some(conn_slot), has_frames)
                 } else {
@@ -7109,9 +7108,8 @@ impl<P: PacketIo> Network<P> {
             return Ok(FastTxEmit::FallbackToCold);
         }
         let unsent_len = self.fast_path.as_ref().unwrap().conn_unsent_tx_len(core_slot);
-        let used_after = (hot.flight_bytes() as usize)
-            .saturating_add(unsent_len)
-            .saturating_add(data.len());
+        let used = (hot.flight_bytes() as usize).saturating_add(unsent_len);
+        let used_after = used.saturating_add(data.len());
         let mut send_cap =
             self.fast_path.as_ref().unwrap().conn_send_cap[core_slot as usize] as usize;
         if used_after > send_cap
@@ -7120,7 +7118,9 @@ impl<P: PacketIo> Network<P> {
         {
             send_cap = new_cap as usize;
         }
-        if used_after > send_cap || self.endpoint.memory_pressure() {
+        if used_after > send_cap || !self.endpoint.fast_path_write_has_room(data.len())
+            && !self.endpoint.fast_path_write_fits(core_slot, used, data.len(), self.fast_path.as_ref().unwrap().pending_fast_rx[id.slot].charged)
+        {
             self.fast_path.as_deref_mut().unwrap().stats.tx_fallbacks
                 [FastPathTxFallbackReason::CwndOrWindowLimited.index()] += 1;
             return Ok(FastTxEmit::FallbackToCold);
@@ -8480,7 +8480,9 @@ impl<P: PacketIo> Network<P> {
             return Some(Err(Error::WouldBlock(BlockReason::SendBuffer)));
         }
         let to_accept = total_offered.min(room);
-        if self.endpoint.memory_pressure() {
+        if !self.endpoint.fast_path_write_has_room(to_accept)
+            && !self.endpoint.fast_path_write_fits(core_slot, used, to_accept, self.fast_path.as_ref().unwrap().pending_fast_rx[id.slot].charged)
+        {
             return None;
         }
         let stream_end = self.endpoint.fast_path_tx_stream_end(core_slot)?;
@@ -9712,7 +9714,7 @@ impl<P: PacketIo> Network<P> {
             return UnsentTxStatus::Empty;
         }
         if fast_path.is_handoff_pending(core_slot) && !self.endpoint.fast_path_stays_with_unsent(core_slot) {
-            // Once one that was kept has sent something, the stack parks it again. What is in flight then may fit
+            // Once one that was kept has sent something, a request to the stack parks it. What is in flight then may fit
             // where the rest didn't.
             return if fast_path.handoff.was_kept(core_slot) {
                 UnsentTxStatus::FallbackToCold
@@ -10135,7 +10137,7 @@ impl<P: PacketIo> Network<P> {
             }
             Err(TransmitError::Unsupported | TransmitError::InvalidInput) if is_gso => {
                 self.counters.segmentation_refused += 1;
-                Ok(DrainStep::GsoRefused)
+                Ok(DrainStep::Refused)
             }
             Ok(TxOutcome::Rejected)
             | Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
@@ -10475,7 +10477,10 @@ impl<P: PacketIo> Network<P> {
                 self.record_fast_path_tx_submitted::<false>(id.slot, core_slot, 1, false, seg_len)?;
                 Ok(DrainStep::Submitted(1))
             }
-            other => self.map_drain_tx_non_submit(other, false),
+            other => Ok(match self.map_drain_tx_non_submit(other, false)? {
+                DrainStep::FallbackToCold => DrainStep::Refused,
+                step => step,
+            }),
         }
     }
 
@@ -10675,7 +10680,7 @@ impl<P: PacketIo> Network<P> {
                         out.submissions += 1;
                         continue;
                     }
-                    DrainStep::GsoRefused => gso_refused_this_call = true,
+                    DrainStep::Refused => gso_refused_this_call = true,
                     DrainStep::TxBlocked => {
                         out.tx_blocked = true;
                         out.more_runnable = true;
@@ -10697,8 +10702,25 @@ impl<P: PacketIo> Network<P> {
                     && (limits.flight_bytes as usize).saturating_add(seg_len) == win_limit);
             let use_chunk_retx = seg_len > FAST_PATH_RETX_SLOT_BYTES
                 || self.fast_path.as_ref().unwrap().conn_has_chunk_retx(core_slot);
-            let step = if use_chunk_retx {
-                self.emit_fast_path_chunk_tx::<false>(
+            let mut step = DrainStep::Refused;
+            if !use_chunk_retx {
+                step = self.emit_fast_path_small_tx(
+                    id,
+                    core_slot,
+                    now,
+                    now_us,
+                    ts_tick,
+                    tcp_csum_offload,
+                    seg_len,
+                    eff_mss,
+                    push_end,
+                    unsent_len,
+                )?;
+            }
+            // Leaving the fast path because the device refuses the copy would need room for another
+            // copy of all that waits here.
+            if matches!(step, DrainStep::Refused) {
+                step = self.emit_fast_path_chunk_tx::<false>(
                     id,
                     core_slot,
                     now,
@@ -10710,21 +10732,8 @@ impl<P: PacketIo> Network<P> {
                     eff_mss,
                     push_end,
                     unsent_len,
-                )?
-            } else {
-                self.emit_fast_path_small_tx(
-                    id,
-                    core_slot,
-                    now,
-                    now_us,
-                    ts_tick,
-                    tcp_csum_offload,
-                    seg_len,
-                    eff_mss,
-                    push_end,
-                    unsent_len,
-                )?
-            };
+                )?;
+            }
             match step {
                 DrainStep::Submitted(n) => {
                     out.transmitted_segs += n;
@@ -10735,7 +10744,7 @@ impl<P: PacketIo> Network<P> {
                     out.more_runnable = true;
                     break;
                 }
-                DrainStep::FallbackToCold | DrainStep::GsoRefused => {
+                DrainStep::FallbackToCold | DrainStep::Refused => {
                     out.fallback_to_cold = true;
                     break;
                 }
@@ -13175,9 +13184,9 @@ mod tests {
             let base = h.server.endpoint.buffer_bytes();
             let shared = tight_buffer_memory(base, base / 2, base, base + chunk.len() + tail.len());
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
-            h.server_stats.fast_path_tx_reject_remaining.set(1);
             // Refuse the exact segment so the entire buffered write spills together.
             refuse::during(|n| n == 1_448, || {
+                assert!(!h.server.sync_conn_fast_state_to_cold_with_reason(cs1, h.now, FastPathExitReason::TxFallback).unwrap());
                 let pr = h.server.push(h.s, h.now).unwrap();
                 assert!(pr.tx_blocked && pr.more_work && h.server.is_fast_path_handoff_pending(cs1));
             });
@@ -14283,6 +14292,7 @@ mod tests {
             for _ in 0..5 {
                 assert_eq!(h.server.write_turn(h.s, &[0x99u8; 1_000], true, || now).unwrap().0, 1_000);
             }
+            h.server.drive_step(now, WorkBudget::new(0, 64, 64, 64));
             let base = h.server.endpoint.buffer_bytes();
             let shared = tight_buffer_memory(base, base + 512, base + 1_024, base + 2_048);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();

@@ -1439,7 +1439,7 @@ fn a_reassembled_datagram_does_not_overtake_unread_fast_path_data() {
 }
 
 /// As above. The way here is a FIN without data, which the backend lends to the driver, after the
-/// stack has taken the connection off the fast path by itself, for want of memory.
+/// stack has taken the connection off the fast path during memory pressure.
 #[test]
 fn a_lent_fin_does_not_overtake_unread_fast_path_data() {
     let mut h = FastPathHarness::graduated(|_| {}, |_| {}, false, 7051);
@@ -1451,6 +1451,8 @@ fn a_lent_fin_does_not_overtake_unread_fast_path_data() {
     let base = h.server.endpoint.buffer_bytes();
     let shared = tight_buffer_memory(base, base / 4, base / 2, base + (1 << 20));
     h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+    assert!(h.server.endpoint.memory_pressure() && h.server_fast_ok());
+    let _ = h.server.endpoint.fast_path_invalidate_slot(h.server_core_slot());
     assert!(!h.server_fast_ok());
     h.server.endpoint.leave_buffer_memory();
 

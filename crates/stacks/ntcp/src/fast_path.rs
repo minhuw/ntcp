@@ -2119,7 +2119,6 @@ impl Endpoint {
     fn fast_path_check_slot(&self, id: ConnectionId) -> Result<&crate::connection::Connection, FastPathGraduateRejectReason> {
         use FastPathGraduateRejectReason as R;
         let idx = id.index();
-        if self.memory_pressure() { return Err(R::MemoryPressureOrResource); }
         let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) else { return Err(R::InactiveSlot) };
         if slot.generation != id.generation() || !slot.mapped || slot.released || slot.listener.is_some() { return Err(R::InactiveSlot); }
         if !slot.ipv4_options.is_empty() { return Err(R::NotPlainIpv4); }
@@ -2131,10 +2130,6 @@ impl Endpoint {
     }
 
     fn fast_path_check_graduate_slot(&mut self, idx: usize, expected_gen: Option<u64>, record_reject: bool) -> bool {
-        if self.memory_pressure() {
-            if record_reject { self.record_fast_path_graduate_reject(idx, FastPathGraduateRejectReason::MemoryPressureOrResource); }
-            return false;
-        }
         if self.hot_fast_path.get(idx).is_none_or(HotFastPathConn::fast_ok) { return false; }
         if self.hot_fast_path[idx].has_flight() || self.fast_path_cold_meta[idx].sync_pending {
             if record_reject { self.record_fast_path_graduate_reject(idx, FastPathGraduateRejectReason::PendingFastState); }
@@ -3351,6 +3346,7 @@ impl Endpoint {
                 last_rx: meta.instant_from_us32(meta.resolve_last_rx_us(&hot), self.config.connection.timebase),
             }
         });
+        let room = self.buffer_room().saturating_add(charged);
         let connection = &mut self.slots[idx].as_mut().unwrap().connection;
         if connection.read_closed() {
             // As on the general path (RFC 9293, SHLD-3).
@@ -3358,9 +3354,8 @@ impl Endpoint {
             self.recharge(charged, 0);
             return FastPathInjectOutcome::Done;
         }
-        match connection.fast_path_inject_unread_rx_batch(frames, live) {
+        match connection.fast_path_inject_unread_rx_batch(frames, live, room) {
             Ok(charge) => {
-                // All of the state first: the charge may take every connection off the fast path.
                 if live.is_some() {
                     self.fast_path_renew_receive_view(idx);
                     let meta = &mut self.fast_path_cold_meta[idx];
@@ -4110,10 +4105,12 @@ impl Endpoint {
     #[inline(never)]
     fn fast_path_grow_window_in_place(&mut self, idx: usize, req_len: usize) {
         let truesize = (self.fast_path_rx_frame_truesize as usize).max(req_len);
+        let pressure = self.memory_pressure();
         let views = &mut self.fast_path_receive;
-        let Some((new_cand, new_thresh, still_needed)) = self.slots.get_mut(idx).and_then(Option::as_mut)
-            .map(|s| s.connection.fast_path_grow_window_in_place(req_len, truesize, |view| views[idx] = view))
-        else { return };
+        let Some((new_cand, new_thresh, still_needed)) = self.slots.get_mut(idx).and_then(Option::as_mut).map(|s| {
+            s.connection.memory_pressure = pressure;
+            s.connection.fast_path_grow_window_in_place(req_len, truesize, |view| views[idx] = view)
+        }) else { return };
         let (hot, meta) = (&mut self.hot_fast_path[idx], &mut self.fast_path_cold_meta[idx]);
         let local_shift = (hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
         if new_cand > hot.rcv_wnd_wire {
@@ -4142,25 +4139,6 @@ impl Endpoint {
         else { return };
         Self::fast_path_set_wnd_flags(&mut self.hot_fast_path[idx], &mut self.fast_path_cold_meta[idx], threshold, grow_needed);
         debug_assert!(self.fast_path_receive_view_is_current(idx));
-    }
-
-    #[inline(always)]
-    pub(crate) fn fast_path_check_memory_pressure(&mut self) {
-        if self.fast_path_active != 0 { self.fast_path_check_memory_pressure_slow(); }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn fast_path_check_memory_pressure_slow(&mut self) {
-        if !self.memory_pressure() { return; }
-        for idx in 0..self.hot_fast_path.len() {
-            let hot = &self.hot_fast_path[idx];
-            // It came back because leaving takes memory. Once it has sent something, it can be parked again.
-            if hot.fast_ok() && (hot.has_flight() || !self.fast_path_cold_meta[idx].unsent_without_room) {
-                let _ = self.fast_path_sync_to_cold_slot_with_reason(idx, FastPathExitReason::MemoryPressure);
-                if let Some(s) = self.slots.get_mut(idx).and_then(Option::as_mut) { s.connection.memory_pressure = true; }
-            }
-        }
     }
 
     /// Takes the slot off the fast path. False if it is parked: what the general path has of the
@@ -5113,7 +5091,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_pressure_invalidates_blocks_rearm_and_parks_live_flight_in_sync_pending() {
+    fn memory_pressure_allows_rearm_and_leaves_a_live_flight_fast_until_sync() {
         let mut s_cfg = fp_cfg(true, true);
         (s_cfg.max_buffer_bytes, s_cfg.buffer_pressure_bytes, s_cfg.buffer_low_bytes) = (64 * 1024, Some(16 * 1024), Some(8 * 1024));
         let (mut cli, mut srv, _cid_a, sid_a, cid_b, sid_b, mut now) = establish_two_on_shared(s_cfg, fp_cfg(true, false));
@@ -5135,9 +5113,10 @@ mod tests {
         srv.fast_path_set_egress(sid_a, 1, 1480);
         assert!(srv.fast_path_slot_hot(slot_a).unwrap().fast_ok());
         assert_eq!(srv.write(sid_b, &vec![0x5a; 24 * 1024]).unwrap(), 24 * 1024);
-        assert!(srv.memory_pressure() && !srv.fast_path_slot_hot(slot_a).unwrap().fast_ok());
+        assert!(srv.memory_pressure() && srv.fast_path_slot_hot(slot_a).unwrap().fast_ok());
+        assert!(srv.fast_path_invalidate_slot(slot_a).is_some());
         srv.fast_path_set_egress(sid_a, 1, 1480);
-        assert!(!srv.fast_path_slot_hot(slot_a).unwrap().fast_ok());
+        assert!(srv.fast_path_slot_hot(slot_a).unwrap().fast_ok());
         now += 100;
         drain_b(&mut cli, &mut srv, &mut now, false);
         srv.fast_path_set_egress(sid_a, 1, 1480);
@@ -5161,7 +5140,8 @@ mod tests {
         }
         assert_eq!(srv.write(sid_b, &vec![0x5a; 24 * 1024]).unwrap(), 24 * 1024);
         let hp = *srv.fast_path_slot_hot(slot_a).unwrap();
-        assert!(srv.memory_pressure() && !hp.fast_ok() && hp.has_flight() && srv.fast_path_cold_meta[slot_a as usize].sync_pending);
+        assert!(srv.memory_pressure() && hp.fast_ok() && hp.has_flight() && !srv.fast_path_slot_sync_pending(slot_a));
+        assert!(srv.fast_path_sync_to_cold_slot(sid_a.index()).is_none());
         assert_eq!((srv.fast_path_sync_pending, srv.acknowledged(sid_a).unwrap()), (1, 32));
         assert!(!srv.fast_path_promote_timeout(slot_a, now + 50_000));
         let mut unread: Vec<_> = (0..2).map(|_| Some(crate::RxFrame::copy_from_slice(b"pipe"))).collect();
@@ -5574,13 +5554,13 @@ mod tests {
         assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, UNSENT), Waits, "no window");
         assert_eq!(on(&fx), (false, true, false));
 
-        // Memory pressure leaves it there until it has sent something.
+        // Memory pressure leaves it there, even after it has sent something.
         let mut fx = back();
         fx.srv.set_embedding_charge(1 << 30);
         assert_eq!((fx.srv.memory_pressure(), on(&fx)), (true, (true, false, true)));
         fx.tx(64);
         fx.srv.set_embedding_charge((1 << 30) + 1);
-        assert_eq!((on(&fx), fx.meta().unsent_without_room), ((false, true, false), false));
+        assert_eq!((on(&fx), fx.meta().unsent_without_room), ((true, false, true), true));
 
         let mut fx = back();
         fx.tx(64);

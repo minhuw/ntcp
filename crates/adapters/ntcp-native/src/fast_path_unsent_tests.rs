@@ -409,6 +409,7 @@ fn a_waiting_sender_without_memory_is_handed_over_later() {
     }
     assert_eq!(turns(&h), (0, 2));
     h.server.endpoint.set_embedding_charge(MEMORY);
+    h.server.endpoint.fast_path_invalidate_all();
     assert_eq!((turns(&h), h.server.next_deadline()), ((0, 2), Some(h.now)));
     for _ in 0..3 {
         let now = h.tick(10);
@@ -970,6 +971,7 @@ fn a_writer_waits_while_the_stack_has_its_connection_parked() {
     h.client.push_step(c, now);
     h.server.drive_step(now, BUDGET);
     h.server.endpoint.set_embedding_charge(MEMORY);
+    assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
     assert!(!fast_ok(&h, s) && unsent(&h, s) != 0);
     let events = drain_all_events(&mut h.server);
     assert!(matches!(events[..], [Event::Readable(_)]), "{events:?}");
@@ -1051,7 +1053,7 @@ fn nobody_hears_of_room_while_a_handoff_is_blocked() {
     }
 }
 
-/// Memory that comes back between two drives lets the stack put a connection back on the fast path by
+/// When the last stack flight is acknowledged the stack can return a connection to the fast path by
 /// itself, while its handoff is blocked and the adapter still has unsent data. If the memory is gone
 /// again before the next drive, every write is refused, so the fast path may not tell of room either.
 #[test]
@@ -1070,9 +1072,12 @@ fn a_blocked_handoff_leaves_no_room_back_on_the_fast_path() {
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
     h.server.endpoint.set_embedding_charge(2 * MEMORY);
     let mut got = Vec::new();
-    // Refuse the heap block too, so the handoff stays blocked after the last ACK.
+    // Withhold TX on the last ACK too: the connection can return and send even under pressure.
     while h.server.transport_info(s).unwrap().send_used != unsent(&h, s) {
-        refuse::during(|size| size == 1_448, || h.step(100));
+        let now = h.tick(100);
+        h.client.drive_step(now, BUDGET);
+        let transmit = if h.server.transport_info(s).unwrap().notsent_bytes == unsent(&h, s) { 0 } else { BUDGET.transmit };
+        refuse::during(|size| size == 1_448, || h.server.drive_step(now, WorkBudget { transmit, ..BUDGET }));
         got.extend(h.read_client_str());
         assert!(h.now < us_to_ticks(&h.server, 10_000_000), "stands still at {}", got.len());
     }
@@ -1935,6 +1940,15 @@ fn what_waits_for_a_hand_over_without_memory() {
     }
 }
 
+fn fill_tail(h: &mut FastPathHarness) {
+    // No room for a copy of the flight in the shared tail.
+    let store = h.server.endpoint.tx_store_mut();
+    if store.tail_remaining() != 0 {
+        let (pad, _) = store.append_to_tail_and_dup(&vec![0; store.tail_remaining()]);
+        store.arena_mut().release_drop(pad);
+    }
+}
+
 /// A small write waits for the ACK of the one before, and then for a budget that is full by now. What is
 /// spilled lies in no chunk of the device.
 #[test]
@@ -1948,7 +1962,9 @@ fn a_small_write_gets_on_while_the_budget_stays_full() {
     let now = h.now;
     h.server.push_step(s, now);
     assert!(fast_ok(&h, s) && h.to_client.borrow().len() == 1);
+    fill_tail(&mut h);
     h.server.endpoint.set_embedding_charge(FULL);
+    assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
     assert!(h.server.set_nodelay(s, true).is_err());
     arrive_without_memory(&mut h, &pairs, b"onetwo", vec![], 50);
 }
@@ -2157,19 +2173,19 @@ fn a_sender_without_memory_asks_for_a_window() {
     }
 }
 
-/// The device refuses what an application pushes, and the stack has no room for it. The caller sleeps until a
-/// frame arrives or something comes due, and the peer has nothing to say, so only the next try wakes it.
+/// The fast path can't send what an application has written, and the stack has no room for it. The caller sleeps until
+/// a frame arrives or something comes due, and the peer has nothing to say, so only the next try wakes it.
 #[test]
 fn a_sender_without_memory_wakes_its_caller_to_try_again() {
     let data = make_pattern(65_536, 7, 3);
     let (mut h, _) = pairs(1, 7_942, |_| {}, |cfg| (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL)));
     let (s, start) = (h.s, h.now);
     h.server.write_whole(s, &data, WriteOptions::default());
-    // Less room than the data takes, but no pressure, which would have parked the connection before.
+    // Less room than the data takes, but no pressure.
     h.server.endpoint.set_embedding_charge(FULL - h.server.endpoint.buffer_bytes() - 8_192);
     assert!(fast_ok(&h, s));
-    h.server_stats.fast_path_tx_reject_remaining.set(1);
-    h.server.push_step(s, start);
+    let slot = core_slot(&h, s);
+    assert!(!h.server.sync_conn_fast_state_to_cold_with_reason(slot, start, ntcp::FastPathExitReason::TxFallback).unwrap());
     assert!(!fast_ok(&h, s) && unsent(&h, s) == data.len() && h.to_client.borrow().is_empty());
     let mut got = Vec::new();
     while got.len() < data.len() {
@@ -2228,6 +2244,7 @@ fn a_sender_without_memory_can_be_shut_down_closed_or_aborted() {
         for back in [false, true] {
             let (mut h, _) = senders_without_memory(1, &data, port + 10 * u16::from(back), true, |_| {});
             let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
+            assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
             let mut got = Vec::new();
             while back && !h.server.endpoint.fast_path_stays_with_unsent(slot) {
                 step_padded(&mut h);
@@ -2268,6 +2285,7 @@ fn a_sender_without_memory_takes_no_write() {
             // Without aggregates, so that the last segments lie in the ring, as what a short write sends.
             let (mut h, _) = senders_without_memory(1, &data, 8_050 + (3 * i + j) as u16, false, |_| {});
             let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
+            assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
             if shut { h.server.shutdown_write(s).unwrap(); }
             let (mut got, mut tries) = (Vec::new(), [0; 2]);
             for _ in 0..100 {
@@ -2404,10 +2422,9 @@ fn a_refused_hand_over_leaves_the_others_their_reason() {
     assert!(went[0].is_some() && went[0] == went[1], "{went:?}");
 }
 
-/// The end of memory pressure is a reason as well. That somebody was refused under it stays noted when another one is
-/// refused without it. The test has to look at the note, because with the end of pressure there is more room, too.
+/// A second refusal without pressure must not lose the extra room available to the first one.
 #[test]
-fn a_refused_hand_over_leaves_the_others_their_pressure() {
+fn a_refused_hand_over_leaves_the_others_their_room() {
     let data = make_pattern(20_000, 7, 3);
     let (mut h, pairs) = pairs(2, 8_087, |_| {}, |cfg| {
         (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL));
@@ -2418,7 +2435,7 @@ fn a_refused_hand_over_leaves_the_others_their_pressure() {
         assert_eq!(h.server.endpoint.memory_pressure(), pressure);
         let (slot, now) = (core_slot(&h, s), h.now);
         assert!(!h.server.sync_conn_fast_state_to_cold_at(slot, now).unwrap());
-        assert!(h.server.fast_path.as_ref().unwrap().handoff_blocked_pressure, "refused with pressure {pressure}");
+        assert_eq!(h.server.fast_path.as_ref().unwrap().handoff_blocked_room, 0, "refused with pressure {pressure}");
         leave_room(&mut h, 1_024);
     }
 }
@@ -2440,6 +2457,7 @@ fn a_refused_hand_over_goes_through_once_another_member_gives_memory_back() {
 
     send(&mut h, s, &make_pattern(60_000, 7, 3));
     other.endpoint.set_embedding_charge(2 * FULL);
+    assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
     let now = h.tick(100);
     h.server.drive_step(now, BUDGET);
     assert!(hand_over_waits(&h, s) && h.server.next_deadline() > Some(now));
@@ -2452,7 +2470,7 @@ fn a_refused_hand_over_goes_through_once_another_member_gives_memory_back() {
 
 /// Once the last octet that was kept on the fast path is acknowledged, the stack needs no room for the connection. The
 /// drive that takes this ACK hands it over, and a writer goes on at once. Otherwise each sender would pause for up to
-/// 10 ms for every send buffer. Memory pressure would park the connection while it sends the rest; without it, only the
+/// 10 ms for every send buffer. Under pressure a request to the stack parks the connection first; without it, only the
 /// hand-over does.
 #[test]
 fn a_refused_hand_over_goes_through_with_the_last_ack() {
@@ -2463,13 +2481,10 @@ fn a_refused_hand_over_goes_through_with_the_last_ack() {
             let (mut h, pairs) = senders_without_memory(1, &data, 8_070 + 2 * i as u16 + u16::from(pressure), false, |cfg| {
                 if !pressure { cfg.tcp.buffer_pressure_bytes = Some(FULL); }
             });
-            if !pressure {
-                // No room for a copy of the flight in the shared tail.
-                let store = h.server.endpoint.tx_store_mut();
-                if store.tail_remaining() != 0 {
-                    let (pad, _) = store.append_to_tail_and_dup(&vec![0; store.tail_remaining()]);
-                    store.arena_mut().release_drop(pad);
-                }
+            fill_tail(&mut h);
+            if pressure {
+                assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
+            } else {
                 leave_room(&mut h, 1_024);
             }
             let s = h.s;
@@ -2483,7 +2498,7 @@ fn a_refused_hand_over_goes_through_with_the_last_ack() {
     }
 }
 
-/// While memory is short, the stack parks a connection that was kept on the fast path as soon as it has sent something.
+/// A request to the stack parks a connection kept on the fast path for lack of room after it sends something.
 /// What is in flight then may fit where the rest didn't, so it is tried at once, but only once. Otherwise it would
 /// stand still until its ACK, with most of its cwnd unused.
 #[test]
@@ -2493,6 +2508,7 @@ fn a_refused_hand_over_is_tried_again_once_the_stack_parks_it() {
     for (port, room, fits) in [(8_066, 60_000, false), (8_067, 80_000, true)] {
         let (mut h, pairs) = senders_without_memory(1, &data, port, false, |_| {});
         let (slot, silent) = (core_slot(&h, h.s), WorkBudget { transmit: 0, ..BUDGET });
+        assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
         // All that was in flight is acknowledged, and nothing leaves yet.
         while !h.server.endpoint.fast_path_stays_with_unsent(slot) {
             let now = h.tick(100);
@@ -2507,6 +2523,7 @@ fn a_refused_hand_over_is_tried_again_once_the_stack_parks_it() {
         assert!(h.to_client.borrow().is_empty());
         h.server.drive_step(now, WorkBudget { transmit: 1, ..BUDGET });
         assert_eq!(h.to_client.borrow().len(), 1);
+        assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
         let before = tries(&h);
         for _ in 0..5 { h.server.drive_step(now, BUDGET); }
         assert_eq!((tries(&h) - before, h.to_client.borrow().len() > 1), (1, fits), "{room}");
@@ -2643,6 +2660,7 @@ fn a_refused_hand_over_copies_nothing() {
     let (c, s) = pairs[0];
     send(&mut h, s, &data);
     h.server.endpoint.set_embedding_charge(FULL);
+    assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
     let slot = core_slot(&h, s);
     let in_flight = |h: &FastPathHarness| h.server.endpoint.fast_path_slot_hot(slot).unwrap().flight_bytes();
     let (mut flight, mut acks, before) = (in_flight(&h), 0, tries(&h));
@@ -2672,6 +2690,7 @@ fn a_refused_hand_over_goes_through_with_the_least_room_that_the_stack_needs() {
     let least = [(8_090, false), (8_091, true)].map(|(port, stack)| {
         let (mut h, _) = senders_without_memory(1, &data, port, true, |_| {});
         let (slot, now) = (core_slot(&h, h.s), h.now);
+        assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
         assert!(h.server.endpoint.fast_path_slot_sync_pending(slot) && unsent(&h, h.s) == 0);
         (0..FULL).step_by(64).find(|&room| {
             leave_room(&mut h, room);
@@ -3432,4 +3451,117 @@ fn a_full_pending_slot_falls_back_before_sampling_the_clock() {
         h.server.endpoint.set_embedding_charge(0);
         finish(&mut h, &pairs, &accepted, vec![]);
     }
+}
+
+/// Under pressure a writer keeps its fast queue until something actually asks for a hand-over.
+/// A paused reader then holds it up; when it reads, every accepted octet must still arrive.
+#[test]
+fn a_pending_fast_writer_resumes_when_its_peer_reads() {
+    let data = make_pattern(131_072, 7, 3);
+    let (mut h, pairs, _) = pairs_with_chunks(1, 8_157, 65_536, |cfg| {
+        (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (16_384, 0);
+    }, |cfg| cfg.tcp.max_buffer_bytes = FULL);
+    let (s, core) = (h.s, h.server_core());
+    send(&mut h, s, &data);
+    leave_room(&mut h, 0);
+    assert!(h.server.endpoint.memory_pressure() && fast_ok(&h, s));
+    assert!(!h.server.sync_fast_path_conn_to_cold(core) && hand_over_waits(&h, s));
+    assert!(h.server.endpoint.fast_path_slot_sync_pending(core.index() as u32));
+    for _ in 0..1_000 { step_padded(&mut h); }
+    assert!(hand_over_waits(&h, s) && unsent(&h, s) != 0);
+    let got = vec![read_all_len(&mut h.client, h.c)];
+    arrive_without_memory(&mut h, &pairs, &data, got, 2_000);
+    assert!(!hand_over_waits(&h, s));
+}
+
+/// Each growth needs a fresh chunk. Both tuned senders are above their minimum, but only one has its share.
+#[test]
+fn fast_writers_under_pressure_get_their_share() {
+    let (mut h, pairs, _) = pairs_with_chunks(4, 8_158, 8_192, |_| {}, |cfg| {
+        cfg.tcp.max_buffer_bytes = FULL;
+        cfg.tcp.connection.send_capacity_max = 1 << 20;
+    });
+    let (small, large) = (pairs[0].1, pairs[1].1);
+    let data = make_pattern(FULL / 4, 7, 3);
+    h.server.write_whole(small, &data[..8_192], WriteOptions::default());
+    h.server.write_whole(large, &data, WriteOptions::default());
+    let before = exits(&h);
+    leave_room(&mut h, 32_768);
+    assert!(h.server.endpoint.memory_pressure());
+    assert!(pairs.iter().all(|&(_, s)| fast_ok(&h, s)));
+    let more = &data[..8_192];
+    assert_eq!(h.server.try_write(small, more, WriteOptions::default()).unwrap().accepted, more.len());
+    assert!(h.server.try_write_fast_path_buffered(large, more).is_none());
+    assert_eq!((unsent(&h, small), unsent(&h, large)), (16_384, data.len()));
+    assert_eq!(exits(&h), before);
+}
+
+/// The device takes no staged copy, and a hand-over has no room for a copy of what waits. Each segment
+/// leaves out of its chunk instead. A short write waits in a place of its own, and moves to the stack: it
+/// is the one segment that a connection with nothing queued always gets.
+#[test]
+fn accepted_octets_leave_although_the_device_takes_no_staged_copy() {
+    const LIMIT: usize = 211_616;
+    for (port, len) in [(8_159, 131_072), (8_168, 1_157)] {
+        let (mut h, _) = pairs(1, port, |_| {}, |cfg| {
+            cfg.tcp.connection.send_capacity_max = 0;
+            (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes, cfg.tcp.buffer_low_bytes) = (LIMIT, Some(LIMIT), Some(LIMIT - 1));
+        });
+        h.server_stats.fast_path_tx_reject_remaining.set(usize::MAX);
+        let data = make_pattern(len + 4_096, 7, 3);
+        h.server.write_whole(h.s, &data[..len], WriteOptions::default());
+        h.server.endpoint.set_embedding_charge(LIMIT - h.server.endpoint.buffer_bytes());
+        let more = h.server.try_write(h.s, &data[len..], WriteOptions::default());
+        let accepted = len + more.map_or(0, |write| write.accepted);
+        for _ in 0..100 { h.step(1_000); }
+        let got = h.read_client_str();
+        assert!(got == data[..accepted], "{} of {accepted}", got.len());
+    }
+}
+
+/// A device that refuses a staged copy now and then takes the same segment out of its chunk. Every octet
+/// goes out once and in order, and nobody leaves the fast path for it.
+#[test]
+fn a_refused_staged_copy_leaves_once_and_in_order() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = |below: usize| {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % below as u64) as usize
+    };
+    let data = make_pattern(400_000, 7, 3);
+    let mut refused = 0;
+    for round in 0..8 {
+        let (mut h, _) = pairs(1, 8_160 + round, |_| {}, |_| {});
+        let (mut sent, mut next, mut got, before) = (0, None, Vec::new(), exits(&h));
+        while got.len() < data.len() {
+            let part = data.len().min(sent + 1 + random(6_000));
+            if unsent(&h, h.s) != 0 || sent == 0 {
+                sent += h.server.try_write(h.s, &data[sent..part], WriteOptions::default()).map_or(0, |write| write.accepted);
+            } else if sent < data.len() {
+                h.server.write_whole(h.s, &data[sent..data.len().min(sent + 30_000)], WriteOptions::default());
+                sent = data.len().min(sent + 30_000);
+            }
+            // A short write that waits in a place of its own still leaves the fast path if it is refused.
+            let refuse = if unsent(&h, h.s) == 0 { 0 } else { random(3) };
+            h.server_stats.fast_path_tx_reject_remaining.set(refuse);
+            let now = h.tick(100);
+            h.server.drive_step(now, BUDGET);
+            refused += refuse - h.server_stats.fast_path_tx_reject_remaining.replace(0);
+            for frame in h.to_client.borrow().iter() {
+                let seq = u32::from_be_bytes(frame[38..42].try_into().unwrap());
+                let len = u32::from(u16::from_be_bytes([frame[16], frame[17]])) - 20 - u32::from(frame[46] >> 4) * 4;
+                assert!(len == 0 || next.is_none_or(|next| next == seq), "round {round}: {seq} instead of {next:?}");
+                if len != 0 { next = Some(seq.wrapping_add(len)); }
+            }
+            deliver(&mut h);
+            got.extend(h.read_client_str());
+            assert!(h.now < us_to_ticks(&h.server, 10_000_000), "round {round}: {} of {}", got.len(), data.len());
+        }
+        assert!(got == data);
+        assert_eq!((exits(&h) - before, timeouts(&h)), (0, (0, 0)), "round {round}");
+    }
+    assert!(refused > 50, "{refused}");
 }
