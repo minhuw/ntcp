@@ -330,6 +330,16 @@ impl Budget {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn sockets_local(&self) -> usize {
+        self.sockets
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn promised(&self) -> usize {
+        self.promised as usize
+    }
+
     pub(crate) fn open_socket(&mut self) {
         self.sockets += 1;
         if let Some(s) = &self.share {

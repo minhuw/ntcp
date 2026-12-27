@@ -1314,6 +1314,25 @@ impl<P: PacketIo> Network<P> {
     pub fn device_counters(&self) -> io::Result<ntcp_io::DeviceCounters> {
         self.io.device_counters()
     }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_assert_charge_balanced(&self) {
+        let (adapter_charged, burst_active) = match self.fast_path.as_ref() {
+            Some(fp) => {
+                let active = fp.active_rx_burst_len != 0 || fp.active_fast_rx_count != 0;
+                let mut sum = fp.unread_returned;
+                for q in &fp.pending_fast_rx {
+                    if !active {
+                        assert_eq!(q.charged, q.memory(), "adapter unread queue charge drift");
+                    }
+                    sum += q.charged;
+                }
+                (sum, active)
+            }
+            None => (0, false),
+        };
+        self.endpoint.debug_assert_charge_balanced(adapter_charged, burst_active);
+    }
     /// Stack counters plus backend device counters (use `stack_counters` on
     /// data threads). Propagates any backend error (including
     /// `io::ErrorKind::Unsupported` on backends without device counters)

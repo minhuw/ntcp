@@ -39,9 +39,17 @@ pub(crate) trait Stepped {
 }
 impl<P: PacketIo> Stepped for Network<P> {
     #[track_caller]
-    fn drive_step(&mut self, now: u64, budget: WorkBudget) { let _report = self.drive(now, budget).unwrap(); }
+    fn drive_step(&mut self, now: u64, budget: WorkBudget) {
+        let _report = self.drive(now, budget).unwrap();
+        #[cfg(debug_assertions)]
+        self.debug_assert_charge_balanced();
+    }
     #[track_caller]
-    fn push_step(&mut self, id: ConnId, now: u64) { let _report = self.push(id, now).unwrap(); }
+    fn push_step(&mut self, id: ConnId, now: u64) {
+        let _report = self.push(id, now).unwrap();
+        #[cfg(debug_assertions)]
+        self.debug_assert_charge_balanced();
+    }
     #[track_caller]
     fn write_whole(&mut self, id: ConnId, data: &[u8], options: WriteOptions) {
         assert_eq!(self.try_write(id, data, options).unwrap().accepted, data.len());

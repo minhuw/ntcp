@@ -49,11 +49,21 @@ fn packets(endpoint: &mut Endpoint, now: u64) -> Vec<(IpMetadata, Vec<u8>)> {
     for _ in 0..256 {
         let out = endpoint.poll_transmit(now, &mut bytes, 16).unwrap();
         if let Some(p) = out.packet { assert!(wire::parse(p.ip, &bytes[..p.len]).is_ok()); res.push((p.ip, bytes[..p.len].to_vec())); }
-        if !out.more_work { return res; }
+        if !out.more_work {
+            #[cfg(debug_assertions)]
+            endpoint.debug_assert_charge_balanced(0, false);
+            return res;
+        }
     }
     panic!("endpoint failed to quiesce");
 }
-fn deliver(endpoint: &mut Endpoint, now: u64, pkts: Vec<(IpMetadata, Vec<u8>)>) { for (ip, b) in pkts { endpoint.input(now, ip, &b).unwrap(); } }
+fn deliver(endpoint: &mut Endpoint, now: u64, pkts: Vec<(IpMetadata, Vec<u8>)>) {
+    for (ip, b) in pkts {
+        endpoint.input(now, ip, &b).unwrap();
+        #[cfg(debug_assertions)]
+        endpoint.debug_assert_charge_balanced(0, false);
+    }
+}
 fn pump(a: &mut Endpoint, b: &mut Endpoint, now: u64) {
     for _ in 0..128 { let (ab, ba) = (packets(a, now), packets(b, now)); if ab.is_empty() && ba.is_empty() { return; } deliver(b, now, ab); deliver(a, now, ba); }
     panic!("unexpected infinite packet exchange");

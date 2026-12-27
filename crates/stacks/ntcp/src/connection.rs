@@ -2998,6 +2998,39 @@ impl Connection {
             && self.receive_forward() <= RECEIVE_FORWARD
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_check_charge(&self) {
+        assert_eq!(
+            self.send_entries_charged,
+            self.send.entries_storage_bytes(),
+            "send entries charge drift"
+        );
+        let ptb = if self.ptb_is_active() {
+            self.cold.send_ptb_charged as usize
+        } else {
+            assert_eq!(self.cold.send_ptb_charged, 0, "inactive ptb has nonzero charge");
+            0
+        };
+        assert_eq!(ptb, self.send.ptb_storage_bytes(), "send ptb charge drift");
+        assert_eq!(
+            self.receive_settled_storage,
+            self.receive.storage(),
+            "unsettled receive storage"
+        );
+        assert!(
+            self.receive_charged >= self.receive_settled_storage,
+            "receive charge {} below storage {}",
+            self.receive_charged,
+            self.receive_settled_storage
+        );
+        assert!(
+            self.receive_forward() <= RECEIVE_FORWARD,
+            "receive forward {} exceeds limit {}",
+            self.receive_forward(),
+            RECEIVE_FORWARD
+        );
+    }
+
     pub(crate) fn receive_forward(&self) -> usize {
         self.receive_charged - self.receive_settled_storage
     }

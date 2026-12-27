@@ -9678,6 +9678,68 @@ impl Endpoint {
     pub fn buffer_bytes(&self) -> usize {
         self.budget.charged() - self.tx_pool_charged + self.tx_pool.storage_bytes()
     }
+
+    #[cfg(debug_assertions)]
+    pub fn recount_charged_bytes(&self) -> usize {
+        let mut connections = 0usize;
+        for slot in self.slots.iter().flatten() {
+            slot.connection.debug_check_charge();
+            connections += slot.connection.buffer_charge();
+        }
+        let tx_storage = self.tx_pool.storage_bytes();
+        assert!(
+            self.tx_pool_charged >= tx_storage,
+            "tx_pool_charged {} below storage {}",
+            self.tx_pool_charged,
+            tx_storage
+        );
+        let reservations = if self.reservations.is_empty() {
+            0
+        } else {
+            let base = self
+                .config
+                .output_reservations_charge(self.reservations.len(), 0, None)
+                .expect("enabled reservations charge fits");
+            let shared: usize = self
+                .reservations
+                .iter()
+                .map(|s| s.shared.capacity() * core::mem::size_of::<crate::Payload>())
+                .sum();
+            base + shared
+        };
+        let fast_open = if self.fast_open.is_some() {
+            crate::fast_open::FastOpen::allocation_bytes()
+        } else {
+            0
+        } + self.fast_open_credentials.allocation_bytes();
+        connections + self.tx_pool_charged + reservations + fast_open + self.embedding_charge
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_assert_charge_balanced(&self, adapter_charged: usize, burst_active: bool) {
+        assert_eq!(
+            self.budget.sockets_local(),
+            self.slots.iter().flatten().count(),
+            "budget socket count drift"
+        );
+        if !burst_active {
+            assert_eq!(self.budget.promised(), 0, "dangling burst promise after step");
+        }
+        let recounted = self.recount_charged_bytes() + adapter_charged;
+        assert_eq!(
+            self.budget.charged(),
+            recounted,
+            "budget charged {} != recounted {} (adapter {})",
+            self.budget.charged(),
+            recounted,
+            adapter_charged
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_promised_bytes(&self) -> usize {
+        self.budget.promised()
+    }
     pub fn set_embedding_charge(&mut self, bytes: usize) {
         let old = core::mem::replace(&mut self.embedding_charge, bytes);
         self.recharge(old, bytes);
@@ -13206,7 +13268,7 @@ mod memory_wait_tests {
         let (writer, server) = connect(&mut a, &mut b, l, 40000);
         assert_eq!(a.write(writer, &[1; 9]), Ok(9));
         writable(&mut a, writer);
-        b.charge(10_000);
+        b.set_embedding_charge(10_000);
         let base = a.buffer_bytes() + b.buffer_bytes();
         let mem = crate::BufferMemory { low: 0, pressure: base, high: base };
         let group = crate::SharedBufferMemory::new(2, Some(mem), batch).unwrap();
@@ -13890,7 +13952,7 @@ mod memory_wait_tests {
         assert_eq!(a.write(writer, &data), Ok(room));
         assert!(group.waiting(0) && !writable(&mut a, writer) && !a.poll_shared_memory());
         // Too little for all of the rest. What the abort returns below is needed for that, too.
-        b.uncharge(5_000);
+        b.set_embedding_charge(5_000);
         assert!(b.take_memory_returned() && group.waiting(0) && !writable(&mut a, writer));
         assert!(a.poll_shared_memory() && !group.waiting(0) && !a.poll_shared_memory());
         exchange(&mut a, &mut b, 1);
@@ -13910,14 +13972,14 @@ mod memory_wait_tests {
         let room = held(&a, writer);
         assert_eq!(a.write(writer, &data), Ok(room));
         assert!(a.send_admission_room(writer, None) == Ok(0) && !writable(&mut a, writer));
-        b.uncharge(10_000);
+        b.set_embedding_charge(0);
         assert!(group.waiting(0) && a.write(writer, &data[room..room + 1]) == Ok(1));
         assert!(!group.waiting(0) && a.memory_waiters.is_empty() && a.send_admission_room(writer, None).unwrap() > 0 && writable(&mut a, writer));
 
         let (mut a, mut b, writer, _, group, base) = shared_writer(1);
         let room = held(&a, writer);
         assert_eq!(a.write(writer, &data), Ok(room));
-        b.uncharge(100);
+        b.set_embedding_charge(9_900);
         assert!(b.take_memory_returned() && a.write(writer, &data[room..]) == Err(Error::WouldBlock.into()));
         assert!(a.memory_throttled_writes() == 2 && is_waiting(&a, writer) && group.waiting(0));
         assert!(group.buffer_bytes() <= base && a.budget.allocated() == a.buffer_bytes() + b.buffer_bytes());
@@ -13927,13 +13989,13 @@ mod memory_wait_tests {
         let (writer, _) = connect(&mut a, &mut b, l, 40000);
         assert_eq!(a.write(writer, &[1; 9]), Ok(9));
         writable(&mut a, writer);
-        b.charge(10_000);
+        b.set_embedding_charge(10_000);
         let (base_a, base_b) = (a.buffer_bytes(), b.buffer_bytes());
         let mem = crate::BufferMemory { low: base_a + 5000, pressure: base_a + base_b, high: base_a + base_b };
         let group = crate::SharedBufferMemory::new(2, Some(mem), 1000).unwrap();
         a.share_buffer_memory(&group, 0).unwrap();
         b.share_buffer_memory(&group, 1).unwrap();
-        b.charge(600);
+        b.set_embedding_charge(10_600);
         assert_eq!(group.buffer_bytes(), base_a + base_b);
         let room = held(&a, writer);
         assert_eq!(a.write(writer, &data), Ok(room));
@@ -14012,12 +14074,12 @@ mod memory_wait_tests {
         let room = held(&a, writer);
         assert_eq!(a.write(writer, &data), Ok(room));
         let first = retry_at(&a, writer).unwrap();
-        b.uncharge(5_000);
+        b.set_embedding_charge(5_000);
         assert!(!b.take_memory_returned() && !a.poll_shared_memory());
         a.on_timeout(first, 64).unwrap();
         let second = retry_at(&a, writer).unwrap();
         assert!(is_waiting(&a, writer) && group.waiting(0) && within_vm_wait(first, second) && !writable(&mut a, writer));
-        b.uncharge(5_000);
+        b.set_embedding_charge(0);
         assert!(b.take_memory_returned() && a.poll_shared_memory() && !is_waiting(&a, writer) && retry_at(&a, writer).is_none());
         exchange(&mut a, &mut b, first);
         assert!(writable(&mut a, writer) && a.write(writer, &data[room..]) == Ok(data.len() - room));
@@ -15104,6 +15166,8 @@ mod receive_forward_tests {
         let charged: usize = e.slots.iter().flatten().map(|s| s.connection.buffer_charge()).sum();
         assert!(e.slots.iter().flatten().all(|s| s.connection.receive_forward() <= RECEIVE_FORWARD));
         assert_eq!(e.buffer_bytes(), charged + e.tx_pool_bytes());
+        #[cfg(debug_assertions)]
+        e.debug_assert_charge_balanced(0, false);
     }
     fn read_all(e: &mut Endpoint, id: ConnectionId) -> usize {
         let (mut total, mut out) = (0, [0; 4096]);
