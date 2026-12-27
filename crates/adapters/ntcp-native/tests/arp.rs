@@ -143,6 +143,45 @@ fn room_for_a_writer_is_told_while_its_frame_waits_for_an_address() {
 }
 
 #[test]
+fn keepalive_times_out_when_busy_peers_fill_the_arp_table() {
+    let mut cfg = eth_arp_config(IP_A, MAC_A, None);
+    cfg.neighbor_entries = 16;
+    cfg.tcp.max_connections = 17;
+    cfg.tcp.connection.keepalive = Some(ntcp::KeepaliveConfig {
+        idle_us: 60 * SECOND, interval_us: 75 * SECOND, probes: 9, send_garbage: false,
+    });
+    let (mut a, _silent, idle, _, now) = connected_pair(cfg);
+    // Let the silent peer's entry go stale. The first probe is due in 12 s.
+    let start = now + 48 * SECOND;
+    a.step(start);
+    let mut now = start;
+    let mut busy = Vec::new();
+    for n in 3..=18 {
+        let ip = Ipv4Addr::new(10, 0, 0, n);
+        let mut cfg = eth_arp_config(ip, [2, 0, 0, 0, 0, n], None);
+        cfg.tcp.connection.adaptive_ack = false;
+        cfg.tcp.connection.delayed_ack_us = 0;
+        let mut peer = station(cfg);
+        let listener = peer.network.listen(80, 1).unwrap();
+        let client = a.network.connect(SocketAddr::new(ip.into(), 80)).unwrap();
+        established(&mut a, &mut peer, &mut now, listener);
+        busy.push((client, peer));
+    }
+    for elapsed in (3..687).step_by(3) {
+        now = start + elapsed * SECOND;
+        for (client, peer) in &mut busy {
+            assert_eq!(write_ok(&mut a.network, *client, b"x"), 1);
+            run(&mut a, peer, &mut now, 2, 0);
+        }
+    }
+    a.step(start + 687 * SECOND - 1);
+    assert_eq!(a.network.stack_counters().drops[DropReason::NeighQueueFull], 9);
+    assert_eq!(a.network.connection_info(idle).unwrap().state, State::Established);
+    a.step(start + 687 * SECOND);
+    assert_eq!(a.network.connection_info(idle).unwrap().reason, Some(CloseReason::TimedOut));
+}
+
+#[test]
 fn silent_peer_fails_resolution_and_aborted_held_records_drain() {
     let silent = Ipv4Addr::new(10, 0, 0, 9);
     let silent_sa = SocketAddr::new(silent.into(), 80);

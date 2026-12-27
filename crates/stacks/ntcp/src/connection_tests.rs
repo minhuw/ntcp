@@ -7261,6 +7261,114 @@ fn karn_discards_retransmission_samples_but_can_time_fresh_sequence_space() {
 }
 
 #[test]
+fn keepalive_in_idle_half_closed_states() {
+    for peer_closed in [false, true] {
+        for enable_late in [false, true] {
+            let (mut a, mut b) = pair(config(4096, 100), 100);
+            let keep = Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: false });
+            if !enable_late { a.set_keepalive(keep).unwrap(); }
+            if peer_closed {
+                b.shutdown().unwrap();
+                deliver(&mut b, &mut a, 40);
+                deliver(&mut a, &mut b, 40);
+                assert_eq!(a.state(), State::CloseWait);
+            } else {
+                a.shutdown().unwrap();
+                deliver(&mut a, &mut b, 40);
+                deliver(&mut b, &mut a, 40);
+                assert_eq!(a.state(), State::FinWait2);
+            }
+            if enable_late { a.set_keepalive(keep).unwrap(); }
+            for due in [140, 190] {
+                assert_eq!(a.next_deadline(), Some(due));
+                a.timeout(due).unwrap();
+                let p = tx(&mut a, due);
+                assert_eq!((p.seq(), p.len(), p.flags() & FIN), (a.snd_una.0.wrapping_sub(1), 0, 0));
+            }
+            a.timeout(240).unwrap();
+            assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
+        }
+    }
+}
+
+#[test]
+fn close_in_fin_wait_2_cancels_an_armed_or_due_keepalive() {
+    for due in [false, true] {
+        let (mut a, mut b) = pair(config(4096, 100), 100);
+        a.shutdown().unwrap();
+        deliver(&mut a, &mut b, 40);
+        deliver(&mut b, &mut a, 40);
+        a.set_keepalive(Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: false })).unwrap();
+        assert_eq!(a.next_deadline(), Some(140));
+        if due { a.timeout(140).unwrap(); }
+        let closed = a.now;
+        a.close().unwrap();
+        no_tx(&mut a, 150);
+        assert_eq!(a.next_deadline(), Some(closed + a.user_timeout()));
+    }
+}
+
+#[test]
+fn accepting_a_reserved_keepalive_restarts_only_an_active_probe_interval() {
+    #[derive(Debug)]
+    enum Action { Idle, Write, Receive, Shutdown, Close, Reconfigure }
+    use Action::*;
+    for action in [Idle, Write, Receive, Shutdown, Close, Reconfigure] {
+        let (mut a, mut b) = pair(config(4096, 100), 100);
+        if matches!(action, Close) {
+            a.shutdown().unwrap();
+            deliver(&mut a, &mut b, 40);
+            deliver(&mut b, &mut a, 40);
+            assert_eq!(a.state(), State::FinWait2);
+        }
+        let keep = KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: false };
+        a.set_keepalive(Some(keep)).unwrap();
+        let at = fire_dl(&mut a);
+        assert!(a.transmit_selected(at, &mut [0; 1500], true).unwrap().is_some());
+        let interval = (1, Some(at + 50));
+        assert_eq!((a.cold.keepalive_probes, a.keepalive_deadline), interval);
+        let expected = match action {
+            Idle => interval,
+            Write => { assert_eq!(a.write(b"x"), Ok(1)); (1, None) }
+            Receive => { ack_nxt(&mut a, at + 5, 4096); (0, Some(at + 105)) }
+            Shutdown => { a.shutdown().unwrap(); (1, None) }
+            Close => { a.close().unwrap(); (1, None) }
+            Reconfigure => {
+                a.set_keepalive(Some(KeepaliveConfig { idle_us: 200, ..keep })).unwrap();
+                (0, Some(at + 200))
+            }
+        };
+        assert_eq!((a.cold.keepalive_probes, a.keepalive_deadline), expected, "{action:?}");
+        super::test_support::commit_reserved(&mut a, at + 10);
+        let accepted = if matches!(action, Idle) { (1, Some(at + 60)) } else { expected };
+        assert_eq!((a.cold.keepalive_probes, a.keepalive_deadline), accepted, "{action:?}");
+    }
+}
+
+#[test]
+fn keepalive_uses_the_application_timeout_after_two_unanswered_probes() {
+    for (timeout, probes) in [(10, 2), (310, 5)] {
+        let (mut a, mut b) = pair(config(4096, 100), 100);
+        a.set_application_timeout(Some(timeout)).unwrap();
+        a.set_keepalive(Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 3, send_garbage: false })).unwrap();
+        let first = a.next_deadline().unwrap();
+        a.timeout(first).unwrap();
+        deliver(&mut a, &mut b, first);
+        deliver(&mut b, &mut a, first + 10);
+        let next = first + 110;
+        for i in 0..probes {
+            let due = next + i * 50;
+            assert_eq!(a.next_deadline(), Some(due));
+            a.timeout(due).unwrap();
+            assert_eq!(a.state(), State::Established, "timeout={timeout} probe={i}");
+            packet(&mut a, due);
+        }
+        a.timeout(next + probes * 50).unwrap();
+        assert_eq!(a.close_reason(), Some(CloseReason::TimedOut), "timeout={timeout}");
+    }
+}
+
+#[test]
 fn non_sack_rto_go_back_n_and_lost_fin() {
     for iss in [100, u32::MAX - 150] {
         let (mut a, _) = pair(config(4096, 100), iss); a.set_nagle(false); a.write(&[7; 1200]).unwrap();

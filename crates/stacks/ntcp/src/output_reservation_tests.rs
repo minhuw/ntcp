@@ -620,6 +620,181 @@ fn reserved_delayed_acceptance_time_validation_mtu_advances_and_pacing() {
     }
 }
 
+#[test]
+fn accepting_a_reserved_keepalive_preserves_the_data_or_fin_timeout() {
+    for (shutdown, flush) in [(false, false), (true, false), (false, true)] {
+        let (mut a, mut b, id, peer) = pair();
+        let mut bytes = [0; 2048];
+        b.shutdown(peer).unwrap();
+        let fin = b.poll_transmit(2, &mut bytes, 16).unwrap().packet.unwrap();
+        let header = wire::parse(fin.ip, &bytes[..fin.len]).unwrap().header;
+        let len = wire::encode(fin.ip, Header { window: 0, ..header }, &[], &[], &mut bytes).unwrap();
+        a.input(2, fin.ip, &bytes[..len]).unwrap();
+        exchange_endpoints(&mut a, &mut b, 2);
+        assert_eq!(a.state(id), Ok(State::CloseWait));
+        assert_eq!(a.slot(id).unwrap().connection.fast_path_test_snd_wnd(), 0);
+        a.set_application_timeout(id, Some(200)).unwrap();
+        a.set_keepalive(id, Some(crate::KeepaliveConfig {
+            idle_us: 100, interval_us: 50, probes: 9, send_garbage: false,
+        })).unwrap();
+        for now in [102, 152] {
+            assert_eq!(a.next_deadline(), Some(now));
+            a.on_timeout(now, 16).unwrap();
+            let (_, attempt) = poll_res_for(&mut a, now, id, &mut bytes);
+            if now == 152 {
+                if shutdown {
+                    a.shutdown(id).unwrap();
+                } else {
+                    assert_eq!(a.write(id, b"x"), Ok(1));
+                    if flush { assert_eq!(a.flush(id), Ok(1)); }
+                }
+            }
+            assert!(a.accept_transmit(now, attempt).unwrap());
+        }
+        if flush {
+            // FLUSH returns to idle without a peer ACK. Both old probes must be forgotten.
+            for now in [202, 252] {
+                a.on_timeout(now, 16).unwrap();
+                assert_eq!(a.state(id), Ok(State::CloseWait));
+                let (_, attempt) = poll_res_for(&mut a, now, id, &mut bytes);
+                assert!(a.accept_transmit(now, attempt).unwrap());
+            }
+            a.on_timeout(302, 16).unwrap();
+            assert_eq!(a.close_reason(id), Ok(Some(crate::CloseReason::TimedOut)));
+            continue;
+        }
+        a.on_timeout(202, 16).unwrap();
+        assert_eq!(a.state(id), Ok(State::CloseWait));
+        assert_eq!(a.next_deadline(), Some(352));
+        a.on_timeout(352, 16).unwrap();
+        assert_eq!(a.close_reason(id), Ok(Some(crate::CloseReason::TimedOut)));
+    }
+}
+
+#[test]
+fn reserved_keepalive_does_not_count_again_after_data_progress_or_reconfiguration() {
+    for write in [true, false] {
+        let (mut a, mut b, id, _) = pair();
+        let mut bytes = [0; 2048];
+        // Reconfiguring while reserved gives the new idle timer the same deadline as the old interval.
+        let keep = Some(crate::KeepaliveConfig { idle_us: 100, interval_us: 100, probes: 2, send_garbage: true });
+        a.set_keepalive(id, keep).unwrap();
+        let first = a.next_deadline().unwrap();
+        a.on_timeout(first, 16).unwrap();
+        let (_, attempt) = poll_res_for(&mut a, first, id, &mut bytes);
+        if write {
+            assert_eq!(a.write(id, b"x"), Ok(1));
+        } else {
+            a.set_keepalive(id, keep).unwrap();
+        }
+        assert!(a.accept_transmit(first, attempt).unwrap());
+        let idle = if write {
+            assert_eq!(exchange_endpoints(&mut a, &mut b, first), 1);
+            let ack = b.next_deadline().unwrap();
+            b.on_timeout(ack, 16).unwrap();
+            assert_eq!(exchange_endpoints(&mut b, &mut a, ack), 1);
+            ack
+        } else {
+            first
+        };
+        for now in [idle + 100, idle + 200] {
+            assert_eq!(a.next_deadline(), Some(now));
+            a.on_timeout(now, 16).unwrap();
+            assert_eq!(a.state(id), Ok(State::Established));
+            let (_, attempt) = poll_res_for(&mut a, now, id, &mut bytes);
+            assert!(a.accept_transmit(now, attempt).unwrap());
+        }
+        a.on_timeout(idle + 300, 16).unwrap();
+        assert_eq!(a.close_reason(id), Ok(Some(crate::CloseReason::TimedOut)));
+    }
+}
+
+#[test]
+fn a_held_keepalive_gets_a_full_interval_for_its_reply_after_acceptance() {
+    for reply in [true, false] {
+        let (mut a, mut b, id, _) = pair();
+        let mut bytes = [0; 2048];
+        a.set_keepalive(id, Some(crate::KeepaliveConfig {
+            idle_us: 2_000_000, interval_us: 1_000_000, probes: 2, send_garbage: false,
+        })).unwrap();
+        let first = a.next_deadline().unwrap();
+        a.on_timeout(first, 16).unwrap();
+        let (_, lost) = poll_res_for(&mut a, first, id, &mut bytes);
+        assert!(a.accept_transmit(first, lost).unwrap());
+        let second = first + 1_000_000;
+        a.on_timeout(second, 16).unwrap();
+        let (probe, held) = poll_res_for(&mut a, second, id, &mut bytes);
+        let accepted = second + 1_200_000;
+        assert!(a.accept_transmit(accepted, held).unwrap());
+        a.on_timeout(accepted, 16).unwrap();
+        assert_eq!(a.close_reason(id), Ok(None));
+        let deadline = accepted + 1_000_000;
+        assert_eq!(a.next_deadline(), Some(deadline));
+        if reply {
+            b.input(accepted, probe.ip, &bytes[..probe.len]).unwrap();
+            assert_eq!(exchange_endpoints(&mut b, &mut a, accepted + 10_000), 1);
+        }
+        a.on_timeout(deadline - 1, 16).unwrap();
+        assert_eq!(a.state(id), Ok(State::Established));
+        a.on_timeout(deadline, 16).unwrap();
+        if reply {
+            assert_eq!(a.state(id), Ok(State::Established));
+            assert_eq!(a.next_deadline(), Some(accepted + 10_000 + 2_000_000));
+        } else {
+            assert_eq!(a.close_reason(id), Ok(Some(crate::CloseReason::TimedOut)));
+        }
+    }
+}
+
+#[test]
+fn keepalive_counts_a_probe_refused_by_a_full_neighbor_queue() {
+    let (mut a, _b, id, _) = pair();
+    a.set_keepalive(id, Some(crate::KeepaliveConfig {
+        idle_us: 100, interval_us: 50, probes: 2, send_garbage: false,
+    })).unwrap();
+    let first = a.next_deadline().unwrap();
+    let mut bytes = [0; 2048];
+    for now in [first, first + 60] {
+        assert_eq!(a.next_deadline(), Some(now));
+        a.on_timeout(now, 16).unwrap();
+        assert_eq!(a.state(id), Ok(State::Established));
+        let (_, attempt) = poll_res_for(&mut a, now, id, &mut bytes);
+        if now == first + 60 {
+            assert!(a.discard_unsubmitted(now + 10, attempt, None, DropReason::NeighQueueFull).unwrap());
+        } else {
+            assert!(a.accept_transmit(now + 10, attempt).unwrap());
+        }
+    }
+    assert_eq!(a.next_deadline(), Some(first + 110));
+    a.on_timeout(first + 110, 16).unwrap();
+    assert_eq!(a.close_reason(id), Ok(Some(crate::CloseReason::TimedOut)));
+}
+
+#[test]
+fn keepalive_timeout_counts_a_probe_refused_by_the_backend() {
+    let (mut a, _b, id, _) = pair();
+    a.set_application_timeout(id, Some(10)).unwrap();
+    a.set_keepalive(id, Some(crate::KeepaliveConfig {
+        idle_us: 100, interval_us: 50, probes: 3, send_garbage: false,
+    })).unwrap();
+    let first = a.next_deadline().unwrap();
+    let mut bytes = [0; 2048];
+    for now in [first, first + 50] {
+        assert_eq!(a.next_deadline(), Some(now));
+        a.on_timeout(now, 16).unwrap();
+        assert_eq!(a.state(id), Ok(State::Established));
+        let (_, attempt) = poll_res_for(&mut a, now, id, &mut bytes);
+        if now == first {
+            assert!(a.discard_unsubmitted(now + 10, attempt, None, DropReason::BackendRefused).unwrap());
+        } else {
+            assert!(a.accept_transmit(now + 10, attempt).unwrap());
+        }
+    }
+    assert_eq!(a.next_deadline(), Some(first + 110));
+    a.on_timeout(first + 110, 16).unwrap();
+    assert_eq!(a.close_reason(id), Ok(Some(crate::CloseReason::TimedOut)));
+}
+
 /// The device refuses every other frame, starting with either the first send or its first retry.
 /// No ACK arrives. A shorter application timeout ends the wait, a longer one raises R2.
 #[test]

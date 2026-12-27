@@ -4488,7 +4488,9 @@ impl Connection {
         self.cold.keepalive_probes = 0;
         self.keepalive_pending = false;
         self.keepalive_deadline =
-            if self.state == State::Established && self.send.len() == 0 && self.flight() == 0 {
+            if !self.read_closed && matches!(self.state, State::Established | State::CloseWait | State::FinWait2)
+                && self.send.len() == 0 && self.flight() == 0
+            {
                 keepalive.map(|k| {
                     self.now
                         .saturating_add(self.config.timebase.ticks_from_us(k.idle_us))
@@ -5806,11 +5808,12 @@ impl Connection {
                 let start = Seq(d.start).wrapping_add(offset as u32);
                 self.record_recent_retrans(start, start.wrapping_add(count as u32));
             }
-            self.keepalive_deadline = self
-                .cold
-                .keepalive
-                .map(|k| now.saturating_add(self.config.timebase.ticks_from_us(k.interval_us)));
-            self.rare_timers.set(true);
+            if self.keepalive_deadline.is_some() && self.cold.keepalive_probes != 0 {
+                self.keepalive_deadline = self
+                    .cold
+                    .keepalive
+                    .map(|k| now.saturating_add(self.config.timebase.ticks_from_us(k.interval_us)));
+            }
             d.keepalive = false;
         }
         if sequence && d.tlp {
@@ -8242,6 +8245,10 @@ impl Connection {
         self.resolve_probe_response();
         let flight = self.flight();
         let queued = self.send.len();
+        //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4
+        //# Keep-alive packets MUST only be sent when no sent data is outstanding, and
+        //# no data or acknowledgment packets have been received for the connection
+        //# within an interval (MUST-26).
         let idle = queued == 0 && flight == 0 && self.state == State::Established;
         if idle && !self.shutdown {
             self.tlp_deadline = None;
@@ -8317,7 +8324,7 @@ impl Connection {
         //# Keep-alive packets MUST only be sent when no sent data is outstanding, and
         //# no data or acknowledgment packets have been received for the connection
         //# within an interval (MUST-26).
-        if idle {
+        if !pending && !self.read_closed && matches!(self.state, State::CloseWait | State::FinWait2) {
             self.arm_idle_keepalive();
         } else {
             self.keepalive_deadline = None;
@@ -8465,6 +8472,7 @@ impl Connection {
             && self.keepalive_deadline.is_none()
             && !self.keepalive_pending
         {
+            self.cold.keepalive_probes = 0;
             self.keepalive_deadline = Some(
                 self.last_received
                     .saturating_add(self.config.timebase.ticks_from_us(keepalive.idle_us)),
@@ -9666,6 +9674,8 @@ impl Connection {
         }
         if self.state == State::FinWait2 {
             self.progress_at = self.now;
+            self.keepalive_deadline = None;
+            self.keepalive_pending = false;
         }
         self.read_closed = true;
         self.events.set(Signal::Readable, false);
@@ -22187,11 +22197,12 @@ impl Connection {
         //# failure to respond to any specific probe as a dead connection (MUST-29).
         if due(self.keepalive_deadline, now) {
             self.keepalive_deadline = None;
-            if self
-                .cold
-                .keepalive
-                .is_some_and(|k| self.cold.keepalive_probes >= k.probes)
-            {
+            // TCP_USER_TIMEOUT requires two probe attempts, including any refused locally.
+            let probes = self.cold.keepalive_probes;
+            if self.cold.keepalive.is_some_and(|k| match self.application_timeout_us {
+                Some(us) => probes >= 2 && now.saturating_sub(self.last_received) >= self.config.timebase.ticks_from_us(us),
+                None => probes >= k.probes,
+            }) {
                 self.terminal(CloseReason::TimedOut);
             } else {
                 if self.slow_path {

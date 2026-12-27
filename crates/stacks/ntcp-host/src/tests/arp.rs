@@ -78,6 +78,68 @@ fn arp_resolution_replies_and_failure() {
         (Some(NeighborWake::Unreachable { owner, attempt: att, advice: Advice::NetworkError(ntcp::NetworkError::SoftUnreachable) }), true, None, 1, 3));
 }
 
+#[test]
+fn keepalive_times_out_when_the_gateway_stops_answering_arp() {
+    let outcomes = [(None, 9, 735), (Some(100 * SECOND), 2, 210)].map(|(timeout, probes, end)| {
+        let mut s = side();
+        let link = s.2.link();
+        let remote = "198.51.100.7:80";
+        let mut peer = managed(remote.parse().unwrap(), 52, config(1));
+        peer.1.listen(remote.parse().unwrap(), 1).unwrap();
+        let (syn, ctx, owner, frame) = open_syn(&mut s, remote);
+        let Owner::Tcp(id) = owner else { unreachable!() };
+        assert_eq!(s.0.resolve_neighbor(ctx, owner, 0), Ok(NeighborHop::Held));
+        let ticket = arp_out(&mut s.0, link, 0).unwrap().2;
+        s.0.complete_neighbor_output(ticket, BackendOutcome::Submitted, 0).unwrap();
+        s.0.receive_arp(s.2, 1, &gw_reply(GW_MAC)).unwrap();
+        assert_eq!(s.0.neighbor_wake(), Some(NeighborWake::Retry { owner, attempt: syn }));
+        submit_ok(&mut s, 1, syn, &frame, 0);
+        input(&mut peer.0, &mut peer.1, peer.2, 2, &frame, 0);
+        let mut now = 2;
+        pump(&mut s, &mut peer, &mut now);
+        assert_eq!(s.1.state(id), Ok(State::Established));
+        s.1.set_application_timeout(id, timeout).unwrap();
+        s.1.set_keepalive(id, Some(ntcp::KeepaliveConfig {
+            idle_us: 60 * SECOND, interval_us: 75 * SECOND, probes: 9, send_garbage: false,
+        })).unwrap();
+        let start = s.1.latest_clock();
+        for n in 0..probes {
+            let at = start + (60 + n * 75) * SECOND;
+            assert_eq!(s.1.next_deadline(), Some(at));
+            s.1.on_timeout(at, 16).unwrap();
+            s.0.service_neighbors(at);
+            let (attempt, _, frame) = selected(&mut s.1, at).unwrap();
+            let ctx = s.0.egress_context(&mut s.1, attempt).unwrap();
+            if n == 0 {
+                assert_eq!(s.0.ipv4_neighbor(link, GW), Some((ArpState::Stale, Some(GW_MAC))));
+                assert_eq!(s.0.resolve_neighbor(ctx, owner, at), Ok(NeighborHop::Resolved(GW_MAC)));
+                submit_ok(&mut s, at, attempt, &frame, 0);
+            } else {
+                assert_eq!(s.0.resolve_neighbor(ctx, owner, at), Ok(NeighborHop::Held));
+            }
+            // Let unicast revalidation and then each fresh ARP lookup fail without a reply.
+            while let Some(due) = s.0.next_neighbor_deadline() {
+                s.0.service_neighbors(due);
+                if let Some((_, _, ticket)) = arp_out(&mut s.0, link, due) {
+                    s.0.complete_neighbor_output(ticket, BackendOutcome::Submitted, due).unwrap();
+                }
+                now = due;
+            }
+            assert_eq!(s.0.ipv4_neighbor(link, GW), None);
+            if n != 0 {
+                let Some(NeighborWake::Unreachable { attempt: held, owner: who, advice: Advice::NetworkError(error) }) = s.0.neighbor_wake() else { panic!("expected failed ARP lookup") };
+                assert_eq!((held, who), (attempt, owner));
+                assert!(s.1.discard_unsubmitted(now, held, Some(error), ntcp::DropReason::NeighFailed).unwrap());
+            }
+        }
+        assert_eq!(s.1.drop_counts()[ntcp::DropReason::NeighFailed], probes - 1);
+        assert_eq!(s.1.next_deadline(), Some(start + end * SECOND));
+        s.1.on_timeout(start + end * SECOND, 16).unwrap();
+        s.1.close_reason(id).unwrap()
+    });
+    assert_eq!(outcomes, [Some(ntcp::CloseReason::TimedOut); 2]);
+}
+
 #[derive(Default)]
 struct Installed { link: Option<LinkId>, locals: Vec<Ipv4Addr>, received: Vec<Arp> }
 impl Ipv4NeighborTable for Installed {

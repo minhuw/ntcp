@@ -2415,10 +2415,10 @@
       "section": "3.8.4",
       "quote": "Keep-alive packets MUST only be sent when no sent data is outstanding, and no data or acknowledgment packets have been received for the connection within an interval (MUST-26).",
       "status": "covered",
-      "reason": "Preserved existing MUST-26 obligation and source/test annotations. arm_work_with_probe arms keep-alive only when idle (queued == 0 && flight == 0 && Established), anchored to last_received + idle_us, and any accepted incoming packet resets last_received and keepalive_probes.",
+      "reason": "arm_work_with_probe arms keep-alive only on idle Established, CloseWait and application-owned FinWait2 connections with no queued or outstanding data. An accepted incoming packet resets the idle interval and the probe count.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::if idle {",
+        "crates/stacks/ntcp/src/connection.rs::self.arm_idle_keepalive();",
         "crates/stacks/ntcp/src/connection_tests.rs::fn keepalive_defaults_off_and_is_suppressed_by_outstanding_data()"
       ]
     },
@@ -2446,7 +2446,7 @@
       "section": "3.8.4",
       "quote": "Consequently, if a keep-alive mechanism is implemented it MUST NOT interpret failure to respond to any specific probe as a dead connection (MUST-29).",
       "status": "covered",
-      "reason": "Preserved existing MUST-29 obligation and source/test annotations. KeepaliveConfig validation rejects probes < 2, and timeout closes only after keepalive_probes >= k.probes consecutive unanswered probe intervals.",
+      "reason": "KeepaliveConfig validation rejects probes < 2. With TCP_USER_TIMEOUT set, timeout requires the configured time since the last receive and at least two probe attempts. Otherwise the configured probe count applies. Attempts include locally refused probes, so a refusal followed by one lost reply can suffice.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if due(self.keepalive_deadline, now) {",
