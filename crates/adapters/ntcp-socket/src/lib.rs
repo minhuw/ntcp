@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MIT AND GPL-2.0-or-later
 //! Linux socket interposition over ntcp.
+//!
+//! ntcp runs inside the process. What the peer has not acknowledged when the process ends is lost,
+//! also after `close()` and a normal exit, and likewise with `_exit()`, a signal or a crash. On Linux
+//! the kernel would go on sending. A program that must not lose its last data sets `SO_LINGER` with a
+//! positive time: `close()` then waits until the peer has acknowledged everything or the time is over.
+//! As on Linux its result doesn't tell which of the two it was.
 #![cfg(target_os = "linux")]
 #![allow(clippy::missing_safety_doc)]
 use libc::*;
