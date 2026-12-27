@@ -3051,7 +3051,7 @@ impl Endpoint {
         let idx = slot as usize;
         let parked = self.fast_path_slot_sync_pending(slot);
         let Some(hot) = self.hot_fast_path.get(idx).filter(|hot| parked || hot.fast_ok()).copied() else { return Leaves };
-        if self.fast_path_slot_is_closed(slot) || self.fast_path_tx_memory_ok(unsent + hot.flight_bytes() as usize) { return Leaves; }
+        if self.fast_path_slot_is_closed(slot) || self.fast_path_claim_leave(idx, unsent + hot.flight_bytes() as usize) { return Leaves; }
         let meta = &self.fast_path_cold_meta[idx];
         if hot.has_flight() {
             return if hot.fast_ok() && meta.unsent_without_room && meta.pending_exit_reason.is_none() { Stays } else { Leaves };

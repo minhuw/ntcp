@@ -2,10 +2,10 @@
 // `FastPathState::unsent_tx_conns`, where nobody looks at them, until something lets them send.
 use super::*;
 use crate::test_support::{
-    BUDGET, CLIENT_MAC, FastPathHarness, NO_DEVICE, Queue, SERVER_MAC, Stepped, TestChunkPool, TestIo, TestIoStats, default_bulk_tso_caps,
+    AS_A_CHUNK_GOES, BUDGET, CLIENT_MAC, FastPathHarness, NO_DEVICE, Queue, SERVER_MAC, Stepped, TestChunkPool, TestIo, TestIoStats, default_bulk_tso_caps,
     drain_all_events, make_pattern, read_all_len, refuse, tight_buffer_memory, us_to_ticks,
 };
-use std::sync::{Arc, atomic::Ordering};
+use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}};
 
 type Pairs = Vec<(ConnId, ConnId)>;
 
@@ -3262,6 +3262,134 @@ fn a_return_that_runs_out_of_chunks_half_way_leaves_nothing_behind() {
     assert_eq!(h.server.endpoint.tx_store().arena().live(), live);
     allow(&pool, 4_096);
     finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// Two connections in the stack with `data` in flight each, in chunks that both of them hold, so that the return of
+/// one frees none.
+fn two_with_chunks_in_common(port: u16, data: &[u8], server: impl FnOnce(&mut NetworkConfig)) -> (FastPathHarness, Pairs, Arc<TestChunkPool>) {
+    let (mut h, pairs, pool) = pairs_with_chunks(2, port, 4_096, |_| {}, server);
+    let cores: Vec<_> = pairs.iter().map(|&(_, s)| h.server.connections[s.slot()].value.as_ref().unwrap().core).collect();
+    for core in &cores { let _ = h.server.endpoint.fast_path_invalidate_slot(core.index() as u32); }
+    for piece in data.chunks(2_000) {
+        for &core in &cores { assert_eq!(h.server.endpoint.write(core, piece), Ok(piece.len())); }
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+    }
+    for &(_, s) in &pairs { assert!(!fast_ok(&h, s) && h.server.transport_info(s).unwrap().unacked >= 4); }
+    (h, pairs, pool)
+}
+
+/// As a connection returns to the fast path, another member takes all the room there is. What is in flight has room
+/// already by then, on whichever side it ends up, and the connection goes on. Before, it was reset.
+#[test]
+fn a_return_goes_on_after_another_member_took_the_rest_of_the_room() {
+    let data = make_pattern(8_000, 7, 3);
+    for (n, (chunks, arrived)) in [(2, false), (1, false), (2, true), (1, true)].into_iter().enumerate() {
+        let (mut h, pairs, pool) = two_with_chunks_in_common(8_150 + n as u16, &data, |_| {});
+        let (s, core) = (pairs[0].1, h.server.connections[pairs[0].1.slot()].value.as_ref().unwrap().core);
+        // The client may have all of it, and its ACKs are still on their way.
+        if arrived { deliver(&mut h); }
+        let (base, set_aside) = (h.server.endpoint.buffer_bytes(), h.server.endpoint.reserve_bytes());
+        let shared = tight_buffer_memory(set_aside, base, base + 40_000, base + 40_000);
+        h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+        let other = Rc::new(RefCell::new(ntcp::Endpoint::new(ntcp::EndpointConfig::default(), [1; 32], 0, |_| true).unwrap()));
+        other.borrow_mut().share_buffer_memory(&shared, 1).unwrap();
+
+        // It gets the first chunk. Then the room is gone, and in the second round the device has no more chunks either.
+        allow(&pool, pool.live() + chunks);
+        let taker = other.clone();
+        AS_A_CHUNK_GOES.set(Some(Box::new(move || {
+            let mut taker = taker.borrow_mut();
+            let room = taker.buffer_room();
+            assert!(room != 0);
+            taker.set_embedding_charge(room);
+        })));
+        let before = returns(&h);
+        h.server.maybe_graduate_fast_path(core);
+        assert!(AS_A_CHUNK_GOES.take().is_none() && returns(&h) == before + 1, "the return didn't begin");
+        assert_eq!(h.server.transport_info(s).unwrap().state, ntcp::State::Established, "{chunks} chunks");
+        assert_eq!(fast_ok(&h, s), chunks == 2);
+        assert!(!h.server.is_fast_path_handoff_pending(core.index() as u32));
+        // The claim is no more than what is used, and the group is still full of what the other took.
+        let held = h.server.endpoint.buffer_bytes() + h.server.endpoint.reserve_bytes();
+        assert!(h.server.endpoint.buffer_share() - held <= 1, "{} of {held} used", h.server.endpoint.buffer_share());
+        assert_eq!(shared.buffer_bytes(), h.server.endpoint.buffer_share() + other.borrow().buffer_share());
+        allow(&pool, 4_096);
+        finish(&mut h, &pairs, &data, vec![]);
+    }
+}
+
+/// As a connection leaves the fast path with octets that were never sent, another member takes all the room there is.
+/// They all go along. Before, the stack had the connection by then, and they followed a segment at a time.
+#[test]
+fn unsent_octets_leave_with_their_connection_whoever_takes_the_rest_of_the_room() {
+    const LEN: usize = 30_000;
+    let data = make_pattern(LEN, 7, 3);
+    let (mut h, pairs, _pool) = pairs_with_chunks(2, 8_148, 4_096, |_| {}, |_| {});
+    // Both have their octets in the same chunks. So what one hands over frees none.
+    for piece in data.chunks(1_000) {
+        for &(_, s) in &pairs { assert_eq!(h.server.try_write(s, piece, WriteOptions::default()).unwrap().accepted, piece.len()); }
+    }
+    let now = h.now;
+    h.server.drive_step(now, BUDGET);
+    let s = pairs[0].1;
+    let (core, slot) = (h.server.connections[s.slot()].value.as_ref().unwrap().core, core_slot(&h, s));
+    assert!(fast_ok(&h, s) && unsent(&h, s) >= 3 * 4_096, "{} unsent", unsent(&h, s));
+    let (base, set_aside) = (h.server.endpoint.buffer_bytes(), h.server.endpoint.reserve_bytes());
+    let shared = tight_buffer_memory(set_aside, base, base + 60_000, base + 60_000);
+    h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+    let mut other = ntcp::Endpoint::new(ntcp::EndpointConfig::default(), [1; 32], 0, |_| true).unwrap();
+    other.share_buffer_memory(&shared, 1).unwrap();
+    let other = Rc::new(RefCell::new(other));
+    let taker = other.clone();
+    AS_A_CHUNK_GOES.set(Some(Box::new(move || {
+        let mut taker = taker.borrow_mut();
+        let room = taker.buffer_room();
+        assert!(room != 0);
+        taker.set_embedding_charge(room);
+    })));
+    let through = h.server.sync_fast_path_conn_to_cold(core);
+    assert!(AS_A_CHUNK_GOES.take().is_none(), "no chunk was needed");
+    assert!(through && unsent(&h, s) == 0 && !h.server.is_fast_path_handoff_pending(slot), "{} left behind", unsent(&h, s));
+    other.borrow_mut().set_embedding_charge(0);
+    other.borrow_mut().take_memory_returned();
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// Alone nobody can take the room away. But a try that finds no chunk has used up the open one, so the way back can
+/// cost one more than the way there. Before, the connection was reset if there was no room for that.
+#[test]
+fn a_return_needs_room_for_the_way_back() {
+    let data = make_pattern(8_500, 7, 3);
+    // Whether it returned with this much room.
+    let try_with = |room: usize| {
+        let (mut h, pairs, pool) = two_with_chunks_in_common(8_160, &data, |cfg| {
+            (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL));
+        });
+        let (s, core) = (pairs[0].1, h.server.connections[pairs[0].1.slot()].value.as_ref().unwrap().core);
+        leave_room(&mut h, room);
+        allow(&pool, pool.live() + 1);
+        let before = returns(&h);
+        h.server.maybe_graduate_fast_path(core);
+        let returned = returns(&h) != before;
+        // The flights are all in the stack, and nothing waits for memory.
+        assert!(!fast_ok(&h, s) && !h.server.is_fast_path_handoff_pending(core.index() as u32), "room for {room}");
+        assert!(!h.server.fast_path.as_ref().unwrap().conn_has_chunk_retx(core.index() as u32));
+        assert_eq!(h.server.transport_info(s).unwrap().state, ntcp::State::Established);
+        h.server.assert_charge_balanced();
+        allow(&pool, 4_096);
+        h.server.endpoint.set_embedding_charge(0);
+        finish(&mut h, &pairs, &data, vec![]);
+        returned
+    };
+    let first = (0..24).position(|k| try_with(k * 1_000)).unwrap() * 1_000;
+    let (mut no, mut yes) = (first - 1_000, first);
+    while yes - no > 1 {
+        let room = (no + yes) / 2;
+        if try_with(room) { yes = room } else { no = room }
+    }
+    // The least room at which it returns, and a little more.
+    for more in [1, 64, 500, 4_000, 20_000] { assert!(try_with(yes + more), "{yes} + {more}"); }
 }
 
 #[test]

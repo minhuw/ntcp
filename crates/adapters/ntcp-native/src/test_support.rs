@@ -409,6 +409,11 @@ pub(crate) struct TestChunkPool {
     pub(crate) refusals: AtomicUsize,
 }
 
+thread_local! {
+    /// What happens elsewhere as soon as the pool has given a chunk.
+    pub(crate) static AS_A_CHUNK_GOES: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+
 impl TestChunkPool {
     pub(crate) fn new(chunk_size: usize, limit: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -432,6 +437,7 @@ impl TestChunkPool {
         let mut mem = std::mem::ManuallyDrop::new(Vec::<u8>::with_capacity(self.chunk_size));
         let (ptr, cap) = (mem.as_mut_ptr(), mem.capacity());
         let ctx = Box::into_raw(Box::new(TestChunkCtx { pool: self.clone(), buf: ptr, cap }));
+        if let Some(elsewhere) = AS_A_CHUNK_GOES.take() { elsewhere(); }
         // SAFETY: valid buffer owned by `TestChunkCtx` until `release_test_chunk`.
         Some(unsafe {
             TxChunk::from_raw_parts(

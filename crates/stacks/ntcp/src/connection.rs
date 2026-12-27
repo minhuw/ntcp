@@ -8873,7 +8873,10 @@ impl Connection {
     }
 
     fn ledger_growth(&self, live: usize) -> (usize, usize) {
-        let entries = self.ledger_entries(live);
+        self.ledger_growth_for(self.ledger_entries(live))
+    }
+
+    fn ledger_growth_for(&self, entries: usize) -> (usize, usize) {
         let needed = entries.saturating_add(SPARE);
         let ceiling = SplitBound::entries(self.send_capacity).saturating_add(SPARE);
         let doubled = entries.max(LEDGER_INITIAL_SEGMENTS).saturating_mul(2).saturating_add(SPARE);
@@ -23728,13 +23731,25 @@ impl Connection {
     }
 
     fn fast_path_flights_growth(&self, pool: &TxPool, bytes: usize, wire_segs: usize) -> (Option<usize>, usize, usize, usize) {
-        let (byte_wanted, byte_target) = self.ledger_growth(bytes);
+        // None of them is in the ledgers, or they are about to leave.
+        let (byte_wanted, byte_target) = self.ledger_growth_for(bytes.div_ceil(self.mss.max(1)));
         let flight_needed = wire_segs.saturating_add(SPARE);
         let wanted = byte_wanted.max(flight_needed);
         let target = byte_target.max(flight_needed.checked_next_power_of_two().unwrap_or(flight_needed));
         let needed_entries = self.send.needed_entries_for_copy(pool, bytes);
         let entries = (!self.send.has_entry_room(needed_entries)).then(|| self.send.entry_target(needed_entries));
         (entries, wanted, target, pool.growth_bytes(bytes))
+    }
+
+    /// The most that what is in flight can cost once it has left the stack: in chunks of the fast path, or back
+    /// here if there turn out to be too few. By then those that were tried can have used up the open chunk.
+    pub(crate) fn fast_path_return_cost(&self, pool: &TxPool) -> usize {
+        let (bytes, open) = (self.send.len(), pool.tail_remaining());
+        if bytes == 0 { return 0; }
+        let (_, wanted, target, _) = self.fast_path_flights_growth(pool, bytes, self.rack.len());
+        let pieces = usize::from(open != 0) + bytes.div_ceil(pool.chunk_size().max(1));
+        let entries = (!self.send.has_entry_room(pieces)).then(|| self.send.entry_target(pieces));
+        self.storage_growth_cost(entries, wanted, target, pool.growth_bytes(bytes.saturating_add(open))).unwrap_or(usize::MAX)
     }
 
     /// What [`Self::fast_path_stage_flights`] asks for.

@@ -4071,9 +4071,28 @@ impl Endpoint {
         !self.budget.under_pressure() && self.budget.allocated() < self.ordinary_memory().low
     }
 
+    /// Takes room for what a connection has in flight before that leaves the stack for the fast path: enough for
+    /// its chunks there, and enough to come back if there are too few of them. A look isn't enough, since in a
+    /// group another member can take that room before the flights are kept anywhere. False if there is less, and
+    /// nothing has changed. What isn't used goes back with [`Self::take_memory_returned`].
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_claim_return(&mut self, id: ConnectionId) -> bool {
+        let Ok(slot) = self.slot(id) else { return false };
+        let cost = slot.connection.fast_path_return_cost(&self.tx_pool);
+        self.want(cost);
+        cost <= self.room(false)
+    }
+
+    /// Takes room for `bytes` that are to leave the fast path for the stack, for the same reason. The lists there
+    /// grow by doubling, and while one is moved both are there.
     #[inline]
-    pub fn fast_path_tx_memory_ok(&self, copy_bytes: usize) -> bool {
-        self.tx_pool.growth_bytes(copy_bytes) <= self.buffer_room()
+    pub(crate) fn fast_path_claim_leave(&mut self, idx: usize, bytes: usize) -> bool {
+        let chunks = self.tx_pool.growth_bytes(bytes);
+        let all = self.slots[idx].as_ref().unwrap().connection.fast_path_flights_cost(&self.tx_pool, bytes, 0);
+        let cost = all.saturating_add(all - chunks);
+        self.want(cost);
+        cost <= self.room(false)
     }
 
     /// One free arena slot and a chunk below pressure need no per-connection calculation.

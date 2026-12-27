@@ -2822,6 +2822,8 @@ impl<P: PacketIo> Network<P> {
     #[cold]
     #[inline(never)]
     fn record_handoff_blocked(&mut self, now: Instant) {
+        // Nothing of what was claimed for it is of use until the next try.
+        self.wake_members_for_memory();
         let room = self.endpoint.buffer_room();
         let retry_at = self.next_handoff_retry(now);
         if let Some(fp) = self.fast_path.as_deref_mut() {
@@ -4647,7 +4649,7 @@ impl<P: PacketIo> Network<P> {
             && payload_buf
                 .try_reserve_exact(grow_scratch(payload_buf.len(), payload_cap))
                 .is_ok();
-        if !payload_ok || allow_chunks && !self.endpoint.fast_path_tx_memory_ok(unacked_bytes) {
+        if !payload_ok || allow_chunks && !self.endpoint.fast_path_claim_return(core) {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             fast_path.extract_flights_scratch = out_flights;
             fast_path.extract_payload_scratch = payload_buf;
@@ -4864,6 +4866,8 @@ impl<P: PacketIo> Network<P> {
         } else {
             self.disarm_unused_egress_if_inactive(core, idx);
         }
+        // What was claimed for the flights and isn't used.
+        self.wake_members_for_memory();
         if let Some(error) = device_error {
             self.stop_without_report(error);
         }
