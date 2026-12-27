@@ -2999,8 +2999,12 @@ impl Endpoint {
             self.fast_path_record_cold_ts_recent_at(idx, now_us);
         }
         // One that leaves SND.UNA where it is brings its window unless it is older than what was
-        // received (SND.WL1 is RCV.NXT here, SND.WL2 is SND.UNA).
-        if ack == una && next.after(seq) { return None; }
+        // received (SND.WL1 is RCV.NXT here, SND.WL2 is SND.UNA). It answers the probe of a closed one all the same.
+        if ack == una && next.after(seq) {
+            let meta = &mut self.fast_path_cold_meta[idx];
+            if fast_snd_wnd(&hot, meta) == 0 { meta.parked.unanswered_since = None; }
+            return None;
+        }
         let snd_wnd = u32::from(h.window) << ((hot.hot_flags >> FAST_PATH_PEER_SCALE_SHIFT) & 0xF);
         let (had_wnd_rem, old_wnd) = (pipe_slot_wnd_rem(&hot), fast_snd_wnd(&hot, &self.fast_path_cold_meta[idx]));
         let hot = &mut self.hot_fast_path[idx];
@@ -5574,6 +5578,29 @@ mod tests {
         assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((una + 64, 1)));
         let rto = fx.srv.fast_path_rto_ticks_for(&fx.hot());
         assert_eq!((after(&mut fx, rto - 1), after(&mut fx, 1), after(&mut fx, limit - rto - 1), after(&mut fx, 1)), (Waits, Due, Due, Ended));
+
+        // An acceptable segment starting below SND.WL1 (here RCV.NXT) still answers probes without moving SND.WND.
+        let (mut fx, una, _) = parked_with_two_flights();
+        let ack0 = build_cli_seg(fx.c_seq, una, ACK, 0, Some((ts, 0)), &[]);
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack0), None);
+        for _ in 0..3 {
+            assert_eq!(after(&mut fx, limit - 1), Due);
+            fx.srv.fast_path_parked_sent(fx.slot, 64, true);
+            let old = build_cli_seg(fx.c_seq.wrapping_sub(2), una, ACK, wnd, Some((ts, 0)), b"data");
+            assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &old), None);
+            assert_eq!(fx.hot().peer_wnd_wire, 0);
+        }
+        assert_eq!((after(&mut fx, limit - 1), after(&mut fx, limit - 1), after(&mut fx, 1)), (Due, Due, Ended));
+
+        // It doesn't if the window shrank below what is in flight but isn't closed.
+        let (mut fx, una, _) = parked_with_two_flights();
+        let small = build_cli_seg(fx.c_seq, una, ACK, 1, Some((ts, 0)), &[]);
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &small), None);
+        assert!((1..fx.hot().flight_bytes()).contains(&fast_snd_wnd(&fx.hot(), &fx.srv.fast_path_cold_meta[fx.slot as usize])));
+        assert_eq!(after(&mut fx, limit - 1), Due);
+        let old = build_cli_seg(fx.c_seq.wrapping_sub(2), una, ACK, wnd, Some((ts, 0)), b"data");
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &old), None);
+        assert_eq!((after(&mut fx, limit - 1), after(&mut fx, 1)), (Due, Ended));
     }
 
     /// The count of what was acknowledged goes on where the sequence numbers start again.

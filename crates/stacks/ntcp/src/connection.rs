@@ -14193,6 +14193,9 @@ impl Connection {
             if window_update {
                 let blocked = was_blocked || high.distance_from(ack) > new_window;
                 self.apply_send_window(seq, ack, new_window, blocked);
+            } else if ack == self.snd_una {
+                // It brings no window, but it answers the probe of a closed one (RFC 9293, 3.8.6.1).
+                self.persist_unanswered_since = None;
             }
             if advancing || window_update {
                 self.update_no_iss_check();
@@ -14620,6 +14623,9 @@ impl Connection {
         if window_update {
             let blocked = was_blocked || self.flight() > new_window;
             self.apply_send_window(seq, ack, new_window, blocked);
+        } else if ack == self.snd_una {
+            // It brings no window, but it answers the probe of a closed one (RFC 9293, 3.8.6.1).
+            self.persist_unanswered_since = None;
         }
         if advancing || window_update {
             self.update_no_iss_check();

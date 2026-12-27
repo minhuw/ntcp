@@ -612,3 +612,212 @@ fn what_moves_the_end_of_an_orphan() {
         }
     }
 }
+
+/// Two ntcp ends both out of receive memory: the server's flight raises the peer's SND.WL1 to the
+/// flight's end, while the peer refuses that data and keeps RCV.NXT at SND.UNA. Both ends close their
+/// windows to 0.
+fn two_oom_peers(timestamps: bool, sack: bool, peer_has_flight: bool) -> (Connection, Connection, Instant) {
+    let cfg = ConnectionConfig { delayed_ack_us: 0, timestamps, sack, rack: sack, prr: sack, ..config(4_096, 1_000) };
+    let (mut srv, mut peer) = pair(cfg, 100);
+    let mut now = 40;
+    // Put unread data in both receive queues so memory exhaustion refuses subsequent segments.
+    srv.write(&[0x11; 1_000]).unwrap();
+    peer.write(&[0x22; 1_000]).unwrap();
+    drain_to(&mut srv, &mut peer, now);
+    drain_to(&mut peer, &mut srv, now);
+    now += 10;
+    drain_to(&mut srv, &mut peer, now);
+    drain_to(&mut peer, &mut srv, now);
+    assert!(srv.receive.readable() != 0 && peer.receive.readable() != 0);
+
+    // Exhaust receive memory on both ends.
+    srv.receive_room = 0;
+    peer.receive_room = 0;
+    now += 10;
+
+    // Peer's flight leaves before srv closes its window (simultaneous flights crossing on the wire).
+    let peer_flight = if peer_has_flight {
+        peer.write(&[0x33; 1_000]).unwrap();
+        drain_pkts(&mut peer, now)
+    } else {
+        Vec::new()
+    };
+
+    // Server sends a multi-segment flight; peer accepts its ACKs but refuses data, closing srv's window.
+    srv.write(&[0x44; 3_000]).unwrap();
+    drain_to(&mut srv, &mut peer, now);
+    drain_to(&mut peer, &mut srv, now);
+
+    now += 10;
+    // Server refuses peer's arriving flight (or closes its window before peer queues unsent data)
+    // and replies with ACK(SEQ = srv.snd_nxt, WND = 0), raising peer.wl1 to the flight's end.
+    if peer_has_flight {
+        for p in &peer_flight {
+            in_pkt(&mut srv, now, p);
+        }
+        drain_to(&mut srv, &mut peer, now);
+    } else {
+        srv.ack_nomem = true;
+        srv.immediate_ack();
+        drain_to(&mut srv, &mut peer, now);
+        peer.write(&[0x33; 1_000]).unwrap();
+    }
+
+    assert_eq!((peer.snd_wnd, srv.snd_wnd, peer.receive.next()), (0, 0, srv.snd_una));
+    assert_eq!(peer.wl1, srv.snd_nxt);
+    assert!(peer.wl1.after(srv.snd_una), "flight must raise peer SND.WL1 to the flight's end");
+    assert_eq!(peer.flight() != 0, peer_has_flight);
+    (srv, peer, now)
+}
+
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.1
+//= type=test
+//# As long as the receiving TCP peer continues to send acknowledgments in response
+//# to the probe segments, the sending TCP peer MUST allow the connection to stay
+//# open (MUST-37).
+fn probe_answer_below_wl1_keeps_connection_open() {
+    const USER_TIMEOUT: Instant = 300_000_000;
+    assert_eq!(ConnectionConfig::default().user_timeout_us, USER_TIMEOUT);
+
+    // With SACK and RACK an ACK in order takes a way of its own.
+    for (timestamps, sack) in [(false, false), (true, false), (false, true), (true, true)] {
+        for peer_has_flight in [true, false] {
+            let (mut srv, mut peer, start) = two_oom_peers(timestamps, sack, peer_has_flight);
+            let (wl1, wl2) = (peer.wl1, peer.wl2);
+            let end = start + USER_TIMEOUT + 120_000_000;
+            let mut now = start;
+            let mut probes_seen = 0u32;
+
+            while now < end {
+                let due = srv.next_deadline().into_iter().chain(peer.next_deadline()).min().unwrap();
+                now = due.min(end);
+                srv.timeout(now).unwrap();
+                peer.timeout(now).unwrap();
+                assert_eq!(
+                    peer.state(),
+                    State::Established,
+                    "peer ended at {} s (timestamps={timestamps}, sack={sack}, flight={peer_has_flight}, reason={:?})",
+                    (now - start) / 1_000_000,
+                    peer.close_reason()
+                );
+                // Peer's own probes get no direct reply; only srv's 1-octet probes (at srv.snd_una < peer.wl1)
+                // reach peer, and peer's ProtoMem zero-window ACKs go back to srv.
+                let _ = drain_pkts(&mut peer, now);
+                for p in drain_pkts(&mut srv, now) {
+                    if p.len() == 1 {
+                        assert_eq!(Seq(p.seq()), srv.snd_una);
+                        assert!(wl1.after(Seq(p.seq())));
+                        in_pkt(&mut peer, now, &p);
+                        probes_seen += 1;
+                        assert_eq!((peer.snd_wnd, peer.wl1, peer.wl2, peer.persist_unanswered_since), (0, wl1, wl2, None));
+                        drain_to(&mut peer, &mut srv, now);
+                    }
+                }
+            }
+            assert!(probes_seen >= 5, "expected repeated probes over 420 s, saw {probes_seen}");
+            assert_eq!((srv.state(), peer.state(), peer.snd_wnd, peer.wl1, peer.wl2), (State::Established, State::Established, 0, wl1, wl2));
+
+            // An old-seq answer advertising a nonzero window still never changes SND.WND, SND.WL1 or SND.WL2.
+            let next_probe = peer.next_deadline().unwrap();
+            peer.timeout(next_probe).unwrap();
+            let _ = drain_pkts(&mut peer, next_probe);
+            assert_eq!(peer.user_deadline(), Some(next_probe + USER_TIMEOUT));
+            let una = peer.snd_una;
+            let raw_probe = srv.snd_una;
+            if !timestamps {
+                inject(&mut peer, next_probe + 1, raw_probe, una, ACK, 4_000, &[]);
+                assert_eq!((peer.snd_wnd, peer.wl1, peer.wl2, peer.user_deadline()), (0, wl1, wl2, None));
+            }
+        }
+    }
+
+    // TCP_USER_TIMEOUT and orphan limit after close stay unchanged even while answers below SND.WL1 arrive.
+    for (with_close, own_timeout, limit) in [
+        (false, Some(60_000_000), 60_000_000),
+        (true, None, 150_000_000),
+    ] {
+        let (srv, mut peer, start) = two_oom_peers(false, false, true);
+        let (below_wl1, una) = (srv.snd_una, peer.snd_una);
+        if let Some(us) = own_timeout {
+            peer.set_application_timeout(Some(us)).unwrap();
+        }
+        if with_close {
+            let mut buf = [0; 1_000];
+            assert_eq!(peer.read(&mut buf), Ok(1_000));
+            peer.close().unwrap();
+        }
+        let end = start + limit + 10_000_000;
+        let mut now = start;
+        while now < end && peer.state() != State::Closed {
+            now = peer.next_deadline().unwrap().min(end);
+            peer.timeout(now).unwrap();
+            if peer.state() == State::Closed {
+                break;
+            }
+            let _ = drain_pkts(&mut peer, now);
+            // Answer each probe with a segment starting below peer.wl1.
+            inject(&mut peer, now, below_wl1, una, ACK, 0, &[]);
+        }
+        assert_eq!(peer.close_reason(), Some(CloseReason::TimedOut), "close={with_close}, own={own_timeout:?}");
+    }
+}
+
+#[test]
+fn silent_peer_still_times_out_after_answers_below_wl1() {
+    const USER_TIMEOUT: Instant = 300_000_000;
+    assert_eq!(ConnectionConfig::default().user_timeout_us, USER_TIMEOUT);
+
+    for (sack, peer_has_flight) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (srv, mut peer, start) = two_oom_peers(false, sack, peer_has_flight);
+        let (wl1, wl2, una) = (peer.wl1, peer.wl2, peer.snd_una);
+
+        // First probe is answered by srv's 1-octet probe below SND.WL1.
+        let t1 = peer.next_deadline().unwrap();
+        peer.timeout(t1).unwrap();
+        let _ = drain_pkts(&mut peer, t1);
+        assert_eq!(peer.user_deadline(), Some(t1 + USER_TIMEOUT));
+        inject(&mut peer, t1 + 10, srv.snd_una, una, ACK, 0, &[0x44]);
+        assert_eq!((peer.user_deadline(), peer.snd_wnd, peer.wl1, peer.wl2), (None, 0, wl1, wl2));
+
+        // Now the server falls silent. The next probe starts the 300 s clock.
+        let first_silent = peer.next_deadline().unwrap();
+        peer.timeout(first_silent).unwrap();
+        let _ = drain_pkts(&mut peer, first_silent);
+        let dl = first_silent + USER_TIMEOUT;
+        assert_eq!(peer.user_deadline(), Some(dl));
+
+        // Old ACKs (SEG.ACK < SND.UNA) and unacceptable segments must not postpone timeout or move SND.WND.
+        let before_una = s_add(una, u32::MAX);
+        for (s, k, f) in [
+            (wl1, before_una, ACK),
+            (srv.snd_una, before_una, ACK),
+            (wl1, s_add(peer.snd_nxt, 1), ACK),
+            (s_add(srv.snd_una, u32::MAX), una, ACK),
+            (wl1, una, RST | ACK),
+            (wl1, una, SYN | ACK),
+        ] {
+            inject(&mut peer, first_silent + 10, s, k, f, 4_000, &[]);
+            assert_eq!((peer.user_deadline(), peer.snd_wnd, peer.wl1, peer.wl2), (Some(dl), 0, wl1, wl2));
+        }
+
+        // Subsequent unanswered probes keep the original deadline and give up at dl.
+        let mut now = first_silent + 10;
+        while now < dl {
+            let due = peer.next_deadline().unwrap();
+            assert!(due <= dl);
+            now = due;
+            if now == dl {
+                peer.timeout(dl - 1).unwrap();
+                assert_eq!(peer.state(), State::Established);
+                peer.timeout(dl).unwrap();
+                break;
+            }
+            peer.timeout(now).unwrap();
+            let _ = drain_pkts(&mut peer, now);
+            assert_eq!((peer.state(), peer.user_deadline()), (State::Established, Some(dl)));
+        }
+        assert_eq!((peer.now, peer.state(), peer.close_reason()), (dl, State::Closed, Some(CloseReason::TimedOut)));
+        assert!(start < first_silent);
+    }
+}
