@@ -22,6 +22,8 @@ pub(super) unsafe fn ring_test(port: u16, new_io: impl Fn() -> Dpdk) {
     unsafe {
         stamps_reach_fast_slots(new_io());
         assert_eq!(ntcp_test_available(), 1023);
+        ordinary_timestamps_take_precedence(&new_io);
+        assert_eq!(ntcp_test_available(), 1023);
         ntcp_test_tx_burst_spy_install(port);
         each_way_out_counts_a_flush(new_io());
         assert_eq!(ntcp_test_available(), 1023);
@@ -37,6 +39,32 @@ unsafe fn inject(frame: &[u8], stamp: Option<u64>) {
     // A frame without a stamp has the rest of an older one in the field.
     let (value, valid) = stamp.map_or((0xdead, 0), |value| (value, 1));
     unsafe { ntcp_test_inject_stamped(frame.as_ptr(), frame.len() as u32, value, valid) }
+}
+
+unsafe fn ordinary_timestamps_take_precedence(new_io: impl Fn() -> Dpdk) {
+    let rx = ClockDescriptor { domain: ClockDomain::Device(18), ..CLOCK };
+    let check = |io: &mut Dpdk, clock: Option<ClockDescriptor>| {
+        let ordinary = clock == Some(rx);
+        assert_eq!(io.timestamp_capabilities().rx_hardware, ordinary);
+        assert_eq!(io.fast_path_burst_supported(), !ordinary);
+        assert_eq!(io.rx_views.is_some(), !ordinary);
+        unsafe { inject(&[0; 64], Some(42)) };
+        let meta = io.receive_frame(&mut [0; 64], &mut None).unwrap().unwrap();
+        assert_eq!(meta.timestamps.hardware.map(|t| (t.value, t.clock)), clock.map(|c| (42, c)));
+    };
+    for arrival_first in [true, false] {
+        let mut io = new_io();
+        io.set_rx_frame_budget(Some(100));
+        check(&mut io, None);
+        if arrival_first {
+            io.enable_arrival_stamps(CLOCK).unwrap();
+            check(&mut io, Some(CLOCK));
+        }
+        io.enable_rx_timestamps(rx).unwrap();
+        check(&mut io, Some(rx));
+        io.enable_arrival_stamps(CLOCK).unwrap();
+        check(&mut io, Some(rx));
+    }
 }
 
 unsafe fn stamps_reach_fast_slots(mut io: Dpdk) {

@@ -471,8 +471,6 @@ pub struct Dpdk {
     tx_release: TxRelease,
     lease_zero_copy: Option<io::Error>,
     rx_timestamp: Option<TimestampConfig>,
-    #[cfg(feature = "arrival-log")]
-    arrival_stamps: Option<TimestampConfig>,
     tx_scheduling: Option<TimestampConfig>,
     rx_checksum: bool,
     rx_ipv4_checksum: bool,
@@ -485,6 +483,8 @@ pub struct Dpdk {
     fast_path_flow_marks: HashMap<u64, NonNull<c_void>>,
     next_fast_path_flow_mark_handle: u64,
     fast_path_flow_marks_disabled: bool,
+    #[cfg(feature = "arrival-log")]
+    arrival_stamps_only: bool,
     tx_nombuf: u64,
     tx_external: u64,
     tx_copy_refusals: TxCopyRefusals,
@@ -559,7 +559,7 @@ impl Dpdk {
             mbuf_tx_layout: MbufTxLayout::query(),
             tso: None, tso_psh: false,
             shared_limit: None, tx_release: TxRelease::Cleanup, lease_zero_copy: None,
-            #[cfg(feature = "arrival-log")] arrival_stamps: None,
+            #[cfg(feature = "arrival-log")] arrival_stamps_only: false,
             rx_timestamp: None, tx_scheduling: None, rx_checksum: false, rx_ipv4_checksum: false,
             rx_lro: false, last_rx_rss_hash: None, rx_rss_toeplitz_key: None,
             tx_checksum: false, tx_ipv4_checksum: false, fast_free_tx: false,
@@ -589,7 +589,7 @@ impl Dpdk {
 
     pub fn set_rx_frame_budget(&mut self, budget: Option<usize>) {
         self.rx_frame_budget = budget;
-        self.rx_views = (budget.is_some() && self.rx_timestamp.is_none()).then(|| [RxView::default(); RX_BURST_LEN]);
+        self.rx_views = (budget.is_some() && !self.rx_timestamps_enabled()).then(|| [RxView::default(); RX_BURST_LEN]);
     }
 
     fn invalidate_rx_views(&mut self) {
@@ -726,9 +726,9 @@ impl Dpdk {
     }
 
     fn take_meta_frame(&mut self, packet: *mut c_void, max_copy_len: usize, use_ts: bool) -> io::Result<(RxFrame, ReceivedPacket)> {
-        let cfg = use_ts.then_some(self.rx_timestamp).flatten();
         #[cfg(feature = "arrival-log")]
-        let cfg = cfg.or(self.arrival_stamps);
+        let use_ts = use_ts || self.arrival_stamps_only;
+        let cfg = use_ts.then_some(self.rx_timestamp).flatten();
         let mut rec = RxMeta::default();
         match unsafe {
             ntcp_dpdk_receive_meta(
@@ -994,12 +994,13 @@ impl Dpdk {
         if !matches!(clock.domain, ClockDomain::Device(_)) || !matches!(clock.unit, TimestampUnit::RawTicks { .. }) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "DPDK requires a raw device clock"));
         }
-        if let Some(cfg) = &mut self.rx_timestamp { cfg.clock = clock; return Ok(()); }
+        if self.rx_timestamps_enabled() { self.rx_timestamp.as_mut().unwrap().clock = clock; return Ok(()); }
         let (mut offset, mut flag) = (-1, 0);
         let res = unsafe { ntcp_dpdk_rx_timestamp_lookup(&mut offset, &mut flag) };
         if res < 0 { return Err(io::Error::from_raw_os_error(-res)); }
         self.clear_fast_path_flow_marks();
         self.release_rx_burst(self.fast_path_rx_count);
+        #[cfg(feature = "arrival-log")] { self.arrival_stamps_only = false; }
         (self.rx_views, self.fast_path_rx_views_valid, self.rx_timestamp) =
             (None, false, Some(TimestampConfig { clock, offset, flag }));
         Ok(())
@@ -1007,12 +1008,16 @@ impl Dpdk {
 }
 
 impl Dpdk {
+    #[inline]
+    fn rx_timestamps_enabled(&self) -> bool {
+        #[cfg(feature = "arrival-log")]
+        if self.arrival_stamps_only { return false; }
+        self.rx_timestamp.is_some()
+    }
+
     /// What a received packet's metadata take their hardware timestamp from.
     #[inline(always)]
     fn rx_stamps(&self) -> Option<TimestampConfig> {
-        #[cfg(feature = "arrival-log")]
-        return self.rx_timestamp.or(self.arrival_stamps);
-        #[cfg(not(feature = "arrival-log"))]
         self.rx_timestamp
     }
 
@@ -1034,7 +1039,9 @@ impl Dpdk {
         let (mut offset, mut flag) = (-1, 0);
         let res = unsafe { ntcp_dpdk_rx_timestamp_lookup(&mut offset, &mut flag) };
         if res < 0 { return Err(io::Error::from_raw_os_error(-res)); }
-        self.arrival_stamps = Some(TimestampConfig { clock, offset, flag });
+        if self.rx_timestamps_enabled() { return Ok(()); }
+        self.rx_timestamp = Some(TimestampConfig { clock, offset, flag });
+        self.arrival_stamps_only = true;
         Ok(())
     }
 
@@ -1048,8 +1055,8 @@ impl Dpdk {
 
     #[inline(always)]
     fn arrival_stamp(&self, packet: *mut c_void) -> Option<u64> {
-        let config = self.arrival_stamps?;
-        if packet.is_null() { return None; }
+        if !self.arrival_stamps_only || packet.is_null() { return None; }
+        let config = self.rx_timestamp?;
         // SAFETY: a packet of this queue that has not been given away is a live mbuf. `ol_flags`
         // lies where the shim's compiler put it, and DPDK registered the timestamp's field, whose
         // size and alignment `ntcp_dpdk_rx_timestamp_lookup` has checked, within every mbuf.
@@ -1154,7 +1161,7 @@ impl PacketIo for Dpdk {
     fn max_packet_len(&self) -> Option<usize> { Some(MAX_PACKET_LEN) }
     fn layer(&self) -> PacketLayer { PacketLayer::Ethernet }
     fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> { self.receive_with_metadata(out).map(|p| p.map(|p| p.len)) }
-    fn timestamp_capabilities(&self) -> TimestampCapabilities { TimestampCapabilities { rx_hardware: self.rx_timestamp.is_some(), ..Default::default() } }
+    fn timestamp_capabilities(&self) -> TimestampCapabilities { TimestampCapabilities { rx_hardware: self.rx_timestamps_enabled(), ..Default::default() } }
 
     fn receive_with_metadata(&mut self, out: &mut [u8]) -> io::Result<Option<ReceivedPacket>> {
         let Some(index) = self.next_packet() else { return Ok(None); };
@@ -1171,7 +1178,7 @@ impl PacketIo for Dpdk {
         let packet = self.rx_packets[index];
         let view = self.rx_views.as_ref().map(|v| v[index]).unwrap_or_default();
         let (rx_frame, rx_meta) = if let Some(data) = NonNull::new(view.data) {
-            debug_assert!(self.rx_timestamp.is_none());
+            debug_assert!(!self.rx_timestamps_enabled());
             self.last_rx_rss_hash = (view.rss_valid != 0).then_some(view.rss_hash);
             let (stamp, valid) = self.viewed_stamp(packet);
             let meta = self.metadata(usize::from(view.length), stamp, valid, i32::from(view.l4_status), view.tcp_segment_size);
@@ -1294,7 +1301,7 @@ impl PacketIo for Dpdk {
         self.map_tx_outcome(res)
     }
 
-    #[inline] fn fast_path_burst_supported(&self) -> bool { self.rx_timestamp.is_none() }
+    #[inline] fn fast_path_burst_supported(&self) -> bool { !self.rx_timestamps_enabled() }
     #[inline] fn rx_frame_truesize(&self) -> Option<u32> { Some(self.frame_truesize) }
 
     #[inline]
@@ -1321,7 +1328,7 @@ impl PacketIo for Dpdk {
 
     #[inline]
     fn receive_rx_burst(&mut self, out: &mut [RxBurstSlot]) -> io::Result<usize> {
-        if self.rx_timestamp.is_some() { return Ok(0); }
+        if self.rx_timestamps_enabled() { return Ok(0); }
         if self.fast_path_rx_count != 0 { self.release_rx_burst(self.fast_path_rx_count); }
         let cap = out.len().min(RX_BURST_MAX);
         if cap == 0 { return Ok(0); }
@@ -1524,7 +1531,7 @@ impl PacketIo for Dpdk {
     #[inline] fn flush_fast_path_staged(&mut self) -> io::Result<usize> { self.flush_transmit() }
 
     fn install_fast_path_flow_mark(&mut self, local_ip: Ipv4Addr, remote_ip: Ipv4Addr, local_port: u16, remote_port: u16, mark: u32) -> Option<u64> {
-        if self.rx_timestamp.is_some() || self.fast_path_flow_marks_disabled
+        if self.rx_timestamps_enabled() || self.fast_path_flow_marks_disabled
             || mark == 0 || mark > 0x00ff_ffff || self.fast_path_flow_marks.len() >= FAST_PATH_FLOW_MARK_LIMIT
         {
             return None;
