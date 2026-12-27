@@ -367,7 +367,9 @@ fn l2b_concurrent_dup_alias_read_write_close_and_ancillary_faults() {
             }
 
             // 2 concurrent readers on original fd and dup alias checking zero crosstalk & exact total.
+            let readers = Arc::new(Barrier::new(2));
             for (r_idx, rfd) in [(0usize, fd), (1usize, r_alias)] {
+                let readers = readers.clone();
                 let sb = start_barrier.clone();
                 let rd = read_done.clone();
                 let rc = read_complete.clone();
@@ -378,7 +380,6 @@ fn l2b_concurrent_dup_alias_read_write_close_and_ancillary_faults() {
                     loop {
                         let prev = rd.load(Ordering::Acquire);
                         if prev >= TOTAL_BYTES_PER_CONN {
-                            rc.store(true, Ordering::Release);
                             break;
                         }
                         let n = recv(rfd, buf.as_mut_ptr().cast(), buf.len(), MSG_DONTWAIT);
@@ -399,9 +400,12 @@ fn l2b_concurrent_dup_alias_read_write_close_and_ancillary_faults() {
                         let now_total = rd.fetch_add(n as usize, Ordering::AcqRel) + n as usize;
                         assert!(now_total <= TOTAL_BYTES_PER_CONN, "over-read on conn {idx}: {now_total}");
                         if now_total == TOTAL_BYTES_PER_CONN {
-                            rc.store(true, Ordering::Release);
                             break;
                         }
+                    }
+                    // The other reader may still be between the count check and recv on r_alias.
+                    if readers.wait().is_leader() {
+                        rc.store(true, Ordering::Release);
                     }
                     r.log("reader", format!("conn={idx} r={r_idx} done"));
                 }));
