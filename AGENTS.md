@@ -19,11 +19,10 @@ A change is done when it violates no RFC and the existing tests pass; behaviour 
 - `cargo nextest run --workspace --cargo-profile test-release`
 - `cargo clippy --workspace --lib -- -D clippy::debug_assert_with_mut_call`
 - `cargo nextest run -p ntcp-io-dpdk --features test-pmd --cargo-profile test-release`
+- `python3 duvet/check_annotation_inventory.py --generate`
 - when `ntcp-socket` or wire behaviour changes: `crates/adapters/ntcp-socket/tests/run.py --cargo-profile test-release` and `integration/rfc_host/run.py --require-netns --cargo-profile test-release`
 
 Report raw totals, with skips and failures that existed before listed separately. Don't add twin-connection tests, shadow comparisons or debug checks that recompute the old path, unless they are the cheapest way to find a real bug.
 
 ## Releases
-- One designated owner handles ntcp in `#netstackbench`: pushes, acceptance records and the revisions that Stackbench and xylem pin.
-- Stackbench and xylem move to a newer ntcp when a batch is worth it, not at every commit. A results table keeps one server and one client revision throughout, unless it compares revisions on purpose.
-- Fix regressions forward instead of rolling back. Measure performance on the latest master from time to time, not per commit, and bisect only after a regression.
+- Measure performance on the latest master from time to time, not per commit, and bisect only after a regression.
