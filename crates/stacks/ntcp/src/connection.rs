@@ -1330,6 +1330,7 @@ pub(crate) struct ConnectionCold {
     receive_ip_payload_limit: u16,
     initial_window: InitialWindow,
     pmtud_policy: Option<crate::PmtudPolicy>,
+    zero_window_timeouts: u32,
     route_advice_pending: bool,
     send_ptb_charged: u32,
     pub(crate) loss_events: crate::LossCounters,
@@ -2197,7 +2198,7 @@ impl Connection {
                 challenge_ack_start: None, challenge_ack_sent: 0, refused_quiet_until: 0, rcv_up: None, local_resource: None,
                 last_pmtu_output: None, last_pmtu_deferred: false, last_discovery: None, reserved_ledger: None,
                 reserved_retransmit_counts: None, user_mss: config.user_mss, config_mss: config.mss,
-                receive_ip_payload_limit, initial_window, pmtud_policy, route_advice_pending: false,
+                receive_ip_payload_limit, initial_window, pmtud_policy, zero_window_timeouts: 0, route_advice_pending: false,
                 send_ptb_charged: 0, loss_events: crate::LossCounters::default(), total_retrans: 0,
                 receive_events: crate::memory::ReceiveMemoryEvents::default(),
                 #[cfg(feature = "arrival-log")]
@@ -15027,6 +15028,9 @@ impl Connection {
         //# A new state variable MAX.SND.WND is defined as the largest window that the local sender has ever received from its peer. This window may be scaled to a value larger than 65,535 bytes ([RFC1323]).
         self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
         if blocked_before_or_after {
+            if window == 0 {
+                self.cold.zero_window_timeouts = self.consecutive_timeouts;
+            }
             // Once the FIN is acknowledged, a window update cannot extend the wait for the peer's FIN.
             if self.state != State::FinWait2 {
                 self.progress_at = self.now;
@@ -15542,7 +15546,10 @@ impl Connection {
             self.cold.local_resource = None;
             self.has_local_resource = false;
         }
-        self.consecutive_timeouts = 0;
+        if self.consecutive_timeouts != 0 {
+            self.consecutive_timeouts = 0;
+            self.cold.zero_window_timeouts = 0;
+        }
         self.retx_pending = false;
         let mut startup_rtt = None;
         if let Some((end, sent)) = self.sample
@@ -21994,7 +22001,12 @@ impl Connection {
             let cooldown = self.pmtu_cooldown();
             let (window, mss) = (self.congestion.cwnd(), self.mss);
             if let Some(p) = &mut self.cold.pmtud {
-                p.timeout(now, self.snd_una, self.consecutive_timeouts, cooldown);
+                p.timeout(
+                    now,
+                    self.snd_una,
+                    self.consecutive_timeouts - self.cold.zero_window_timeouts,
+                    cooldown,
+                );
                 self.observe_pmtud_results();
                 self.refresh_path_mss();
             }
@@ -23335,6 +23347,7 @@ impl Connection {
             self.initial_pacing_open = false;
             self.send_backpressured = false;
             self.consecutive_timeouts = 0;
+            self.cold.zero_window_timeouts = 0;
             if tx_crossed {
                 self.no_iss_check = true;
             } else {

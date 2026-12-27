@@ -560,7 +560,7 @@ fn pmtud_real_probe_ack_restore_failed_encode_and_periodic_retry() {
 //# lower bound of 68 bytes for IPv4 and 1280 bytes for IPv6.
 //= https://www.rfc-editor.org/rfc/rfc4821#section-7.7
 //= type=test
-//= reason=R1 uses third consecutive data RTO; earlier RTOs preserve PMTU, later ones halve to family floor while cwnd follows normal timeout response.
+//= reason=R1 uses third consecutive data RTO; earlier RTOs preserve PMTU, later ones halve to family floor while cwnd follows normal timeout response. User decision 2026-12-27: After the peer announces a window of 0, only the timeouts since then count for the black hole. This deviates from the RECOMMENDED action in this one case: a window of 0 shows that the peer is there and answers. A black hole is found at the third timeout in a row without another window of 0.
 //# Under all conditions, a full-stop timeout (also known as a "persistent timeout" in other
 //# documents) SHOULD be taken as an indication of some significantly disruptive event in
 //# the network, such as a router failure or a routing change to a path with a smaller MTU.
@@ -1111,4 +1111,70 @@ fn ipv6_extension_header_send_ip_payload_limit_and_probe_ceilings() {
     tp.set_ip_header_len(104);
     assert!(tp.path_payload_limit() <= 1280);
     assert_eq!(tp.path_bound(1500), 1280);
+}
+
+fn ack_wnd(a: &mut Connection, now: u64, end: Seq, window: u16) {
+    let (t, mut out, mut ts) = (reverse(a.tuple), [0; 64], [1, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let opts: &[u8] = if a.timestamps { ts[4..8].copy_from_slice(&(now as u32).to_be_bytes()); ts[8..12].copy_from_slice(&a.timestamp_value(a.last_sent).to_be_bytes()); &ts } else { &[] };
+    let n = wire::encode(ip(t), Header { source_port: t.local.port(), destination_port: t.remote.port(), sequence: a.receive.next().0, acknowledgment: end.0, flags: ACK, ae: false, window, urgent_pointer: 0 }, opts, &[], &mut out).unwrap();
+    a.input(now, &wire::parse(ip(t), &out[..n]).unwrap()).unwrap();
+}
+
+#[test]
+fn pmtud_zero_window_peer_does_not_trigger_black_hole() {
+    let (mut a, _) = family_pair(cfg(1500), true, 0);
+    let (una, small) = (a.snd_una, (2048u32 >> a.peer_scale).max(1) as u16);
+    a.write(&[7; 4096]).unwrap();
+    ack_wnd(&mut a, 35, una, small);
+    assert_eq!(wp(&mut a, 40).len(), 1500);
+    ack_wnd(&mut a, 41, una, 0);
+    ack_wnd(&mut a, 42, una, small);
+    for count in 1..=6 {
+        let expiry = a.loss_timer.unwrap().1;
+        a.timeout(expiry).unwrap();
+        assert_eq!((a.consecutive_timeouts, a.path_mtu_info().unwrap().current_mtu, a.mss, a.state()), (count, 1500, 1448, State::Established));
+        let retry = wp(&mut a, expiry);
+        assert_eq!((wire_seg(&retry).header.sequence, retry.len()), (una.0, 1500));
+        ack_wnd(&mut a, expiry + 1, una, 0);
+        ack_wnd(&mut a, expiry + 2, una, small);
+    }
+}
+
+#[test]
+fn pmtud_black_hole_after_zero_window_still_falls_back() {
+    for prior in [0u32, 2] {
+        let (mut a, _) = family_pair(cfg(1500), true, 0);
+        let (una, open) = (a.snd_una, (65_535u32 >> a.peer_scale) as u16);
+        a.write(&[7; 4096]).unwrap();
+        assert_eq!(wp(&mut a, 40).len(), 1500);
+        let mut now = 40;
+        for count in 1..=prior {
+            now = a.loss_timer.unwrap().1;
+            a.timeout(now).unwrap();
+            assert_eq!((a.consecutive_timeouts, a.path_mtu_info().unwrap().current_mtu), (count, 1500));
+            assert_eq!(wp(&mut a, now).len(), 1500);
+        }
+        ack_wnd(&mut a, now + 1, una, 0);
+        ack_wnd(&mut a, now + 2, una, open);
+        for since_zero in 1..=4 {
+            now = a.loss_timer.unwrap().1;
+            a.timeout(now).unwrap();
+            let exp = match since_zero { 1 | 2 => 1500, 3 => 1024, _ => 512 };
+            assert_eq!((a.consecutive_timeouts, a.path_mtu_info().unwrap().current_mtu, a.state()), (prior + since_zero, exp, State::Established));
+            assert!(wp(&mut a, now).len() <= exp as usize);
+        }
+        // Progress resets both timeout counts, so a later black hole still hits R1 at timeout 3.
+        let end = a.snd_nxt;
+        ack(&mut a, now + 1, end);
+        assert_eq!(a.consecutive_timeouts, 0);
+        a.write(&[8; 4096]).unwrap();
+        assert!(wp(&mut a, now + 2).len() <= 512);
+        for count in 1..=3 {
+            now = a.loss_timer.unwrap().1;
+            a.timeout(now).unwrap();
+            let exp = if count < 3 { 512 } else { 1024 };
+            assert_eq!((a.consecutive_timeouts, a.path_mtu_info().unwrap().current_mtu), (count, exp));
+            if count < 3 { assert!(wp(&mut a, now).len() <= exp as usize); }
+        }
+    }
 }

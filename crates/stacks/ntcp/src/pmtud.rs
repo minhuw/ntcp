@@ -1215,7 +1215,7 @@ impl DiscoveryState {
     }
 
     //= https://www.rfc-editor.org/rfc/rfc4821#section-7.7
-    //= reason=R1 uses third consecutive data RTO; earlier RTOs preserve PMTU, later ones halve to family floor while cwnd follows normal timeout response.
+    //= reason=R1 uses third consecutive data RTO; earlier RTOs preserve PMTU, later ones halve to family floor while cwnd follows normal timeout response. User decision 2026-12-27: After the peer announces a window of 0, only the timeouts since then count for the black hole. This deviates from the RECOMMENDED action in this one case: a window of 0 shows that the peer is there and answers. A black hole is found at the third timeout in a row without another window of 0.
     //# Under all conditions, a full-stop timeout (also known as a "persistent timeout" in
     //# other documents) SHOULD be taken as an indication of some significantly disruptive
     //# event in the network, such as a router failure or a routing change to a path with a
