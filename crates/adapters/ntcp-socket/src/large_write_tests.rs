@@ -12,6 +12,30 @@ pub(super) fn advance(a: &mut Owner, b: &mut Owner) { pump(a, b); b.advance_cloc
 fn zc_ranges(o: &Owner, id: u64) -> Vec<(u32, u32)> { o.sockets[&id].completions.iter().filter_map(Completion::range).collect() }
 
 #[test]
+fn a_partial_send_leaves_the_reset_for_poll_and_so_error() {
+    let bytes = vec![7u8; BYTES + 1];
+    for (fin, error) in [(false, ECONNRESET), (true, EPIPE)] {
+        let (mut a, mut b, c, srv, _) = pair();
+        if fin {
+            b.execute(srv, Op::Shutdown(SHUT_WR)).unwrap();
+            pump(&mut a, &mut b);
+        }
+        let (mut req, rx) = logical_request(&mut a, c, Op::Send(vec![(bytes.as_ptr() as usize, bytes.len())], 0));
+        assert!(!a.service(&mut req));
+        let accepted = req.send.as_ref().unwrap().accepted;
+        assert!(accepted > 0 && accepted < bytes.len());
+        b.endpoint.abort(cid_of(&b, srv)).unwrap();
+        pump(&mut a, &mut b);
+        assert!(a.service(&mut req));
+        assert_eq!(rx.recv().unwrap().unwrap().value as usize, accepted);
+        assert_ne!(a.execute(c, Op::Ready).unwrap().value & EPOLLERR, 0);
+        assert_eq!(a.execute(c, Op::Get(SOL_SOCKET, SO_ERROR)).unwrap().value, error);
+        assert_eq!(a.execute(c, Op::Ready).unwrap().value & EPOLLERR, 0);
+        assert_eq!(a.execute(c, Op::Write(vec![1])).unwrap_err(), EPIPE);
+    }
+}
+
+#[test]
 fn logical_large_iov_partial_timeout_and_nonblock_override() {
     let (mut a, mut b, c, srv, _) = pair();
     a.execute(c, Op::Set(SOL_SOCKET, SO_SNDBUF, 1000)).unwrap(); a.execute(c, Op::Set(SOL_SOCKET, SO_ZEROCOPY, 1)).unwrap();

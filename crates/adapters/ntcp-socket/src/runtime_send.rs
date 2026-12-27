@@ -233,7 +233,7 @@ impl Owner {
                 s.zc_next = s.zc_next.wrapping_add(1);
             }
         }
-        let cid = self.send_state(id)?;
+        let cid = self.send_state(id, send.accepted)?;
         let remaining = send.total - send.accepted;
         if remaining == 0 { return Ok(()); }
         let room = self.socket_send_room(id, cid)?;
@@ -388,7 +388,7 @@ impl Owner {
                 None => Ok(0),
             };
         }
-        let cid = self.send_state(id)?;
+        let cid = self.send_state(id, 0)?;
         let bits = self.sockets[&id].timestamps.options.flags;
         self.reserve_send_completion(id, true, false, bits, false)?;
         let mut source_error = None;

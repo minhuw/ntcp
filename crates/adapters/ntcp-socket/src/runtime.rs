@@ -1812,10 +1812,13 @@ impl Owner {
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2
     //# However, if a SEND is attempted before the remote socket becomes
     //# specified, an error will be returned.
-    fn send_state(&mut self, id: u64) -> Result<ConnectionId> {
+    fn send_state(&mut self, id: u64, accepted: usize) -> Result<ConnectionId> {
         let s = self.sockets.get_mut(&id).ok_or(EBADF)?;
         let Handle::Connection(cid) = s.handle else { return Err(EPIPE) };
-        if s.error != 0 { return Err(core::mem::take(&mut s.error)); }
+        if s.error != 0 {
+            // A partial send returns its byte count. Leave the error for the next caller.
+            return Err(if accepted == 0 { core::mem::take(&mut s.error) } else { s.error });
+        }
         let state = self.endpoint.state(cid).map_err(engine)?;
         if s.write_shutdown || matches!(state, State::Closed | State::TimeWait) { return Err(EPIPE); }
         if state == State::SynSent || (state == State::SynReceived && !s.connected) { return Err(EAGAIN); }
@@ -1824,7 +1827,7 @@ impl Owner {
     #[cfg(test)]
     fn write_timestamp(&mut self, id: u64, bytes: Vec<u8>, flags: i32, override_flags: Option<u32>) -> Result<i32> {
         if let Some(f) = override_flags { self.sockets.get(&id).ok_or(EBADF)?.timestamps.options.per_send(f)?; }
-        let cid = self.send_state(id)?;
+        let cid = self.send_state(id, 0)?;
         if bytes.is_empty() { return Ok(0); }
         let completion = self.reserve_completion(id, true, flags, override_flags)?;
         let n = self.timestamp_write(id, cid, &bytes, flags, override_flags)?;

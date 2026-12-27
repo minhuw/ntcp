@@ -3506,7 +3506,7 @@
       "reason": "At Endpoint, passive listens return ListenerId (distinct type from ConnectionId, preventing write() before a peer binds); at ntcp-socket, Owner::send_state rejects Handle::Listener and Handle::Fresh with EPIPE, verified across send/sendmsg/write on unbound, bound, and listening sockets in unconnected_stream_send_errno_payload_and_sigpipe_match_native.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.1.2",
       "evidence": [
-        "crates/adapters/ntcp-socket/src/runtime.rs::fn send_state(&mut self, id: u64) -> Result<ConnectionId> {",
+        "crates/adapters/ntcp-socket/src/runtime.rs::fn send_state(&mut self, id: u64, accepted: usize) -> Result<ConnectionId> {",
         "crates/adapters/ntcp-socket/src/abi_tests.rs::fn unconnected_stream_send_errno_payload_and_sigpipe_match_native() {"
       ]
     },
