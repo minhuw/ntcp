@@ -3824,7 +3824,6 @@ impl<P: PacketIo> Network<P> {
             if slot_active {
                 self.move_active_fast_rx_to_pending(conn_slot)?;
             }
-            self.fast_path.as_deref_mut().unwrap().mark_burst_conn_done(conn_slot);
             self.flush_fast_conn_meta(conn_slot);
         }
 
@@ -3946,6 +3945,8 @@ impl<P: PacketIo> Network<P> {
                     }
                 }
                 if let Some(conn_slot) = conn_slot_opt {
+                    // Until the hand-over succeeds, the burst still owns any ACK it has yet to arm.
+                    fast_path.mark_burst_conn_done(conn_slot);
                     fast_path.clear_long_read(conn_slot);
                 }
                 if was_parked {
@@ -5029,7 +5030,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Queues the ACKs whose delay has run out in `pending_imm_acks`; their connections stay fast.
-    /// One that the stack has parked goes along: the drain hands it over, which sends its ACK.
+    /// The drain also handles connections the stack has parked.
     #[cold]
     #[inline(never)]
     fn queue_due_fast_path_delacks(&mut self, now: Instant) {
@@ -7649,7 +7650,7 @@ impl<P: PacketIo> Network<P> {
             let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot) else {
                 continue;
             };
-            // One that the stack has parked meanwhile is handed over by the drain, which sends its ACK.
+            // The drain also handles connections the stack has parked meanwhile.
             let parked = self.endpoint.fast_path_slot_sync_pending(core_slot);
             if !(hot.fast_ok() || parked) || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0 {
                 continue;
@@ -7674,8 +7675,8 @@ impl<P: PacketIo> Network<P> {
 
     /// Drain up to `max_tx` deferred fast-path immediate pure ACKs from
     /// `pending_imm_acks`. Entries whose ACK and window a reply has carried since are dropped without
-    /// consuming budget. A connection that has left meanwhile, or is parked, is handed over, and the
-    /// stack sends what is due.
+    /// consuming budget. If the stack cannot take the flights, we still own the ACK and can send it
+    /// without buffer memory. The usual commit clears the debt before the eventual hand-over.
     #[cold]
     #[inline(never)]
     fn drain_pending_imm_acks_budgeted(&mut self, max_tx: usize) -> Result<usize> {
@@ -7699,15 +7700,29 @@ impl<P: PacketIo> Network<P> {
             if !cmeta.active {
                 continue;
             }
-            let Some(hot) = self.endpoint.fast_path_slot_hot_if_ok(core_slot) else {
+            if let Some(hot) = self.endpoint.fast_path_slot_hot_if_ok(core_slot) {
+                if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0
+                    && !self.fast_path_window_update_due(cmeta.conn_slot as usize, core_slot, cmeta.generation)
+                {
+                    continue;
+                }
+            } else {
                 let _ = self.sync_conn_fast_state_to_cold_at(core_slot, self.now)?;
                 self.endpoint.fast_path_update_window_after_exit(core_slot);
-                continue;
-            };
-            if (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0
-                && !self.fast_path_window_update_due(cmeta.conn_slot as usize, core_slot, cmeta.generation)
-            {
-                continue;
+                let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot) else { continue };
+                // A read can also queue a parked connection just to update its window.
+                if !(hot.fast_ok() || self.endpoint.fast_path_slot_sync_pending(core_slot))
+                    || hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING == 0
+                    || self.fast_path.as_ref().unwrap().conn_delack_slot[core_slot as usize] != FAST_PATH_NONE_U16
+                {
+                    continue;
+                }
+                if (hot.neigh_id == FAST_PATH_NONE_U16 || self.host.fast_path_egress_table().is_none())
+                    && let Some(core) = self.endpoint.fast_path_connection_id(core_slot)
+                {
+                    let _ = self.prepare_fast_path_egress_for_grad(core, core_slot as usize);
+                }
+                self.fast_path.as_deref_mut().unwrap().egress_valid = self.host.fast_path_egress_table().is_some();
             }
             if self.emit_one_fast_pure_ack(
                 cmeta.conn_slot as usize,

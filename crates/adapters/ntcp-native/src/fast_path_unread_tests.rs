@@ -343,6 +343,102 @@ fn an_ack_owed_when_the_stack_parks_a_connection_is_sent_in_time() {
     }
 }
 
+/// The server's flight crosses one or more small requests. Its application does nothing, the
+/// client sends nothing else and the server runs out of buffer memory before the ACK can leave.
+#[test]
+fn a_parked_ack_needs_no_buffer_memory() {
+    let mut late = Vec::new();
+    for segments in [1, 2, 4] {
+        let mut h = pair(false, true, 7_340 + segments as u16);
+        let slot = h.server_core_slot();
+        reply(&mut h, &[5; 1_000]);
+        h.to_client.borrow_mut().clear();
+        let arrival = h.tick(10);
+        for _ in 0..segments {
+            h.client.write_turn(h.c, &[7; 42], true, || arrival).unwrap();
+        }
+        assert_eq!(h.to_server.borrow().len(), segments);
+        // Two or more would normally be acknowledged even before memory runs out.
+        let budget = if segments == 1 { BUDGET } else { WorkBudget::new(64, 0, 64, 64) };
+        h.server.drive_step(arrival, budget);
+        assert!(h.server_fast_ok() && sent_by_server(&h).is_empty());
+        let hot = *h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+        assert!(hot.has_flight() && hot.hot_flags & ntcp::FAST_PATH_FLAG_ACK_PENDING != 0);
+        let limit = h.server.config.tcp.max_buffer_bytes;
+        h.server.endpoint.set_embedding_charge(limit - h.server.endpoint.buffer_bytes());
+        let due = arrival + us_to_ticks(&h.server, DELACK_US);
+        while h.now < due && sent_by_server(&h).is_empty() {
+            h.now = h.server.next_deadline().map_or(due, |at| at.clamp(h.now + 1, due));
+            h.server.drive_step(h.now, BUDGET);
+        }
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+        if sent_by_server(&h).is_empty() {
+            late.push(segments);
+            continue;
+        }
+        assert_eq!(sent_by_server(&h), [(hot.rcv_nxt, 0)]);
+        assert_eq!(&h.to_client.borrow()[0][38..42], &hot.snd_nxt.to_be_bytes());
+    }
+    assert!(late.is_empty(), "no ACK by the delay for {late:?} segments");
+}
+
+#[test]
+fn a_parked_ack_is_not_repeated_after_handover() {
+    let mut h = pair(false, true, 7_345);
+    let slot = h.server_core_slot();
+    reply(&mut h, &[5; 1_000]);
+    h.to_client.borrow_mut().clear();
+    unread_request(&mut h, &[7; 42]);
+    let limit = h.server.config.tcp.max_buffer_bytes;
+    h.server.endpoint.set_embedding_charge(limit - h.server.endpoint.buffer_bytes());
+    // Here the hand-over starts before the end of the burst deals with the ACK.
+    assert!(matches!(h.server.set_nodelay(h.s, true), Err(Error::NoMemory)));
+    let charged = h.server.endpoint.buffer_bytes();
+    let due = h.tick(DELACK_US);
+    h.server.drive_step(due, BUDGET);
+    assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+    assert_eq!(h.server.endpoint.buffer_bytes(), charged);
+    let ack = h.server.endpoint.fast_path_slot_hot(slot).unwrap().rcv_nxt;
+    assert_eq!(sent_by_server(&h), [(ack, 0)]);
+
+    h.server.endpoint.set_embedding_charge(0);
+    for _ in 0..3 {
+        let now = h.tick(DELACK_US);
+        h.server.drive_step(now, BUDGET);
+    }
+    assert!(!h.server.endpoint.fast_path_slot_sync_pending(slot));
+    // A loss probe may repeat data. Only one pure ACK may leave.
+    assert_eq!(sent_by_server(&h).into_iter().filter(|&(_, len)| len == 0).count(), 1);
+}
+
+#[test]
+fn a_parked_ack_uses_the_new_next_hop() {
+    for serviced in [false, true] {
+        let mut h = pair(false, true, 7_346);
+        let slot = h.server_core_slot();
+        reply(&mut h, &[5; 1_000]);
+        h.to_client.borrow_mut().clear();
+        unread_request(&mut h, &[7; 42]);
+        let due = h.now + us_to_ticks(&h.server, DELACK_US);
+        let limit = h.server.config.tcp.max_buffer_bytes;
+        h.server.endpoint.set_embedding_charge(limit - h.server.endpoint.buffer_bytes());
+        let now = h.tick(100);
+        h.server.drive_step(now, BUDGET);
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+        let mac = [2, 0, 0, 0, 0, 0x33];
+        h.server.host.set_link_ethernet_macs(h.server.ingress.link(), crate::test_support::SERVER_MAC, Some(mac)).unwrap();
+        if serviced {
+            let now = h.tick(100);
+            h.server.drive_step(now, BUDGET);
+        }
+        assert!(sent_by_server(&h).is_empty());
+        h.server.drive_step(due, BUDGET);
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+        assert_eq!(sent_by_server(&h).len(), 1, "serviced {serviced}");
+        assert_eq!(&h.to_client.borrow()[0][..6], &mac);
+    }
+}
+
 #[test]
 fn closing_with_unread_data_resets() {
     // RFC 9293, SHLD-3, as on the general path.

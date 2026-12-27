@@ -1957,6 +1957,7 @@ impl Endpoint {
         )
     }
 
+    /// A parked connection still owns its ACK. An egress refresh updates only its cold record.
     #[inline]
     pub fn fast_path_tx_pure_ack_prepare_pipelined(
         &self,
@@ -1969,14 +1970,20 @@ impl Endpoint {
     ) -> Result<FastPathPipeAckPrepared, FastPathTxFallbackReason> {
         let idx = slot as usize;
         let Some(hot) = self.hot_fast_path.get(idx) else { return Err(FastPathTxFallbackReason::SlotNotFast); };
-        if !hot.fast_ok() { return Err(FastPathTxFallbackReason::SlotNotFast); }
-        if hot.neigh_id == FAST_PATH_NONE_U16 { return Err(FastPathTxFallbackReason::NoEgress); }
+        let neigh_id = if hot.fast_ok() {
+            hot.neigh_id
+        } else if self.fast_path_slot_sync_pending(slot) {
+            self.fast_path_cold_meta[idx].neigh_id.unwrap_or(FAST_PATH_NONE_U16)
+        } else {
+            return Err(FastPathTxFallbackReason::SlotNotFast);
+        };
+        if neigh_id == FAST_PATH_NONE_U16 { return Err(FastPathTxFallbackReason::NoEgress); }
         let (adv_wnd, next_deficit_u32) = self.fast_path_adv_window(idx, hot, unread_rx_truesize, unread_rx_segs);
         let tcp_header_len = fast_tcp_hdr_len(hot.hot_flags);
         let csum = fold_pseudo_with_len(hot.pseudo_sum, u16::from(tcp_header_len));
         encode_fast_tcp_hdr(hot, hot.snd_nxt, wire::ACK, adv_wnd, csum, burst_ts_tick, tcp_hdr_out);
         Ok(FastPathPipeAckPrepared {
-            tcp_header_len, neigh_id: hot.neigh_id, ipv4_dst_be: hot.ipv4_dst, seq: hot.snd_nxt,
+            tcp_header_len, neigh_id, ipv4_dst_be: hot.ipv4_dst, seq: hot.snd_nxt,
             in_flight_segs: pipe_slot_in_flight(hot), slot, burst_now_us, ack: hot.rcv_nxt, next_deficit_u32,
         })
     }
@@ -1984,8 +1991,9 @@ impl Endpoint {
     #[inline]
     pub fn fast_path_tx_pure_ack_commit_pipelined(&mut self, prepared: FastPathPipeAckPrepared) -> FastPathPipeTxOutcome {
         let idx = prepared.slot as usize;
+        debug_assert!(self.hot_fast_path[idx].fast_ok() || self.fast_path_slot_sync_pending(prepared.slot));
         let hot = &mut self.hot_fast_path[idx];
-        debug_assert!(hot.fast_ok() && hot.rcv_nxt == prepared.ack);
+        debug_assert!(hot.rcv_nxt == prepared.ack);
         let (hot_flags, multi_rx_was_set, single_rx_was_set) = (
             hot.hot_flags,
             pipe_slot_multi_rx(hot),
