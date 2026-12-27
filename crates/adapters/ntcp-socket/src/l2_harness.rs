@@ -80,7 +80,7 @@ impl Node {
 
     pub(super) fn ipv4(last: u8, clocks: Arc<VirtualClocks>) -> Self {
         let local = Ipv4Addr::new(10, 73, 0, last);
-        let mut cfg = SocketConfig::new("l2a", local);
+        let mut cfg = SocketConfig::new("l2a", local, 128 << 20);
         cfg.io.prefix = Some(24);
         cfg.io.egress_capacity = 8;
         cfg.tcp.connection.delayed_ack_us = 0;
@@ -371,13 +371,13 @@ pub(super) fn established_pair(
     cfg_a: impl FnOnce(&mut SocketConfig),
     cfg_b: impl FnOnce(&mut SocketConfig),
 ) -> (Node, Node, u64, u64, u64) {
-    let mut ca = SocketConfig::new("l2a", Ipv4Addr::new(10, 73, 0, 2));
+    let mut ca = SocketConfig::new("l2a", Ipv4Addr::new(10, 73, 0, 2), 128 << 20);
     ca.io.prefix = Some(24);
     ca.io.egress_capacity = 8;
     ca.tcp.connection.delayed_ack_us = 0;
     ca.tcp.connection.adaptive_ack = false;
     cfg_a(&mut ca);
-    let mut cb = SocketConfig::new("l2b", Ipv4Addr::new(10, 73, 0, 3));
+    let mut cb = SocketConfig::new("l2b", Ipv4Addr::new(10, 73, 0, 3), 128 << 20);
     cb.io.prefix = Some(24);
     cb.io.egress_capacity = 8;
     cb.tcp.connection.delayed_ack_us = 0;
@@ -411,7 +411,7 @@ pub(in crate::runtime) mod mock_net {
     }
 
     pub(in crate::runtime) fn profile_config(local: IpAddr, profile: NetProfile, max_connections: usize, egress_capacity: usize) -> SocketConfig {
-        let mut cfg = SocketConfig::new("mock-net", local);
+        let mut cfg = SocketConfig::new("mock-net", local, 128 << 20);
         cfg.io.prefix = Some(if local.is_ipv6() { 64 } else { 24 });
         cfg.io.egress_capacity = egress_capacity;
         cfg.io.gso = match profile {

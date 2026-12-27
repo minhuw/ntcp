@@ -30,7 +30,7 @@ const LISTEN_BACKLOG: usize = 1024;
 struct EchoConn { pending: VecDeque<u8>, eof_received: bool, closing: bool }
 
 fn network_config(args: &EchoArgs, mac: [u8; 6], mtu: u32, rx_timestamps: bool) -> NetworkConfig {
-    let mut cfg = NetworkConfig::new(IpAddr::V4(args.local_ip), mtu);
+    let mut cfg = NetworkConfig::new(IpAddr::V4(args.local_ip), mtu, args.buffer_bytes);
     cfg.tcp.connection.timebase = CallerTimebase { units_per_second: NANOS, ..CallerTimebase::default() };
     cfg.link = Link::Ethernet { local_mac: mac, next_hop: EthernetNextHop::Arp { prefix_len: args.prefix, gateway: args.gateway } };
     cfg.static_neighbors = args.neighbors.clone();
@@ -184,7 +184,8 @@ const USAGE: &str = "usage: iavf_echo --bdf <PCI BDF> --ip <A.B.C.D> \
 [--prefix <LEN>] [--gateway <A.B.C.D>] [--neighbor <IP=MAC>]... [--port <PORT>] \
 [--mtu <BYTES>] [--queues <N>] [--cpu <N>]... [--rss] [--tso] [--timestamps] \
 [--allow-noiommu] [--promiscuous] [--no-checksum-offload] [--require-hugepages] \
-[--in-place-tx | --no-in-place-tx] [--duration <SECS>]";
+[--in-place-tx | --no-in-place-tx] [--duration <SECS>] \
+[--buffer-bytes <PER QUEUE, 268435456>]";
 
 struct Args {
     common: EchoArgs,

@@ -3,10 +3,13 @@ use super::*;
 use crate::test_support::run_child;
 use crate::{ChildTest, TestDir};
 
-const BASE: &str = "io.interface=ntcp0\nio.address=10.73.0.2\n";
+const BASE: &str = "io.interface=ntcp0\nio.address=10.73.0.2\ntcp.mem=67108864 89478485 134217728\n";
+const MEM: &str = "tcp.mem=67108864 89478485 134217728\n";
 const UNMANAGED: &str = "socket.fast_open_managed_keys=false\n";
 const HOUR: u64 = 3_600_000_000;
 
+/// What a file with `MEM` and nothing else about TCP gives.
+fn with_mem(address: &str) -> SocketConfig { let mut c = SocketConfig::new("ntcp0", address.parse::<IpAddr>().unwrap(), 128 << 20); (c.tcp.buffer_low_bytes, c.tcp.buffer_pressure_bytes) = (Some(64 << 20), Some((128 << 20) * 2 / 3)); c }
 fn ok(s: &str) -> SocketConfig { SocketConfig::parse(&format!("{BASE}{s}")).unwrap() }
 fn reject(base: &str, cases: &[&str]) { for c in cases { assert!(SocketConfig::parse(&format!("{base}{c}\n")).is_err(), "{c}"); } }
 fn reject_vals(base: &str, key: &str, vals: &[&str]) { for v in vals { assert!(SocketConfig::parse(&format!("{base}{key}={v}\n")).is_err(), "{key}={v}"); } }
@@ -79,10 +82,10 @@ fn fast_open_cookie_lifetime_and_key_leases() {
 #[test]
 fn parser_defaults_options_limits_and_typed_validation() {
     let base = ok("");
-    assert_eq!(format!("{base:?}"), format!("{:?}", SocketConfig::new("ntcp0", "10.73.0.2".parse::<IpAddr>().unwrap())));
-    let base_v6 = SocketConfig::parse("io.interface=ntcp0\nio.address=2001:db8::1\n").unwrap();
+    assert_eq!(format!("{base:?}"), format!("{:?}", with_mem("10.73.0.2")));
+    let base_v6 = SocketConfig::parse(&format!("io.interface=ntcp0\nio.address=2001:db8::1\n{MEM}")).unwrap();
     assert_eq!(base_v6.tcp.connection.send_ip_payload_limit, 1460);
-    assert_eq!(format!("{base_v6:?}"), format!("{:?}", SocketConfig::new("ntcp0", "2001:db8::1".parse::<IpAddr>().unwrap())));
+    assert_eq!(format!("{base_v6:?}"), format!("{:?}", with_mem("2001:db8::1")));
     assert_eq!(SocketConfig::parse(&format!(" # comment\n\n {BASE}io.prefix = 24\n")).unwrap().io.prefix, Some(24));
     assert_eq!((base.tcp.max_connections, base.tcp.max_listeners, base.tcp.max_buffer_bytes, base.io.egress_capacity, base.io.output_reservation_timeout_ms, base.socket.notsent_lowat, base.socket.fast_open_client_enabled, base.socket.fast_open_client_policy), (512, 512, 128 * 1024 * 1024, 32, 1000, u32::MAX, true, ntcp::FastOpenClientPolicy::RequireCookie));
     assert_eq!(
@@ -157,14 +160,16 @@ fn parser_defaults_options_limits_and_typed_validation() {
     assert_eq!(ok("tcp.syn_cookies=off\n").tcp.syn_cookies, ntcp::SynCookies::Off);
     assert_eq!(ok("tcp.syn_cookies=overflow\n").tcp.syn_cookies, ntcp::SynCookies::Overflow);
     assert_eq!(ok("tcp.syn_cookies=always\n").tcp.syn_cookies, ntcp::SynCookies::Always);
-    let paced = ok("io.backend=af-packet\nio.next_hop_mac=02:00:00:00:00:01\nio.receive_aggregation=true\nio.gso_max_bytes=65536\nio.gso_max_segments=16\ntcp.pacing=true\ntcp.pacing_gain_percent=150\ntcp.pacing_max_bytes_per_second=18446744073709551615\ntcp.pacing_burst_segments=3\ntcp.pacing_initial_window_burst=false\ntcp.max_connections=20000\ntcp.max_listeners=1024\ntcp.timer_wheel=custom:2000,128,10\ntcp.wmem=4096 16384 4194304\ntcp.rmem=4096\t131072  33554432\ntcp.mem=1000 2000 3000000\ntcp.advertised_mss=600\nsocket.notsent_lowat=4000\nsocket.fast_open_client_enabled=false\nsocket.fast_open_client_policy=application-protected\n");
+    let own_mem = BASE.strip_suffix(MEM).unwrap();
+    let paced = SocketConfig::parse(&format!("{own_mem}{}", "io.backend=af-packet\nio.next_hop_mac=02:00:00:00:00:01\nio.receive_aggregation=true\nio.gso_max_bytes=65536\nio.gso_max_segments=16\ntcp.pacing=true\ntcp.pacing_gain_percent=150\ntcp.pacing_max_bytes_per_second=18446744073709551615\ntcp.pacing_burst_segments=3\ntcp.pacing_initial_window_burst=false\ntcp.max_connections=20000\ntcp.max_listeners=1024\ntcp.timer_wheel=custom:2000,128,10\ntcp.wmem=4096 16384 4194304\ntcp.rmem=4096\t131072  33554432\ntcp.mem=1000 2000 3000000\ntcp.advertised_mss=600\nsocket.notsent_lowat=4000\nsocket.fast_open_client_enabled=false\nsocket.fast_open_client_policy=application-protected\n")).unwrap();
     assert_eq!(paced.tcp.connection.pacing.unwrap(), ntcp::PacingConfig { rate_gain_percent: 150, max_bytes_per_second: Some(u64::MAX), max_burst_segments: 3, initial_window_burst: false });
     assert_eq!((paced.io.gso, paced.tcp.max_connections, paced.tcp.max_listeners, paced.tcp.timer_wheel, paced.tcp.connection.advertised_mss, paced.socket.notsent_lowat, paced.socket.fast_open_client_enabled, paced.socket.fast_open_client_policy, paced.tcp.buffers().to_string().as_str()), (Some(ntcp::GsoLimits { max_bytes: 65536, max_segments: 16 }), 20000, 1024, ntcp::TimerWheel::Custom { tick_ns: 2000, slots: 128, levels: 10 }, Some(600), 4000, false, ntcp::FastOpenClientPolicy::ApplicationProtected, "wmem=4096 16384 4194304 rmem=4096 131072 33554432 mem=1000 2000 3000000"));
     for en in ["true", "false"] { for s in [format!("tcp.pacing_gain_percent=150\ntcp.pacing={en}"), format!("tcp.pacing={en}\ntcp.pacing_gain_percent=150")] { assert_eq!(SocketConfig::parse(&format!("{BASE}{s}")).is_ok(), en == "true"); } }
     reject(BASE, &["unknown=x", "io.interface=other", "io.prefix=33", "tcp.pacing=1", "tcp.pacing_initial_window_burst=false", "tcp.pacing=true # inline", "[section]", "io.backend=native", "io.next_hop_mac=02:00:00:00:00:01", "io.backend=af-packet\nio.next_hop_mac=00:00:00:00:00:00", "io.backend=af-packet\nio.next_hop_mac=01:00:00:00:00:01", "tcp.pacing=true\ntcp.pacing_gain_percent=0", "tcp.pacing=true\ntcp.pacing_burst_segments=4294967295", "io.gso_max_bytes=65536", "io.gso_max_bytes=2\nio.gso_max_segments=3", "io.gso_max_bytes=65536\nio.gso_max_segments=1", "io.receive_aggregation=true", "backend=1", "notsent_lowat=4000", "socket.unknown=1", "tcp.rack=false", "tcp.sack=false", "tcp.delayed_ack_us=0"]);
-    for (k, vs) in [("io.output_reservation_timeout_ms", &["0", "-1", "4294967296", "1\nio.output_reservation_timeout_ms=2"][..]), ("io.egress_capacity", &["0", "-1", "18446744073709551615"]), ("socket.notsent_lowat", &["-1", "4294967296", "0\nsocket.notsent_lowat=1"]), ("socket.fast_open_client_enabled", &["1", "TRUE"]), ("socket.fast_open_client_policy", &["cookie-less", "unknown"]), ("tcp.timer_wheel", &["linux", "custom:1000,64", "custom:1000,48,12"]), ("tcp.wmem", &["4096 65536", "8192 4096 65536", "4096 65536 1073741824"]), ("tcp.rmem", &["4096 65536 1073725441"]), ("tcp.mem", &["1 2", "2000 2000 3000"]), ("tcp.advertised_mss", &["0", "65536", "600\ntcp.advertised_mss=700"]), ("tcp.congestion", &["bbr", "CUBIC"]), ("tcp.cubic_hystart", &["1"]), ("tcp.cubic_fast_convergence", &["yes"]), ("tcp.recovery", &["sack", "NewReno"]), ("tcp.initial_window", &["iw4", "10"]), ("tcp.sack", &["0"]), ("tcp.rack", &["1"]), ("tcp.tlp", &["0"]), ("tcp.prr", &["1"]), ("tcp.timestamps", &["1"]), ("tcp.adaptive_ack", &["1"]), ("tcp.delayed_ack_us", &["500000", "-1"]), ("tcp.ecn", &["true", "accecn-active", "none"]), ("tcp.abe", &["1", "yes"]), ("tcp.frto", &["0"]), ("tcp.dsack_undo", &["1"]), ("tcp.ratelimited_increase", &["0"]), ("tcp.rto_min_us", &["0", "60000001"]), ("tcp.time_wait_us", &["0", "-1"]), ("tcp.reuse_time_wait", &["1"]), ("tcp.syn_cookies", &["0", "1", "2", "on", "OVERFLOW"]), ("tcp.hop_limit", &["0", "256", "-1"])] { reject_vals(BASE, k, vs); }
-    reject("", &["io.interface=ntcp0", "io.address=10.73.0.2", "io.interface=ntcp0\nio.address=127.0.0.1", "io.interface=ntcp0\nio.address=224.0.0.1"]);
-    let invalid: &[fn(&mut SocketConfig)] = &[|c| c.tcp.connection.pacing = Some(ntcp::PacingConfig { max_burst_segments: u32::MAX, ..Default::default() }), |c| c.tcp.connection.timebase.units_per_second = 1_000_000_000, |c| c.tcp.connection.send_ip_payload_limit = 65516, |c| c.tcp.ipv4_options_enabled = true, |c| c.tcp.max_connections = 0, |c| c.tcp.max_listeners = 0, |c| c.tcp.preallocate_connections = 513, |c| { c.tcp.preallocate_connections = 1; c.tcp.max_buffer_bytes = 1; }, |c| c.tcp.connection.send_capacity = 0, |c| c.tcp.connection.rto_min_us = 0, |c| { c.tcp.connection.rack = false; c.tcp.connection.tlp = true; }, |c| { c.tcp.connection.ecn = false; c.tcp.connection.accecn = true; }, |c| c.tcp.dscp = 64, |c| c.tcp.hop_limit = 0, |c| c.tcp.connection.keepalive = Some(ntcp::KeepaliveConfig { idle_us: 1, ..Default::default() }), |c| c.tcp.connection.keepalive = Some(ntcp::KeepaliveConfig { send_garbage: true, ..Default::default() }), |c| c.io.output_reservation_timeout_ms = 0, |c| c.io.egress_capacity = 0, |c| c.io.gso = Some(ntcp::GsoLimits { max_bytes: 2, max_segments: 3 }), |c| c.tcp.connection.advertised_mss = Some(0)];
+    for (k, vs) in [("io.output_reservation_timeout_ms", &["0", "-1", "4294967296", "1\nio.output_reservation_timeout_ms=2"][..]), ("io.egress_capacity", &["0", "-1", "18446744073709551615"]), ("socket.notsent_lowat", &["-1", "4294967296", "0\nsocket.notsent_lowat=1"]), ("socket.fast_open_client_enabled", &["1", "TRUE"]), ("socket.fast_open_client_policy", &["cookie-less", "unknown"]), ("tcp.timer_wheel", &["linux", "custom:1000,64", "custom:1000,48,12"]), ("tcp.wmem", &["4096 65536", "8192 4096 65536", "4096 65536 1073741824"]), ("tcp.rmem", &["4096 65536 1073725441"]), ("tcp.advertised_mss", &["0", "65536", "600\ntcp.advertised_mss=700"]), ("tcp.congestion", &["bbr", "CUBIC"]), ("tcp.cubic_hystart", &["1"]), ("tcp.cubic_fast_convergence", &["yes"]), ("tcp.recovery", &["sack", "NewReno"]), ("tcp.initial_window", &["iw4", "10"]), ("tcp.sack", &["0"]), ("tcp.rack", &["1"]), ("tcp.tlp", &["0"]), ("tcp.prr", &["1"]), ("tcp.timestamps", &["1"]), ("tcp.adaptive_ack", &["1"]), ("tcp.delayed_ack_us", &["500000", "-1"]), ("tcp.ecn", &["true", "accecn-active", "none"]), ("tcp.abe", &["1", "yes"]), ("tcp.frto", &["0"]), ("tcp.dsack_undo", &["1"]), ("tcp.ratelimited_increase", &["0"]), ("tcp.rto_min_us", &["0", "60000001"]), ("tcp.time_wait_us", &["0", "-1"]), ("tcp.reuse_time_wait", &["1"]), ("tcp.syn_cookies", &["0", "1", "2", "on", "OVERFLOW"]), ("tcp.hop_limit", &["0", "256", "-1"])] { reject_vals(BASE, k, vs); }
+    reject_vals(own_mem, "tcp.mem", &["1 2", "2000 2000 3000"]);
+    reject(MEM, &["io.interface=ntcp0", "io.address=10.73.0.2", "io.interface=ntcp0\nio.address=127.0.0.1", "io.interface=ntcp0\nio.address=224.0.0.1"]);
+    let invalid: &[fn(&mut SocketConfig)] = &[|c| c.tcp.connection.pacing = Some(ntcp::PacingConfig { max_burst_segments: u32::MAX, ..Default::default() }), |c| c.tcp.connection.timebase.units_per_second = 1_000_000_000, |c| c.tcp.connection.send_ip_payload_limit = 65516, |c| c.tcp.ipv4_options_enabled = true, |c| c.tcp.max_connections = 0, |c| c.tcp.max_listeners = 0, |c| c.tcp.preallocate_connections = 513, |c| { let t = &mut c.tcp; (t.preallocate_connections, t.max_buffer_bytes, t.buffer_low_bytes, t.buffer_pressure_bytes) = (1, 1, None, None); }, |c| c.tcp.connection.send_capacity = 0, |c| c.tcp.connection.rto_min_us = 0, |c| { c.tcp.connection.rack = false; c.tcp.connection.tlp = true; }, |c| { c.tcp.connection.ecn = false; c.tcp.connection.accecn = true; }, |c| c.tcp.dscp = 64, |c| c.tcp.hop_limit = 0, |c| c.tcp.connection.keepalive = Some(ntcp::KeepaliveConfig { idle_us: 1, ..Default::default() }), |c| c.tcp.connection.keepalive = Some(ntcp::KeepaliveConfig { send_garbage: true, ..Default::default() }), |c| c.io.output_reservation_timeout_ms = 0, |c| c.io.egress_capacity = 0, |c| c.io.gso = Some(ntcp::GsoLimits { max_bytes: 2, max_segments: 3 }), |c| c.tcp.connection.advertised_mss = Some(0)];
     for mutate in invalid { let mut c = base.clone(); mutate(&mut c); assert!(c.validate().is_err(), "{c:?}"); }
 }
 
@@ -252,6 +257,75 @@ fn selection_subprocess() {
 }
 
 #[test]
+fn a_file_without_a_memory_limit_is_refused_by_name() {
+    let error = SocketConfig::parse("io.interface=ntcp0\nio.address=10.73.0.2\n").expect_err("no limit was given");
+    let (reason, new) = (error.to_string(), SocketConfig::new("ntcp0", Ipv4Addr::new(10, 73, 0, 2), 12_345).tcp);
+    assert!(error.kind() == io::ErrorKind::InvalidInput && new.max_buffer_bytes == 12_345);
+    let sizes = format!("({} MiB and {} MiB)", new.connection.receive_capacity_max >> 20, new.connection.send_capacity_max >> 20);
+    for part in ["tcp.mem", "tcp.rmem", "tcp.wmem", &sizes, &format!("({} if not set)", new.max_connections)] { assert!(reason.contains(part), "{part}: {reason}"); }
+}
+
+// The program behind the preload sees only the errno.
+#[test]
+fn a_refused_file_gives_its_reason_on_stderr_once() {
+    const CHILD: &str = "NTCP_CONFIG_REASON_CHILD";
+    if let Ok(refused) = std::env::var(CHILD) {
+        for _ in 0..2 {
+            if refused == "false" { assert_eq!(crate::ntcp_boundary_socket(libc::AF_INET, libc::SOCK_STREAM), 1); }
+            else { assert_eq!((unsafe { crate::socket(libc::AF_INET, libc::SOCK_STREAM, 0) }, crate::errno()), (-1, libc::EINVAL)); }
+        }
+        return;
+    }
+    let dir = TestDir::new(&format!("ntcp-config-reason-{}", std::process::id()));
+    let path = dir.join("config");
+    for (text, reason) in [(BASE.strip_suffix(MEM).unwrap(), Some(no_memory_limit())), (&format!("{BASE}unknown=x\n"), Some(invalid())), (BASE, None)] {
+        std::fs::write(&path, text).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "config::tests::a_refused_file_gives_its_reason_on_stderr_once", "--nocapture"])
+            .env(CHILD, reason.is_some().to_string()).env("NTCP_SOCKET_CONFIG", &path).output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        let lines: Vec<_> = stderr.lines().filter(|l| l.starts_with("ntcp: ")).map(String::from).collect();
+        assert_eq!(lines, Vec::from_iter(reason.map(|r| format!("ntcp: NTCP_SOCKET_CONFIG: {r}"))), "{text}");
+    }
+}
+
+#[test]
+fn a_stderr_that_takes_nothing_leaves_the_errno_and_the_program_alone() {
+    const CHILD: &str = "NTCP_CONFIG_STDERR_CHILD";
+    let Ok(stderr) = std::env::var(CHILD) else {
+        let dir = TestDir::new(&format!("ntcp-config-stderr-{}", std::process::id()));
+        let path = dir.join("config");
+        std::fs::write(&path, "invalid").unwrap();
+        for s in ["full device", "no reader", "no reader, SIGPIPE pending", "full pipe", "closed"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "config::tests::a_stderr_that_takes_nothing_leaves_the_errno_and_the_program_alone", "--nocapture"]);
+            assert!(cmd.env(CHILD, s).env("NTCP_SOCKET_CONFIG", &path).child_passed(), "{s}");
+        }
+        return;
+    };
+    let pending = stderr.ends_with("pending");
+    unsafe {
+        use libc::*;
+        // A write that blocks ends the child.
+        alarm(20);
+        let (mut pipe, full) = ([0i32; 2], std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap());
+        assert_eq!(syscall(SYS_pipe2, pipe.as_mut_ptr(), O_CLOEXEC), 0);
+        let end = if stderr == "full device" { std::os::fd::AsRawFd::as_raw_fd(&full) } else { pipe[1] };
+        if stderr == "full pipe" { assert_eq!((syscall(SYS_fcntl, end, F_SETPIPE_SZ, 4096), syscall(SYS_write, end, [0u8; 4096].as_ptr(), 4096)), (4096, 4096)); } else { syscall(SYS_close, pipe[0]); }
+        if stderr == "closed" { syscall(SYS_close, 2); } else { assert_eq!(syscall(SYS_dup3, end, 2, 0), 2); }
+        // Rust's runtime ignores SIGPIPE, a program behind the preload usually doesn't.
+        assert_ne!(signal(SIGPIPE, SIG_DFL), SIG_ERR);
+        let [mut sigpipe, mut mask, mut left]: [sigset_t; 3] = std::mem::zeroed();
+        (sigemptyset(&mut sigpipe), sigaddset(&mut sigpipe, SIGPIPE));
+        if pending { assert_eq!((pthread_sigmask(SIG_BLOCK, &sigpipe, std::ptr::null_mut()), pthread_kill(pthread_self(), SIGPIPE)), (0, 0)); }
+        for _ in 0..2 { assert_eq!((crate::socket(AF_INET, SOCK_STREAM, 0), crate::errno()), (-1, EINVAL)); }
+        assert_eq!((pthread_sigmask(SIG_BLOCK, std::ptr::null(), &mut mask), sigpending(&mut left)), (0, 0));
+        assert_eq!((sigismember(&mask, SIGPIPE), sigismember(&left, SIGPIPE)), (pending.into(), pending.into()));
+    }
+}
+
+#[test]
 fn destination_route_api_before_config_does_not_select_runtime() {
     if !run_child("config::tests::destination_route_api_before_config_does_not_select_runtime", "NTCP_ROUTE_NO_CONFIG_CHILD") { return; }
     assert!(crate::set_destination_route("192.0.2.1".parse::<IpAddr>().unwrap(), None).unwrap_err().raw_os_error() == Some(libc::EINVAL) && crate::CONFIG.get().is_none() && crate::RUNTIME.get().is_none());
@@ -266,13 +340,13 @@ fn routes_segment_routes_and_named_ports() {
     (dup.routes.push(dup.routes[0]), cap.tcp.max_route_policies = 1);
     assert!(dup.validate().is_err() && cap.validate().is_err());
 
-    const BASE6: &str = "io.interface=ntcp0\nio.address=2001:db8:1::2\n";
+    const BASE6: &str = "io.interface=ntcp0\nio.address=2001:db8:1::2\ntcp.mem=67108864 89478485 134217728\n";
     let (cfg6, v6) = (SocketConfig::parse(&format!("{BASE6}ipv6.srh.2001:db8:d::/48=2001:db8:5::1, 2001:db8:6::1\nroute.2001:db8:d::9.mtu=1400\n")).unwrap(), |s: &str| s.parse::<std::net::Ipv6Addr>().unwrap());
     let max = (0..126).map(|i| format!("2001:db8:100:{i:x}::1")).collect::<Vec<_>>().join(",");
     assert_eq!((cfg6.routes.len(), cfg6.segment_routes, SocketConfig::parse(&format!("{BASE6}ipv6.srh.2001:db8:d::/48={max}\n")).unwrap().segment_routes[0].segments.len()), (1, vec![crate::SegmentRoute { destination: "2001:db8:d::/48".parse().unwrap(), segments: vec![v6("2001:db8:5::1"), v6("2001:db8:6::1")] }], 126));
     reject(BASE6, &["ipv6.srh.2001:db8:d::/48=2001:db8:5::1\nipv6.srh.2001:db8:d:0::/48=2001:db8:6::1", "ipv6.srh.fe80::/64=2001:db8:5::1", "ipv6.srh.2001:db8:d::1/48=2001:db8:5::1", "ipv6.srh.2001:db8:d::/48=fe80::1", &format!("ipv6.srh.2001:db8:d::/48={max},2001:db8:200::1")]);
 
-    let (af, af6, io_af, io_af6) = ("io.backend=af-packet\nio.interface=eth0\nio.address=10.73.0.2\nio.next_hop_mac=02:00:00:00:00:01\n", "io.backend=af-packet\nio.interface=eth0\nio.address=2001:db8::2\nio.next_hop_mac=02:00:00:00:00:01\n", "io.backend=af-packet\nio.interface=eth0\nio.address=10.73.1.2\nio.prefix=24\n", "io.backend=af-packet\nio.interface=eth0\nio.address=fe80::1\nio.prefix=64\n");
+    let (af, af6, io_af, io_af6) = ("io.backend=af-packet\nio.interface=eth0\nio.address=10.73.0.2\nio.next_hop_mac=02:00:00:00:00:01\ntcp.mem=67108864 89478485 134217728\n", "io.backend=af-packet\nio.interface=eth0\nio.address=2001:db8::2\nio.next_hop_mac=02:00:00:00:00:01\ntcp.mem=67108864 89478485 134217728\n", "io.backend=af-packet\nio.interface=eth0\nio.address=10.73.1.2\nio.prefix=24\ntcp.mem=67108864 89478485 134217728\n", "io.backend=af-packet\nio.interface=eth0\nio.address=fe80::1\nio.prefix=64\ntcp.mem=67108864 89478485 134217728\n");
     let res = SocketConfig::parse(&format!("{af}port.b.interface=eth1\nport.b.address=10.73.1.2\nport.b.prefix=24\nport.b.neighbor.10.73.1.1=02:00:00:00:00:0a\nport.b.gateway.10.80.0.0/16=10.73.1.1\n")).unwrap();
     let io_cfg = SocketConfig::parse(&format!("{io_af}io.neighbor.10.73.1.1=02:00:00:00:00:0a\nio.gateway.10.80.0.0/16=10.73.1.1\n")).unwrap();
     assert!(ok("port.b.interface=ntcp1\nport.b.address=10.73.1.2\nport.b.prefix=24\n").ports[0].prefix == Some(24) && io_cfg.io.resolves() && res.ports[0].gateways.len() == 1 && io_cfg.io.gateways.len() == 1 && SocketConfig::parse(&format!("{af6}ipv6.srh.2001:db8:9::/48=2001:db8:7::1\n")).is_ok() && SocketConfig::parse(&format!("{io_af6}io.gateway.2001:db8:5::/48=fe80::fe\n")).is_ok());
@@ -280,7 +354,8 @@ fn routes_segment_routes_and_named_ports() {
     for (p, base) in [("port.b", format!("{af}port.b.interface=eth1\nport.b.address=10.73.1.2\nport.b.prefix=24\n")), ("io", io_af.into())] {
         for tmpl in ["{p}.neighbor.10.74.0.1=02:00:00:00:00:0a", "{p}.neighbor.10.73.1.2=02:00:00:00:00:0a", "{p}.neighbor.10.73.1.1=01:00:5e:00:00:01", "{p}.gateway.10.80.0.0/16=10.73.1.1", "{p}.neighbor.10.73.1.1=02:00:00:00:00:0a\n{p}.gateway.10.80.0.1/16=10.73.1.1", "{p}.next_hop_mac=02:00:00:00:00:02\n{p}.neighbor.10.73.1.1=02:00:00:00:00:0a"] { assert!(SocketConfig::parse(&format!("{base}{}\n", tmpl.replace("{p}", p))).is_err(), "{p}: {tmpl}"); }
     }
-    reject("", &["io.backend=af-packet\nio.interface=eth0\nio.address=10.73.0.2", &format!("{io_af6}io.neighbor.fe80::fe=02:00:00:00:00:0a"), &format!("{io_af6}ipv6.srh.2001:db8:9::/48=2001:db8:7::1")]);
+    reject(MEM, &["io.backend=af-packet\nio.interface=eth0\nio.address=10.73.0.2"]);
+    reject("", &[&format!("{io_af6}io.neighbor.fe80::fe=02:00:00:00:00:0a"), &format!("{io_af6}ipv6.srh.2001:db8:9::/48=2001:db8:7::1")]);
     let mut cfg = ok("port.b.interface=ntcp1\nport.b.address=10.73.1.2\n");
     (cfg.ports.push(cfg.ports[0].clone()), assert!(cfg.validate().is_err()));
 }

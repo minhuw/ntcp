@@ -24,7 +24,7 @@ fn close_full_listener(start: impl FnOnce() -> Owner + Send + 'static + std::pan
 
 #[test]
 fn admission_bounds_full_queue_close_and_backlog_clamp() {
-    let cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2)).tcp;
+    let cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2), 128 << 20).tcp;
     close_full_listener({ let c = cfg.clone(); move || { let mut o = native_owner(c); o.enable_egress(1, None).unwrap(); o } });
     let mut o = native_owner(cfg.clone());
     for op in [Op::Accept(0), Op::Close] { for _ in 0..o.request_limit() { let (r, _) = req(1, op.clone()); assert!(!o.admission_full(&r)); o.pending.push_back(r); } assert!(o.admission_full(&req(1, op).0)); }

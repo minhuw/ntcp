@@ -259,7 +259,7 @@ impl Runtime {
         std::thread::spawn(move || {
             set_internal(true);
             let local = Ipv4Addr::new(10, 73, 0, 2);
-            let mut owner = Owner::with_config(local, (Ipv4Addr::new(10, 73, 0, 1), 24), [2; 32], None, SocketConfig::new("test", local).tcp).unwrap();
+            let mut owner = Owner::with_config(local, (Ipv4Addr::new(10, 73, 0, 1), 24), [2; 32], None, SocketConfig::new("test", local, 128 << 20).tcp).unwrap();
             #[cfg(feature = "tfo-linux-cookie")]
             owner.external_fast_open_keys.push(crate::ConfiguredFastOpenKey {
                 key: LinuxSipHash24Key::new([0xab; 16]),
@@ -2934,7 +2934,7 @@ mod syn_cookie_options_limit_tests {
 
         // --- Subcase 1: SynCookies::Always at full connection_options capacity ---
         {
-            let mut cfg = SocketConfig::new("test", local).tcp;
+            let mut cfg = SocketConfig::new("test", local, 128 << 20).tcp;
             cfg.max_connections = 2;
             cfg.syn_cookies = ntcp::SynCookies::Always;
             cfg.connection.timestamps = false;
@@ -3019,7 +3019,7 @@ mod syn_cookie_options_limit_tests {
 
         // --- Subcase 2: SynCookies::Overflow at full SYN queue + full connection_options ---
         {
-            let mut cfg = SocketConfig::new("test", local).tcp;
+            let mut cfg = SocketConfig::new("test", local, 128 << 20).tcp;
             cfg.max_connections = 2;
             cfg.syn_cookies = ntcp::SynCookies::Overflow;
             cfg.connection.timestamps = false;
@@ -3081,7 +3081,7 @@ mod syn_cookie_options_limit_tests {
 
         // --- Subcase 3: SynCookies::Off at full options_limit still returns LimitReached ---
         {
-            let mut cfg = SocketConfig::new("test", local).tcp;
+            let mut cfg = SocketConfig::new("test", local, 128 << 20).tcp;
             cfg.max_connections = 1;
             cfg.syn_cookies = ntcp::SynCookies::Off;
             cfg.connection.timestamps = false;

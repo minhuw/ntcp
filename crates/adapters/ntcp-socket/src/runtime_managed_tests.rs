@@ -12,7 +12,7 @@ mod scheduled;
 fn native(v6: bool, last: u8, slots: usize) -> (Owner, Arc<Mutex<MockIoState>>) { native_output(v6, last, slots, if v6 { 1280 } else { 1100 }, false, false) }
 fn native_output(v6: bool, last: u8, slots: usize, mtu: u32, gso: bool, shared: bool) -> (Owner, Arc<Mutex<MockIoState>>) {
     let local: IpAddr = if v6 { format!("2001:db8::{last}") } else { format!("10.73.0.{last}") }.parse().unwrap();
-    let mut cfg = SocketConfig::new("external", local);
+    let mut cfg = SocketConfig::new("external", local, 128 << 20);
     (cfg.io.prefix, cfg.tcp.max_connections, cfg.tcp.reuse_time_wait, cfg.io.egress_capacity) = (Some(if v6 { 64 } else { 24 }), slots, true, slots.min(2));
     cfg.io.gso = gso.then_some(ntcp::GsoLimits { max_bytes: 8192, max_segments: 8 });
     (cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us, cfg.tcp.connection.adaptive_ack) = (false, 0, false);
@@ -68,7 +68,7 @@ fn standard_time(value: u32, before: Option<i128>, after: Option<i128>) -> bool 
 
 #[test]
 fn managed_native_startup_paths_identity_time_wait_and_freebind() {
-    let mut cfg = SocketConfig::new("external", Ipv4Addr::new(10, 73, 0, 2)); cfg.io.prefix = Some(24);
+    let mut cfg = SocketConfig::new("external", Ipv4Addr::new(10, 73, 0, 2), 128 << 20); cfg.io.prefix = Some(24);
     for (mtu, err, exp) in [(None, None, EOPNOTSUPP), (Some(1500), Some(ENODEV), ENODEV), (Some(67), None, EINVAL)] {
         let st = Arc::new(Mutex::new(MockIoState { mtu, mtu_error: err, ..Default::default() }));
         assert_eq!(Owner::external_backend(&cfg, crate::EthernetPacketIo { io: Box::new(MockIo(st)), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).err(), Some(exp));
@@ -134,7 +134,7 @@ fn managed_native_startup_paths_identity_time_wait_and_freebind() {
 #[test]
 fn managed_native_public_rust_fast_open_helper_and_fd_alias_use_production_attach() {
     if !run_child("runtime::backend::tests::managed::managed_native_public_rust_fast_open_helper_and_fd_alias_use_production_attach", "NTCP_MANAGED_FACTORY_CHILD") { return; }
-    let mut cfg = SocketConfig::new("external", Ipv4Addr::new(10, 73, 0, 2)); cfg.io.prefix = Some(24);
+    let mut cfg = SocketConfig::new("external", Ipv4Addr::new(10, 73, 0, 2), 128 << 20); cfg.io.prefix = Some(24);
     let (io, state) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1100); state.lock().unwrap().max_packet_len = Some(2048);
     let st = state.clone();
     crate::configure_with_packet_io(cfg, move || Ok(crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) })).unwrap();
@@ -211,7 +211,7 @@ fn native_ethernet_ingress_reassembly_echo_options_and_srh() {
     assert!(w.lock().unwrap().sent.is_empty() && a.ipv4_clock.acquisitions == 1);
 
     let local: IpAddr = "2001:db8::2".parse().unwrap();
-    let mut cfg = SocketConfig::new("external", local); (cfg.io.prefix, cfg.tcp.connection.timestamps) = (Some(64), false);
+    let mut cfg = SocketConfig::new("external", local, 128 << 20); (cfg.io.prefix, cfg.tcp.connection.timestamps) = (Some(64), false);
     cfg.segment_routes = vec![crate::SegmentRoute { destination: path::IpPrefix::new(peer(true), 128).unwrap(), segments: vec!["2001:db8:5::1".parse().unwrap(), "2001:db8:6::1".parse().unwrap()] }];
     let (io, w) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1500); w.lock().unwrap().max_packet_len = Some(2048);
     let mut a = Owner::external_backend(&cfg, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap(); a.test_now = Some(1000);
@@ -244,7 +244,7 @@ fn native_runtime_pathctl_loop_held_output_and_config_parsing() {
     let spawn = |v6: bool, ctl: ntcp_path_control::ControlConfig, held: Option<Arc<Mutex<MockIoState>>>| {
         Runtime::spawn(std::panic::AssertUnwindSafe(move || {
             let (local, peer): (IpAddr, IpAddr) = if v6 { ("2001:db8::5".parse().unwrap(), "2001:db8::6".parse().unwrap()) } else { ("10.73.0.5".parse().unwrap(), "10.73.0.6".parse().unwrap()) };
-            let mut cfg = SocketConfig::new("external", local);
+            let mut cfg = SocketConfig::new("external", local, 128 << 20);
             (cfg.io.prefix, cfg.tcp.max_connections, cfg.io.egress_capacity, cfg.control) = (Some(if v6 { 64 } else { 24 }), 2, 2, Some(ctl));
             if held.is_some() { cfg.io.output_reservation_timeout_ms = 120_000; }
             let st = held.clone().unwrap_or_else(|| { let (_, s) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1500); s.lock().unwrap().max_packet_len = Some(2048); s });
@@ -267,7 +267,7 @@ fn native_runtime_pathctl_loop_held_output_and_config_parsing() {
     let sock = dir.join("control");
     let _rt = spawn(false, ntcp_path_control::ControlConfig { socket: sock.clone(), allow_uids: vec![unsafe { libc::geteuid() }.wrapping_add(1)] }, None);
     assert_eq!(pathctl(&sock, &["disable", "route", "0000000000000001"]).1.trim(), "status=unauthorized");
-    let base = "io.interface=ntcp0\nio.address=10.73.0.2\n";
+    let base = "io.interface=ntcp0\nio.address=10.73.0.2\ntcp.mem=67108864 89478485 134217728\n";
     let cfg = SocketConfig::parse(&format!("{base}control.socket=/run/ntcp/control\ncontrol.allow_uids=1000\n")).unwrap();
     assert_eq!(cfg.control, Some(ntcp_path_control::ControlConfig { socket: "/run/ntcp/control".into(), allow_uids: vec![1000] }));
     for bad in ["control.socket=rel\n", "control.allow_uids=1\n", "route.10.0.0.1.control=/x\n"] { assert!(SocketConfig::parse(&format!("{base}{bad}")).is_err()); }

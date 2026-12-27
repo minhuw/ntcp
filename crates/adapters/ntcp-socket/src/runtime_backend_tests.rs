@@ -58,7 +58,7 @@ fn fix_ptb_csum(ip: &mut [u8]) { ip[22..24].fill(0); let sum = ntcp_ip_common::c
 fn pmtud_owner(last: u8, mtu: u32, cap: Option<usize>) -> (Owner, Wire) {
     let st = Arc::new(Mutex::new(MockIoState { layer: Some(ntcp_io::PacketLayer::Ethernet), mtu: Some(mtu), max_packet_len: cap, tx_ts_caps: ts_caps(0), enforce_ts_capacity: true, zc_flatten_to_sent: true, ..Default::default() }));
     let (io, local) = (MockIo(st.clone()), Ipv4Addr::new(10, 73, 0, last));
-    let mut cfg = SocketConfig::new("test", local).tcp; (cfg.connection.mss, cfg.connection.send_ip_payload_limit) = (8960, 8980);
+    let mut cfg = SocketConfig::new("test", local, 128 << 20).tcp; (cfg.connection.mss, cfg.connection.send_ip_payload_limit) = (8960, 8980);
     let mut o = Owner::with_config(local, (local, 24), [last; 32], None, backend_config(cfg, &io).unwrap()).unwrap();
     o.test_now = Some(1000);
     o.ports[0].ethernet = Some(EthernetBackend { io: Box::new(io), local: [2; 6], next_hop: Some([4; 6]), next_cookie: 1, pending: Vec::new(), cancelled: Vec::new() });
@@ -179,7 +179,7 @@ fn receive_errors_tx_timestamp_eviction_fallback_and_output_error() {
 
 fn pmtud_startup_uses_real_mtu_and_separate_adapter_capacity() {
     let st = Arc::new(Mutex::new(MockIoState { mtu: Some(9000), max_packet_len: Some(3514), ..Default::default() }));
-    let (io, mut cfg) = (MockIo(st.clone()), SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2)));
+    let (io, mut cfg) = (MockIo(st.clone()), SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2), 128 << 20));
     (cfg.tcp.connection.mss, cfg.tcp.connection.send_ip_payload_limit) = (8960, 8980);
     let tcp = backend_config(cfg.tcp.clone(), &io).unwrap();
     assert_eq!((tcp.connection.pmtud.unwrap().first_hop_mtu, tcp.connection.send_ip_payload_limit, tcp.connection.mss), (9000, 3480, 8960));
@@ -367,7 +367,7 @@ fn scheduled_refill_isolation_rx_retention_linger_gso_and_clock() {
     deliver_scheduled(&mut a, &mut b, &st); assert_eq!(rd(&mut b, srvs[0], 26000), vec![7; desc.payload_len]);
 
     let (io, st) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1500); st.lock().unwrap().max_packet_len = None;
-    let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2)).tcp;
+    let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2), 128 << 20).tcp;
     let mut pol = ntcp::PmtudConfig::new(9000); (pol.route_mtu, pol.initial_mtu, pol.initial_search_low, pol.initial_search_high) = (Some(1400), Some(1300), Some(1280), Some(1400));
     cfg.connection.pmtud = Some(pol); let actual = backend_config(cfg, &io).unwrap(); pol.first_hop_mtu = 1500;
     assert!(actual.connection.pmtud == Some(pol) && device_clock() < device_clock());
@@ -416,8 +416,8 @@ const LIMIT_CHILD: &str = "NTCP_LIMIT_CHILD";
 
 /// An owner with this limit for buffers and a port of its own.
 fn with_limit(limit: usize) -> Result<Owner> {
-    let mut config = SocketConfig::new("external", IpAddr::from([192, 0, 2, 1]));
-    (config.io.prefix, config.io.egress_capacity, config.tcp.max_buffer_bytes) = (Some(24), 4, limit);
+    let mut config = SocketConfig::new("external", IpAddr::from([192, 0, 2, 1]), limit);
+    (config.io.prefix, config.io.egress_capacity) = (Some(24), 4);
     let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1500);
     wire.lock().unwrap().max_packet_len = Some(2048);
     Owner::external_backend(&config, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) })
@@ -455,4 +455,26 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     let s = new(&mut least, SOCK_NONBLOCK);
     assert_eq!(least.execute(s, Op::Connect("192.0.2.9:80".parse().unwrap())).unwrap_err(), EINPROGRESS);
     assert!(least.endpoint.buffer_bytes() + least.endpoint.reserve_bytes() <= needed);
+}
+
+/// The rule in the text for a file without `tcp.mem` leaves 5 MiB for what the owner takes, whatever the port.
+#[test]
+fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
+    let mut largest = 0;
+    for (local, prefix) in [(IpAddr::from([192, 0, 2, 1]), 24), ("2001:db8::1".parse().unwrap(), 64)] {
+        for (mtu, frame) in [(1500, 1514), (1500, 65_549), (65_535, 65_549)] {
+            let mut config = SocketConfig::new("external", local, 1 << 30);
+            config.io.prefix = Some(prefix);
+            let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, mtu);
+            wire.lock().unwrap().max_packet_len = Some(frame);
+            let owner = Owner::external_backend(&config, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap();
+            let stores = owner.fixed_stores(config.io.egress_capacity).unwrap();
+            assert!(owner.endpoint.buffer_bytes() > stores);
+            if frame == 1514 { assert!((90_000..150_000).contains(&stores), "{stores}"); }
+            largest = largest.max(stores);
+        }
+    }
+    let reason = SocketConfig::parse("io.interface=ntcp0\nio.address=10.73.0.2\n").unwrap_err().to_string();
+    assert!(reason.contains("LOW = 5242880 + "), "{reason}");
+    assert!((4_750_000..4_850_000).contains(&largest), "{largest}");
 }

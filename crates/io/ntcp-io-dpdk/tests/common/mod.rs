@@ -250,7 +250,7 @@ impl PacketIo for CrossQueue {
 }
 
 pub fn make_cross_net_cfg(addr: &str, mtu: u32, mac_tag: u8, side: u8, cap: usize, max_buf: usize) -> NetworkConfig {
-    let mut cfg = NetworkConfig::new(addr.parse().unwrap(), mtu);
+    let mut cfg = NetworkConfig::new(addr.parse().unwrap(), mtu, 256 << 20);
     cfg.tcp.max_connections = 4;
     cfg.tcp.max_listeners = 2;
     cfg.tcp.connection.send_capacity = cap;

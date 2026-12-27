@@ -16,15 +16,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eof: bool,
     }
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 4 {
-        return Err("usage: tun_echo TUN LOCAL_IP PORT".into());
+    if !(4..=5).contains(&args.len()) {
+        return Err("usage: tun_echo TUN LOCAL_IP PORT [BUFFER_BYTES, else 268435456]".into());
     }
     let local: IpAddr = args[2].parse()?;
     let port: u16 = args[3].parse()?;
+    let buffer_bytes = args.get(4).map_or(Ok(256 << 20), |n| n.parse())?;
     let mut secret = [0; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
     let io = Tun::open(&args[1])?;
-    let mut config = NetworkConfig::new(local, 1500);
+    let mut config = NetworkConfig::new(local, 1500, buffer_bytes);
     config.tcp.max_connections = 128;
     let send_capacity = config.tcp.connection.send_capacity;
     let mut network = Network::new(config, io, secret, 0)?;

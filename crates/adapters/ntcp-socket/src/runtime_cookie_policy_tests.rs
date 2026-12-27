@@ -6,7 +6,7 @@ fn make_owner(local: IpAddr, seed: u8, cfg: EndpointConfig, now: u64) -> Owner {
 fn listener(o: &mut Owner, port: u16) -> u64 { let id = o.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64; o.execute(id, Op::Bind(SocketAddr::new(o.local, port))).unwrap(); id }
 fn listen_tfo(o: &mut Owner, port: u16, tfo: i32, backlog: i32) -> u64 { let id = listener(o, port); (o.execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN, tfo)).unwrap(), o.execute(id, Op::Listen(backlog)).unwrap()); id }
 fn lease(not_before: u64, issue_until: u64, accept_until: u64) -> ntcp::FastOpenKeyLease { ntcp::FastOpenKeyLease { not_before, issue_until, accept_until, units_per_second: 1_000_000 } }
-fn cfg_tfo(local: IpAddr, pol: FastOpenCookiePolicy, managed: bool, life_us: u64) -> SocketConfig { let mut c = SocketConfig::new("test", local); (c.fast_open_cookie_policy, c.fast_open_managed_keys, c.fast_open_cookie_lifetime) = (pol, Some(managed), ntcp::FastOpenCookieLifetime::from_micros(life_us).unwrap()); c }
+fn cfg_tfo(local: IpAddr, pol: FastOpenCookiePolicy, managed: bool, life_us: u64) -> SocketConfig { let mut c = SocketConfig::new("test", local, 128 << 20); (c.fast_open_cookie_policy, c.fast_open_managed_keys, c.fast_open_cookie_lifetime) = (pol, Some(managed), ntcp::FastOpenCookieLifetime::from_micros(life_us).unwrap()); c }
 
 #[cfg(feature = "tfo-linux-cookie")]
 fn policy(byte: u8) -> FastOpenCookiePolicy { FastOpenCookiePolicy::LinuxSipHash24(LinuxSipHash24Key::new([byte; 16])) }
@@ -56,7 +56,7 @@ fn ex(o: &mut Owner, id: u64, now: u64, port: u16, cookie: Option<FastOpenCookie
 #[test]
 fn typed_default_staging_rotation_isolation_and_failed_handles() {
     let local: IpAddr = "192.168.0.1".parse().unwrap();
-    let mut cfg = SocketConfig::new("test", local);
+    let mut cfg = SocketConfig::new("test", local, 128 << 20);
     (cfg.fast_open_cookie_policy, cfg.fast_open_key_lease) = (policy(1), Some(ntcp::FastOpenKeyLease::for_lifetime(0, Default::default(), cfg.tcp.connection.timebase, false).unwrap()));
     let mut o = make_owner(local, 42, cfg.tcp.clone(), 0);
     let budget = o.endpoint.buffer_bytes();
@@ -106,7 +106,7 @@ fn unmanaged_hmac_lifetime_entropy_and_explicit_lease() {
     let fresh = ex(&mut o, id, 1, 40002, Some(cookie), false).unwrap();
     (ex(&mut o, id, 1, 40003, Some(fresh), true), assert!(o.endpoint.write(live, b"still live") == Ok(10) && o.fast_open_entropy.as_ref().unwrap().is_empty()));
 
-    let mut cfg = SocketConfig::new("test", local);
+    let mut cfg = SocketConfig::new("test", local, 128 << 20);
     cfg.fast_open_key_lease = Some(lease(0, 50, 100));
     let mut o = make_owner(local, 42, cfg.tcp.clone(), 0);
     o.fast_open_entropy = Some(VecDeque::new());
@@ -185,7 +185,7 @@ fn automatic_rotation_exhaustion_and_entropy_failures_preserve_live_flows() {
 fn native_authority_rejects_prelisten_and_live_cycles_across_socket_generations() {
     for local in ["192.168.0.1", "2001:db8::2"] {
         let local: IpAddr = local.parse().unwrap();
-        let cfg = SocketConfig::new("test", local).tcp;
+        let cfg = SocketConfig::new("test", local, 128 << 20).tcp;
         let mut r = make_owner(local, 42, cfg.clone(), 0);
         let rid = listener(&mut r, 8080);
         (set(&mut r, rid, 7).unwrap(), r.execute(rid, Op::Set(IPPROTO_TCP, TCP_FASTOPEN, 16)).unwrap(), r.execute(rid, Op::Listen(24)).unwrap());
@@ -215,7 +215,7 @@ fn native_authority_rejects_prelisten_and_live_cycles_across_socket_generations(
 #[test]
 fn socket_rotation_keeps_held_synack_and_budget_unchanged() {
     let local: IpAddr = "192.168.0.1".parse().unwrap();
-    let mut o = make_owner(local, 42, SocketConfig::new("test", local).tcp, 0);
+    let mut o = make_owner(local, 42, SocketConfig::new("test", local, 128 << 20).tcp, 0);
     let (id, mut buf) = (listener(&mut o, 8080), [0; 2048]);
     (set(&mut o, id, 1).unwrap(), o.execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN, 8)).unwrap(), o.execute(id, Op::Listen(8)).unwrap(), o.endpoint.enable_output_reservations().unwrap(), syn(&mut o, 8080, 40000));
     let (out, attempt) = o.endpoint.poll_reserved_transmit(0, &mut buf, 64).unwrap();
@@ -261,7 +261,7 @@ fn socket_rotation_keeps_held_synack_and_budget_unchanged() {
 #[test]
 fn owners_in_sequence_keep_the_configured_deadlines() {
     let (local, mut clock, l): (IpAddr, _, _) = ("192.168.0.1".parse().unwrap(), ntcp_clock::TransportClock::new().unwrap(), lease(10, 50, 100));
-    let (boot_id, mut cfg) = (clock.characterization().boot_id, SocketConfig::new("test", local));
+    let (boot_id, mut cfg) = (clock.characterization().boot_id, SocketConfig::new("test", local, 128 << 20));
     (clock.sample().unwrap(), cfg.fast_open_cookie_policy = policy(7), cfg.fast_open_key_lease = Some(l), cfg.fast_open_key_boot_id = Some(boot_id));
     let start = |now| { cfg.check_fast_open_leases(boot_id, now).unwrap(); let mut o = make_owner(local, 42, cfg.tcp.clone(), now); o.apply_socket_config(&cfg).unwrap(); let id = listen_tfo(&mut o, 8080, 16, 24); (o, id) };
     let (mut first, id) = start(10);
@@ -311,7 +311,7 @@ fn owners_in_sequence_keep_the_configured_deadlines() {
 #[test]
 fn setsockopt_selects_only_a_configured_key_under_its_lease() {
     let local: IpAddr = "192.168.0.1".parse().unwrap();
-    let mut cfg = SocketConfig::new("test", local);
+    let mut cfg = SocketConfig::new("test", local, 128 << 20);
     (cfg.fast_open_cookie_policy, cfg.fast_open_key_lease, cfg.fast_open_keys) = (policy(1), Some(lease(0, 200, 200)), vec![
         crate::ConfiguredFastOpenKey { key: LinuxSipHash24Key::new([2; 16]), lease: lease(0, 50, 100) },
         crate::ConfiguredFastOpenKey { key: LinuxSipHash24Key::new([3; 16]), lease: lease(150, 300, 300) },

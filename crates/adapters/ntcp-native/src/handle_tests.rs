@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 
 fn peer() -> SocketAddr { SocketAddr::from(([10, 76, 0, 2], 9000)) }
 fn network(side: u8, incoming: &Queue, outgoing: &Queue) -> Network<TestIo> {
-    let mut config = NetworkConfig::new(IpAddr::from([10, 76, 0, side]), 1500);
+    let mut config = NetworkConfig::new(IpAddr::from([10, 76, 0, side]), 1500, 256 << 20);
     config.tcp.max_connections = 4;
     config.tcp.max_listeners = 2;
     Network::new(config, TestIo::ip(incoming, outgoing), [side; 32], 0).unwrap()

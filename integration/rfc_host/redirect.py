@@ -73,6 +73,7 @@ def config(family, control):
     both routers, and the owner's control socket."""
     a = ADDRESSES[family]
     text = (f"io.backend=af-packet\nio.interface={NATIVE_PORT}\nio.address={a['native']}\nio.prefix={a['prefix']}\n"
+            f"tcp.mem=67108864 89478485 134217728\n"
             f"io.gateway.{a['destinations']}={a['gateway_r1']}\n")
     if family == 4:
         text += f"io.neighbor.{a['r1']}={MACS[R1_UP]}\nio.neighbor.{a['r2']}={MACS[R2_UP]}\n"

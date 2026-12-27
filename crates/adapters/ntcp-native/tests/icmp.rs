@@ -171,7 +171,7 @@ fn icmp_budget_queue_backpressure_and_disable() {
     let mut s = make_station(PacketLayer::Ip, IpAddr::V4(LOCAL), |c| c.icmp_output_messages = 0);
     assert!(exchange(&mut s, vec![ipv4(REMOTE, LOCAL, 1, &icmp4_echo(1, 1, b"p")), udp4(REMOTE, LOCAL, 40_000, 9, b"x")]).is_empty());
     assert_eq!((s.network.stack_counters().drops[DropReason::IcmpOutputDropped], s.network.stack_counters().drops[DropReason::NoSocket]), (1, 1));
-    let (mut cfg, wire) = (NetworkConfig::new(IpAddr::V4(LOCAL), 1500), Wire::ip(Queue::default(), Queue::default()));
+    let (mut cfg, wire) = (NetworkConfig::new(IpAddr::V4(LOCAL), 1500, 256 << 20), Wire::ip(Queue::default(), Queue::default()));
     let with = cfg.buffer_budget(0, &wire).unwrap();
     cfg.icmp_output_messages = 0;
     assert!(cfg.buffer_budget(0, &wire).unwrap() < with);

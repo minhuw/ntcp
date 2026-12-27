@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 type Wire = Arc<Mutex<MockIoState>>;
 fn remote(v6: bool, last: u8, port: u16) -> SocketAddr { SocketAddr::new(if v6 { format!("2001:db8::{last}") } else { format!("10.73.0.{last}") }.parse().unwrap(), port) }
 fn external(v6: bool, last: u8) -> (Owner, Wire) {
-    let mut cfg = SocketConfig::new("external", remote(v6, last, 0).ip());
+    let mut cfg = SocketConfig::new("external", remote(v6, last, 0).ip(), 128 << 20);
     (cfg.io.prefix, cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us, cfg.tcp.connection.adaptive_ack) = (Some(if v6 { 64 } else { 24 }), false, 0, false);
     let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1500); wire.lock().unwrap().max_packet_len = Some(2048);
     let mut o = Owner::external_backend(&cfg, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap();
@@ -125,7 +125,7 @@ fn connects_share_ports_across_destinations_and_exhaust_per_destination() {
 #[test]
 fn each_destination_starts_at_its_own_secret_offset() {
     let firsts = |secret: u8| -> Vec<u16> {
-        let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2)).tcp; cfg.max_connections = 64;
+        let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2), 128 << 20).tcp; cfg.max_connections = 64;
         let mut o = Owner::with_config(Ipv4Addr::new(10, 73, 0, 2), (Ipv4Addr::new(10, 73, 0, 1), 24), [secret; 32], None, cfg).unwrap();
         o.test_now = Some(0);
         (3..19).map(|last| { let id = connect(&mut o, remote(false, last, 80)).unwrap(); name(&mut o, id).port() }).collect()

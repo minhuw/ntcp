@@ -1206,7 +1206,7 @@ fn cut(frame: &[u8], mss: usize) -> Vec<Vec<u8>> {
 }
 
 fn net_cfg(addr: &str, side: u8, cap: Option<usize>, nagle: bool) -> NetworkConfig {
-    let mut cfg = NetworkConfig::new(addr.parse().unwrap(), 1500);
+    let mut cfg = NetworkConfig::new(addr.parse().unwrap(), 1500, 256 << 20);
     cfg.tcp.max_connections = 2;
     if let Some(c) = cap {
         cfg.tcp.connection.send_capacity = c;

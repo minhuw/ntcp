@@ -68,7 +68,8 @@ def config():
     resolving its own next hops (no next_hop_mac)."""
     a, b = LINKS
     return (f"io.backend=af-packet\nio.interface={a['native']}\nio.address={NATIVE}\nio.prefix=64\n"
-            f"port.b.interface={b['native']}\nport.b.address={NATIVE}\nport.b.prefix=64\n")
+            f"port.b.interface={b['native']}\nport.b.address={NATIVE}\nport.b.prefix=64\n"
+            "tcp.mem=67108864 89478485 134217728\n")
 
 
 def solicited_node(address):

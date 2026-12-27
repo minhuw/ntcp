@@ -414,7 +414,7 @@ fn fast_open_completion_retry_permission_and_policy_scoping() {
 
     use ntcp::wire;
     let (lip, peer, other, data) = (Ipv4Addr::new(10, 73, 0, 2), "10.73.0.3:8080".parse().unwrap(), "10.73.0.3:8081".parse().unwrap(), [7u8; 1000]);
-    let make = || { let mut o = Owner::with_config(lip, (lip, 32), [2; 32], None, SocketConfig::new("test", lip).tcp).unwrap(); o.test_now = Some(0); o };
+    let make = || { let mut o = Owner::with_config(lip, (lip, 32), [2; 32], None, SocketConfig::new("test", lip, 128 << 20).tcp).unwrap(); o.test_now = Some(0); o };
     let poll_seg = |o: &mut Owner| { let mut buf = [0; 2048]; let tx = o.endpoint.poll_transmit(0, &mut buf, 64).unwrap().packet.unwrap(); let s = wire::parse(tx.ip, &buf[..tx.len]).unwrap(); (s.options.fast_open, s.payload.len(), s.header.acknowledgment) };
     let send_to = |o: &mut Owner, fd: u64| o.execute(fd, Op::SendTo(vec![(data.as_ptr() as usize, 1000)], MSG_FASTOPEN, Some(peer), None));
     let mut o = make();

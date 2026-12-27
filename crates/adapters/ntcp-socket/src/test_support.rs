@@ -375,7 +375,7 @@ pub(crate) mod mock_abi {
         }
 
         pub(crate) fn start_default(notsent_lowat: u32, immediate_ack: bool, timestamps: bool) -> Self {
-            let mut cfg = SocketConfig::new("mock-abi", LOCAL_IP);
+            let mut cfg = SocketConfig::new("mock-abi", LOCAL_IP, 128 << 20);
             cfg.io.prefix = Some(24);
             cfg.io.egress_capacity = 8;
             cfg.socket.notsent_lowat = notsent_lowat;

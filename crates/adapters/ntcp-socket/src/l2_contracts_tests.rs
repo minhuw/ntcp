@@ -362,7 +362,7 @@ fn ipv4_established_socket_upward_mtu_probe_after_route_increase() {
 
     // Part 1: Exact `mtu_probe/basic-v4.pkt` sequence through `Owner` + `Op::SetDestinationRoute`.
     let clocks = VirtualClocks::new(1_000_000_000, 100_000, 1_700_000_000_000_000_000);
-    let mut sc = SocketConfig::new("pmtud-v4", Ipv4Addr::new(10, 73, 0, 2));
+    let mut sc = SocketConfig::new("pmtud-v4", Ipv4Addr::new(10, 73, 0, 2), 128 << 20);
     sc.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500));
     sc.tcp.connection.timestamps = false;
     sc.tcp.connection.delayed_ack_us = 0;
@@ -594,12 +594,12 @@ fn transfer_splice_and_sendfile_partial_under_16k_tx_chunk_slab() {
 
     let make_pair_16k = || {
         let clocks = VirtualClocks::default_virtual();
-        let mut ca = SocketConfig::new("l2a-16k", Ipv4Addr::new(10, 73, 0, 2));
+        let mut ca = SocketConfig::new("l2a-16k", Ipv4Addr::new(10, 73, 0, 2), 128 << 20);
         ca.io.prefix = Some(24);
         ca.io.egress_capacity = 8;
         ca.tcp.connection.delayed_ack_us = 0;
         ca.tcp.connection.adaptive_ack = false;
-        let mut cb = SocketConfig::new("l2b-16k", Ipv4Addr::new(10, 73, 0, 3));
+        let mut cb = SocketConfig::new("l2b-16k", Ipv4Addr::new(10, 73, 0, 3), 128 << 20);
         cb.io.prefix = Some(24);
         cb.io.egress_capacity = 8;
         cb.tcp.connection.delayed_ack_us = 0;
@@ -748,7 +748,7 @@ fn epollet_multi_alias_notsent_lowat_hysteresis_and_ack_drain_edges() {
     let clocks = VirtualClocks::new(1_000_000_000, 10_000, 1_700_000_000_000_000_000);
     let local = Ipv4Addr::new(10, 73, 0, 2);
     let peer = Ipv4Addr::new(10, 73, 0, 3);
-    let mut cfg = SocketConfig::new("epollet", local);
+    let mut cfg = SocketConfig::new("epollet", local, 128 << 20);
     cfg.io.prefix = Some(24);
     cfg.io.egress_capacity = 8;
     cfg.tcp.connection.delayed_ack_us = 0;

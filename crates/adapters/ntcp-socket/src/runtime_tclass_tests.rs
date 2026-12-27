@@ -92,7 +92,7 @@ fn ipv6_tclass_fresh_ipv4_child_failed_tx_and_native_abi() {
     let f = st.lock().unwrap().sent.pop_front().unwrap();
     assert_eq!((get_tc(&mut a, id), ntcp_ip6::parse(&f[14..]).unwrap().traffic_class), (0, 0));
 
-    let mut cfg = SocketConfig::new("external", Ipv4Addr::new(192, 0, 2, 1)); cfg.io.prefix = Some(24);
+    let mut cfg = SocketConfig::new("external", Ipv4Addr::new(192, 0, 2, 1), 128 << 20); cfg.io.prefix = Some(24);
     let (io, _) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1520);
     let mut a4 = Owner::external_backend(&cfg, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap();
     let id4 = new(&mut a4); a4.execute(id4, Op::Set(IPPROTO_IP, IP_TOS, -1)).unwrap();
@@ -152,7 +152,7 @@ fn ipv6_tclass_native_abi_signed_values_and_faults_are_atomic() {
 #[test]
 fn ip_ttl_and_ipv6_unicast_hops_wire_inheritance_reset_and_validation() {
     // IPv6: default, custom stack default, invalid values, -1 reset, SYN + SYN-ACK + data wire hop_limit, listener inheritance.
-    let mut cfg6 = SocketConfig::new("external", "2001:db8::1".parse::<IpAddr>().unwrap());
+    let mut cfg6 = SocketConfig::new("external", "2001:db8::1".parse::<IpAddr>().unwrap(), 128 << 20);
     cfg6.io.prefix = Some(64);
     cfg6.tcp.hop_limit = 50;
     cfg6.tcp.connection.delayed_ack_us = 0;
@@ -332,7 +332,7 @@ fn ipv6_recvtclass_and_recvpktinfo_recvmsg_cmsgs_and_abi() {
     }
     let local_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
     let peer_v6: Ipv6Addr = "2001:db8::2".parse().unwrap();
-    let mut cfg = SocketConfig::new("external", IpAddr::V6(local_v6));
+    let mut cfg = SocketConfig::new("external", IpAddr::V6(local_v6), 128 << 20);
     cfg.io.prefix = Some(64);
     cfg.tcp.connection.timestamps = false;
     cfg.tcp.connection.delayed_ack_us = 0;
@@ -717,7 +717,7 @@ fn syn_cookie_stateless_synack_propagates_listener_tclass_tos_and_mark() {
     for ipv6 in [true, false] {
         let srv_ip: IpAddr = if ipv6 { "2001:db8::2" } else { "192.0.2.2" }.parse().unwrap();
         let cli_ip: IpAddr = if ipv6 { "2001:db8::1" } else { "192.0.2.1" }.parse().unwrap();
-        let mut cfg = SocketConfig::new("external", srv_ip);
+        let mut cfg = SocketConfig::new("external", srv_ip, 128 << 20);
         cfg.io.prefix = Some(if ipv6 { 64 } else { 24 });
         cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
         cfg.tcp.connection.timestamps = true;
@@ -800,7 +800,7 @@ fn ip_ttl_short_optlen_and_ipv6_null_optval_c_abi() {
         return;
     }
     let local4 = Ipv4Addr::new(192, 0, 2, 1);
-    let mut cfg = SocketConfig::new("external", IpAddr::V4(local4));
+    let mut cfg = SocketConfig::new("external", IpAddr::V4(local4), 128 << 20);
     cfg.io.prefix = Some(24);
     let (_, st) = mock_io(1520, false);
     crate::configure_with_packet_io(cfg, {
@@ -911,7 +911,7 @@ fn ipv6_recvmsg_emits_no_pktinfo_before_first_accepted_packet() {
     }
     let local_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
     let peer_v6: Ipv6Addr = "2001:db8::2".parse().unwrap();
-    let mut cfg = SocketConfig::new("external", IpAddr::V6(local_v6));
+    let mut cfg = SocketConfig::new("external", IpAddr::V6(local_v6), 128 << 20);
     cfg.io.prefix = Some(64);
     cfg.tcp.connection.timestamps = false;
     cfg.tcp.connection.delayed_ack_us = 0;
@@ -1151,7 +1151,7 @@ fn blocked_stateless_cookie_synack_does_not_block_listener_close_rebind_and_drop
         let bind_addr: SocketAddr = if ipv6 { "[::]:8080" } else { "0.0.0.0:8080" }.parse().unwrap();
         let domain = if ipv6 { AF_INET6 } else { AF_INET };
 
-        let mut cfg = SocketConfig::new("external", srv_ip);
+        let mut cfg = SocketConfig::new("external", srv_ip, 128 << 20);
         cfg.io.prefix = Some(if ipv6 { 64 } else { 24 });
         cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
         cfg.tcp.connection.timestamps = true;
@@ -1429,7 +1429,7 @@ fn ipv4_syn_cookie_synack_respects_listener_ip_pmtudisc_dont() {
     // and restoring DF=1 when toggled back to `IP_PMTUDISC_DO`.
     let srv_ip = Ipv4Addr::new(192, 0, 2, 2);
     let cli_ip = Ipv4Addr::new(192, 0, 2, 1);
-    let mut cfg = SocketConfig::new("external", IpAddr::V4(srv_ip));
+    let mut cfg = SocketConfig::new("external", IpAddr::V4(srv_ip), 128 << 20);
     cfg.io.prefix = Some(24);
     cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
     cfg.tcp.connection.timestamps = true;
@@ -1515,7 +1515,7 @@ fn listener_dscp_inheritance_retries_after_four_pinned_managed_paths_capacity() 
             let (lvl, opt) = if ipv6 { (IPPROTO_IPV6, IPV6_TCLASS) } else { (IPPROTO_IP, IP_TOS) };
             let bind_addr: SocketAddr = if ipv6 { "[::]:8080" } else { "0.0.0.0:8080" }.parse().unwrap();
 
-            let mut cfg = SocketConfig::new("external", srv_ip);
+            let mut cfg = SocketConfig::new("external", srv_ip, 128 << 20);
             cfg.io.prefix = Some(if ipv6 { 64 } else { 24 });
             cfg.io.egress_capacity = 4;
             cfg.tcp.max_connections = 4;
@@ -1819,7 +1819,7 @@ impl FourPathPressureEnv {
             "0.0.0.0:8080".parse().unwrap()
         };
 
-        let mut cfg = SocketConfig::new("external", srv_ip);
+        let mut cfg = SocketConfig::new("external", srv_ip, 128 << 20);
         cfg.io.prefix = Some(if ipv6 { 64 } else { 24 });
         cfg.io.egress_capacity = 4;
         cfg.tcp.max_connections = 4;

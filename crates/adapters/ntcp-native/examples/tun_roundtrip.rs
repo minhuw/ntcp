@@ -19,14 +19,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         finished: bool,
     }
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 5 {
-        return Err("usage: tun_roundtrip TUN LOCAL_IP PEER_IP PORT".into());
+    if !(5..=6).contains(&args.len()) {
+        return Err("usage: tun_roundtrip TUN LOCAL_IP PEER_IP PORT [BUFFER_BYTES, else 268435456]".into());
     }
     let local: IpAddr = args[2].parse()?;
     let peer = SocketAddr::new(args[3].parse()?, args[4].parse()?);
+    let buffer_bytes = args.get(5).map_or(Ok(256 << 20), |n| n.parse())?;
     let mut secret = [0; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
-    let mut config = NetworkConfig::new(local, 1500);
+    let mut config = NetworkConfig::new(local, 1500, buffer_bytes);
     config.tcp.max_connections = 4;
     let mut network = Network::new(config, Tun::open(&args[1])?, secret, 0)?;
     let mut requests = Vec::new();

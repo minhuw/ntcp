@@ -14,7 +14,7 @@ fn addrs(ipv6: bool) -> (IpAddr, IpAddr) {
     if ipv6 { ("2001:db8::1".parse().unwrap(), "2001:db8::2".parse().unwrap()) } else { ([10, 9, 0, 1].into(), [10, 9, 0, 2].into()) }
 }
 fn cfg(addr: IpAddr, mtu: u32, datagrams: usize) -> NetworkConfig {
-    let mut c = NetworkConfig::new(addr, mtu);
+    let mut c = NetworkConfig::new(addr, mtu, 256 << 20);
     (c.tcp.max_connections, c.tcp.max_listeners, c.tcp.connection.send_capacity, c.tcp.connection.receive_capacity, c.reassembly_datagrams) = (4, 1, 65536, 65536, datagrams);
     c
 }
@@ -64,7 +64,7 @@ fn sized_pkt(src: IpAddr, dst: IpAddr, port: u16, seq: u32, ack: u32, flags: u8,
 #[test]
 fn reassembly_defaults_both_families_conflict_and_30s_expiry() {
     let (a, _) = addrs(false);
-    let default = NetworkConfig::new(a, 1500).reassembly_datagrams;
+    let default = NetworkConfig::new(a, 1500, 256 << 20).reassembly_datagrams;
     assert_eq!(default, 64);
     let (got, s, frags, _, _, _, _) = transfer_fragmented(false, default, 16384, 2 * SECOND, |_, ip, id| fragment_ip(ip, LIMIT, id));
     assert!(got == pattern(16384) && s.network.reassembly_counters().completed as usize == frags);

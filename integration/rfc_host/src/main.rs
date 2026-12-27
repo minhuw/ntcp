@@ -227,7 +227,7 @@ fn run() -> io::Result<()> {
     let server = args[1] == "server";
     let local: IpAddr = args[2].parse().unwrap();
     let peer: IpAddr = args[3].parse().unwrap();
-    let mut config = api::SocketConfig::new("t5n", local);
+    let mut config = api::SocketConfig::new("t5n", local, 128 << 20);
     config.io.backend = api::Backend::AfPacket;
     config.io.prefix = Some(if local.is_ipv4() { 24 } else { 64 });
     config.io.next_hop_mac = Some([2, 0, 0, 0, 0, 1]);
@@ -283,7 +283,7 @@ fn run() -> io::Result<()> {
     // the runtime over t5n beside its default route.
     if let Some(line) = std::env::var_os("T17_SEGMENT_ROUTE") {
         let line = line.into_string().map_err(|_| io::Error::other("T17_SEGMENT_ROUTE"))?;
-        let text = format!("io.interface = t5n\nio.address = {local}\n{line}\n");
+        let text = format!("io.interface = t5n\nio.address = {local}\ntcp.mem = 67108864 89478485 134217728\n{line}\n");
         config.segment_routes = api::SocketConfig::parse(&text)?.segment_routes;
     }
     api::configure_with_packet_io(config, move || {

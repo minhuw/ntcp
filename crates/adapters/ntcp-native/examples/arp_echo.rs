@@ -17,8 +17,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<_> = std::env::args().collect();
     let usage =
-        "usage: arp_echo IFACE MAC LOCAL_IP/PREFIX (server PORT SECONDS | client PEER PORT)";
-    if args.len() != 7 {
+        "usage: arp_echo IFACE MAC LOCAL_IP/PREFIX (server PORT SECONDS | client PEER PORT) [BUFFER_BYTES, else 268435456]";
+    if !(7..=8).contains(&args.len()) {
         return Err(usage.into());
     }
     let index = std::ffi::CString::new(args[1].as_str())?;
@@ -33,11 +33,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (local, prefix) = args[3].split_once('/').ok_or(usage)?;
     let local: Ipv4Addr = local.parse()?;
+    let buffer_bytes = args.get(7).map_or(Ok(256 << 20), |n| n.parse())?;
     let mut secret = [0; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
     // ARP beside IPv4, never the port's own transmissions.
     let io = AfPacket::bind_protocols(ifindex, &[0x0800, 0x0806])?;
-    let mut config = NetworkConfig::new(IpAddr::V4(local), 1500);
+    let mut config = NetworkConfig::new(IpAddr::V4(local), 1500, buffer_bytes);
     config.tcp.max_connections = 16;
     config.link = Link::Ethernet {
         local_mac: mac,

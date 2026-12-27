@@ -320,7 +320,7 @@ fn socket_rx_suppresses_icmpv4_parameter_problem_for_directed_broadcast_sources(
     assert_eq!((parsed.ip.destination, parsed.protocol, &parsed.payload[..2], parsed.payload[4]), (unicast_peer.into(), 1, &[12, 0][..], 6));
 
     // 2. Resolution::Static (next_hop_mac: None -> 192.0.2.0/24 OnLink route + static neighbor).
-    let mut cfg = SocketConfig::new("external", local);
+    let mut cfg = SocketConfig::new("external", local, 128 << 20);
     cfg.io.prefix = Some(24);
     cfg.io.neighbors.push((unicast_peer.into(), [2, 0, 0, 0, 0, 2]));
     cfg.io.neighbors.push((directed_bcast.into(), [2, 0, 0, 0, 0, 0xff]));

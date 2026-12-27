@@ -401,14 +401,14 @@ fn read_all<P: PacketIo>(net: &mut Network<P>, id: ConnId) -> Vec<u8> {
 }
 
 fn base_config(addr: IpAddr) -> NetworkConfig {
-    let mut c = NetworkConfig::new(addr, 1500);
+    let mut c = NetworkConfig::new(addr, 1500, 256 << 20);
     c.tcp.max_connections = 8;
     c.tcp.max_listeners = 2;
     c
 }
 
 fn fast_bfs_config(addr: Ipv4Addr, syn_cookies: SynCookies) -> NetworkConfig {
-    let mut c = NetworkConfig::new(IpAddr::V4(addr), 576);
+    let mut c = NetworkConfig::new(IpAddr::V4(addr), 576, 256 << 20);
     c.tcp.syn_cookies = syn_cookies;
     c.tcp.max_connections = 8;
     c.tcp.max_listeners = 2;
@@ -425,7 +425,7 @@ fn fast_bfs_config(addr: Ipv4Addr, syn_cookies: SynCookies) -> NetworkConfig {
 }
 
 fn eth_arp_config(local: Ipv4Addr, mac: [u8; 6], gateway: Option<Ipv4Addr>) -> NetworkConfig {
-    let mut c = NetworkConfig::new(IpAddr::V4(local), 1500);
+    let mut c = NetworkConfig::new(IpAddr::V4(local), 1500, 256 << 20);
     c.tcp.max_connections = 4;
     c.tcp.max_listeners = 1;
     c.tcp.connection.send_capacity = 4096;

@@ -117,7 +117,7 @@ fn buffer_getters_validation_and_receive_limit_vs_budget() {
 
     let (wc, ws) = Wire::ip_pair();
     let make = |addr: [u8; 4], w: Wire, s| {
-        let mut c = NetworkConfig::new(IpAddr::from(addr), 1500);
+        let mut c = NetworkConfig::new(IpAddr::from(addr), 1500, 256 << 20);
         c.tcp.max_connections = 4;
         c.tcp.max_buffer_bytes = c.buffer_budget(4, &w).unwrap();
         Network::new(c, w, [s; 32], 0).unwrap()
@@ -141,13 +141,13 @@ impl MemSetup {
         let (sip, cip): (IpAddr, IpAddr) = ([198, 18, 0, 1].into(), [198, 18, 0, 2].into());
         let (near, far) = Wire::ip_pair();
         let make = |addr: IpAddr, w: Wire, cap: usize| {
-            let mut c = NetworkConfig::new(addr, 1500);
+            let mut c = NetworkConfig::new(addr, 1500, 256 << 20);
             (c.tcp.max_connections, c.tcp.connection.timebase.units_per_second) = (4, 1_000_000_000);
             (c.tcp.max_buffer_bytes, c.tcp.buffer_pressure_bytes, c.tcp.buffer_low_bytes) = (cap, Some(cap), Some(cap - 1));
             Network::new(c, w, [7; 32], 0).unwrap()
         };
         let bcap = |addr: IpAddr, w: &Wire, opens, extra| {
-            let mut c = NetworkConfig::new(addr, 1500);
+            let mut c = NetworkConfig::new(addr, 1500, 256 << 20);
             (c.tcp.max_connections, c.tcp.connection.timebase.units_per_second) = (4, 1_000_000_000);
             c.buffer_budget(opens, w).unwrap() + extra
         };

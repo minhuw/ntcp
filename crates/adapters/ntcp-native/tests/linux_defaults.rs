@@ -11,7 +11,7 @@ fn make_pair(configure: impl Fn(&mut NetworkConfig)) -> Pair {
 
 #[test]
 fn defaults_follow_linux_and_stay_configurable() {
-    let mut cfg = NetworkConfig::new(IpAddr::from([10, 75, 0, 1]), 1500);
+    let mut cfg = NetworkConfig::new(IpAddr::from([10, 75, 0, 1]), 1500, 256 << 20);
     let c = &cfg.tcp.connection;
     assert!(
         c.sack
@@ -130,7 +130,7 @@ fn exchange_reclaims_send_storage_and_jumbo_mtu_clamps_to_peer_mss() {
 
     let run = |c_mtu: u32, s_mtu: u32, strip_mss: bool| {
         let cfg = |mtu| move |c: &mut NetworkConfig| {
-            *c = NetworkConfig::new(c.local_address, mtu);
+            *c = NetworkConfig::new(c.local_address, mtu, 256 << 20);
             (c.tcp.max_connections, c.tcp.connection.nagle, c.tcp.connection.send_capacity, c.tcp.connection.receive_capacity) = (4, false, 262_144, 262_144);
         };
         let mut pair = Pair::build(false, false, cfg(c_mtu), cfg(s_mtu), |w| w.with_max_packet_len(c_mtu as usize).with_record_sent(), |w| w.with_max_packet_len(s_mtu as usize).with_strip_syn_mss(strip_mss).with_record_sent());

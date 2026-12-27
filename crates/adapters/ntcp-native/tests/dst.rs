@@ -34,7 +34,7 @@ const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 
 fn eth_cfg(local: Ipv4Addr, local_mac: [u8; 6], peer_mac: [u8; 6], mtu: u32) -> NetworkConfig {
-    let mut cfg = NetworkConfig::new(IpAddr::V4(local), mtu);
+    let mut cfg = NetworkConfig::new(IpAddr::V4(local), mtu, 256 << 20);
     cfg.tcp.max_connections = 16;
     cfg.tcp.max_listeners = 4;
     cfg.tcp.autocorking = false;
@@ -1650,7 +1650,7 @@ fn scripted_peer_sack_reneging_across_rto() {
     let peer_port = 41_000u16;
 
     for rack in [false, true] {
-        let mut cfg = NetworkConfig::new(IpAddr::V4(sut_ip), 1500);
+        let mut cfg = NetworkConfig::new(IpAddr::V4(sut_ip), 1500, 256 << 20);
         cfg.tcp.max_connections = 4;
         cfg.tcp.max_listeners = 2;
         cfg.tcp.autocorking = false;

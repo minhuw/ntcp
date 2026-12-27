@@ -57,7 +57,7 @@ fn frames_by_reference_match_copying_wire_and_retain_frames_across_backpressure(
     assert_eq!((read_all(&mut pair.server, server), pair.server.stack_counters().retained_input, pair.server.stack_counters().rx_frames_held), (b"request".to_vec(), 0, 0));
 
     let wire = || Wire::ip(Queue::default(), Queue::default());
-    let mut cfg = NetworkConfig::new(IpAddr::V4(Ipv4Addr::new(10, 80, 0, 2)), 1500);
+    let mut cfg = NetworkConfig::new(IpAddr::V4(Ipv4Addr::new(10, 80, 0, 2)), 1500, 256 << 20);
     cfg.rx_frame_budget = Some(16);
     assert!(Network::new(cfg.clone(), wire().with_frame_pool(32, 16), [2; 32], 0).is_ok());
     assert!(matches!(Network::new(cfg.clone(), wire().with_frame_pool(32, 15), [2; 32], 0), Err(Error::InvalidConfig(_))));
@@ -125,7 +125,7 @@ fn drained_polls_release_frames_held_behind_a_hole() {
     const MTU: usize = 1500;
     let (to_server, to_client) = (Queue::default(), Queue::default());
     let cfg = |ip: [u8; 4], local_mac, peer_mac| {
-        let mut c = NetworkConfig::new(IpAddr::from(ip), MTU as u32);
+        let mut c = NetworkConfig::new(IpAddr::from(ip), MTU as u32, 256 << 20);
         (c.tcp.max_connections, c.tcp.max_listeners, c.tcp.max_buffer_bytes) = (4, 1, 64 << 20);
         (c.tcp.connection.send_capacity, c.tcp.connection.receive_capacity) = (1 << 20, 1 << 20);
         c.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer_mac) };
@@ -206,7 +206,7 @@ fn dropping_a_network_gives_back_the_frames_it_holds() {
 
     let (to_server, to_client) = (Queue::default(), Queue::default());
     let cfg = |ip: [u8; 4], local_mac, peer_mac| {
-        let mut c = NetworkConfig::new(IpAddr::from(ip), 1500);
+        let mut c = NetworkConfig::new(IpAddr::from(ip), 1500, 256 << 20);
         c.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer_mac) };
         c
     };

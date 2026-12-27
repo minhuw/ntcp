@@ -12,7 +12,7 @@ pub(super) mod timestamp_tests;
 use large_write_tests::{advance, logical_request};
 use timestamp_tests::{timestamp_records, timestamp_set};
 
-fn owner(last: u8) -> Owner { owner_with_config(last, SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, last)).tcp) }
+fn owner(last: u8) -> Owner { owner_with_config(last, SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, last), 128 << 20).tcp) }
 fn owner_with_config(last: u8, config: EndpointConfig) -> Owner {
     Owner::with_config(Ipv4Addr::new(10, 73, 0, last), (Ipv4Addr::new(10, 73, 0, 1), 24), [last; 32], None, config).unwrap()
 }
@@ -125,7 +125,7 @@ pub(super) mod pacing_tests {
     use super::*;
     fn paced_owner(last: u8) -> Owner {
         let local = Ipv4Addr::new(10, 73, 0, last);
-        let mut cfg = SocketConfig::new("test", local);
+        let mut cfg = SocketConfig::new("test", local, 128 << 20);
         cfg.tcp.connection.pacing = Some(ntcp::PacingConfig { initial_window_burst: false, ..Default::default() });
         let mut o = Owner::with_config(local, (Ipv4Addr::new(10, 73, 0, 1), 24), [last; 32], None, cfg.tcp).unwrap();
         o.test_now = Some(1_000); o
@@ -146,7 +146,7 @@ pub(super) mod pacing_tests {
     #[test]
     fn pacing_config_defaults_and_transfer() {
         assert!(!ntcp::ConnectionConfig::default().prr);
-        let local = Ipv4Addr::new(10, 73, 0, 2); let mut cfg = SocketConfig::new("test", local);
+        let local = Ipv4Addr::new(10, 73, 0, 2); let mut cfg = SocketConfig::new("test", local, 128 << 20);
         (cfg.tcp.dscp, cfg.tcp.hop_limit) = (11, 33);
         let c = &mut cfg.tcp.connection;
         (c.send_capacity, c.receive_capacity, c.mss, c.nagle, c.user_timeout_us) = (32768, 16384, 1200, false, 8_765_432);
@@ -182,11 +182,11 @@ fn clock_routes_tfo_control_and_tcp_info_prefix() {
     assert_eq!((a.clock(), a.execute(fd, Op::Connect("10.73.0.3:8080".parse().unwrap())).err()), (Err(EIO), Some(EIO)));
     let rt = Runtime::spawn(|| { let mut a = owner(2); a.test_clock_failure = true; Ok(a) }).unwrap();
     assert_eq!(rt.call(0, Op::New(SOCK_NONBLOCK)).err(), Some(EIO));
-    let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2)).tcp; cfg.connection.timestamps = true;
+    let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2), 128 << 20).tcp; cfg.connection.timestamps = true;
     let mut a = owner_with_config(2, cfg); let start = a.clock().unwrap(); a.test_now = Some(start);
     assert_eq!((a.accept_sample(TransportSample { ticks: start + HALF, suspended: HALF }), a.accept_sample(TransportSample { ticks: start + 3 * HALF, suspended: 1 })), (Ok(start + HALF), Err(EIO)));
 
-    let mut cfg = SocketConfig::new("test", "10.73.0.2".parse::<IpAddr>().unwrap()); cfg.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500));
+    let mut cfg = SocketConfig::new("test", "10.73.0.2".parse::<IpAddr>().unwrap(), 128 << 20); cfg.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500));
     let (remote, pol) = ("10.73.0.3".parse().unwrap(), ntcp::RoutePolicy { mtu: Some(640), advertised_mss: Some(600), initial_search_low: Some(552), ..Default::default() });
     cfg.routes.push((remote, pol));
     let mut a = owner_with_config(2, cfg.tcp.clone()); a.test_now = Some(1000); a.apply_socket_config(&cfg).unwrap();
@@ -202,7 +202,7 @@ fn clock_routes_tfo_control_and_tcp_info_prefix() {
     assert_eq!(a.execute(0, Op::SetDestinationRoute(remote, Some(pol))).unwrap_err(), EAGAIN);
     assert!(a.endpoint.accept_transmit(1001, tok.unwrap()).unwrap());
 
-    let mut o = owner(2); let mut sc = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2)); sc.socket.fast_open_client_enabled = false; o.apply_socket_config(&sc).unwrap();
+    let mut o = owner(2); let mut sc = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2), 128 << 20); sc.socket.fast_open_client_enabled = false; o.apply_socket_config(&sc).unwrap();
     let id = new(&mut o, SOCK_NONBLOCK);
     assert_eq!(o.execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1)).unwrap_err(), EOPNOTSUPP);
     o.execute(0, Op::SetFastOpenClientEnabled(true)).unwrap(); assert_eq!(o.execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1)).unwrap().value, 0);
@@ -308,7 +308,7 @@ fn connect_timeouts_keepalive_detached_buffers_transfer_and_freebind() {
     let ch = idle.ready_changes(since, Vec::new()).unwrap(); assert!(ch.len() == 1 && ch[0].0 == ids[500] && ch[0].1 & EPOLLHUP != 0);
 
     for (name, min) in [(SO_SNDBUF, 4608), (SO_RCVBUF, 2304)] { for (req, exp) in [(0, min), (65536, 131072), (i32::MAX, 8 << 20)] { assert_eq!((socket_buffer_value(name, req), buffer_memory_from_size(name, socket_buffer_size(name, req))), (exp, exp)); } }
-    let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 3)).tcp;
+    let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 3), 128 << 20).tcp;
     cfg.connection.set_receive_buffer(ntcp::BufferSizes { min: 4096, initial: 32768, max: 32 << 20 }).unwrap();
     let ((mut a, mut b), data) = ((owner(2), owner_with_config(3, cfg)), [7u8; 16384]);
     let (l, cl) = (new(&mut b, SOCK_NONBLOCK), new(&mut a, SOCK_NONBLOCK));
@@ -413,7 +413,7 @@ fn syncnt_maxseg_marks_and_time_wait_metadata() {
         let mut buf = vec![0; 128]; let n = ntcp::wire::encode(ip, ntcp::wire::Header { source_port: port, destination_port: 8080, sequence: seq, acknowledgment: ack, flags, ae: false, window: 1024, urgent_pointer: 0 }, &[], data, &mut buf).unwrap(); buf.truncate(n); buf
     };
     let out = |b: &mut Owner, now: u64| { let mut buf = [0; 128]; let tx = b.endpoint.poll_transmit(now, &mut buf, BUDGET).unwrap().packet.unwrap(); ntcp::wire::parse(tx.ip, &buf[..tx.len]).unwrap().header };
-    let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 3)).tcp;
+    let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 3), 128 << 20).tcp;
     (cfg.max_connections, cfg.connection.send_capacity, cfg.connection.receive_capacity, cfg.connection.mss, cfg.connection.timestamps, cfg.reuse_time_wait) = (8, 64, 64, 64, false, true);
     let mut b = owner_with_config(3, cfg); b.test_now = Some(1_000); let l = new(&mut b, SOCK_NONBLOCK);
     b.execute(l, Op::Bind("10.73.0.3:8080".parse().unwrap())).unwrap(); b.execute(l, Op::Listen(8)).unwrap();

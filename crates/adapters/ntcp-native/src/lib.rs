@@ -202,7 +202,7 @@ fn core_observation_preserves_readable_until_read_or_delivery() {
             unreachable!()
         }
     }
-    let mut config = NetworkConfig::new([192, 0, 2, 1].into(), 1500);
+    let mut config = NetworkConfig::new([192, 0, 2, 1].into(), 1500, 256 << 20);
     config.tcp.max_connections = 1;
     let mut network = Network::new(config, NoIo, [1; 32], 0).unwrap();
     let id = network.connect(([192, 0, 2, 2], 9000).into()).unwrap();

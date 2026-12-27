@@ -577,9 +577,9 @@ impl<P: PacketIo> Stepped for Network<P> {
     }
 }
 pub fn write_ok<P: PacketIo>(net: &mut Network<P>, id: ConnId, data: &[u8]) -> usize { net.try_write(id, data, WriteOptions::default()).unwrap().accepted }
-pub fn base_config(addr: IpAddr) -> NetworkConfig { let mut c = NetworkConfig::new(addr, 1500); (c.tcp.max_connections, c.tcp.max_listeners) = (8, 2); c }
+pub fn base_config(addr: IpAddr) -> NetworkConfig { let mut c = NetworkConfig::new(addr, 1500, 256 << 20); (c.tcp.max_connections, c.tcp.max_listeners) = (8, 2); c }
 pub fn eth_arp_config(local: Ipv4Addr, mac: [u8; 6], gateway: Option<Ipv4Addr>) -> NetworkConfig {
-    let mut c = NetworkConfig::new(IpAddr::V4(local), 1500);
+    let mut c = NetworkConfig::new(IpAddr::V4(local), 1500, 256 << 20);
     (c.tcp.max_connections, c.tcp.max_listeners, c.tcp.connection.send_capacity, c.tcp.connection.receive_capacity) = (4, 1, 4096, 4096);
     c.link = Link::Ethernet { local_mac: mac, next_hop: EthernetNextHop::Arp { prefix_len: 24, gateway } }; c
 }

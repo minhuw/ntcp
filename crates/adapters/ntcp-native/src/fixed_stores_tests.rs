@@ -3,7 +3,7 @@ use super::*;
 use crate::test_support::{BUDGET, Queue, Stepped, TestIo, TestIoStats, read_all_len, refuse};
 
 fn config(connections: usize) -> NetworkConfig {
-    let mut config = NetworkConfig::new([10, 0, 0, 1].into(), 1500);
+    let mut config = NetworkConfig::new([10, 0, 0, 1].into(), 1500, 256 << 20);
     config.tcp.max_connections = connections;
     config.link = Link::Ethernet { local_mac: [2, 0, 0, 0, 0, 1], next_hop: EthernetNextHop::Fixed([2, 0, 0, 0, 0, 2]) };
     config

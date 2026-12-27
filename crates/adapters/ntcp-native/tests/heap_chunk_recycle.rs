@@ -81,7 +81,7 @@ fn fast_path_bulk_writes_recycle_heap_chunks_with_zero_steady_state_large_allocs
     const STEADY_WRITES: usize = 100;
     let (to_server, to_client) = (Queue::default(), Queue::default());
     let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
-        let mut c = NetworkConfig::new(IpAddr::from(ip), MTU as u32);
+        let mut c = NetworkConfig::new(IpAddr::from(ip), MTU as u32, 256 << 20);
         (c.tcp.max_connections, c.tcp.max_listeners, c.tcp.max_buffer_bytes) = (16, 4, 64 * 1024 * 1024);
         (c.tcp.connection.mss, c.tcp.connection.nagle) = ((MTU - 40) as u16, false);
         (c.tcp.connection.send_capacity, c.tcp.connection.send_capacity_max) = (512 * 1024, 1024 * 1024);

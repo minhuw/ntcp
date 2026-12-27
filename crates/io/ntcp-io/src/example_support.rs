@@ -15,6 +15,8 @@ use std::{
 
 pub const NANOS: u64 = 1_000_000_000;
 pub const REQUEST_LEN: usize = 16;
+/// The examples' limit for the buffer memory of each network without `--buffer-bytes`.
+pub const BUFFER_BYTES: usize = 256 << 20;
 
 static ORIGIN: OnceLock<Instant> = OnceLock::new();
 pub static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -144,6 +146,7 @@ pub struct EchoArgs {
     pub require_hugepages: bool,
     pub in_place_tx: bool,
     pub duration: Option<Duration>,
+    pub buffer_bytes: usize,
 }
 
 impl Default for EchoArgs {
@@ -161,6 +164,7 @@ impl Default for EchoArgs {
             require_hugepages: false,
             in_place_tx: true,
             duration: None,
+            buffer_bytes: BUFFER_BYTES,
         }
     }
 }
@@ -184,6 +188,7 @@ impl EchoArgs {
             "--port" => self.port = value()?.parse().map_err(|_| bad("TCP port"))?,
             "--queues" => self.queues = value()?.parse().map_err(|_| bad("queue count"))?,
             "--cpu" => self.cpus.push(value()?.parse().map_err(|_| bad("CPU"))?),
+            "--buffer-bytes" => self.buffer_bytes = value()?.parse().map_err(|_| bad("octets"))?,
             "--tso" => self.tso = true,
             "--require-hugepages" => self.require_hugepages = true,
             "--in-place-tx" => self.in_place_tx = true,

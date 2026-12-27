@@ -23,7 +23,7 @@ fn eth_io(io: MockIo, local_mac: [u8; 6], next_hop_mac: Option<[u8; 6]>) -> crat
 fn owner(last: u16) -> (Owner, Wire) { owner_with_policy(last, false, 0) }
 fn owner_with_policy(last: u16, ecn: bool, dscp: u8) -> (Owner, Wire) { owner_at(format!("2001:db8::{last}").parse().unwrap(), ecn, dscp, Vec::new(), false) }
 fn owner_at(local: IpAddr, ecn: bool, dscp: u8, segment_routes: Vec<crate::SegmentRoute>, timestamps: bool) -> (Owner, Wire) {
-    let mut cfg = SocketConfig::new("external", local);
+    let mut cfg = SocketConfig::new("external", local, 128 << 20);
     (cfg.segment_routes, cfg.io.prefix, cfg.tcp.dscp) = (segment_routes, Some(if local.is_ipv6() { 64 } else { 24 }), dscp);
     let c = &mut cfg.tcp.connection;
     (c.ecn, c.ecn_initiate, c.timestamps, c.delayed_ack_us, c.adaptive_ack, c.mss, c.send_ip_payload_limit, c.rto_min_us) =
@@ -137,7 +137,7 @@ fn native_ipv6_core_icmp_sockaddr_freebind_and_srh() {
         output_addr(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 1, 7, 3).into(), raw.as_mut_ptr().cast(), &mut n).unwrap();
         assert_eq!(address(raw.as_ptr().cast(), n).unwrap_err(), EOPNOTSUPP);
     }
-    assert!(SocketConfig::parse("io.interface=ntcp0\nio.address=2001:db8::1\nio.prefix=64\n").is_ok() && SocketConfig::parse("io.interface=ntcp0\nio.address=2001:db8::1\nio.prefix=129\n").is_err());
+    assert!(SocketConfig::parse("io.interface=ntcp0\nio.address=2001:db8::1\ntcp.mem=67108864 89478485 134217728\nio.prefix=64\n").is_ok() && SocketConfig::parse("io.interface=ntcp0\nio.address=2001:db8::1\ntcp.mem=67108864 89478485 134217728\nio.prefix=129\n").is_err());
     let rt = Runtime::spawn(|| Ok(owner(1).0)).unwrap();
     let rid = rt.call(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
     assert_eq!((rt.family, rt.call(rid, Op::Get(SOL_SOCKET, SO_DOMAIN)).unwrap().value), (AF_INET6, AF_INET6)); rt.stop();
@@ -193,7 +193,7 @@ fn ipv6_freebind_native_abi_aliases_keep_option_widths_and_fd_aliases() {
 
 fn link_local_peers() -> [(Owner, Wire); 2] { [owner_at("fe80::2".parse().unwrap(), false, 0, Vec::new(), false), owner_at("fe80::2".parse().unwrap(), false, 0, Vec::new(), false)] }
 fn two_port_owner(first: &str, second: &str) -> (Owner, [Wire; 2]) {
-    let mut cfg = SocketConfig::new("external", first.parse::<IpAddr>().unwrap()); cfg.io.prefix = Some(64);
+    let mut cfg = SocketConfig::new("external", first.parse::<IpAddr>().unwrap(), 128 << 20); cfg.io.prefix = Some(64);
     cfg.ports.push(crate::PortConfig { name: "b".into(), interface: "external-b".into(), address: second.parse().unwrap(), prefix: Some(64), next_hop_mac: None, gateways: Vec::new(), neighbors: Vec::new() });
     let c = &mut cfg.tcp.connection; (c.timestamps, c.delayed_ack_us, c.adaptive_ack, c.mss, c.send_ip_payload_limit) = (false, 0, false, 1460, 65515);
     let pairs = [mock_io(1520, false), mock_io(1520, false)]; let states = [pairs[0].1.clone(), pairs[1].1.clone()];
@@ -287,7 +287,7 @@ fn passive_link_local_inherits_listener_options_and_bumps_epollet_generation() {
 }
 
 fn nd_owner_gso(mtus: [Option<u32>; 2], gso: Option<ntcp::GsoLimits>) -> (Owner, [Wire; 3]) {
-    let mut cfg = SocketConfig::new("external", "fe80::9".parse::<IpAddr>().unwrap());
+    let mut cfg = SocketConfig::new("external", "fe80::9".parse::<IpAddr>().unwrap(), 128 << 20);
     (cfg.io.prefix, cfg.io.gso, cfg.tcp.connection.timestamps, cfg.tcp.connection.delayed_ack_us, cfg.tcp.connection.adaptive_ack) = (Some(64), gso, false, 0, false);
     for name in ["b", "c"] { cfg.ports.push(crate::PortConfig { name: name.into(), interface: format!("external-{name}"), address: "fe80::1".parse().unwrap(), prefix: Some(64), next_hop_mac: None, gateways: Vec::new(), neighbors: Vec::new() }); }
     let pairs = [mock_io(1520, gso.is_some()), mock_io(mtus[0].unwrap_or(1520), gso.is_some()), mock_io(mtus[1].unwrap_or(1520), gso.is_some())];
@@ -338,7 +338,7 @@ fn neighbor_discovery_dad_ipv4_static_and_blocked_gso_zc() {
     a.execute(ok, Op::Bind(v6("fe80::1", 9000, 3))).unwrap();
 
     // IPv4 static gateways, neighbors, and ICMP Redirect.
-    let mut cfg = SocketConfig::new("external", "10.73.0.2".parse::<IpAddr>().unwrap()); cfg.io.prefix = Some(24);
+    let mut cfg = SocketConfig::new("external", "10.73.0.2".parse::<IpAddr>().unwrap(), 128 << 20); cfg.io.prefix = Some(24);
     cfg.ports.push(crate::PortConfig {
         name: "b".into(), interface: "external-b".into(), address: "10.73.1.2".parse().unwrap(), prefix: Some(24), next_hop_mac: None,
         gateways: vec![("10.80.0.0/16".parse().unwrap(), "10.73.1.1".parse().unwrap())],
@@ -467,7 +467,7 @@ fn mapped_ipv6_stream_v6only_options_child_inheritance_and_zero_copy() {
 #[test]
 fn mapped_native_socket_abi_preserves_domain_bind_names_and_fd_alias() {
     if !run_child("runtime::ipv6_tests::mapped_native_socket_abi_preserves_domain_bind_names_and_fd_alias", "NTCP_MAPPED_ABI_CHILD") { return; }
-    let mut cfg = SocketConfig::new("external", Ipv4Addr::new(192, 0, 2, 1)); cfg.io.prefix = Some(24);
+    let mut cfg = SocketConfig::new("external", Ipv4Addr::new(192, 0, 2, 1), 128 << 20); cfg.io.prefix = Some(24);
     let (_, st) = mock_io(1520, false);
     crate::configure_with_packet_io(cfg, move || Ok(eth_io(MockIo(st.clone()), [2; 6], Some([4; 6])))).unwrap();
     unsafe {

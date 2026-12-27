@@ -57,7 +57,7 @@ unsafe impl GlobalAlloc for LargestAlloc {
 }
 
 fn config(ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]) -> NetworkConfig {
-    let mut c = NetworkConfig::new(IpAddr::from(ip), 1500);
+    let mut c = NetworkConfig::new(IpAddr::from(ip), 1500, 256 << 20);
     (c.tcp.connection.mss, c.tcp.connection.nagle) = (1460, false);
     c.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer_mac) };
     c

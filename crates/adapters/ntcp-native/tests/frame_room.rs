@@ -88,8 +88,8 @@ fn address(v6: bool, end: u8) -> IpAddr {
     if v6 { IpAddr::from([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, end]) } else { IpAddr::from([10, 94, 0, end]) }
 }
 fn config(ip: IpAddr, mtu: usize, local_mac: [u8; 6], peer_mac: [u8; 6]) -> NetworkConfig {
-    let mut c = NetworkConfig::new(ip, mtu as u32);
-    (c.tcp.max_connections, c.tcp.max_listeners, c.tcp.max_buffer_bytes) = (72, 1, 64 << 20);
+    let mut c = NetworkConfig::new(ip, mtu as u32, 64 << 20);
+    (c.tcp.max_connections, c.tcp.max_listeners) = (72, 1);
     (c.tcp.connection.send_capacity, c.tcp.connection.receive_capacity) = (1 << 20, 1 << 20);
     c.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer_mac) };
     c

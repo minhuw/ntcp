@@ -3,7 +3,7 @@
 use ntcp_io::{
     ClockCalibration, ClockDescriptor, ClockFit, PacketIo, bracketed_reading,
     example_support::{
-        Finished, NANOS, REQUEST_LEN, affinity, fill_request, first_cpu, format_mac, now_ns,
+        BUFFER_BYTES, Finished, NANOS, REQUEST_LEN, affinity, fill_request, first_cpu, format_mac, now_ns,
         parse_neighbor, percentile, random_secret, set_affinity, single_cpu,
     },
 };
@@ -66,10 +66,10 @@ fn build_shared_neighbors(
 #[allow(clippy::too_many_arguments)]
 fn build_network<P: PacketIo>(
     ip: Ipv4Addr, prefix: u8, gateway: Option<Ipv4Addr>, static_neighbors: &[(Ipv4Addr, [u8; 6])],
-    max_connections: usize, queue: P, secret: [u8; 32],
+    max_connections: usize, buffer_bytes: usize, queue: P, secret: [u8; 32],
     neighbors: &SharedNeighbors, flows: Option<(&SharedFlows, usize)>,
 ) -> Result<Network<P>, String> {
-    let mut config = NetworkConfig::new(IpAddr::V4(ip), 1500);
+    let mut config = NetworkConfig::new(IpAddr::V4(ip), 1500, buffer_bytes);
     config.tcp.max_connections = max_connections;
     config.tcp.connection.timebase = CallerTimebase { units_per_second: NANOS, ..CallerTimebase::default() };
     config.link = Link::Ethernet { local_mac: neighbors.local_mac(), next_hop: EthernetNextHop::Arp { prefix_len: prefix, gateway } };
@@ -252,13 +252,14 @@ struct Args {
     dev: String, eal: Vec<String>, ips: Vec<Ipv4Addr>, prefix: u8, gateway: Option<Ipv4Addr>,
     neighbors: Vec<(Ipv4Addr, [u8; 6])>, server: SocketAddrV4, connections: usize, duration: Duration,
     request_size: usize, isolate: bool, rx_timestamps: bool, cpus: Vec<usize>,
-    members: Option<usize>, steering: Steering,
+    members: Option<usize>, steering: Steering, buffer_bytes: usize,
 }
 
 const USAGE: &str = "usage: dpdk_echo --dev DEVARGS [--eal ARG]... --ip A.B.C.D [--ip ...] \
 --prefix LEN [--gateway A.B.C.D] [--neighbor A.B.C.D=MAC]... --server IP:PORT \
 [--connections N] [--duration SECS] [--request-size OCTETS] [--isolate] [--rx-timestamps] \
-[--cpu N]... [--members N [--steering auto|rules|rss|none]] [--secret-from-urandom]";
+[--cpu N]... [--members N [--steering auto|rules|rss|none]] [--secret-from-urandom] \
+[--buffer-bytes OCTETS (per address or member, 268435456)]";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -266,6 +267,7 @@ fn parse_args() -> Result<Args, String> {
         neighbors: Vec::new(), server: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
         connections: 1, duration: Duration::from_secs(10), request_size: REQUEST_LEN,
         isolate: false, rx_timestamps: false, cpus: Vec::new(), members: None, steering: Steering::Auto,
+        buffer_bytes: BUFFER_BYTES,
     };
     let (mut steering, mut iter) = (false, std::env::args().skip(1));
     while let Some(flag) = iter.next() {
@@ -288,6 +290,7 @@ fn parse_args() -> Result<Args, String> {
                 args.request_size = value()?.parse().map_err(|_| bad("octets"))?;
                 if !(REQUEST_LEN..=MAX_REQUEST).contains(&args.request_size) { return Err(bad(&format!("octets ({REQUEST_LEN} to {MAX_REQUEST})"))); }
             }
+            "--buffer-bytes" => args.buffer_bytes = value()?.parse().map_err(|_| bad("octets"))?,
             "--isolate" => args.isolate = true,
             "--rx-timestamps" => args.rx_timestamps = true,
             "--cpu" => args.cpus.push(value()?.parse().map_err(|_| bad("CPU"))?),
@@ -435,7 +438,7 @@ fn serve(mut worker: Worker, original: libc::cpu_set_t, args: &Args) -> RpcRepor
         if calibrate && clock.is_none() { report.clock = Some("device clock readable, but RX timestamps are off".into()); }
         let mut net = build_network(
             worker.ip, args.prefix, args.gateway, &args.neighbors, worker.connections,
-            queue, worker.secret, &worker.neighbors, worker.flows.as_ref().map(|(f, m)| (f, *m)),
+            args.buffer_bytes, queue, worker.secret, &worker.neighbors, worker.flows.as_ref().map(|(f, m)| (f, *m)),
         )?;
         report.connections = worker.connections;
         let outcome = run_exchange(

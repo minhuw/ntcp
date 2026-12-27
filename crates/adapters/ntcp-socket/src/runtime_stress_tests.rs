@@ -236,7 +236,7 @@ impl Drop for EchoPeer {
 }
 
 fn start_stress_runtime(notsent_lowat: u32, slab_16k: Option<usize>) -> (Arc<Mutex<MockIoState>>, Arc<Condvar>) {
-    let mut cfg = SocketConfig::new("l2b-stress", LOCAL_IP);
+    let mut cfg = SocketConfig::new("l2b-stress", LOCAL_IP, 128 << 20);
     cfg.io.prefix = Some(24);
     cfg.io.egress_capacity = 16;
     cfg.socket.notsent_lowat = notsent_lowat;

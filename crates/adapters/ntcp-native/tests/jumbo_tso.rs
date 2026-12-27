@@ -769,7 +769,7 @@ impl JumboPair {
         let server_trace = IoTrace::new();
 
         let make_cfg = |ip: [u8; 4], local_mac: [u8; 6], peer_mac: [u8; 6]| {
-            let mut cfg = NetworkConfig::new(IpAddr::from(ip), MTU_9K);
+            let mut cfg = NetworkConfig::new(IpAddr::from(ip), MTU_9K, 256 << 20);
             cfg.tcp.max_connections = 8;
             cfg.tcp.max_listeners = 2;
             cfg.tcp.max_buffer_bytes = 64 * 1024 * 1024;

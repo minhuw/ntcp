@@ -398,7 +398,7 @@ fn make_iavf(spec: &EpSpec) -> Iavf<Arc<MockBar>> {
 }
 
 fn net_config(local_ip: Ipv4Addr, local_mac: [u8; 6], peer_mac: [u8; 6], mtu: u32) -> NetworkConfig {
-    let mut cfg = NetworkConfig::new(IpAddr::V4(local_ip), mtu);
+    let mut cfg = NetworkConfig::new(IpAddr::V4(local_ip), mtu, 256 << 20);
     cfg.tcp.connection.mss = (mtu - 40) as u16;
     cfg.tcp.connection.timebase = CallerTimebase { units_per_second: NANOS, ..CallerTimebase::default() };
     cfg.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer_mac) };

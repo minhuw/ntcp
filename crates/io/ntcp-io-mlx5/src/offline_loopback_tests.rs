@@ -348,7 +348,7 @@ fn coalesce_tcp_for_lro(frames: Vec<Vec<u8>>) -> Vec<LroFrame> {
 }
 
 fn make_net(local_ip: Ipv4Addr, local_mac: [u8; 6], peer_mac: [u8; 6], io: Mlx5, seed: u8) -> Network<Mlx5> {
-    let mut cfg = NetworkConfig::new(IpAddr::V4(local_ip), 1500);
+    let mut cfg = NetworkConfig::new(IpAddr::V4(local_ip), 1500, 256 << 20);
     cfg.tcp.connection.timebase = CallerTimebase { units_per_second: NANOS, ..CallerTimebase::default() };
     cfg.link = Link::Ethernet { local_mac, next_hop: EthernetNextHop::Fixed(peer_mac) };
     Network::new(cfg, io, [seed; 32], 0).unwrap()

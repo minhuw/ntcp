@@ -1292,7 +1292,7 @@ impl HarnessBuilder {
         server_stats.add_ipv4_nop_options.set(self.add_ipv4_nop_options);
 
         let make_cfg = |ip: IpAddr, local_mac: [u8; 6], peer_mac: [u8; 6]| {
-            let mut cfg = NetworkConfig::new(ip, self.mtu as u32);
+            let mut cfg = NetworkConfig::new(ip, self.mtu as u32, 256 << 20);
             cfg.tcp.max_connections = 8;
             cfg.tcp.max_listeners = 2;
             cfg.tcp.connection.receive_capacity = 66_048;

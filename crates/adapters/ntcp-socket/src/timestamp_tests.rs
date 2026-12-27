@@ -149,7 +149,7 @@ mod partial {
     impl PartialFixture {
         fn new(window: u16) -> Self {
             let local = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
-            let mut sc = SocketConfig::new("mock-ts-partial", local);
+            let mut sc = SocketConfig::new("mock-ts-partial", local, 128 << 20);
             sc.io.prefix = Some(32);
             sc.io.egress_capacity = 2;
             sc.io.gso = Some(ntcp::GsoLimits { max_bytes: 65536, max_segments: 16 });

@@ -16,7 +16,7 @@ fn new_managed(op: Op) -> (i32, u64) {
 
 #[test]
 fn config_cookie_policy_is_explicit_and_redacted() {
-    let base = "io.interface=ntcp0\nio.address=192.168.0.1\n";
+    let base = "io.interface=ntcp0\nio.address=192.168.0.1\ntcp.mem=67108864 89478485 134217728\n";
     let def = SocketConfig::parse(base).unwrap();
     assert!(matches!(def.fast_open_cookie_policy, FastOpenCookiePolicy::HmacSha256) && def.socket == SocketPolicy::default());
     for bad in ["socket.fast_open_cookie=linux-siphash24", "socket.fast_open_cookie=aes", "socket.fast_open_key=00112233445566778899aabbccddeeff", "socket.fast_open_cookie=linux-siphash24\nsocket.fast_open_key=short"] {
@@ -308,7 +308,7 @@ fn mock_abi_large_stream_read_requests() {
     }
     use crate::test_support::mock_abi::{LOCAL_IP, Wire};
     let kind = std::env::var(CHILD).unwrap();
-    let mut cfg = SocketConfig::new("mock-abi-read", LOCAL_IP);
+    let mut cfg = SocketConfig::new("mock-abi-read", LOCAL_IP, 128 << 20);
     cfg.io.prefix = Some(24);
     cfg.io.egress_capacity = 8;
     cfg.tcp.connection.receive_capacity = 256 * 1024;

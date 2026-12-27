@@ -1231,7 +1231,7 @@ mod tests {
     #[test]
     fn software_gso_pool_storage_is_separate_and_budgeted() {
         let local = Ipv4Addr::new(10, 73, 0, 2);
-        let mut config = SocketConfig::new("test", local).tcp;
+        let mut config = SocketConfig::new("test", local, 128 << 20).tcp;
         config.max_buffer_bytes = config.output_reservations_charge(1, 0, None).unwrap();
         let mut owner = Owner::with_config(local, (local, 24), [1; 32], None, config).unwrap();
         let gso = Some(ntcp::GsoLimits { max_bytes: 65536, max_segments: 16 });
@@ -1247,7 +1247,7 @@ mod tests {
     #[test]
     fn fixed_pool_accounting_and_reused_slot_reject_stale_attempts() {
         let local = Ipv4Addr::new(10, 73, 0, 2);
-        let mut owner = Owner::with_config(local, (local, 24), [1; 32], None, SocketConfig::new("test", local).tcp).unwrap();
+        let mut owner = Owner::with_config(local, (local, 24), [1; 32], None, SocketConfig::new("test", local, 128 << 20).tcp).unwrap();
         owner.test_now = Some(1000);
         owner.enable_egress(2, None).unwrap();
         let mut egress = owner.egress.take().unwrap();
@@ -1333,7 +1333,7 @@ mod tests {
 
     fn make_socket_cookie_server(mode: ntcp::SynCookies) -> (Owner, Arc<Mutex<crate::test_support::MockIoState>>) {
         let local = IpAddr::V4(Ipv4Addr::new(10, 73, 0, 2));
-        let mut cfg = SocketConfig::new("external", local);
+        let mut cfg = SocketConfig::new("external", local, 128 << 20);
         cfg.io.prefix = Some(24);
         cfg.io.egress_capacity = 8;
         cfg.tcp.max_connections = 16;
@@ -1529,7 +1529,7 @@ mod tests {
     #[test]
     fn socket_retained_queue_defers_blocked_owner_in_fifo_without_starving_siblings() {
         let local = Ipv4Addr::new(10, 73, 0, 2);
-        let mut owner = Owner::with_config(local, (local, 24), [9; 32], None, SocketConfig::new("test", local).tcp).unwrap();
+        let mut owner = Owner::with_config(local, (local, 24), [9; 32], None, SocketConfig::new("test", local, 128 << 20).tcp).unwrap();
         owner.test_now = Some(1000);
         owner.enable_egress(8, None).unwrap();
         let open = ntcp::ManagedOpenOptions {
@@ -1657,7 +1657,7 @@ mod tests {
     fn socket_retained_queue_single_pass_is_linear_across_many_blocked_owners() {
         const N: usize = 64;
         let local = Ipv4Addr::new(10, 73, 0, 2);
-        let mut cfg = SocketConfig::new("test", local).tcp;
+        let mut cfg = SocketConfig::new("test", local, 128 << 20).tcp;
         cfg.max_connections = N * 2 + 8;
         let mut owner = Owner::with_config(local, (local, 24), [11; 32], None, cfg).unwrap();
         owner.test_now = Some(1000);
@@ -1778,7 +1778,7 @@ mod tests {
 
         // Subcase 1: Exact Astra reproducer — 2 IPv6 cookie SYN-ACKs triggered in the SAME RX batch!
         {
-            let mut cfg = SocketConfig::new("external", IpAddr::V6(local_ip));
+            let mut cfg = SocketConfig::new("external", IpAddr::V6(local_ip), 128 << 20);
             cfg.io.prefix = Some(64);
             cfg.io.egress_capacity = 8;
             cfg.tcp.max_connections = 16;
@@ -1823,7 +1823,7 @@ mod tests {
         // even when `select_egress` runs while the previous stateless lease is still uncollected,
         // the retry MUST encode the full 96B IPv6+SRH header once `entry.context` resolves!
         {
-            let mut cfg = SocketConfig::new("external", IpAddr::V6(local_ip));
+            let mut cfg = SocketConfig::new("external", IpAddr::V6(local_ip), 128 << 20);
             cfg.io.prefix = Some(64);
             cfg.io.egress_capacity = 8;
             cfg.tcp.max_connections = 16;
@@ -1890,7 +1890,7 @@ mod tests {
         let reachable_peer = Ipv4Addr::new(10, 73, 0, 9);
         let dst = SocketAddrV4::new(server_ip, 8080);
 
-        let mut cfg = SocketConfig::new("external", IpAddr::V4(server_ip));
+        let mut cfg = SocketConfig::new("external", IpAddr::V4(server_ip), 128 << 20);
         cfg.io.prefix = Some(24);
         cfg.io.egress_capacity = 8;
         cfg.io.output_reservation_timeout_ms = 1; // 1000 us

@@ -3,7 +3,7 @@
 use ntcp_io::{
     PacketIo,
     example_support::{
-        Finished, NANOS, REQUEST_LEN, fill_request, format_mac, now_ns, parse_neighbor, percentile,
+        BUFFER_BYTES, Finished, NANOS, REQUEST_LEN, fill_request, format_mac, now_ns, parse_neighbor, percentile,
         random_secret, set_affinity, single_cpu,
     },
 };
@@ -59,10 +59,10 @@ fn build_shared_neighbors(
 #[allow(clippy::too_many_arguments)]
 fn build_network<P: PacketIo>(
     ip: Ipv4Addr, prefix: u8, gateway: Option<Ipv4Addr>, static_neighbors: &[(Ipv4Addr, [u8; 6])],
-    max_connections: usize, queue: P, secret: [u8; 32],
+    max_connections: usize, buffer_bytes: usize, queue: P, secret: [u8; 32],
     neighbors: &SharedNeighbors, flows: Option<(&SharedFlows, usize)>,
 ) -> Result<Network<P>, String> {
-    let mut config = NetworkConfig::new(IpAddr::V4(ip), 1500);
+    let mut config = NetworkConfig::new(IpAddr::V4(ip), 1500, buffer_bytes);
     config.tcp.max_connections = max_connections;
     config.tcp.connection.timebase = CallerTimebase { units_per_second: NANOS, ..CallerTimebase::default() };
     config.link = Link::Ethernet { local_mac: neighbors.local_mac(), next_hop: EthernetNextHop::Arp { prefix_len: prefix, gateway } };
@@ -202,12 +202,14 @@ struct Args {
     duration: Duration,
     cpus: Vec<usize>,
     shared: Option<Steering>,
+    buffer_bytes: usize,
 }
 
 const USAGE: &str = "usage: xdp_echo --dev IFNAME [--mode native|generic] --ip A.B.C.D \
 [--ip ...] [--queue N]... --prefix LEN [--gateway A.B.C.D] [--neighbor A.B.C.D=MAC]... \
 --server IP:PORT [--connections N] [--duration SECS] [--cpu N]... \
-[--shared [--steering auto|rules|rss|none]]
+[--shared [--steering auto|rules|rss|none]] \
+[--buffer-bytes OCTETS (per queue, 268435456)]
 METRIC steering: 0 one Network per address, 1 rules, 2 rss, 3 none.";
 
 fn parse_args() -> Result<Args, String> {
@@ -215,6 +217,7 @@ fn parse_args() -> Result<Args, String> {
         dev: String::new(), mode: XdpMode::Native, ips: Vec::new(), queues: Vec::new(), prefix: 0,
         gateway: None, neighbors: Vec::new(), server: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
         connections: 1, duration: Duration::from_secs(10), cpus: Vec::new(), shared: None,
+        buffer_bytes: BUFFER_BYTES,
     };
     let (mut shared, mut steering, mut it) = (false, None, std::env::args().skip(1));
     while let Some(flag) = it.next() {
@@ -232,6 +235,7 @@ fn parse_args() -> Result<Args, String> {
             "--connections" => a.connections = val()?.parse().map_err(|_| bad("count"))?,
             "--duration" => a.duration = Duration::try_from_secs_f64(val()?.parse().map_err(|_| bad("seconds"))?).map_err(|_| bad("seconds"))?,
             "--cpu" => a.cpus.push(val()?.parse().map_err(|_| bad("CPU"))?),
+            "--buffer-bytes" => a.buffer_bytes = val()?.parse().map_err(|_| bad("octets"))?,
             "--shared" => shared = true,
             "--steering" => steering = Some(match val()?.as_str() {
                 "auto" => Steering::Auto, "rules" => Steering::Rules, "rss" => Steering::Rss, "none" => Steering::Software,
@@ -305,7 +309,7 @@ fn serve(mut w: Worker, a: &Args) -> RpcReport {
     if let Err(e) = (|| -> Result<(), String> {
         if let Some(cpu) = &w.cpu { set_affinity(cpu).map_err(|e| format!("sched_setaffinity: {e}"))?; }
         let queue = w.handle.attach().map_err(|e| format!("attach: {e}"))?;
-        let mut net = build_network(w.ip, a.prefix, a.gateway, &a.neighbors, w.connections, queue, w.secret, &w.neighbors, w.flows.as_ref().map(|f| (f, w.index)))?;
+        let mut net = build_network(w.ip, a.prefix, a.gateway, &a.neighbors, w.connections, a.buffer_bytes, queue, w.secret, &w.neighbors, w.flows.as_ref().map(|f| (f, w.index)))?;
         let outcome = run_exchange(&mut net, a.server, a.duration, w.connections, w.index, &mut report);
         w.finished.mark();
         serve_others(&mut net, &w.finished);

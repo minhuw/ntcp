@@ -10970,7 +10970,7 @@ mod tests {
         {
             let (to_client, to_server) = (Queue::default(), Queue::default());
             let make_arp_cfg = |ip: [u8; 4], local_mac: [u8; 6]| {
-                let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500);
+                let mut cfg = NetworkConfig::new(IpAddr::from(ip), 1500, 256 << 20);
                 cfg.tcp.max_connections = 8;
                 cfg.tcp.max_listeners = 2;
                 cfg.tcp.connection.receive_capacity = 66_048;
@@ -16200,7 +16200,7 @@ mod tests {
         let client_ip = [10u8, 0, 0, 2];
         let server_ip = [10u8, 0, 0, 1];
         let make_eth_cfg = |local_ip: [u8; 4], local_mac: [u8; 6], peer_ip: [u8; 4], peer_mac: [u8; 6]| {
-            let mut cfg = NetworkConfig::new(IpAddr::from(local_ip), 1500);
+            let mut cfg = NetworkConfig::new(IpAddr::from(local_ip), 1500, 256 << 20);
             cfg.tcp.max_connections = 8;
             cfg.tcp.max_listeners = 2;
             cfg.tcp.connection.receive_capacity = 66_048;

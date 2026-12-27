@@ -135,9 +135,12 @@ impl NetworkConfig {
     /// Network configuration with Linux TCP defaults (SACK, RACK/TLP, timestamps, CUBIC+HyStart,
     /// PRR, IW10, 200 ms RTO min, adaptive delayed ACK, 60 s TIME-WAIT reuse, and autotuned buffers).
     ///
-    /// [`EndpointConfig::max_buffer_bytes`] says what counts against the limit for buffer memory, and how to choose it.
-    pub fn new(local_address: IpAddr, mtu: u32) -> Self {
+    /// `buffer_bytes` is the limit for buffer memory, `tcp.max_buffer_bytes`. Only the program knows
+    /// how much memory it can spare, so there is no default. [`EndpointConfig::max_buffer_bytes`] says
+    /// what counts against it, and how to choose it.
+    pub fn new(local_address: IpAddr, mtu: u32, buffer_bytes: usize) -> Self {
         let mut tcp = EndpointConfig {
+            max_buffer_bytes: buffer_bytes,
             reuse_time_wait: true,
             syn_cookies: ntcp::SynCookies::Overflow,
             ..EndpointConfig::default()
@@ -356,9 +359,9 @@ mod tests {
             (v4, 1500, 1460), (v4, 9000, 8960), (v4, 68, 28), (v4, 65535, 65495),
             (v6, 1500, 1440), (v6, 9000, 8940), (v6, 1280, 1220), (v6, 65535, 65475),
         ] {
-            assert_eq!(NetworkConfig::new(ip, mtu).tcp.connection.mss, mss);
+            assert_eq!(NetworkConfig::new(ip, mtu, 256 << 20).tcp.connection.mss, mss);
         }
-        let mut custom = NetworkConfig::new(v4, 9000);
+        let mut custom = NetworkConfig::new(v4, 9000, 256 << 20);
         custom.tcp.connection.mss = 1200;
         assert_eq!(custom.tcp.connection.mss, 1200);
     }

@@ -184,7 +184,7 @@ impl SaturatedOwnerEnv {
             "0.0.0.0:8080".parse().unwrap()
         };
 
-        let mut cfg = SocketConfig::new("external", srv_ip);
+        let mut cfg = SocketConfig::new("external", srv_ip, 128 << 20);
         cfg.io.prefix = Some(if ipv6 { 64 } else { 24 });
         cfg.io.egress_capacity = 4;
         cfg.tcp.max_connections = 4;

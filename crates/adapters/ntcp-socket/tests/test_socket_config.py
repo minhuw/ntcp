@@ -41,7 +41,7 @@ class ConfigFixtureTest(unittest.TestCase):
                     self.assertEqual(list(cfg), ['NTCP_SOCKET_CONFIG'])
                     path = Path(cfg['NTCP_SOCKET_CONFIG']); paths.append(path)
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-                    expected = (f'io.backend=af-packet\nio.interface=engine0\nio.address=10.73.0.2\n'
+                    expected = (f'tcp.mem=67108864 89478485 134217728\nio.backend=af-packet\nio.interface=engine0\nio.address=10.73.0.2\n'
                                 f'io.next_hop_mac=02:00:00:00:00:01\nio.prefix=24\ntcp.pacing={pacing}\n'
                                 f'tcp.pacing_gain_percent=120\ntcp.pacing_max_bytes_per_second=1000000\ntcp.pacing_burst_segments=2\n')
                     result = subprocess.check_output([sys.executable, '-c', 'import os; print(open(os.environ["NTCP_SOCKET_CONFIG"]).read(), end="")'],

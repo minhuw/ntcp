@@ -134,7 +134,7 @@ fn drop_feed_and_device_vs_stack_counters_behave_independently() {
 
     let wire = Wire::ip(Queue::default(), Queue::default()).with_rx_frames_outstanding(4);
     let ctrl = wire.ctrl();
-    let mut net = Network::new(NetworkConfig::new(IpAddr::V4(LOCAL), 1500), wire, [5; 32], 0).unwrap();
+    let mut net = Network::new(NetworkConfig::new(IpAddr::V4(LOCAL), 1500, 256 << 20), wire, [5; 32], 0).unwrap();
     let init = net.counters().unwrap();
     assert_eq!((init.rx_nombuf, init.rx_missed, init.tx_nombuf), (0, Measurement::default(), 0));
     let dev = DeviceCounters { rx_nombuf: 13, rx_missed: Measurement::Measured(29), tx_nombuf: 5 };
@@ -162,7 +162,7 @@ fn device_counters_error_and_default_unsupported_propagate_while_stack_counters_
         }
     }
     let calls = Rc::new(Cell::new(0));
-    let cfg = NetworkConfig::new(IpAddr::V4(LOCAL), 1500);
+    let cfg = NetworkConfig::new(IpAddr::V4(LOCAL), 1500, 256 << 20);
     let mut net = Network::new(cfg.clone(), FailingDevice { calls: calls.clone(), rx_frames_held: 3 }, [7; 32], 0).unwrap();
     net.drive_step(100, BUDGET);
     let stack = net.stack_counters();

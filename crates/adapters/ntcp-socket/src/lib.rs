@@ -292,7 +292,7 @@ fn tell_stderr(line: &str) {
     let mut room = pollfd { fd: stderr, events: POLLOUT, revents: 0 };
     unsafe {
         let [mut sigpipe, mut mask, mut pending]: [sigset_t; 3] = std::mem::zeroed();
-        // A pipe that has room takes up to PIPE_BUF octets without waiting.
+        // A pipe that has room takes up to PIPE_BUF octets without waiting, unless another writer fills it first.
         if syscall(SYS_poll, &mut room, 1, 0) != 1 || room.revents & POLLOUT == 0 { return; }
         sigemptyset(&mut sigpipe);
         sigaddset(&mut sigpipe, SIGPIPE);
@@ -328,7 +328,11 @@ fn select_config_backend(
                 std::env::var_os("NTCP_SOCKET_CONFIG")
                     .map(SocketConfig::from_file)
                     .transpose()
-                    .map_err(|e| e.raw_os_error().unwrap_or(EINVAL))
+                    .map_err(|e| {
+                        // The program behind the preload sees only the errno.
+                        tell_stderr(&format!("ntcp: NTCP_SOCKET_CONFIG: {e}\n"));
+                        e.raw_os_error().unwrap_or(EINVAL)
+                    })
             }
         }))
         .unwrap_or(Err(EIO))

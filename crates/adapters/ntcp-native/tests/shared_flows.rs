@@ -652,7 +652,7 @@ fn syns_for_non_listening_or_stopped_members_redirect_and_return() {
         let closed = lan.now;
         assert_eq!(wait_redirect_free(&mut lan, &flows, closed + 2 * SECOND), !holder_first);
         if holder_first {
-            let tw = NetworkConfig::new(IpAddr::V4(ADDRESS), 1500).tcp.connection.time_wait_us;
+            let tw = NetworkConfig::new(IpAddr::V4(ADDRESS), 1500, 256 << 20).tcp.connection.time_wait_us;
             assert!(wait_redirect_free(&mut lan, &flows, closed + tw + 2 * SECOND) && lan.now >= closed + tw);
         }
         lan.assert_no_resets();
@@ -1754,7 +1754,7 @@ fn one_member_of_eight_writes_much_while_the_others_hold_an_octet() {
 #[test]
 fn buffers_in_a_group_grow_as_those_of_a_network_alone() {
     let grown = |members: usize| {
-        let mut config = NetworkConfig::new(ADDRESS.into(), 1500);
+        let mut config = NetworkConfig::new(ADDRESS.into(), 1500, 256 << 20);
         config.link = Link::Ethernet { local_mac: PORT_MAC, next_hop: EthernetNextHop::Arp { prefix_len: 24, gateway: None } };
         config.tcp.max_connections = MEMBER_CONNS;
         // A group of one keeps what a Network without a group does.
