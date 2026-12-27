@@ -1218,7 +1218,7 @@ pub(crate) struct FastPathState {
     /// Number of connections currently marked `FAST_PATH_CONN_WRITE_WAITING` (0 on
     /// RPC/RX workloads so hot ACK paths skip `self.connections[conn_slot]` loads).
     pub(crate) write_waiting_live: u32,
-    /// Maximum connection slot capacity (for lazy `conn_unsent_tx` / `chunk_retx` sizing).
+    /// Maximum connection slot capacity.
     pub(crate) max_connections: usize,
     /// Lazily initialized zero-copy `TxChunk` pool isolated from `Endpoint::tx_pool`
     /// (zero allocations and zero `io.tx_chunk_source()` calls on small-RPC workloads).
@@ -1226,8 +1226,7 @@ pub(crate) struct FastPathState {
     /// Lazily allocated chunk-backed retransmit flight table (1 entry per jumbo
     /// scalar or GSO super-segment, with O(1) global age list for PTO/TLP).
     pub(crate) chunk_retx: ChunkRetxTable,
-    /// Lazily allocated per-`core_slot` chunk-backed unsent TX FIFO (`Vec::new()`
-    /// until the first connection queues unsent multi-seg/jumbo/window/pacing-held bytes).
+    /// Per-`core_slot` chunk-backed unsent TX FIFO.
     pub(crate) conn_unsent_tx: Vec<FastPathUnsentQueue>,
     /// Those with a non-empty `conn_unsent_tx` that may be able to send. Whether a connection has
     /// unsent data at all is `FAST_PATH_CONN_HAS_UNSENT`.
@@ -1364,9 +1363,10 @@ impl FastPathState {
             write_waiting_live: 0,
             max_connections,
             chunk_pool: FastPathChunkPool::new(),
-            chunk_retx: ChunkRetxTable::new(),
-            conn_unsent_tx: Vec::new(),
-            unsent_tx_conns: UnsentTurns::try_new(0)?,
+            chunk_retx: ChunkRetxTable::with_connections(max_connections)
+                .map_err(|_| Error::Capacity)?,
+            conn_unsent_tx: try_vec_with(max_connections, || FastPathUnsentQueue::new(0, 0, 0))?,
+            unsent_tx_conns: UnsentTurns::try_new(max_connections)?,
             unsent_tx_waiting: 0,
             unsent_departures_seen: 0,
             unsent_tx_total_bytes: 0,
@@ -1924,7 +1924,7 @@ impl FastPathState {
         }
         debug_assert!(!self.is_handoff_pending(core_slot));
         let idx = core_slot as usize;
-        self.ensure_unsent_slot(id, core_slot, now)?;
+        self.ensure_unsent_slot(id, core_slot, now);
         self.chunk_pool.ensure_source(|| io.tx_chunk_source());
         let q = &mut self.conn_unsent_tx[idx];
         let mut reclaim = || io.reclaim_transmit(usize::MAX);
@@ -1934,31 +1934,13 @@ impl FastPathState {
     }
 
     #[inline]
-    fn ensure_unsent_slot(
-        &mut self,
-        id: ConnId,
-        core_slot: u32,
-        now: Instant,
-    ) -> core::result::Result<(), ChunkAllocError> {
-        let idx = core_slot as usize;
-        if self.conn_unsent_tx.len() < self.max_connections {
-            let turns = UnsentTurns::try_new(self.max_connections)
-                .map_err(|_| ChunkAllocError::OutOfMemory)?;
-            self.conn_unsent_tx
-                .try_reserve_exact(self.max_connections - self.conn_unsent_tx.len())
-                .map_err(|_| ChunkAllocError::OutOfMemory)?;
-            self.conn_unsent_tx
-                .resize_with(self.max_connections, || FastPathUnsentQueue::new(0, 0, 0));
-            // Without a queue of unsent bytes nobody was in the old one.
-            self.unsent_tx_conns = turns;
-        }
-        let q = &mut self.conn_unsent_tx[idx];
+    fn ensure_unsent_slot(&mut self, id: ConnId, core_slot: u32, now: Instant) {
+        let q = &mut self.conn_unsent_tx[core_slot as usize];
         if q.is_empty() {
             q.conn_slot = id.slot as u32;
             q.generation = id.generation;
             q.last_now = now;
         }
-        Ok(())
     }
 
     #[inline]
@@ -2024,7 +2006,7 @@ impl FastPathState {
         if data.is_empty() {
             return Ok(());
         }
-        self.ensure_unsent_slot(id, core_slot, 0)?;
+        self.ensure_unsent_slot(id, core_slot, 0);
         let idx = core_slot as usize;
         self.conn_unsent_tx[idx].push_cold_spill_bytes(&mut self.chunk_pool, data)?;
         self.finish_unsent_push(idx, id, core_slot, data.len());
@@ -16381,6 +16363,7 @@ mod tests {
         h.client.set_nodelay(h.c, true).unwrap();
         h.graduate_adaptive_ack();
         let reply = make_pattern(h.server.transport_info(h.s).unwrap().mss as usize, 5, 9);
+        let queued = |h: &FastPathHarness| h.server.fast_path.as_ref().unwrap().conn_unsent_tx[h.server_core().index()].spans.capacity() != 0;
         for len in [80, 319, reply.len()] {
             h.server_stats.in_place_records.borrow_mut().clear();
             let slices = [&reply[..24], &[], &reply[24..len]].map(io::IoSlice::new);
@@ -16392,12 +16375,12 @@ mod tests {
             let (_, flags, payload) = parse_eth_ipv4_tcp(&sent[0].0).unwrap();
             assert_eq!((flags, payload), (0x18, &reply[..len]));
             drop(sent);
-            assert!(h.server.fast_path.as_ref().unwrap().conn_unsent_tx.is_empty(), "{len} bytes were queued");
+            assert!(!queued(&h), "{len} bytes were queued");
             h.pump_server_to_client(&reply[..len], 20, 1_000);
         }
         let slices = [&reply[..], &reply[..]].map(io::IoSlice::new);
         let now = h.tick(1_000);
         assert_eq!(h.server.write_turn_vectored(h.s, &slices, true, || now).unwrap().0, 2 * reply.len());
-        assert!(!h.server.fast_path.as_ref().unwrap().conn_unsent_tx.is_empty());
+        assert!(queued(&h));
     }
 }

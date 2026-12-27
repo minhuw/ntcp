@@ -718,7 +718,7 @@ impl AgeNode<u32> for ChunkFlightNode {
     #[inline(always)] fn set_age_next(&mut self, idx: u32) { self.age_next = idx; }
 }
 
-/// Lazily allocated zero-copy chunk flight retransmit table with O(1) age list.
+/// Per-connection FIFOs with lazily allocated flight nodes and an O(1) age list.
 pub(crate) struct ChunkRetxTable {
     nodes: Vec<ChunkFlightNode>,
     conn_fifos: Vec<ChunkConnFifo>,
@@ -738,6 +738,12 @@ impl ChunkRetxTable {
             total_bytes: 0,
         }
     }
+    pub(crate) fn with_connections(max_connections: usize) -> Result<Self, AllocError> {
+        let mut table = Self::new();
+        table.conn_fifos.try_reserve_exact(max_connections).map_err(|_| AllocError::OutOfMemory)?;
+        table.conn_fifos.resize(max_connections, ChunkConnFifo::default());
+        Ok(table)
+    }
     #[inline(always)] pub(crate) fn live_count(&self) -> usize { self.age.live_count }
     #[inline(always)] pub(crate) fn total_bytes(&self) -> usize { self.total_bytes }
     #[inline(always)]
@@ -754,12 +760,7 @@ impl ChunkRetxTable {
     }
     #[inline]
     pub(crate) fn try_reserve_for_push(&mut self, max_connections: usize, extra_nodes: usize) -> Result<(), AllocError> {
-        if self.conn_fifos.len() < max_connections {
-            self.conn_fifos
-                .try_reserve_exact(max_connections - self.conn_fifos.len())
-                .map_err(|_| AllocError::OutOfMemory)?;
-            self.conn_fifos.resize(max_connections, ChunkConnFifo::default());
-        }
+        debug_assert_eq!(self.conn_fifos.len(), max_connections);
         let need_growth = if extra_nodes == 1 && self.age.free_head != CHUNK_NODE_NONE {
             0
         } else {
@@ -1369,6 +1370,22 @@ mod tests {
     use super::super::complete_tcp_checksum_from_pseudo_parts;
 
     #[test]
+    fn the_first_queued_write_and_flight_need_no_connection_tables() {
+        use crate::test_support::{FastPathHarness, Stepped, dpdk_tso_caps};
+        let mut h = FastPathHarness::stage2(1500, 4096, 32, Some(dpdk_tso_caps()), true, |_| {}, |_| {}, 7591);
+        let tables = |h: &FastPathHarness| {
+            let fp = h.server.fast_path.as_ref().unwrap();
+            (fp.conn_unsent_tx.capacity(), fp.chunk_retx.conn_fifos.capacity())
+        };
+        let before = tables(&h);
+        let bytes = [7; 5792];
+        assert_eq!(h.server.try_write(h.s, &bytes, crate::WriteOptions::default()).unwrap().accepted, bytes.len());
+        h.server.push_step(h.s, h.now);
+        assert!(h.server.fast_path.as_ref().unwrap().chunk_retx.live_count() > 0);
+        assert_eq!(tables(&h), before);
+    }
+
+    #[test]
     fn chunk_unsent_coalesce_sge_compact_retx_trim_and_parts_checksum() {
         // Odd-boundary multi-part TCP checksum parity with contiguous checksum.
         let mut hdr_parts = [0u8; 20];
@@ -1400,7 +1417,7 @@ mod tests {
         let spans = q.take_prefix_flight_spans(&mut pool, 140);
         assert!(spans.span_count() >= 2 && q.len() == 52);
 
-        let mut retx = ChunkRetxTable::new();
+        let mut retx = ChunkRetxTable::with_connections(4).unwrap();
         retx.try_reserve_for_push(4, 2).unwrap();
         retx.push_flight(0, 100, 1000, 1140, 140, 64, spans);
         assert!(retx.retire_conn_acked(0, 1080, 1, &mut pool));
