@@ -212,6 +212,15 @@ fn probe_admission_real_loss_recovery_and_cooldown_output() {
         let timeout_dl = (failure >= 2).then(|| {
             if failure == 2 { assert!(packet(&mut a, now + 1).len() + ip_h <= low as usize); }
             now = a.rto_deadline.unwrap(); a.timeout(now).unwrap();
+            if (mode, failure) == (2, 3) {
+                // RTTs 20 and 1 give SRTT floor((7 * 20 + 1) / 8) = 17 us. The probe sent at 40
+                // wakes us at 40 + 17 + 1000000. The SACK samples 140 - 41 = 99 us, raising
+                // SRTT to floor((7 * 17 + 99) / 8) = 27 us. Only 40 + 27 + 1000000 is due.
+                assert_eq!((now, a.consecutive_timeouts), (1_000_057, 0));
+                now = a.next_deadline().unwrap();
+                assert_eq!(now, 1_000_067);
+                a.timeout(now).unwrap();
+            }
             let dl = a.pmtud.as_ref().unwrap().deadline.unwrap();
             assert!(a.consecutive_timeouts == 1 && dl >= now + 5 * a.rto() && a.congestion.cwnd() == a.mss as u32 && a.congestion.ssthresh() < threshold && a.congestion.pending_probe_response().is_none());
             dl

@@ -597,7 +597,9 @@ fn a_sender_that_keeps_its_pace_holds_up_nobody() {
 /// waits, so it has to do so only once it can send.
 #[test]
 fn time_alone_does_not_move_a_waiting_sender() {
-    const RTT_US: u64 = 90_000;
+    // At 110 ms the idle check (SRTT + 201 ms from send) precedes the probe
+    // (2*SRTT + 2 ms from the partial ACK). At 90 ms the probe is already due.
+    const RTT_US: u64 = 110_000;
     let (mut h, pairs) = pairs(
         1,
         7_613,

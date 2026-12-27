@@ -2074,7 +2074,7 @@
       "section": "3.8.1",
       "quote": "The RTO MUST be computed according to the algorithm in [10], including Karn's algorithm for taking RTT samples (MUST-18).",
       "status": "covered",
-      "reason": "Preserved existing MUST-18 obligation and source/test annotations. RttEstimator implements RFC 6298 SRTT/RTTVAR/RTO arithmetic (alpha=1/8, beta=1/4, K=4, G=1 ms, 60 s cap), and connection.rs::commit_output/timeout void self.sample on retransmission per Karn's algorithm (disambiguating only with negotiated RFC 7323 Timestamps); additionally verified end-to-end by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants.",
+      "reason": "Preserved existing MUST-18 obligation and source/test annotations. RttEstimator implements RFC 6298 SRTT/RTTVAR/RTO arithmetic (alpha=1/8, beta=1/4, K=4, minimum margin max(1 ms, rto_min_us), 60 s cap), and connection.rs::commit_output/timeout void self.sample on retransmission per Karn's algorithm (disambiguating only with negotiated RFC 7323 Timestamps); additionally verified end-to-end by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1",
       "evidence": [
         "crates/stacks/ntcp/src/recovery.rs::fn smooth<const SHIFT: u32>(",

@@ -1739,7 +1739,7 @@ fn rfc8961_all_seven_section4_invariants() {
         );
     }
 
-    // Invariant 6 & 7: Exponential backoff (1s -> 2s -> 4s -> ...) capped at max_RTO >= 60s
+    // Invariants 6 and 7. Exponential backoff starts at one second plus 20 ticks and caps at 60 s
     // in both microsecond and nanosecond CallerTimebase, and reset on valid progress.
     for scale in [1u64, 1_000u64] {
         let mut cfg = ConnectionConfig {
@@ -1752,8 +1752,8 @@ fn rfc8961_all_seven_section4_invariants() {
         let sec = 1_000_000 * scale;
         let t0 = 100 * scale;
         send_w(&mut c, t0, &[7; 1000]);
-        assert_eq!(c.rto_deadline, Some(t0 + sec));
-        let mut prev_rto = sec;
+        let mut prev_rto = sec + 20;
+        assert_eq!(c.rto_deadline, Some(t0 + prev_rto));
         let mut hit_max = false;
         for step in 0..8 {
             let dl = fire_rto(&mut c);
@@ -5542,8 +5542,9 @@ fn dsack_undo_prr_rack_retransmits_immediately_without_rto_stall() {
     // Regression [Astra5 P1 #6]: standalone D-SACK undo clears RTO recovery and runs
     // `detect_rack()`, which marks remaining segments lost and enters fresh RACK recovery
     // with 0 newly delivered bytes. PRR MUST still receive the initial 1-packet recovery
-    // entry allowance so `[1000, 2000)` retransmits immediately at `1_000_080 us` instead
-    // of stalling ~2 seconds until the next RTO at `3_000_060 us`.
+    // entry allowance so `[1000, 2000)` retransmits on the D-SACK at 40 + 1_000_020 + 40
+    // = 1_000_100 us. Otherwise the ACK at 1_000_080 us arms the next timeout at
+    // 1_000_080 + 2 * 1_000_020 = 3_000_120 us.
     for reserved in [false, true] {
         let cfg = ConnectionConfig {
             congestion_algorithm: CongestionAlgorithm::Reno,
@@ -5564,21 +5565,21 @@ fn dsack_undo_prr_rack_retransmits_immediately_without_rto_stall() {
         let (mut a, _) = pair(cfg, if reserved { 901 } else { 900 });
         let base = a.snd_una;
 
-        // 40 us: send 6 MSS -> RTO armed at 1,000,040 us.
+        // 40 us: send 6 MSS -> RTO armed at 1,000,060 us.
         send_n(&mut a, 40, 0xE1, 6000, 6);
-        assert_eq!(a.rto_deadline, Some(1_000_040));
+        assert_eq!(a.rto_deadline, Some(1_000_060));
 
-        // 1,000,040 us: RTO fires and retransmits [0, 1000).
-        a.timeout(1_000_040).unwrap();
-        let rto_seg = tx(&mut a, 1_000_040);
+        // 1,000,060 us: RTO fires and retransmits [0, 1000).
+        a.timeout(1_000_060).unwrap();
+        let rto_seg = tx(&mut a, 1_000_060);
         assert_eq!((rto_seg.seq(), rto_seg.len()), (base.0, 1000));
 
-        // 1,000,060 us: ACK 1000 arrives (other 5 segments [1000, 6000) lost).
-        ack_a(&mut a, 1_000_060, s_add(base, 1000), 65_535);
+        // 1,000,080 us: ACK 1000 arrives (other 5 segments [1000, 6000) lost).
+        ack_a(&mut a, 1_000_080, s_add(base, 1000), 65_535);
 
-        // 1,000,080 us: standalone D-SACK [0, 1000) arrives -> D-SACK undo succeeds,
+        // 1,000,100 us: standalone D-SACK [0, 1000) arrives -> D-SACK undo succeeds,
         // `detect_rack()` detects all 5 lost segments and enters new RACK+PRR recovery.
-        sack_o(&mut a, 1_000_080, base, 1000, &[(0, 1000)]);
+        sack_o(&mut a, 1_000_100, base, 1000, &[(0, 1000)]);
         assert_eq!(a.cold.loss_events.dsack_undos, 1, "D-SACK undo must succeed");
         assert!(a.sack_recovery.is_some(), "RACK must immediately enter recovery for lost [1000..6000)");
         assert_eq!(
@@ -5587,35 +5588,35 @@ fn dsack_undo_prr_rack_retransmits_immediately_without_rto_stall() {
             "PRR MUST grant 1-MSS recovery-entry allowance despite 0 newly delivered bytes"
         );
 
-        // `[1000, 2000)` MUST retransmit immediately at 1,000,080 us (NOT stall until RTO at 3,000,060 us!).
+        // `[1000, 2000)` MUST retransmit immediately at 1,000,100 us (NOT stall until RTO at 3,000,120 us!).
         if !reserved {
-            let repair = tx(&mut a, 1_000_080);
+            let repair = tx(&mut a, 1_000_100);
             assert_eq!(
                 (repair.seq(), repair.len()),
                 (s_u(base, 1000), 1000),
-                "direct TX: [1000, 2000) must retransmit immediately at 1,000,080 us"
+                "direct TX: [1000, 2000) must retransmit immediately at 1,000,100 us"
             );
             assert_eq!(a.prr.unwrap().credit(), 0);
             assert!(!a.sack_recovery.unwrap().entry_pending);
         } else {
             let mut out = [0u8; 2048];
             let len = a
-                .transmit_selected(1_000_080, &mut out, true)
+                .transmit_selected(1_000_100, &mut out, true)
                 .unwrap()
-                .expect("reserved TX: [1000, 2000) must be immediately selectable at 1,000,080 us");
+                .expect("reserved TX: [1000, 2000) must be immediately selectable at 1,000,100 us");
             let seg = wire::parse(ip(a.tuple()), &out[..len]).unwrap();
             assert_eq!((seg.header.sequence, seg.payload.len()), (s_u(base, 1000), 1000));
             let mut dep = a.cold.last_departure.expect("departure captured");
-            a.accept_reserved_output(1_000_080, &mut dep, 0, 1000, true).unwrap();
+            a.accept_reserved_output(1_000_100, &mut dep, 0, 1000, true).unwrap();
             assert_eq!(a.prr.unwrap().credit(), 0);
             assert!(!a.sack_recovery.unwrap().entry_pending);
         }
 
         // Subsequent ACK for [1000, 2000) drives PRR cleanly through remaining lost segments.
-        ack_a(&mut a, 1_000_100, s_add(base, 2000), 65_535);
-        let next = tx(&mut a, 1_000_100);
+        ack_a(&mut a, 1_000_120, s_add(base, 2000), 65_535);
+        let next = tx(&mut a, 1_000_120);
         assert_eq!((next.seq(), next.len()), (s_u(base, 2000), 1000));
-        ack_a(&mut a, 1_000_120, s_add(base, 6000), 65_535);
+        ack_a(&mut a, 1_000_140, s_add(base, 6000), 65_535);
         assert!(a.sack_recovery.is_none() && a.prr.is_none());
     }
 }
@@ -6379,7 +6380,7 @@ fn multiple_persist_probes_before_recovery_preserve_exact_retransmit_count() {
     }
 
     // Part B: Exact Astra6 #9 reproducer on BOTH direct and reserved TX:
-    // 1st persist [0, 1) at 1_000_040 us, 2nd persist [0, 1) at 3_000_040 us,
+    // 1st persist [0, 1) at 1_000_060 us, 2nd persist [0, 1) at 3_000_100 us,
     // window reopens -> SACK recovery enters -> ACK 3001 + D-SACK [0, 1) -> NO undo!
     for reserved in [false, true] {
         let cfg = ConnectionConfig {
@@ -6401,7 +6402,7 @@ fn multiple_persist_probes_before_recovery_preserve_exact_retransmit_count() {
         send_n(&mut a, 40, 0xA9, 3001, 4);
         assert_eq!(a.flight(), 3001);
 
-        // Peer shrinks window to 0 -> arm persist timer at 1_000_040 us.
+        // Peer shrinks window to 0 -> arm persist timer at 1_000_060 us.
         ack_a(&mut a, 40, base, 0);
         assert_eq!(a.snd_wnd, 0);
 
@@ -6425,10 +6426,10 @@ fn multiple_persist_probes_before_recovery_preserve_exact_retransmit_count() {
         };
 
         let t1 = a.next_deadline().expect("1st persist deadline");
-        assert_eq!(t1, 1_000_040);
+        assert_eq!(t1, 1_000_060);
         emit_persist(&mut a, t1);
         let t2 = a.next_deadline().expect("2nd persist deadline");
-        assert_eq!(t2, 3_000_040);
+        assert_eq!(t2, 3_000_100);
         emit_persist(&mut a, t2);
 
         // Window reopens with SACK evidence [1000, 3001) (3 SACKed segments) -> enters SACK recovery!

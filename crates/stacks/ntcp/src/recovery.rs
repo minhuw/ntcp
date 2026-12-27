@@ -11,8 +11,7 @@ pub(crate) struct RttEstimator {
     srtt: Option<u64>,
     variance: u64,
     rto: u64,
-    minimum: u64,
-    resolution: u64,
+    margin: u64,
     maximum: u64,
 }
 
@@ -40,8 +39,7 @@ impl RttEstimator {
     pub(crate) fn with_timebase(minimum: u64, timebase: CallerTimebase) -> Self {
         assert!((1..=MAX_RTO).contains(&minimum));
         Self {
-            minimum: timebase.ticks_from_us(minimum),
-            resolution: timebase.ticks_from_us(1_000),
+            margin: timebase.ticks_from_us(minimum.max(1_000)),
             maximum: timebase.ticks_from_us(MAX_RTO),
             srtt: None, variance: 0, rto: timebase.ticks_from_us(MIN_RTO),
         }
@@ -54,55 +52,55 @@ impl RttEstimator {
     #[inline]
     fn update_rto(&mut self, srtt: u64) {
         self.srtt = Some(srtt);
-        self.rto = srtt.saturating_add(self.variance.saturating_mul(4).max(self.resolution)).clamp(self.minimum, self.maximum);
+        self.rto = srtt.saturating_add(self.variance.saturating_mul(4).max(self.margin)).min(self.maximum);
     }
     //= https://www.rfc-editor.org/rfc/rfc6298#section-1
-    //= reason=Estimator evidence for default/configured >=1s floors; G=1000us, K=4, alpha=1/8, beta=1/4. Explicit subsecond Linux compatibility is a scoped SHOULD departure, not universal MUST conformance; connection sampling/timer evidence is separate.
+    //= reason=Estimator evidence for default/configured >=1s minimums; K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows. Explicit subsecond Linux compatibility is a scoped SHOULD departure, not universal MUST conformance; connection sampling/timer evidence is separate.
     //# However, a TCP MUST NOT be more aggressive than the following algorithms allow.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# (2.2) When the first RTT measurement R is made, the host MUST set
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# (2.3) When a subsequent RTT measurement R' is made, a host MUST set
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# That is, updating RTTVAR and SRTT MUST be computed in the above order.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# The above SHOULD be computed using alpha=1/8 and beta=1/4 (as suggested in [JK88]).
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# After the computation, a host MUST update RTO <- SRTT + max (G, K*RTTVAR)
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=Estimator evidence for default/configured >=1s floors; G=1000us, K=4, alpha=1/8, beta=1/4. Explicit subsecond Linux compatibility is a scoped SHOULD departure, not universal MUST conformance; connection sampling/timer evidence is separate.
+    //= reason=Estimator evidence for default/configured >=1s minimums; K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows. Explicit subsecond Linux compatibility is a scoped SHOULD departure, not universal MUST conformance; connection sampling/timer evidence is separate.
     //# (2.4) Whenever RTO is computed, if it is less than 1 second, then the RTO SHOULD be
     //# rounded up to 1 second.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# (2.5) A maximum value MAY be placed on RTO provided it is at least 60 seconds.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-4
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# However, if the K*RTTVAR term in the RTO calculation equals zero, the variance term
     //# MUST be rounded to G seconds (i.e., use the equation given in step 2.3).
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# To compute the current RTO, a TCP sender maintains two state variables, SRTT (smoothed
     //# round-trip time) and RTTVAR (round-trip time variation). In addition, we assume a
     //# clock granularity of G seconds.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# SRTT <- R RTTVAR <- R/2 RTO <- SRTT + max (G, K*RTTVAR) where K = 4.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'| SRTT <- (1 - alpha) * SRTT + alpha
     //# * R'
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# The value of SRTT used in the update to RTTVAR is its value before updating SRTT
     //# itself using the second assignment.
     //= https://www.rfc-editor.org/rfc/rfc6298#section-5
-    //= reason=RTT estimator only; integer caller ticks with G=1000us, K=4, alpha=1/8, beta=1/4; caller sampling and timer lifecycle audited separately.
+    //= reason=RTT estimator only; integer caller ticks with K=4, alpha=1/8, beta=1/4 and the larger of 1000us and rto_min_us in place of G, which section 1 allows; caller sampling and timer lifecycle audited separately.
     //# Note that after retransmitting, once a new RTT measurement is obtained (which can only
     //# happen when new data has been sent and acknowledged), the computations outlined in
     //# Section 2 are performed, including the computation of RTO, which may result in
@@ -128,7 +126,7 @@ impl RttEstimator {
     //# the retransmission timeout (RTO) must be dynamically determined.
 
     //= https://www.rfc-editor.org/rfc/rfc6298#section-4
-    //= reason=RttEstimator::update_rto evaluates SRTT + max(G, 4*RTTVAR) with G = 1 ms in caller ticks.
+    //= reason=RttEstimator::update_rto adds max(G, configured minimum, 4*RTTVAR) to SRTT. Section 1 permits this larger margin when the minimum exceeds G (1 ms).
     //# RTO <- SRTT + max (G, K*RTTVAR)
     pub(crate) fn sample(&mut self, rtt_ticks: u64) {
         let srtt = match self.srtt {
@@ -3780,7 +3778,7 @@ mod tests {
 
     //= https://www.rfc-editor.org/rfc/rfc6298#section-4
     //= type=test
-    //= reason=Verifies SRTT + max(G, K*RTTVAR) yields SRTT + G (2_001_000 us) when RTTVAR converges to zero.
+    //= reason=When RTTVAR converges to zero the default one-second margin exceeds G, so a two-second SRTT gives a three-second timeout.
     //# RTO <- SRTT + max (G, K*RTTVAR)
 
     //= https://www.rfc-editor.org/rfc/rfc6298#section-2
@@ -3795,7 +3793,7 @@ mod tests {
         for s in [0, 1] { rtt.sample(s); assert_eq!(rtt.rto(), MIN_RTO); }
         let mut rtt = RttEstimator::new(MIN_RTO);
         for _ in 0..100 { rtt.sample(2_000_000); }
-        assert_eq!(rtt.rto(), 2_001_000);
+        assert_eq!(rtt.rto(), 3_000_000);
         let mut rtt = RttEstimator::new(MIN_RTO);
         rtt.sample(u64::MAX); rtt.sample(u64::MAX); assert_eq!((rtt.srtt, rtt.rto()), (Some(u64::MAX), MAX_RTO));
         rtt.sample(0); assert_eq!((rtt.srtt, rtt.rto()), (Some((7 * u64::MAX as u128 / 8) as u64), MAX_RTO));
@@ -3828,14 +3826,17 @@ mod tests {
     //# However, if the K*RTTVAR term in the RTO calculation equals zero, the variance term
     //# MUST be rounded to G seconds (i.e., use the equation given in step 2.3).
     fn configurable_rto_floor_keeps_initial_and_backoff_bounds() {
-        for min in [1, 200_000, 1_000_000, MAX_RTO] {
+        for (min, first, steady) in [
+            (1, 300_000, 1_001), (200_000, 300_000, 200_001),
+            (1_000_000, 1_100_000, 1_000_001), (MAX_RTO, MAX_RTO, MAX_RTO),
+        ] {
             let mut rtt = RttEstimator::new(min);
             assert_eq!(rtt.rto(), 1_000_000);
             rtt.backoff(); assert_eq!(rtt.rto(), 2_000_000);
-            rtt.sample(100_000); assert_eq!(rtt.rto(), 300_000u64.max(min));
-            rtt.backoff(); assert_eq!(rtt.rto(), (300_000u64.max(min) * 2).min(MAX_RTO));
+            rtt.sample(100_000); assert_eq!(rtt.rto(), first);
+            rtt.backoff(); assert_eq!(rtt.rto(), (first * 2).min(MAX_RTO));
             for _ in 0..100 { rtt.backoff(); } assert_eq!(rtt.rto(), MAX_RTO);
-            for _ in 0..100 { rtt.sample(1); } assert_eq!(rtt.rto(), min.max(1001));
+            for _ in 0..100 { rtt.sample(1); } assert_eq!(rtt.rto(), steady);
         }
     }
 

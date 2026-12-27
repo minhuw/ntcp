@@ -453,7 +453,7 @@ fn the_answer_to_a_repeated_segment_echoes_its_time() {
     let before = link.ends[1].rto();
     link.run(500_000);
     assert_eq!(link.sent_by(1, |frame| frame.len != 0), 2);
-    assert_eq!((link.ends[1].flight(), link.ends[1].rto()), (0, before));
+    assert_eq!((before, link.ends[1].flight(), link.ends[1].rto()), (216_562, 0, 216_991));
 }
 
 // RFC 5681 counts only ACKs without data as duplicates. A segment that keeps coming back does not

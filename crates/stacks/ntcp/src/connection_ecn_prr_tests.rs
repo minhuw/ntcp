@@ -425,7 +425,7 @@ fn limited_transmit_timer_repair_heuristics_idle_restart_and_local_rack() {
             assert_eq!((a.snd_una, (a.snd_wnd, a.wl1, a.wl2), out(&mut a, 34_000), a.prr.unwrap().counters()), (una, wnd, vec![(34_000, 7001, 1000), (34_000, 9001, 1000)], (8, 5, 5)));
             inject_sack(&mut a, 34_000, Seq(1), Seq(3001), ACK, 320, &[], &[(5001, 7001)]); assert!(out(&mut a, 34_000).is_empty());
         }
-        let rto = a.rto_deadline.unwrap(); assert_eq!((rto, advance(&mut a, rto - 1).is_empty(), advance(&mut a, rto)), (if with_old { 234_000 } else { 232_000 }, true, vec![(rto, 4001, 1000)]));
+        let rto = a.rto_deadline.unwrap(); assert_eq!((rto, advance(&mut a, rto - 1).is_empty(), advance(&mut a, rto)), (if with_old { 244_000 } else { 242_000 }, true, vec![(rto, 4001, 1000)]));
     }
     for paced in [false, true] {
         let mut a = p_open(ConnectionConfig { send_capacity: 100_000, coalesce_read_window_updates: true, output_group_flush: true, tlp: false, pacing: paced.then(PacingConfig::default), ..profile() }, 0, 0, 100_000, 1000, true, 10, 514);

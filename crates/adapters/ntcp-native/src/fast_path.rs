@@ -12060,7 +12060,7 @@ mod tests {
             assert!(h.server_fast_ok() && h.server.fast_path_stats().tx_fast_writes > before);
         }
 
-        // Part D: Tail loss fires TLP within ~2*SRTT (<< 200 ms RTO) across `(margin_us, force_handoff)` matrix.
+        // Part D: Tail loss fires TLP within ~2*SRTT (<< 200 ms RTO margin) across `(margin_us, force_handoff)` matrix.
         for (idx, (margin_us, force_handoff)) in [(0u64, false), (2_000, false), (0, true), (2_000, true)].into_iter().enumerate() {
             let mut h = FastPathHarness::bulk(
                 |cfg| {
@@ -14849,7 +14849,7 @@ mod tests {
         }
         assert!(got == [p_ring.as_slice(), p_gso.as_slice(), p_tail.as_slice()].concat() && h.server.fast_path_stats().chunk_retx_live == 0);
 
-        // Chunk-only tail loss -> PTO/TLP fires within ~2*SRTT (<< 200 ms RTO).
+        // Chunk-only tail loss -> PTO/TLP fires within ~2*SRTT (<< 200 ms RTO margin).
         let p_tlp = make_pattern(14_480, 29, 1);
         assert_eq!(h.server.try_write(h.s, &p_tlp, WriteOptions::default()).unwrap().accepted, p_tlp.len());
         h.server.push_step(h.s, h.now);
@@ -15254,7 +15254,7 @@ mod tests {
         let probes0 = h.server.stack_counters().loss_probes;
         let timeouts0 = h.server.endpoint.loss_counters().timeouts;
 
-        // Advance past PTO (far below 200ms RTO): triggers `PtoPromotion` -> cold TLP probe (`mark_retransmitted`).
+        // Advance past PTO (far below the 200 ms RTO margin): triggers `PtoPromotion` -> cold TLP probe (`mark_retransmitted`).
         let now = h.tick(u64::from(pto_us) + 500);
         h.server.drive_step(now, BUDGET);
         let st1 = h.server.fast_path_stats();

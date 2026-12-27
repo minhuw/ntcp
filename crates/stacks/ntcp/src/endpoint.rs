@@ -1923,7 +1923,7 @@ pub struct Endpoint {
     pub(crate) fast_path_cold_meta: Vec<crate::fast_path::FastPathSlotMeta>,
     pub(crate) fast_path_receive: Vec<crate::fast_path::FastPathReceiveView>,
     pub(crate) fast_path_demux: crate::FastPathDemuxTable,
-    pub(crate) fast_path_rto_min_16us: u16,
+    pub(crate) fast_path_rto_margin_ticks: u32,
     pub(crate) fast_path_max_flight_payload: u16,
     pub(crate) fast_path_has_pmtud: bool,
     pub(crate) fast_path_has_pacing: bool,
@@ -2109,8 +2109,8 @@ impl Endpoint {
         let fast_path_demux_seed = u64::from_ne_bytes(lookup_key[..8].try_into().unwrap());
         let fast_path_demux =
             crate::FastPathDemuxTable::try_new(count.saturating_mul(2), fast_path_demux_seed)?;
-        let fast_path_rto_min_16us =
-            (config.connection.rto_min_us / 16).min(u64::from(u16::MAX)).max(1) as u16;
+        let fast_path_rto_margin_ticks = config.connection.timebase
+            .ticks_from_us(config.connection.rto_min_us.max(1_000)).min(u64::from(u32::MAX)) as u32;
         let fast_path_ack_floor_quarter_us = if config.connection.adaptive_ack {
             (config.connection.delayed_ack_us.min(40_000) / 4) as u32
         } else {
@@ -2239,7 +2239,7 @@ impl Endpoint {
             fast_path_egress_armed: 0,
             fast_path_sync_pending: 0,
             fast_path_live: 0,
-            fast_path_rto_min_16us,
+            fast_path_rto_margin_ticks,
             fast_path_max_flight_payload: crate::fast_path::FAST_PATH_RETX_SLOT_BYTES,
             fast_path_has_pmtud,
             fast_path_has_pacing,

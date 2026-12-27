@@ -99,8 +99,6 @@ pub(super) mod packets {
             let warm = wire.socket();
             assert_eq!((sendto(warm, ptr::null(), 0, MSG_FASTOPEN, (&raw const addr).cast(), 16), errno()), (-1, EINPROGRESS));
             reply(&wire, &parse_tcp(&wire.capture_ip()).1);
-            assert_eq!(close(warm), 0);
-            let _ = wire.capture_ip();
             for deferred in [false, true] {
                 let (target, fd) = (sockaddr_v4(PEER_IP, 8080 + u16::from(deferred)), wire.socket());
                 let alias = dup(fd);
@@ -118,6 +116,9 @@ pub(super) mod packets {
                 assert!(close(fd) == 0 && getsockopt(alias, IPPROTO_TCP, TCP_INFO, again.as_mut_ptr().cast(), &mut alen) == 0 && again == full && close(alias) == 0);
             }
             reset_reuse_then_rto_keeps_fast_open_blocking_send(&wire, &addr);
+            // The mock peer never ACKs the warm socket's FIN. Its retries would share the data queue above.
+            assert_eq!(close(warm), 0);
+            let _ = wire.capture_ip();
         }
     }
 

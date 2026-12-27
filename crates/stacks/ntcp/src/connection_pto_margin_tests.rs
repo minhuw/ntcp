@@ -51,7 +51,7 @@ fn pto_margin_ack_loss_and_rto_cap_wire() {
             let (mut a, mut b) = sampled(margin, 0, units, iss); let t = a.config.timebase; flight(&mut a, &mut b, true); let rto = a.rto_deadline.unwrap();
             assert_eq!(a.tlp_deadline, Some(rto)); a.timeout(rto - 1).unwrap(); assert!(!a.tlp_pending && !a.retx_pending); no_tx(&mut a, rto - 1);
             a.timeout(rto).unwrap(); assert_eq!(wire::parse(ip(a.tuple()), &packet(&mut a, rto)).unwrap().payload.len(), 1000);
-            assert_eq!((a.rto_deadline, t.us_from_ticks(rto)), (Some(rto.saturating_add(a.rto())), 200_200));
+            assert_eq!((a.rto_deadline, t.us_from_ticks(rto)), (Some(rto.saturating_add(a.rto())), 200_300));
         }
     }
 }

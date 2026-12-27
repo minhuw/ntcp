@@ -593,16 +593,16 @@ fn transport_info_notsent_idle_rwnd_sndbuf_and_fin_limits() {
         raw_in(&mut a, 10_000, hdr_b(900, 101, SYN | ACK, 0), &[2, 4, 3, 232, 1, 1, 4, 2], &[]); packet(&mut a, 10_000);
         assert!(!a.timestamps && !a.scaling && a.transport_info().rwnd_limited_us == 0);
         a.write(&[1; 1000]).unwrap();
-        assert_eq!((a.transport_info_at(110_000).rwnd_limited_us, a.loss_timer), (100_000, Some((LossTimer::Zwp, 210_000))));
-        if probe_first { a.timeout(210_000).unwrap(); let p = tx(&mut a, 210_000); assert_eq!((p.seq(), p.len(), a.snd_nxt, a.congestion.cwnd()), (100, 0, Seq(101), 10_000)); }
-        inject(&mut a, 210_000, Seq(901), Seq(101), ACK, 2000, &[]);
-        assert_eq!((a.snd_wnd, a.probe_pending, a.transport_info().rwnd_limited_us), (2000, false, 200_000));
-        let d1 = tx(&mut a, 210_000); assert_eq!((d1.seq(), d1.len(), d1.flags()), (101, 1000, PSH | ACK));
-        inject(&mut a, 240_000, Seq(901), Seq(1101), ACK, 10, &[]); a.write(&[2; 1000]).unwrap(); no_tx(&mut a, 240_000);
-        inject(&mut a, 340_000, Seq(901), Seq(1101), ACK, 2000, &[]);
-        assert_eq!((a.transport_info().rwnd_limited_us, a.transport_info().busy_time_us), (300_000, 330_000));
-        let d2 = tx(&mut a, 340_000); assert_eq!((d2.seq(), d2.len(), d2.flags()), (1101, 1000, PSH | ACK));
-        inject(&mut a, 360_000, Seq(901), Seq(2101), ACK, 2000, &[]); assert_eq!(a.transport_info().busy_time_us, 350_000);
+        assert_eq!((a.transport_info_at(110_000).rwnd_limited_us, a.loss_timer), (100_000, Some((LossTimer::Zwp, 220_000))));
+        if probe_first { a.timeout(220_000).unwrap(); let p = tx(&mut a, 220_000); assert_eq!((p.seq(), p.len(), a.snd_nxt, a.congestion.cwnd()), (100, 0, Seq(101), 10_000)); }
+        inject(&mut a, 220_000, Seq(901), Seq(101), ACK, 2000, &[]);
+        assert_eq!((a.snd_wnd, a.probe_pending, a.transport_info().rwnd_limited_us), (2000, false, 210_000));
+        let d1 = tx(&mut a, 220_000); assert_eq!((d1.seq(), d1.len(), d1.flags()), (101, 1000, PSH | ACK));
+        inject(&mut a, 250_000, Seq(901), Seq(1101), ACK, 10, &[]); a.write(&[2; 1000]).unwrap(); no_tx(&mut a, 250_000);
+        inject(&mut a, 350_000, Seq(901), Seq(1101), ACK, 2000, &[]);
+        assert_eq!((a.transport_info().rwnd_limited_us, a.transport_info().busy_time_us), (310_000, 340_000));
+        let d2 = tx(&mut a, 350_000); assert_eq!((d2.seq(), d2.len(), d2.flags()), (1101, 1000, PSH | ACK));
+        inject(&mut a, 370_000, Seq(901), Seq(2101), ACK, 2000, &[]); assert_eq!(a.transport_info().busy_time_us, 360_000);
     }
     for iss in [100, u32::MAX] {
         for scale in [1, 1000] {
@@ -740,7 +740,7 @@ fn caller_units_equivalence_nanoseconds_guards_and_wrap() {
                 a.write(&[1; 1976]).unwrap(); let first = deliver(&mut a, &mut b, at(100_001)); assert_eq!(b.ack_deadline, Some(at(300_001)));
                 let (data_rto, pto) = (a.rto_deadline.unwrap() / scale, a.tlp_deadline.map(|t| t / scale));
                 let (second, data_ack) = (deliver(&mut a, &mut b, at(100_001)), deliver(&mut b, &mut a, at(200_001)));
-                let info = a.transport_info(); assert_eq!((info.rtt_us, info.rttvar_us, info.rto_us), (Some(100_000), 37_500, 250_000));
+                let info = a.transport_info(); assert_eq!((info.rtt_us, info.rttvar_us, info.rto_us), (Some(100_000), 37_500, 300_000));
                 a.set_keepalive(Some(KeepaliveConfig { idle_us: 100, interval_us: 50, probes: 2, send_garbage: false })).unwrap();
                 assert_eq!(a.keepalive_deadline, Some(at(200_101))); a.timeout(at(200_101)).unwrap();
                 let ka = packet(&mut a, at(200_101)); assert_eq!(a.keepalive_deadline, Some(at(200_151)));
@@ -1723,7 +1723,7 @@ fn newreno_nearly_full_partial_ack_zero_window_progress() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc6298#section-5
 //= type=test
-//= reason=Passive and simultaneous-open SYN-ACK RTO, wrap and failed output; first data exactly now+3s, fresh unambiguous data sample releases guard and next output arms now+1s. Active role separately covered by tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard.
+//= reason=Passive and simultaneous-open SYN-ACK RTO, wrap and failed output; first data exactly now+3s, fresh unambiguous data sample releases guard and next output arms now+1.1s, the sample's 100 ms included. Active role separately covered by tlp_small_rto_floor_preserves_initial_and_syn_timeout_guard.
 //# (5.7) If the timer expires awaiting the ACK of a SYN segment and the TCP
 //# implementation is using an RTO less than 3 seconds, the RTO MUST be
 //# re-initialized to 3 seconds when data transmission begins (i.e., after the
@@ -1739,8 +1739,8 @@ fn synack_timeout_roles_first_data_and_fresh_sample_guard() {
             packet(&mut a, dl); assert!(!a.syn_delivered && (a.rto(), a.rto_deadline) == (2_000_000, Some(3_000_020)));
             ack_a(&mut a, dl + 10, s_add(Seq(iss), 1), 64); assert_eq!((a.state(), a.syn_timed_out, a.rto()), (State::Established, true, 3_000_000));
             assert_eq!((&send_w(&mut a, dl + 20, b"abcdefgh").p[..], a.rto_deadline), (&b"abcdefgh"[..], Some(dl + 3_000_020)));
-            ack_nxt(&mut a, dl + 100_020, 64); assert_eq!((a.syn_timed_out, a.rto(), a.rto_deadline), (false, 1_000_000, None));
-            send_w(&mut a, dl + 100_030, b"fresh"); assert_eq!(a.rto_deadline, Some(dl + 1_100_030));
+            ack_nxt(&mut a, dl + 100_020, 64); assert_eq!((a.syn_timed_out, a.rto(), a.rto_deadline), (false, 1_100_000, None));
+            send_w(&mut a, dl + 100_030, b"fresh"); assert_eq!(a.rto_deadline, Some(dl + 1_200_030));
         }
     }
 }
@@ -2653,13 +2653,13 @@ fn rack_single_sack_window_and_cubic_two_rtt_pto_cap() {
         let sa = packet(&mut s, 0); peer.input(100_000, &seg_of(&s, &sa)).unwrap(); deliver(&mut peer, &mut s, 100_000);
         assert!(!s.timestamps && (s.rtt.srtt(), s.rtt.variance(), s.rto()) == (Some(100_000), 50_000, 300_000));
         send_n(&mut s, 100_000, 0x55, 1000, 1); rack_sack(&mut s, 200_000, 1000, &[]);
-        assert_eq!((s.rtt.srtt(), s.rtt.variance(), s.rto(), s.congestion.cwnd()), (Some(100_000), 37_500, 250_000, 10_000));
-        send_n(&mut s, 200_000, 0x66, 1000, 1); let pto = 200_000 + (200_000 + pd).min(250_000);
-        assert_eq!((s.rto_deadline, s.loss_timer), (Some(450_000), Some((LossTimer::Pto, pto))));
+        assert_eq!((s.rtt.srtt(), s.rtt.variance(), s.rto(), s.congestion.cwnd()), (Some(100_000), 37_500, 300_000, 10_000));
+        send_n(&mut s, 200_000, 0x66, 1000, 1); let pto = 200_000 + (200_000 + pd).min(300_000);
+        assert_eq!((s.rto_deadline, s.loss_timer), (Some(500_000), Some((LossTimer::Pto, pto))));
         s.timeout(pto - 1).unwrap(); assert!(!s.tlp_pending); s.timeout(pto).unwrap(); assert!(s.tlp_pending && !s.retx_pending);
-        let p = tx(&mut s, pto); assert_eq!((p.seq(), p.len(), s.congestion.cwnd(), s.rto(), s.loss_timer), (1001, 1000, 10_000, 250_000, Some((LossTimer::Rto, pto + 250_000))));
-        s.timeout(pto + 250_000).unwrap(); assert!(s.retx_pending && (s.congestion.cwnd(), s.rto()) == (1000, 500_000));
-        let r = tx(&mut s, pto + 250_000); assert_eq!((r.seq(), r.len(), s.rtt.srtt(), s.rtt.variance()), (1001, 1000, Some(100_000), 37_500));
+        let p = tx(&mut s, pto); assert_eq!((p.seq(), p.len(), s.congestion.cwnd(), s.rto(), s.loss_timer), (1001, 1000, 10_000, 300_000, Some((LossTimer::Rto, pto + 300_000))));
+        s.timeout(pto + 300_000).unwrap(); assert!(s.retx_pending && (s.congestion.cwnd(), s.rto()) == (1000, 600_000));
+        let r = tx(&mut s, pto + 300_000); assert_eq!((r.seq(), r.len(), s.rtt.srtt(), s.rtt.variance()), (1001, 1000, Some(100_000), 37_500));
     }
 }
 
@@ -6114,7 +6114,7 @@ fn refused_syn_is_not_a_loss() {
             let cfg = ConnectionConfig { initial_window: policy, ecn, accecn, nagle: false, ..config(65_536, 1_000) };
             let refuse = |a: &mut Connection, now| { inject(a, now, Seq(7), Seq(50), ACK, 64, b""); assert_eq!(tx(a, now).flags(), RST); };
             let mode = |p: &Pkt| (p.flags(), p.h.ae);
-            // (cwnd, RTO, burst, ECN) after a handshake with and without the refusal.
+            // Compare the window, burst and ECN after a handshake with and without the refusal.
             let run = |refused: bool| {
                 let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap(); let mut syn = tx(&mut a, 0);
                 if refused { refuse(&mut a, 10); let again = tx(&mut a, 10); assert_eq!(mode(&again), mode(&syn)); syn = again; }
@@ -6124,10 +6124,11 @@ fn refused_syn_is_not_a_loss() {
                 assert_eq!(a.rtt.srtt().is_none(), refused); // Karn: the SYN,ACK could answer either copy.
                 a.write(&[7; 20_000]).unwrap(); let (mut out, mut burst) = ([0; 2048], 0);
                 while let Some(n) = a.transmit(40, &mut out).unwrap() { burst += seg_a(&out[..n]).payload.len(); }
-                (a.congestion.cwnd(), a.rto(), burst, a.accecn, a.ecn_sent_setup, a.ecn_sent_plain)
+                assert_eq!(a.rto(), if refused { 1_000_000 } else { 1_000_030 });
+                (a.congestion.cwnd(), burst, a.accecn, a.ecn_sent_setup, a.ecn_sent_plain)
             };
-            let clean = run(false); assert_eq!((clean.0, clean.1), (if policy == InitialWindow::Iw10 { 10_000 } else { 4_000 }, 1_000_000));
-            assert!(clean.2 as u32 > clean.0 - 1_000); assert_eq!(run(true), clean);
+            let clean = run(false); assert_eq!(clean.0, if policy == InitialWindow::Iw10 { 10_000 } else { 4_000 });
+            assert!(clean.1 as u32 > clean.0 - 1_000); assert_eq!(run(true), clean);
             // One timeout after the refusal is the first loss.
             let mut a = Connection::active(tuple(), cfg.clone(), 100, 0).unwrap();
             let first = tx(&mut a, 0); refuse(&mut a, 10); tx(&mut a, 10);
@@ -6543,7 +6544,7 @@ fn configured_recovery_reaches_active_and_passive_connections() {
 fn fast_retransmit_uses_three_duplicate_acks_and_fin_shutdown_is_idempotent() {
     let (mut a, mut b) = primed_pair(config(64, 4), 100); send_w(&mut a, 40, b"abcdefghijklmnop");
     for now in [50, 60, 70] { deliver(&mut a, &mut b, now); deliver(&mut b, &mut a, now); }
-    assert!(a.retx_pending && a.rtt.rto() == 1_000_000);
+    assert!(a.retx_pending && a.rtt.rto() == 1_000_017);
     let s = del_p(&mut a, &mut b, 80); assert_eq!((&s.p[..], s.seq()), (&b"abcd"[..], 102));
     deliver(&mut b, &mut a, 90); assert!(!a.retx_pending && a.acknowledged() == 17);
     a.shutdown().unwrap(); a.shutdown().unwrap(); deliver(&mut a, &mut b, 100); a.shutdown().unwrap();
@@ -7256,7 +7257,7 @@ fn karn_discards_retransmission_samples_but_can_time_fresh_sequence_space() {
     let dl = fire_rto(&mut a); packet(&mut a, dl); assert!(a.sample.is_none());
     ack_a(&mut a, dl + 10, Seq(105), 64); assert_eq!((&tx(&mut a, dl + 20).p[..], a.sample), (&b"efgh"[..], None));
     assert_eq!((&tx(&mut a, dl + 20).p[..], a.sample), (&b"ijkl"[..], Some((Seq(113), dl + 20))));
-    ack_a(&mut a, dl + 30, Seq(113), 64); assert_eq!((a.sample, a.rto()), (None, 1_000_000));
+    ack_a(&mut a, dl + 30, Seq(113), 64); assert_eq!((a.sample, a.rto()), (None, 1_000_018));
 }
 
 #[test]
@@ -7706,15 +7707,15 @@ fn nonzero_shrink_below_flight_retains_bytes_retransmits_inside_and_reopens() {
         assert_eq!((a.flight(), a.send.len()), (8, 12)); no_tx(&mut a, 60);
         let w = fire_rto(&mut a); small_noop(&mut a, w + 1, 22, |a| (a.snd_nxt, a.rto_deadline, a.now, a.retx_pending));
         let s = tx(&mut a, w + 1); assert_eq!((s.seq(), &s.p[..], a.snd_nxt), (una.0, &b"abc"[..], high));
-        for now in [4_000_000, 8_000_000, 12_000_000, 16_000_000] {
+        for now in [4_000_000, 8_000_080, 12_000_000, 16_000_240] {
             ack_a(&mut a, now, una, 3); assert_eq!(a.user_deadline(), None); a.timeout(now).unwrap(); assert_eq!(a.state(), State::Established);
-            if a.retx_pending && now != 16_000_000 { assert_eq!(&tx(&mut a, now).p[..], b"abc"); }
+            if a.retx_pending && now != 16_000_240 { assert_eq!(&tx(&mut a, now).p[..], b"abc"); }
             assert_eq!((a.snd_nxt, a.send.len()), (high, 12));
         }
-        ack_a(&mut a, 16_000_001, una, 64);
-        assert_eq!((a.user_deadline(), &tx(&mut a, 16_000_001).p[..], a.snd_nxt), (Some(21_000_001), &b"abc"[..], high));
-        ack_a(&mut a, 16_000_002, high, 64); assert_eq!((a.acknowledged(), &tx(&mut a, 16_000_003).p[..]), (8, &b"ijkl"[..]));
-        ack_nxt(&mut a, 16_000_004, 64); assert_eq!((a.acknowledged(), a.send.len()), (12, 0));
+        ack_a(&mut a, 16_000_241, una, 64);
+        assert_eq!((a.user_deadline(), &tx(&mut a, 16_000_241).p[..], a.snd_nxt), (Some(21_000_241), &b"abc"[..], high));
+        ack_a(&mut a, 16_000_242, high, 64); assert_eq!((a.acknowledged(), &tx(&mut a, 16_000_243).p[..]), (8, &b"ijkl"[..]));
+        ack_nxt(&mut a, 16_000_244, 64); assert_eq!((a.acknowledged(), a.send.len()), (12, 0));
     }
 }
 
@@ -9882,9 +9883,9 @@ fn rtt_cadence_invalid_echo_and_tsecr_rto_collapse() {
         a.write(&[1; 232]).unwrap(); packet(&mut a, 2_000_000); let f1 = a.snd_nxt; packet(&mut a, 2_000_000);
         let (end, nx, ec) = (a.snd_nxt, a.receive.next(), a.timestamp_value(2_000_000));
         timestamp_input(&mut a, 2_100_000, nx, f1, ACK, Some((3000, ec.wrapping_sub(1))), b"");
-        assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto(), a.sample), (Some(100_000), 50_000, 1_000_000, None));
+        assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto(), a.sample), (Some(100_000), 50_000, 1_100_000, None));
         timestamp_input(&mut a, 2_100_000, nx, end, ACK, Some((3000, ec)), b"");
-        assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (Some(100_000), 50_000, 1_000_000));
+        assert_eq!((a.rtt.srtt(), a.rtt.variance(), a.rtt.rto()), (Some(100_000), 50_000, 1_100_000));
         let (mut a, _) = pair(cfg, 100); (a.rtt, a.rtt_sample_after) = (RttEstimator::new(1_000_000), 0);
         send_w(&mut a, 2_000_000, b"lost"); a.timeout(3_000_000).unwrap(); packet(&mut a, 3_000_000);
         let (end, nx, ec) = (a.snd_nxt, a.receive.next(), a.timestamp_value(3_000_000));
@@ -15213,7 +15214,7 @@ fn syn_timeout_reinitializes_rto_for_data_fin_backoff_and_pacing() {
             send_w(&mut a, t3, b"fresh");
             assert_eq!(a.rto_deadline, Some(t3 + 12 * sec));
             ack_nxt(&mut a, t3 + 100_000 * scale, 64);
-            let expected_collapsed = if rto_min_us == 200_000 { 300_000 * scale } else { sec };
+            let expected_collapsed = (100_000 + rto_min_us) * scale;
             assert_eq!((a.syn_timed_out, a.rto(), a.rtt.rto(), a.rto_deadline), (false, expected_collapsed, expected_collapsed, None));
         }
     }

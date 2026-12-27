@@ -15,7 +15,7 @@ fn persist_sender(iss: u32, scale: u64, nagle: bool) -> Connection {
     let n = wire::encode(meta, Header { source_port: tuple().remote.port(), destination_port: tuple().local.port(), sequence: 900, acknowledgment: iss.wrapping_add(1), flags: SYN | ACK, ae: false, window: 0, urgent_pointer: 0 }, &[2, 4, 3, 232, 1, 1, 4, 2], &[], &mut bytes).unwrap();
     a.input(10_000 * scale, &wire::parse(meta, &bytes[..n]).unwrap()).unwrap(); packet(&mut a, 10_000 * scale);
     assert!(!a.timestamps && !a.scaling && a.mss == 1000 && a.congestion.cwnd() == 10_000);
-    a.write(&[0x55; 1000]).unwrap(); assert_eq!(a.loss_timer, Some((LossTimer::Zwp, 210_000 * scale))); a
+    a.write(&[0x55; 1000]).unwrap(); assert_eq!(a.loss_timer, Some((LossTimer::Zwp, 220_000 * scale))); a
 }
 fn emit_hdr(a: &mut Connection, now: Instant) -> (Header, Vec<u8>) { let raw = packet(a, now); let s = wire::parse(ip(tuple()), &raw).unwrap(); (s.header, s.payload.to_vec()) }
 fn ack_w(a: &mut Connection, now: Instant, ack: Seq, w: u16) { inject(a, now, Seq(901), ack, ACK, w, &[]); }
@@ -29,21 +29,21 @@ fn ack_w(a: &mut Connection, now: Instant, ack: Seq, w: u16) { inject(a, now, Se
 fn empty_probe_reopening_backoff_reserved_urgent_and_flight() {
     for order in 0..3 {
         for (iss, scale, nagle) in [(0, 1, false), (u32::MAX, 1000, true)] {
-            let mut a = persist_sender(iss, scale, nagle); let (base, now) = (Seq(iss.wrapping_add(1)), 210_000 * scale);
+            let mut a = persist_sender(iss, scale, nagle); let (base, now) = (Seq(iss.wrapping_add(1)), 220_000 * scale);
             if order != 0 { a.timeout(now).unwrap(); }
             if order == 2 { let (h, p) = emit_hdr(&mut a, now); assert_eq!((h.sequence, p.len(), h.flags, a.snd_nxt, a.flight(), a.rack.packet_counts().unacked, a.last_output_range, a.rto_deadline), (iss, 0, ACK, base, 0, 0, None, None)); }
-            ack_w(&mut a, now, base, 2000); assert!(a.transport_info().rwnd_limited_us == 200_000 && !a.probe_pending && a.persist_deadline.is_none());
+            ack_w(&mut a, now, base, 2000); assert!(a.transport_info().rwnd_limited_us == 210_000 && !a.probe_pending && a.persist_deadline.is_none());
             let (h, p) = emit_hdr(&mut a, now); assert_eq!((h.sequence, p.len(), h.flags, a.snd_nxt, a.consecutive_timeouts, a.congestion.in_recovery()), (base.0, 1000, PSH | ACK, base.wrapping_add(1000), 0, false));
         }
     }
     for iss in [0, u32::MAX] {
-        let mut a = persist_sender(iss, 1, true); let base = a.snd_nxt; a.timeout(210_000).unwrap(); packet(&mut a, 210_000); ack_w(&mut a, 210_001, base.wrapping_add(1), 2000);
-        assert!(a.snd_una == base && a.snd_nxt == base && a.snd_wnd == 0 && a.send.len() == 1000 && emit_hdr(&mut a, 210_001).1.is_empty());
-        ack_w(&mut a, 210_002, base, 2000); let before = (a.snd_nxt, a.congestion.cwnd(), a.rto_deadline);
-        assert!(a.transmit(210_002, &mut [0; 19]) == Err(Error::OutputTooSmall) && (a.snd_nxt, a.congestion.cwnd(), a.rto_deadline) == before && (emit_hdr(&mut a, 210_002).1.len(), a.congestion.cwnd()) == (1000, 10_000));
+        let mut a = persist_sender(iss, 1, true); let base = a.snd_nxt; a.timeout(220_000).unwrap(); packet(&mut a, 220_000); ack_w(&mut a, 220_001, base.wrapping_add(1), 2000);
+        assert!(a.snd_una == base && a.snd_nxt == base && a.snd_wnd == 0 && a.send.len() == 1000 && emit_hdr(&mut a, 220_001).1.is_empty());
+        ack_w(&mut a, 220_002, base, 2000); let before = (a.snd_nxt, a.congestion.cwnd(), a.rto_deadline);
+        assert!(a.transmit(220_002, &mut [0; 19]) == Err(Error::OutputTooSmall) && (a.snd_nxt, a.congestion.cwnd(), a.rto_deadline) == before && (emit_hdr(&mut a, 220_002).1.len(), a.congestion.cwnd()) == (1000, 10_000));
 
         let mut a = persist_sender(iss, 1, true); let (base, bl) = (a.snd_nxt, (a.rto(), a.congestion.cwnd(), a.rtt_sample_after));
-        for (now, next) in [(210_000, 610_000), (610_000, 1_410_000), (1_410_000, 3_010_000)] {
+        for (now, next) in [(220_000, 640_000), (640_000, 1_480_000), (1_480_000, 3_160_000)] {
             a.timeout(now).unwrap(); let b = (a.persist_interval, a.loss_timer);
             assert!(a.transmit(now, &mut [0; 19]) == Err(Error::OutputTooSmall) && (a.persist_interval, a.loss_timer) == b);
             let (h, p) = emit_hdr(&mut a, now); assert_eq!((h.sequence, p.len(), a.loss_timer), (base.wrapping_add(u32::MAX).0, 0, Some((LossTimer::Zwp, next))));
@@ -55,24 +55,24 @@ fn empty_probe_reopening_backoff_reserved_urgent_and_flight() {
         assert_eq!((h.sequence, p.as_slice(), a.snd_una, a.snd_nxt, a.consecutive_timeouts, a.transport_info().notsent_bytes), (base.0, &[0x55][..], base, high, 0, 0));
         for opened in [false, true] {
             let (mut a, mut out) = (persist_sender(iss, 1, true), [0; 1500]); let base = a.snd_nxt;
-            a.timeout(210_000).unwrap(); let n = a.transmit_selected(210_000, &mut out, true).unwrap().unwrap();
+            a.timeout(220_000).unwrap(); let n = a.transmit_selected(220_000, &mut out, true).unwrap().unwrap();
             assert!(wire::parse(ip(tuple()), &out[..n]).unwrap().payload.is_empty());
             let (mut d, interval) = (a.last_departure.unwrap(), a.persist_interval); assert!(d.persist && !d.stream && !d.rto && a.persist_unanswered_since.is_none());
-            if opened { ack_w(&mut a, 211_000, base, 2000); } a.accept_reserved_output(212_000, &mut d, 0, 0, true).unwrap();
-            let (es, ed) = if opened { (None, None) } else { (Some(212_000), Some(212_000 + interval)) };
+            if opened { ack_w(&mut a, 221_000, base, 2000); } a.accept_reserved_output(222_000, &mut d, 0, 0, true).unwrap();
+            let (es, ed) = if opened { (None, None) } else { (Some(222_000), Some(222_000 + interval)) };
             assert_eq!((d.persist, a.rto_deadline, a.snd_nxt, a.rack.packet_counts().unacked, a.persist_unanswered_since, a.persist_deadline), (false, None, base, 0, es, ed));
-            a.accept_reserved_output(212_001, &mut d, 0, 0, true).unwrap(); assert_eq!(a.persist_deadline, ed);
+            a.accept_reserved_output(222_001, &mut d, 0, 0, true).unwrap(); assert_eq!(a.persist_deadline, ed);
         }
     }
     for res in [false, true] {
         let mut a = persist_sender(u32::MAX - 500, 1, true); assert_eq!(a.write_urgent(&[0x77; 65_000]).unwrap(), 64_536);
-        let (base, mut out) = (a.snd_nxt, [0; 1500]); a.timeout(210_000).unwrap();
+        let (base, mut out) = (a.snd_nxt, [0; 1500]); a.timeout(220_000).unwrap();
         for (i, seq) in [base, base.wrapping_add(u32::MAX)].into_iter().enumerate() {
-            let n = a.transmit_selected(210_000, &mut out, res).unwrap().unwrap(); let p = wire::parse(ip(tuple()), &out[..n]).unwrap();
+            let n = a.transmit_selected(220_000, &mut out, res).unwrap().unwrap(); let p = wire::parse(ip(tuple()), &out[..n]).unwrap();
             assert_eq!((p.header.sequence, p.payload.len(), p.header.urgent_pointer), (seq.0, 0, u16::MAX));
-            if res { let mut d = a.last_departure.unwrap(); assert_eq!(d.persist, i == 1); a.accept_reserved_output(210_000, &mut d, 0, 0, true).unwrap(); }
+            if res { let mut d = a.last_departure.unwrap(); assert_eq!(d.persist, i == 1); a.accept_reserved_output(220_000, &mut d, 0, 0, true).unwrap(); }
         }
-        assert!(!a.probe_pending && a.transmit(210_000, &mut out) == Ok(None) && a.snd_nxt == base);
+        assert!(!a.probe_pending && a.transmit(220_000, &mut out) == Ok(None) && a.snd_nxt == base);
     }
     let (mut a, mut b) = pair(config(4, 4), 100); a.write(b"abcd").unwrap(); deliver(&mut a, &mut b, 40); deliver(&mut b, &mut a, 50); assert_eq!(b.receive_window(), 0);
     a.write_urgent(b"e").unwrap(); let (base, d, interval) = (a.snd_nxt, a.next_deadline().unwrap(), a.persist_interval); a.timeout(d).unwrap();
@@ -175,7 +175,7 @@ fn persist_reopen_real_peer_delivers_scalar_shared_and_shrunk_mtu_without_false_
         let payload: Vec<_> = (0..bytes).map(|i| (i % 251) as u8).collect();
         if mode != 0 { n.until(if mode == 1 { 100_000 } else { at - 190_000 }); n.a.write(n.aid, &payload).unwrap(); }
         n.until(at); if mode == 0 { n.a.write(n.aid, &payload).unwrap(); } n.drop_update = mode == 2; n.reopen_at(at);
-        assert_eq!((n.delivered, n.first_read, n.a.transport_info(n.aid).unwrap().unacked), (payload, Some(at + if mode == 2 { 40_000 } else { 20_000 }), 0));
+        assert_eq!((n.delivered, n.first_read, n.a.transport_info(n.aid).unwrap().unacked), (payload, Some(at + if mode == 2 { 60_000 } else { 20_000 }), 0));
     }
     for (ipv6, sack, ecn, split, slots, reject, size) in [(false, false, false, false, 1, false, 1000), (false, true, true, true, 1, true, 1000),
         (true, true, false, true, 2, true, 20_000), (true, false, true, false, 2, false, 20_000)] {
@@ -334,18 +334,18 @@ fn play(a: &mut Connection, mut una: Seq, peer: Peer, until: Instant) -> Seq {
 //# to the probe segments, the sending TCP peer MUST allow the connection to stay
 //# open (MUST-37).
 fn an_orphan_ends_if_its_peer_takes_nothing() {
-    // The timeouts are 0.2, 0.4, 0.8 s and so on apart, or 1, 2, 4 s, up to 60 s.
+    // The first interval is the minimum plus 20 us in flight or 17 us queued. It doubles up to 60 s.
     for (peer, sent, rto, end) in [
-        (Says(0), true, 200_000, 102_200_000), (Says(0), true, 1_000_000, 123_000_000),
-        (Says(0), false, 200_000, 342_200_000), (Says(0), false, 1_000_000, 303_000_000),
-        (Vanished, true, 200_000, 102_200_000), (Vanished, true, 1_000_000, 123_000_000),
+        (Says(0), true, 200_000, 102_210_220), (Says(0), true, 1_000_000, 123_001_260),
+        (Says(0), false, 200_000, 342_208_687), (Says(0), false, 1_000_000, 303_001_071),
+        (Vanished, true, 200_000, 102_210_220), (Vanished, true, 1_000_000, 123_001_260),
         // The third timeout, R1, comes 120 s after the first one. The end waits for the next.
-        (Vanished, true, 30_000_000, 210_000_000),
+        (Vanished, true, 30_000_000, 210_000_020),
         // It had offered 1,000 octets and has taken back all but one.
-        (Says(1), true, 200_000, 102_200_000),
+        (Says(1), true, 200_000, 102_210_220),
         // An open window brings the next timeout forward. What it lets out for the first time gets its own 102 s.
-        (OpensEvery(100_000_000), true, 200_000, 103_000_000), (OpensEvery(100_000_000), false, 200_000, 203_000_000),
-        (OpenWhenDue, true, 200_000, 102_200_000),
+        (OpensEvery(100_000_000), true, 200_000, 103_000_300), (OpensEvery(100_000_000), false, 200_000, 203_000_255),
+        (OpenWhenDue, true, 200_000, 102_210_220),
     ] {
         for octets in [0, 500] {
             let (mut a, una) = left_behind(octets, sent, rto, Connection::close);
@@ -365,7 +365,7 @@ fn an_orphan_ends_if_its_peer_takes_nothing() {
         inject(&mut a, 40, Seq(901), Seq(101), ACK | FIN, 0, &[]); packet(&mut a, 40);
         if state == State::LastAck { a.close().unwrap(); ack_a(&mut a, 40, Seq(101), 1_000); packet(&mut a, 40); ack_a(&mut a, 40, Seq(101), 0); }
         assert_eq!(a.state(), state); play(&mut a, Seq(101), Says(0), 2_000_000_000);
-        assert_eq!((a.now, a.close_reason()), (102_200_040, Some(CloseReason::TimedOut)), "{state:?}");
+        assert_eq!((a.now, a.close_reason()), (102_210_260, Some(CloseReason::TimedOut)), "{state:?}");
     }
 }
 
@@ -394,7 +394,7 @@ fn an_orphan_outlasts_a_slow_peer() {
 fn an_orphan_is_kept_for_100_s() {
     // For each RTO, how many whole seconds after the first timeout the last one before 100 s comes. Where that
     // is 99, a limit of less than 100 s would show.
-    for (rto, last) in [(1_000, 66), (5_000, 81), (50_000, 51), (200_000, 50), (1_000_000, 62), (1_525, 99), (6_100, 99), (48_800, 99), (196_000, 99), (793_000, 99)] {
+    for (rto, last) in [(1_000, 66), (5_000, 82), (50_000, 51), (200_000, 50), (1_000_000, 62), (1_505, 99), (6_080, 99), (48_800, 99), (196_000, 99), (793_000, 99)] {
         for (peer, octets) in [(Vanished, 0), (Vanished, 500), (Says(0), 0), (Says(0), 500)] {
             let (mut a, una) = left_behind(octets, true, rto, Connection::close);
             play(&mut a, una, peer, 40); let first = a.next_deadline().unwrap();
@@ -439,7 +439,7 @@ fn a_timeout_of_the_application_takes_the_place_of_the_default() {
             play(&mut a, una, peer, 2_000 * S);
             let at = if let Vanished = peer { Some(silent) } else { answered };
             // Behind a closed window R2 counts from the first probe that brought no answer.
-            let from = if matches!(peer, Vanished) && !sent && own != at { 200_040 } else { 40 };
+            let from = if matches!(peer, Vanished) && !sent && own != at { 200_057 } else { 40 };
             assert_eq!(end(&a), at.map(|at| (from + at * S, CloseReason::TimedOut)), "{peer:?}, sent {sent}, R2 {r2:?}, own {own:?}");
         }
     }
@@ -542,14 +542,14 @@ fn what_moves_the_end_of_an_orphan() {
     // Right before the end the peer takes 100 octets and still says 0. All of the time starts again.
     let (mut a, una) = left_behind(500, true, rto, Connection::close); play(&mut a, una, Says(0), 102_000_000);
     let una = una.wrapping_add(100); ack_a(&mut a, 102_000_000, una, 0); play(&mut a, una, Says(0), 2_000_000_000);
-    assert_eq!(end(&a), (204_200_000, Some(CloseReason::TimedOut)));
+    assert_eq!(end(&a), (204_210_220, Some(CloseReason::TimedOut)));
     // Stuck before the close: that time counts, too. The timeouts come 0.2, 0.6, 1.4 s and so on after the first
     // segment, up to 51.0 and 102.2 s, and then every 60 s. The first one after the close can be the end, but not
     // with something in flight behind a window of 0. Then it's the second, as in Linux.
     for (peer, sent, closed_at, at) in [
-        (Vanished, true, 30_000_000, 102_200_000), (Vanished, true, 120_000_000, 162_200_000),
-        (Says(0), true, 30_000_000, 102_200_000), (Says(0), true, 120_000_000, 222_200_000), (Says(0), true, 400_000_000, 462_200_000),
-        (Says(0), false, 120_000_000, 342_200_000), (Says(0), false, 400_000_000, 402_200_000),
+        (Vanished, true, 30_000_000, 102_210_220), (Vanished, true, 120_000_000, 162_210_220),
+        (Says(0), true, 30_000_000, 102_210_220), (Says(0), true, 120_000_000, 222_210_220), (Says(0), true, 400_000_000, 462_210_220),
+        (Says(0), false, 120_000_000, 342_208_687), (Says(0), false, 400_000_000, 402_208_687),
     ] {
         let (mut a, una) = left_behind(500, sent, rto, Connection::shutdown);
         play(&mut a, una, peer, closed_at); a.update_time(closed_at).unwrap(); a.close().unwrap(); play(&mut a, una, peer, 2_000_000_000);
@@ -561,11 +561,11 @@ fn what_moves_the_end_of_an_orphan() {
         let (mut a, una) = left_behind(500, true, rto, |_| Ok(())); play(&mut a, una, peer, 1_000_000); assert!(a.cold.orphan_waits.is_some());
         a.acknowledged += 1 << 32; a.update_time(250_000_000).unwrap(); a.progress_at = a.now; a.persist_unanswered_since = None; a.consecutive_timeouts = 0;
         a.timeout(250_000_000).unwrap(); a.close().unwrap(); play(&mut a, una, peer, 2_000_000_000);
-        assert_eq!(end(&a), (410_800_000, Some(CloseReason::TimedOut)), "{peer:?}, one lap later");
+        assert_eq!(end(&a), (410_810_080, Some(CloseReason::TimedOut)), "{peer:?}, one lap later");
     }
     // A flush takes back what has waited for the window for 400 s. What is written an hour later, or a FIN alone, has
     // all of its time. What is in flight stays, and so does its time.
-    for (sent, later, at) in [(false, 0, 4_342_200_000), (false, 500, 4_342_200_000), (true, 0, 462_200_040)] {
+    for (sent, later, at) in [(false, 0, 4_342_208_687), (false, 500, 4_342_208_687), (true, 0, 462_210_260)] {
         let (mut a, una) = left_behind(500, sent, rto, |_| Ok(())); play(&mut a, una, Says(0), 400_000_000); a.update_time(400_000_000).unwrap();
         if sent { a.write(&[3; 100]).unwrap(); assert_eq!(a.flush(), Ok(100)); } else { assert_eq!((a.flush(), a.next_deadline()), (Ok(500), None)); a.update_time(4_000_000_000).unwrap(); }
         if later != 0 { a.write(&vec![4; later]).unwrap(); }
@@ -574,7 +574,7 @@ fn what_moves_the_end_of_an_orphan() {
     }
     // While somebody waits for the close (SO_LINGER), these limits don't hold, but the time runs on. After that the
     // first timeout, here 162.2 s after the first segment, can be the end, or the second one, as after a late close.
-    for (peer, sent, at) in [(Says(0), true, 222_200_000), (Says(0), false, 342_200_000), (Vanished, true, 162_200_000)] {
+    for (peer, sent, at) in [(Says(0), true, 222_210_220), (Says(0), false, 342_208_687), (Vanished, true, 162_210_220)] {
         let (mut a, una) = left_behind(500, sent, rto, Connection::close); a.cold.lingering = true;
         play(&mut a, una, peer, 150_000_000); assert_eq!(a.close_reason(), None, "{peer:?}, sent {sent}");
         a.cold.lingering = false; play(&mut a, una, peer, 2_000_000_000);
@@ -585,8 +585,8 @@ fn what_moves_the_end_of_an_orphan() {
     // The application's own timeout counts if it's shorter, and with something in flight also if it's longer.
     for (peer, sent, timeout, at) in [
         (Says(0), true, 60_000_000, None), (Says(0), false, 60_000_000, None), (Vanished, true, 60_000_000, None),
-        (Says(0), true, 600_000_000, None), (Says(0), false, 600_000_000, Some(342_200_040)),
-        (Vanished, true, 200_000_000, None), (Vanished, true, 600_000_000, None), (Vanished, false, 600_000_000, Some(342_200_040)),
+        (Says(0), true, 600_000_000, None), (Says(0), false, 600_000_000, Some(342_208_727)),
+        (Vanished, true, 200_000_000, None), (Vanished, true, 600_000_000, None), (Vanished, false, 600_000_000, Some(342_208_727)),
     ] {
         let (mut a, una) = left_behind(500, sent, rto, Connection::close); a.set_application_timeout(Some(timeout)).unwrap();
         let own = a.application_deadline().unwrap(); assert!(own - timeout <= 40); play(&mut a, una, peer, 2_000_000_000);
@@ -595,10 +595,10 @@ fn what_moves_the_end_of_an_orphan() {
     // R2 counts in the same way if somebody has set it, also to the 300 s of its default, by a call or in the
     // configuration. A peer that doesn't answer is given up at R2 itself. Of two limits the earlier one counts.
     for (peer, sent, r2, timeout, at) in [
-        (Says(0), true, 900, None, 942_200_000), (Says(0), true, 300, None, 342_200_000), (Says(0), true, 20, None, 25_400_000),
-        (Says(0), false, 900, None, 342_200_000), (Says(0), false, 20, None, 25_400_000),
+        (Says(0), true, 900, None, 942_210_220), (Says(0), true, 300, None, 342_210_220), (Says(0), true, 20, None, 25_402_540),
+        (Says(0), false, 900, None, 342_208_687), (Says(0), false, 20, None, 25_402_159),
         (Vanished, true, 900, None, 900_000_000), (Vanished, true, 20, None, 20_000_000),
-        (Says(0), true, 900, Some(600), 600_000_000), (Says(0), true, 600, Some(900), 642_200_000),
+        (Says(0), true, 900, Some(600), 600_000_000), (Says(0), true, 600, Some(900), 642_210_220),
         (Vanished, true, 900, Some(600), 600_000_000), (Vanished, true, 600, Some(900), 600_000_000),
     ] {
         for configured in [false, true] {

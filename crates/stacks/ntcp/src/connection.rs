@@ -49,9 +49,10 @@ pub(crate) const REFUSED_ACK_INTERVAL_US: u64 = 500_000;
 //# timeout should be in the range 0.1 - 1.0 seconds.
 const SWS_OVERRIDE_US: u64 = 500_000;
 /// For how long an orphan's peer may take nothing of what is in flight, data or the FIN, from the first
-/// retransmission timeout on. As in Linux with its 8 retries (tcp_orphan_retries), the ninth timeout ends it
-/// at an RTO of 200 ms. Linux's mark is 102.2 s, but its RTO is always a little longer than 200 ms, ours
-/// often isn't.
+/// retransmission timeout on. At 200 ms the ninth timeout comes (2 + 4 + ... + 256) * 200 ms = 102 s
+/// after the first. Linux's limit for eight retries is 511 * 200 ms = 102.2 s. Linux rounds SRTT plus
+/// at least 200 ms up to whole jiffies. With a positive SRTT in whole us and 1 ms jiffies, the ninth
+/// timeout thus comes at least 510 * 201 ms = 102.51 s after the first.
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.3
 //= reason=This is R2 once the application has closed the connection, if nobody has set one. It counts from the first retransmission timeout, whatever the RTO is.
 //# The value of R2 SHOULD correspond to at least 100 seconds (SHLD-11).
@@ -189,6 +190,7 @@ pub struct ConnectionConfig {
     pub receive_capacity_min: usize,
     pub receive_capacity_max: usize,
     pub tlp_timer_margin_us: u64,
+    /// Minimum margin added to SRTT after sampling, subject to the 1 ms guard and 60 s RTO cap.
     pub rto_min_us: u64,
     pub challenge_ack_interval_us: u64,
     pub time_wait_us: u64,
@@ -22520,7 +22522,6 @@ impl Connection {
         neigh_id: u16,
         path_mtu_payload: u16,
         now: Instant,
-        rto_min_16us: u16,
         ack_floor_quarter_us: u32,
         defer_pending_ack: bool,
         max_payload_per_flight: u16,
@@ -22529,7 +22530,6 @@ impl Connection {
             neigh_id,
             path_mtu_payload,
             now,
-            rto_min_16us,
             ack_floor_quarter_us,
             defer_pending_ack,
             false,
@@ -22543,7 +22543,6 @@ impl Connection {
         neigh_id: u16,
         path_mtu_payload: u16,
         now: Instant,
-        rto_min_16us: u16,
         ack_floor_quarter_us: u32,
         defer_pending_ack: bool,
         allow_live_flights: bool,
@@ -22574,9 +22573,7 @@ impl Connection {
             )
             .ok()?;
         let timebase = self.config.timebase;
-        let rto_16us = ((e.rto_us / 16).max(u64::from(rto_min_16us)))
-            .min(u64::from(u16::MAX))
-            .max(1) as u16;
+        let rto_16us = (e.rto_us.max(self.config.rto_min_us) / 16).clamp(1, u64::from(u16::MAX)) as u16;
         let window_threshold = self.window_threshold();
         let (eff_local_scale, eff_peer_scale) = if self.scaling {
             (self.local_scale, self.peer_scale)
@@ -22700,7 +22697,6 @@ impl Connection {
         neigh_id: u16,
         path_mtu_payload: u16,
         now: Instant,
-        rto_min_16us: u16,
         ack_floor_quarter_us: u32,
         max_payload_per_flight: u16,
         out_flights: &mut [crate::FastPathExtractedFlight],
@@ -22710,7 +22706,6 @@ impl Connection {
             neigh_id,
             path_mtu_payload,
             now,
-            rto_min_16us,
             ack_floor_quarter_us,
             true,
             true,

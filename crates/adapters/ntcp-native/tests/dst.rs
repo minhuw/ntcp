@@ -621,7 +621,7 @@ fn simlink_loss_reorder_dup_tlp_rack() {
             cfg.tcp.connection.adaptive_ack = false;
         }
         let link = LinkConfig {
-            one_way_delay_us: 1_000, // 2 ms RTT (well below 200 ms RTO)
+            one_way_delay_us: 1_000, // 2 ms RTT (well below the 200 ms RTO margin)
             ..Default::default()
         };
         let mut cluster = SimCluster::new(
@@ -671,7 +671,7 @@ fn simlink_loss_reorder_dup_tlp_rack() {
             }
         });
 
-        // Phase 1: Targeted tail/burst loss -> verify TLP/RACK recovery WELL BELOW 200 ms RTO (0 timeouts)!
+        // Phase 1: Targeted tail/burst loss -> verify TLP/RACK recovery well below the 200 ms RTO margin (0 timeouts)!
         //  - Even seeds (`timestamps = false`): drop the LAST 2 of 4 segments -> FlightSize >= 2
         //    so RFC 8985 §7.2 TLP PTO = 2*SRTT + margin (~6ms) + RACK repairs penultimate seg in ~10ms!
         //  - Odd seeds (`timestamps = true`): drop segs #2 & #3 of 5 -> segs #4 & #5 SACK -> RACK
@@ -739,7 +739,7 @@ fn simlink_loss_reorder_dup_tlp_rack() {
         }
         cluster.diag.check(
             tail_recovery_us < 50_000,
-            format!("TLP/RACK recovery took {tail_recovery_us}us, expected well below 200ms RTO"),
+            format!("TLP/RACK recovery took {tail_recovery_us}us, expected well below the 200 ms RTO margin"),
         );
 
         // Phase 2: Randomized loss + reorder + duplicate + SACK + D-SACK + RACK bulk stress.

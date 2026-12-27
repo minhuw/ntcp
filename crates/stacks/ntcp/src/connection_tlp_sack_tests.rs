@@ -159,8 +159,8 @@ fn multi_segment_short_tail_and_single_segment_delayed_ack_bounds() {
 
     // 1b. 3-segment burst ending in 472 B (2*1448 + 472 B) against 40 ms
     // delayed-ACK peer: peer ACKs first 2 full-MSS segs immediately, leaving
-    // FlightSize == 1 (472 B) which switches to single-segment PTO (capped at
-    // 200 ms RTO) -> 0 spurious probes!
+    // FlightSize == 1 (472 B) which switches to the single-segment PTO capped
+    // at the RTO. No spurious probe should fire.
     {
         let (mut a, mut b) = tlp_pair(OWD, DELAYED_ACK_US, true);
         a.set_nagle(false);
@@ -228,7 +228,7 @@ fn multi_segment_short_tail_and_single_segment_delayed_ack_bounds() {
     }
 
     // 1c. Single-segment (FlightSize == 1) delayed-ACK control (both short 472 B
-    // and full-MSS 1448 B): PTO retains peer_max_ack_delay (capped by 200 ms RTO)
+    // and full-MSS 1448 B): PTO retains peer_max_ack_delay (capped by the RTO)
     // -> 0 spurious probes under 40 ms delayed ACK.
     for payload_len in [472usize, 1448usize] {
         let (mut a, mut b) = tlp_pair(OWD, DELAYED_ACK_US, true);
@@ -399,12 +399,12 @@ fn sack_peer_short_tail_multi_segment_loss_repaired_by_tlp_in_two_and_half_ms() 
                 // repairs penultimate seg -> all ACKed at +2500 us (~2.5 ms).
                 assert_eq!(
                     repair_us, 2_500,
-                    "short={short} drop_last=2 must repair via TLP in ~2.5 ms, not 200 ms RTO"
+                    "short={short} drop_last=2 must repair via TLP in ~2.5 ms before the RTO"
                 );
             } else {
                 // Single-segment tail loss (FlightSize == 1): stays capped at RTO.
                 assert_eq!(
-                    repair_us, 200_200,
+                    repair_us, 200_300,
                     "short={short} drop_last=1 must retain single-segment PTO capped at RTO"
                 );
             }
@@ -596,7 +596,7 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
     // Use 2 IOs (131_264 B, 92 segments ending in 472 B) across 4 consecutive
     // losses per OWD so debug-mode O(N^2) Rack::verify stays fast while
     // exercising identical multi-segment short-tail PTO + TLP + RTO dynamics.
-    for (owd, max_stall_us) in [(10u64, 203_300u64), (250, 203_600), (1_000, 206_500)] {
+    for (owd, max_stall_us) in [(10u64, 203_320u64), (250, 204_100), (1_000, 208_500)] {
         let ios = 2usize;
         let burst_bytes = ios * IO_LEN;
         let expected_ssthresh = ((burst_bytes as u64) * 7 / 10) as u32;
@@ -621,7 +621,7 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
         //  - 0 Reno / SACK recovery entries on 3+ block-less dup ACKs
         //  - 0 pre-RTO cwnd/ssthresh cut
         //  - exactly 1 TLP probe per loss
-        //  - per-loss stall <= 203.3 / 203.6 / 206.5 ms (never >= 2 * RTO)
+        //  - head-loss stall at most 203.32 / 204.1 / 208.5 ms (always below 2 * RTO)
         //  - post-RTO ssthresh stays constant (zero 0.7x compounding)
         for episode in 0..4usize {
             grow_cwnd_to(&mut a, &mut peer, owd, &mut now, burst_bytes as u32 + 16_384);
@@ -746,7 +746,7 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
             );
             let stall_us = rto_at.expect("RTO must repair hole") - drop_t;
             let recovery_us = done_at.expect("episode must reach end_target") - drop_t;
-            assert_eq!(rto_us, 200_000, "owd={owd} ep={episode}: expected 200 ms RTO floor");
+            assert_eq!(rto_us, 200_000 + 2 * owd, "owd={owd} ep={episode}: expected RTT plus 200 ms");
             let bound = if drop_idx == 0 {
                 max_stall_us
             } else {
@@ -877,10 +877,10 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
             assert_eq!(a.cold.loss_events.loss_probes, probes_before + 1);
             let stall_us = rto_at.expect("8-IO episode must repair via RTO") - drop_t;
             let recovery_us = done_at.expect("8-IO episode must reach end_target") - drop_t;
-            assert_eq!(rto_us, 200_000, "ep={ep}: expected 200 ms RTO floor");
+            assert_eq!(rto_us, 200_000 + 2 * OWD, "ep={ep}: expected RTT plus 200 ms");
             assert!(
-                stall_us <= 203_300,
-                "ep={ep}: 8-IO stall {stall_us} us exceeded 203_300 us"
+                stall_us <= 203_320,
+                "ep={ep}: 8-IO stall {stall_us} us exceeded 203_320 us"
             );
             assert!(
                 stall_us < 2 * rto_us,
@@ -888,8 +888,8 @@ fn negotiated_but_silent_sack_stays_open_no_ssthresh_compounding_and_non_sack_ne
                 2 * rto_us
             );
             assert!(
-                recovery_us <= 203_300,
-                "ep={ep}: 8-IO full recovery {recovery_us} us exceeded 203_300 us"
+                recovery_us <= 203_320,
+                "ep={ep}: 8-IO full recovery {recovery_us} us exceeded 203_320 us"
             );
             assert!(
                 recovery_us < 2 * rto_us,

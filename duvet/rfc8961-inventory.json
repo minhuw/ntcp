@@ -102,7 +102,7 @@
       "section": "4",
       "quote": "(a) The RTO SHOULD be set based on multiple observations of the FT when available.",
       "status": "covered",
-      "reason": "RttEstimator::sample implements RFC 6298 EWMA smoothing (SRTT alpha=1/8, RTTVAR beta=1/4, RTO = SRTT + max(G, 4*RTTVAR)), blending multiple recent FT/RTT observations into SRTT and variance (and fast_path::update_fast_rtt_inner mirrors the exact same EWMA synced back via sync_from_fast). Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (blending handshake, 200ms, and 400ms observations and asserting slow_srtt_1 < slow_srtt_2 < 400_000 and rto growth) and recovery.rs::rtt_vectors_and_backoff.",
+      "reason": "RttEstimator::sample implements RFC 6298 EWMA smoothing (SRTT alpha=1/8, RTTVAR beta=1/4, RTO = SRTT + max(1 ms, rto_min_us, 4 * RTTVAR) before the 60 s cap), blending multiple recent FT/RTT observations into SRTT and variance (and fast_path::update_fast_rtt_inner mirrors the exact same EWMA synced back via sync_from_fast). Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants (blending handshake, 200ms, and 400ms observations and asserting slow_srtt_1 < slow_srtt_2 < 400_000 and rto growth) and recovery.rs::rtt_vectors_and_backoff.",
       "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
       "evidence": [
         "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",
@@ -253,7 +253,7 @@
       "section": "4",
       "quote": "The backoff SHOULD be removed after either (a) the subsequent successful transmission of non-retransmitted data, or (b) an RTO passes without detecting additional losses.",
       "status": "covered",
-      "reason": "As a reliable transport repairing loss, ntcp implements option (a): Connection::accept_ack_inner clears consecutive_timeouts on advancing progress while keeping RTO backed off across Karn-ineligible retransmitted ACKs, then calls update_rtt -> RttEstimator::sample -> update_rto once subsequent non-retransmitted data is transmitted and acknowledged, collapsing RTO back down to SRTT + max(G, 4*RTTVAR). Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants across microsecond and nanosecond timebases (after 8 RTOs reaching 60s, ACKing retransmitted data clears consecutive_timeouts and ACKing subsequent fresh data collapses rto <= 2s) and connection_tests.rs::karn_discards_retransmission_samples_but_can_time_fresh_sequence_space.",
+      "reason": "As a reliable transport repairing loss, ntcp implements option (a): Connection::accept_ack_inner clears consecutive_timeouts on advancing progress while keeping RTO backed off across Karn-ineligible retransmitted ACKs, then calls update_rtt -> RttEstimator::sample -> update_rto once subsequent non-retransmitted data is transmitted and acknowledged, collapsing RTO back down to SRTT + max(1 ms, rto_min_us, 4 * RTTVAR), capped at 60 s. Verified by connection_tier1_standards_tests.rs::rfc8961_all_seven_section4_invariants across microsecond and nanosecond timebases (after 8 RTOs reaching 60s, ACKing retransmitted data clears consecutive_timeouts and ACKing subsequent fresh data collapses rto <= 2s) and connection_tests.rs::karn_discards_retransmission_samples_but_can_time_fresh_sequence_space.",
       "target": "https://www.rfc-editor.org/rfc/rfc8961#section-4",
       "evidence": [
         "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn sample(&mut self, rtt_ticks: u64) {",

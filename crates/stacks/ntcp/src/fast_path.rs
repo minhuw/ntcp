@@ -105,10 +105,10 @@ fn update_fast_rtt_inner<const IS_NS: bool, const CLEAR_ZERO_RTT_BLOCK: bool>(
     hot: &mut HotFastPathConn,
     flags: &mut u32,
     rtt_ticks: u32,
-    rto_min_16us: u16,
+    rto_margin_ticks: u32,
 ) {
     debug_assert_eq!((*flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0, IS_NS);
-    debug_assert!(rto_min_16us >= 1);
+    debug_assert!(rto_margin_ticks >= 1);
     debug_assert!(CLEAR_ZERO_RTT_BLOCK || (*flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED) == 0);
     let (srtt, var) = if (*flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
         let old = hot.srtt_ticks;
@@ -125,10 +125,9 @@ fn update_fast_rtt_inner<const IS_NS: bool, const CLEAR_ZERO_RTT_BLOCK: bool>(
     } else if CLEAR_ZERO_RTT_BLOCK {
         *flags &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
     }
-    let res = if IS_NS { 1_000_000u32 } else { 1_000u32 };
-    let rto_ticks = srtt.saturating_add(var.saturating_mul(4).max(res));
+    let rto_ticks = srtt.saturating_add(var.saturating_mul(4).max(rto_margin_ticks));
     let rto_16us = if IS_NS { div_16000(rto_ticks) } else { rto_ticks >> 4 };
-    hot.rto_16us = rto_16us.max(u32::from(rto_min_16us)).min(u32::from(u16::MAX)) as u16;
+    hot.rto_16us = rto_16us.min(u32::from(u16::MAX)) as u16;
 }
 
 /// What the reads and the segments of a fast connection with unread data ask of its `Connection`,
@@ -1177,14 +1176,14 @@ impl Endpoint {
                         hot,
                         &mut updated_flags,
                         rx_delta.wrapping_mul(1_000),
-                        self.fast_path_rto_min_16us,
+                        self.fast_path_rto_margin_ticks,
                     );
                 } else {
                     update_fast_rtt_inner::<false, false>(
                         hot,
                         &mut updated_flags,
                         rx_delta,
-                        self.fast_path_rto_min_16us,
+                        self.fast_path_rto_margin_ticks,
                     );
                 }
             }
@@ -2226,7 +2225,7 @@ impl Endpoint {
         let effective_now = self.now;
         let Some((mut hot, cand, count)) = self.slots[idx].as_ref().unwrap().connection
             .fast_path_prepare_graduate_with_cold_flights(
-                &self.tx_pool, neigh_id, path_mtu_payload, effective_now, self.fast_path_rto_min_16us,
+                &self.tx_pool, neigh_id, path_mtu_payload, effective_now,
                 self.fast_path_ack_floor_quarter_us, max_payload_per_flight, out_flights, payload_buf,
             )
         else {
@@ -2502,8 +2501,8 @@ impl Endpoint {
         let tb = cfg.timebase;
         if (hot.hot_flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
             u64::from(hot.srtt_ticks)
-                .saturating_add(u64::from(hot.rttvar_ticks).saturating_mul(4).max(tb.ticks_from_us(1_000)))
-                .clamp(tb.ticks_from_us(cfg.rto_min_us), tb.ticks_from_us(60_000_000))
+                .saturating_add(u64::from(hot.rttvar_ticks).saturating_mul(4).max(tb.ticks_from_us(cfg.rto_min_us.max(1_000))))
+                .min(tb.ticks_from_us(60_000_000))
         } else if hot.rto_16us != 0 {
             tb.ticks_from_us(u64::from(hot.rto_16us) * 16)
         } else {
@@ -3774,9 +3773,9 @@ impl Endpoint {
             if retired_tx_inst >= meta.rtt_sample_after {
                 let rtt_ticks = rtt_ticks_u64.min(u64::from(u32::MAX)) as u32;
                 if (updated_flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0 {
-                    update_fast_rtt_inner::<true, true>(hot, &mut updated_flags, rtt_ticks, self.fast_path_rto_min_16us);
+                    update_fast_rtt_inner::<true, true>(hot, &mut updated_flags, rtt_ticks, self.fast_path_rto_margin_ticks);
                 } else {
-                    update_fast_rtt_inner::<false, true>(hot, &mut updated_flags, rtt_ticks, self.fast_path_rto_min_16us);
+                    update_fast_rtt_inner::<false, true>(hot, &mut updated_flags, rtt_ticks, self.fast_path_rto_margin_ticks);
                 }
                 meta.rtt_sample_after = now_inst.saturating_add(u64::from(rtt_ticks_u64 == 0));
                 rtt_updated = true;
@@ -4426,7 +4425,7 @@ impl Endpoint {
         let s = self.slots[index].as_mut().unwrap();
         let has_pmtud = s.connection.pmtud_active();
         let Some((hot, cand)) = s.connection.fast_path_candidate(
-            neigh_id, path_mtu_payload, self.now, self.fast_path_rto_min_16us,
+            neigh_id, path_mtu_payload, self.now,
             self.fast_path_ack_floor_quarter_us, defer_pending_ack, self.fast_path_max_flight_payload,
         ) else {
             if record_reject {
@@ -5000,7 +4999,7 @@ mod tests {
         }
         assert!(saw_quick && fx.hot().fast_ok() && (fx.hot().hot_flags & FAST_PATH_FLAG_ATO_AT_FLOOR) != 0);
 
-        // gap > RTO (350 ms > 200 ms) stays fast, sets ack_quick & clears ack_interactive.
+        // After 350 ms (> SRTT + 200 ms) the connection stays fast, sets ack_quick and clears ack_interactive.
         let mut s_cfg = fp_cfg(true, false);
         s_cfg.connection.adaptive_ack = true;
         let mut fx = Fx::new(fp_cfg(true, false), s_cfg);
@@ -7704,7 +7703,7 @@ mod tests {
         fx.tx_ack_round(mss, 100);
         fx.t += 1_000;
         let (_, s1_e, _) = fx.tx(472);
-        assert_eq!(fx.srv.fast_path_effective_pto_us(fx.slot), 200_000);
+        assert_eq!(fx.srv.fast_path_effective_pto_us(fx.slot), 200_100);
         fx.t += 100;
         assert!(matches!(fx.rx_ack(s1_e), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
         fx.t += 1_000;
@@ -7715,7 +7714,7 @@ mod tests {
         assert!(exp_pto < 5_000 && fx.srv.fast_path_effective_pto_us(fx.slot) == exp_pto && fx.srv.fast_path_flight_pto_deadline(fx.slot) == Some(t_tx + u64::from(exp_pto)));
         let (p0, p1) = (vec![0x41u8; usize::from(mss)], vec![0x42u8; 472]);
         assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(f0_s, f0_e, t_tx, &p0, 0), flight(f1_s, f1_e, t_tx, &p1, 0)]) == Done);
-        assert_eq!(fx.conn().fast_path_test_loss_deadlines(), (Some(t_tx + u64::from(exp_pto)), Some(t_tx + 200_000)));
+        assert_eq!(fx.conn().fast_path_test_loss_deadlines(), (Some(t_tx + u64::from(exp_pto)), Some(t_tx + 200_100)));
     }
 
     #[test]
@@ -7844,7 +7843,7 @@ mod tests {
             hot: &mut HotFastPathConn,
             flags: &mut u32,
             rtt_ticks: u32,
-            rto_min_16us: u16,
+            rto_margin_ticks: u32,
         ) {
             let (srtt, var) = if (*flags & FAST_PATH_FLAG_HAS_SRTT) != 0 {
                 let old = hot.srtt_ticks;
@@ -7864,10 +7863,9 @@ mod tests {
                 *flags &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
             }
             let is_ns = (*flags & FAST_PATH_FLAG_NS_TIMEBASE) != 0;
-            let res = if is_ns { 1_000_000u32 } else { 1_000u32 };
-            let rto_ticks = srtt.saturating_add(var.saturating_mul(4).max(res));
-            let rto_16us = if is_ns { div_16000(rto_ticks) } else { rto_ticks >> 4 };
-            hot.rto_16us = rto_16us.max(u32::from(rto_min_16us)).clamp(1, u32::from(u16::MAX)) as u16;
+            let unit = if is_ns { 16_000 } else { 16 };
+            let rto = u64::from(srtt) + (4 * u64::from(var)).max(u64::from(rto_margin_ticks));
+            hot.rto_16us = (rto / unit).min(u64::from(u16::MAX)) as u16;
         }
 
         let samples = [
@@ -7876,23 +7874,30 @@ mod tests {
         ];
         for is_ns in [false, true] {
             let base_flags = FAST_PATH_OK | if is_ns { FAST_PATH_FLAG_NS_TIMEBASE } else { 0 };
-            for rto_min_16us in [1u16, 12_500, u16::MAX] {
+            let ticks_per_us = if is_ns { 1_000 } else { 1 };
+            for minimum in [1u64, 200_000, 200_001, 1_000_000, 1_048_560] {
+                let rto_margin_ticks = (minimum.max(1_000) * ticks_per_us) as u32;
+                let mut cfg = fp_cfg(false, false);
+                cfg.connection.timebase.units_per_second = 1_000_000 * ticks_per_us;
+                cfg.connection.rto_min_us = minimum;
+                let srv = Endpoint::for_local_address(cfg, [2; 32], 0, IpAddr::V4(SERVER_IP)).unwrap();
+                assert_eq!(srv.fast_path_rto_margin_ticks, rto_margin_ticks);
                 // 1. First sample (`!HAS_SRTT`) + steady-state sequence with `CLEAR_ZERO_RTT_BLOCK = true`.
                 let mut ref_hot = HotFastPathConn::default();
                 let mut got_hot = HotFastPathConn::default();
                 let mut ref_flags = base_flags;
                 let mut got_flags = base_flags;
                 for &sample in &samples {
-                    ref_update_fast_rtt(&mut ref_hot, &mut ref_flags, sample, rto_min_16us);
+                    ref_update_fast_rtt(&mut ref_hot, &mut ref_flags, sample, rto_margin_ticks);
                     if is_ns {
-                        update_fast_rtt_inner::<true, true>(&mut got_hot, &mut got_flags, sample, rto_min_16us);
+                        update_fast_rtt_inner::<true, true>(&mut got_hot, &mut got_flags, sample, rto_margin_ticks);
                     } else {
-                        update_fast_rtt_inner::<false, true>(&mut got_hot, &mut got_flags, sample, rto_min_16us);
+                        update_fast_rtt_inner::<false, true>(&mut got_hot, &mut got_flags, sample, rto_margin_ticks);
                     }
                     assert_eq!(
                         (got_hot.srtt_ticks, got_hot.rttvar_ticks, got_hot.rto_16us, got_flags),
                         (ref_hot.srtt_ticks, ref_hot.rttvar_ticks, ref_hot.rto_16us, ref_flags),
-                        "clear=true mismatch is_ns={is_ns} rto_min={rto_min_16us} sample={sample}",
+                        "clear=true mismatch is_ns={is_ns} margin={rto_margin_ticks} sample={sample}",
                     );
                 }
 
@@ -7900,14 +7905,14 @@ mod tests {
                 let mut h_clear = HotFastPathConn::default();
                 let mut f_clear = base_flags;
                 if is_ns {
-                    update_fast_rtt_inner::<true, true>(&mut h_clear, &mut f_clear, 0, rto_min_16us);
+                    update_fast_rtt_inner::<true, true>(&mut h_clear, &mut f_clear, 0, rto_margin_ticks);
                     assert_ne!(f_clear & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
-                    update_fast_rtt_inner::<true, true>(&mut h_clear, &mut f_clear, 500_000, rto_min_16us);
+                    update_fast_rtt_inner::<true, true>(&mut h_clear, &mut f_clear, 500_000, rto_margin_ticks);
                     assert_eq!(f_clear & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
                 } else {
-                    update_fast_rtt_inner::<false, true>(&mut h_clear, &mut f_clear, 0, rto_min_16us);
+                    update_fast_rtt_inner::<false, true>(&mut h_clear, &mut f_clear, 0, rto_margin_ticks);
                     assert_ne!(f_clear & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
-                    update_fast_rtt_inner::<false, true>(&mut h_clear, &mut f_clear, 500, rto_min_16us);
+                    update_fast_rtt_inner::<false, true>(&mut h_clear, &mut f_clear, 500, rto_margin_ticks);
                     assert_eq!(f_clear & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
                 }
 
@@ -7922,16 +7927,16 @@ mod tests {
                         ref_flags2 &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
                         got_flags2 &= !FAST_PATH_FLAG_ZERO_RTT_BLOCKED;
                     }
-                    ref_update_fast_rtt(&mut ref_hot2, &mut ref_flags2, sample, rto_min_16us);
+                    ref_update_fast_rtt(&mut ref_hot2, &mut ref_flags2, sample, rto_margin_ticks);
                     if is_ns {
-                        update_fast_rtt_inner::<true, false>(&mut got_hot2, &mut got_flags2, sample, rto_min_16us);
+                        update_fast_rtt_inner::<true, false>(&mut got_hot2, &mut got_flags2, sample, rto_margin_ticks);
                     } else {
-                        update_fast_rtt_inner::<false, false>(&mut got_hot2, &mut got_flags2, sample, rto_min_16us);
+                        update_fast_rtt_inner::<false, false>(&mut got_hot2, &mut got_flags2, sample, rto_margin_ticks);
                     }
                     assert_eq!(
                         (got_hot2.srtt_ticks, got_hot2.rttvar_ticks, got_hot2.rto_16us, got_flags2),
                         (ref_hot2.srtt_ticks, ref_hot2.rttvar_ticks, ref_hot2.rto_16us, ref_flags2),
-                        "clear=false mismatch is_ns={is_ns} rto_min={rto_min_16us} sample={sample}",
+                        "clear=false mismatch is_ns={is_ns} margin={rto_margin_ticks} sample={sample}",
                     );
                 }
             }
@@ -8942,7 +8947,7 @@ mod tests {
             for (idle_us, expect_accept) in [(PAWS_RECENT_EXPIRY_US - 1, false), (PAWS_RECENT_EXPIRY_US, true)] {
                 let mut fx3 = Fx::cubic(false, 65_536);
                 let enter0 = fx3.meta().enter_now_us64;
-                // Step by 100ms (< 200ms RTO) across the 8.388608s bit-23 roll boundary.
+                // Step by 100 ms (below the 200 ms RTO margin) across the 8.388608s bit-23 roll boundary.
                 for step in 1..=90u64 {
                     fx3.t = 1_150 + step * 100_000;
                     let (_, end, _) = fx3.tx(32);
@@ -9354,13 +9359,79 @@ mod tests {
                 (hot.srtt_ticks, hot.rttvar_ticks, hot.hot_flags) = (0, 0, hot.hot_flags | FAST_PATH_FLAG_HAS_SRTT);
                 let mut rtos = alloc::vec![m.srv.fast_path_rto_ticks_for(&m.srv.hot_fast_path[slot])];
                 m.srv.hot_fast_path[slot].hot_flags &= !FAST_PATH_FLAG_HAS_SRTT;
-                for rto_16us in [m.srv.hot_fast_path[slot].rto_16us, m.srv.fast_path_rto_min_16us, 0] {
+                for rto_16us in [m.srv.hot_fast_path[slot].rto_16us, (rto_min / 16).max(1) as u16, 0] {
                     m.srv.hot_fast_path[slot].rto_16us = rto_16us;
                     rtos.push(m.srv.fast_path_rto_ticks_for(&m.srv.hot_fast_path[slot]));
                 }
                 assert!(rtos.iter().all(|&rto| rto >= least), "{us}, {rto_min}: {rtos:?} against {least}");
             }
         }
+    }
+
+    #[test]
+    fn a_steady_100_ms_path_allows_an_ack_100_ms_late() {
+        for fast in [false, true] {
+            let mut cfg = fp_cfg(false, false);
+            cfg.connection.peer_max_ack_delay_us = 499_999;
+            let mut fx = Fx::new(cfg.clone(), cfg);
+            if fast { fx.arm(1, 1480); }
+            // Integer smoothing approaches a higher sample from up to seven ticks below it.
+            for rtt in [100_007; 96].into_iter().chain([100_000; 16]) {
+                if fast {
+                    fx.tx_ack_round(1000, rtt);
+                } else {
+                    let seq = fx.cold_send_seq(&[1; 1000], 1500);
+                    fx.t += rtt;
+                    fx.cold_ack(seq.wrapping_add(1000));
+                }
+            }
+            if fast {
+                let hot = fx.hot();
+                assert_eq!((hot.srtt_ticks, hot.rttvar_ticks, u32::from(hot.rto_16us) * 16), (100_000, 0, 300_000));
+                let (_, end, _) = fx.tx(1000);
+                assert_eq!(fx.srv.fast_path_flight_pto_deadline(fx.slot), Some(fx.t + 300_000));
+                fx.t += 200_000;
+                assert_eq!(fx.srv.fast_path_due_pto(fx.t), None);
+                assert!(matches!(fx.rx_ack(end), FastPathPipeRxOutcome::FastPureAck { in_flight_segs: 0, .. }));
+            } else {
+                let info = fx.conn().transport_info();
+                assert_eq!((info.rtt_us, info.rttvar_us, info.rto_us), (Some(100_000), 0, 300_000));
+                let seq = fx.cold_send_seq(&[1; 1000], 1500);
+                fx.t += 200_000;
+                fx.srv.on_timeout(fx.t, 16).unwrap();
+                assert!(drain_tx(&mut fx.srv, fx.t).is_empty());
+                fx.cold_ack(seq.wrapping_add(1000));
+                assert_eq!(fx.conn().transport_info().unacked, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pause_just_above_the_rto_restarts_the_window() {
+        let mut cfg = fp_cfg(false, false);
+        cfg.connection.rto_min_us = 200_001;
+        cfg.connection.initial_window = crate::InitialWindow::Iw10;
+        let mut fx = Fx::new(cfg.clone(), cfg);
+        fx.arm(1, 1480);
+        let (mss, sent) = (fx.hot().mss, fx.t);
+        for _ in 0..10 { fx.tx(mss); }
+        let ack = fx.hot().snd_nxt;
+        fx.t += 100;
+        assert!(matches!(fx.rx_ack(ack), FastPathPipeRxOutcome::FastPureAck { .. }));
+        assert!(fx.meta().cwnd > 10 * u32::from(mss), "cwnd {}", fx.meta().cwnd);
+        // Two 100 us samples give SRTT 100 and RTTVAR floor(3 * 50 / 4) = 37 us.
+        // RTO = 100 + max(200001, 4 * 37) = 200101 us. Try one us later with IW10.
+        let hot = fx.hot();
+        let rto = fx.srv.fast_path_rto_ticks_for(&hot);
+        fx.t = sent + rto + 1;
+        fx.srv.advance_clock(fx.t).unwrap();
+        let mut allowed = 0;
+        for _ in 0..11 {
+            let tx = fx.srv.fast_path_tx_reply_pipelined(fx.slot, fx.t as u32, (fx.t / 1000) as u32, mss, 0, 0, &mut [0; 32]);
+            if !matches!(tx, FastPathPipeTxOutcome::Fast { .. }) { break; }
+            allowed += 1;
+        }
+        assert!(allowed <= 10, "{allowed} full segments after gap {} us, RTO {rto} us, cached {} us", fx.t - sent, u32::from(hot.rto_16us) * 16);
     }
 
     /// Also where the PTO is just as long as the least RTO, and where the RTO of an older flight comes just before it.
@@ -9373,11 +9444,17 @@ mod tests {
             });
             assert!(m.send(0));
             let (slot, last) = (m.slot(0), m.now + 1_000_000 * us);
+            // Linux also adds the minimum margin to SRTT. At 1,000 us SRTT the head RTO is 6,008 us,
+            // so with a 1,009 us lead the probe at +4,000 us comes before the RTO at +4,999 us.
             // Segments in flight, SRTT, its variance, how long before the last flight the first was sent, and when the flight is due.
             for (segments, srtt, var, before, due) in [
-                (2, 1_000, 0, 0, 4_000), (2, 1_000, 0, 1_008, 4_000), (2, 1_000, 0, 1_009, 3_999), (2, 1_000, 0, 5_008, 0),
-                (2, 1_504, 0, 0, 5_008), (2, 1_504, 0, 1, 5_007), (2, 1_505, 0, 0, 5_008), (2, 2_000, 1_000, 0, 6_000), (2, 2_000, 900, 0, 5_600),
-                (2, 2_000, 1_000, 1, 5_999), (1, 1_000, 0, 0, 5_008), (1, 100_000, 100_000, 0, 500_000), (1, 100_000, 200_000, 0, 699_999),
+                (2, 1_000, 0, 0, 4_000), (2, 1_000, 0, 1_008, 4_000), (2, 1_000, 0, 1_009, 4_000), (2, 1_000, 0, 5_008, 1_000),
+                (2, 1_000, 0, 2_008, 4_000), (2, 1_000, 0, 2_009, 3_999), (2, 1_000, 0, 6_008, 0),
+                (2, 1_504, 0, 0, 5_008), (2, 1_504, 0, 1, 5_008), (2, 1_505, 0, 0, 5_010), (2, 2_000, 1_000, 0, 6_000), (2, 2_000, 900, 0, 6_000),
+                // 4 * 1253 = 5012 > 5008. The RTO falls at 2000 + 5012 - 1013 = 5999 us,
+                // just before the PTO at 2 * 2000 + 2000 = 6000 us.
+                (2, 2_000, 1_253, 1_013, 5_999),
+                (2, 2_000, 1_000, 1, 6_000), (1, 1_000, 0, 0, 6_008), (1, 100_000, 100_000, 0, 500_000), (1, 100_000, 200_000, 0, 699_999),
             ] {
                 // The last send is known to the microsecond, a flight's time to the tick.
                 let firsts = if before == 0 { [last, last + us - 1] } else { [last - before * us; 2] };
@@ -9398,7 +9475,8 @@ mod tests {
     #[test]
     fn without_an_rtt_sample_a_flight_is_due_after_a_second_at_most() {
         for (rto_min, due) in [(200_000, 200_000), (1_000_000, 1_000_000), (1_048_560, 1_000_000)] {
-            let mut m = Many::with(1, |c| (c.peer_max_ack_delay_us, c.tlp_timer_margin_us, c.rto_min_us) = (25_000, 2_000, rto_min));
+            // Leave room for the handshake's 50 us sample until we install the unsampled state.
+            let mut m = Many::with(1, |c| (c.peer_max_ack_delay_us, c.tlp_timer_margin_us, c.rto_min_us) = (25_000, 2_000, rto_min.min(1_048_496)));
             assert!(m.send(0));
             let hot = &mut m.srv.hot_fast_path[m.peers[0].id.index()];
             (hot.srtt_ticks, hot.rttvar_ticks, hot.rto_16us) = (0, 0, (rto_min / 16) as u16);
@@ -9459,6 +9537,7 @@ mod tests {
                     });
                     assert!(m.send(0));
                     let (slot, longest) = (m.slot(0) as usize, single.min(rto_min / 16 * 16) * us);
+                    let unsampled_16us = (rto_min / 16).max(1) as u16;
                     let srtts = [0, 1, us - 1, 2 * us - 1, 999 * us + us / 2, 1_496 * us, 99_000 * us - 1, 99_000 * us + 1, 150_000 * us, 1_000_000 * us];
                     let states = srtts.into_iter().map(|srtt| (srtt, true)).chain([(0, false)]);
                     for (srtt, sampled, segments, rest) in states.flat_map(|(srtt, sampled)| [(1, 0), (1, us - 1), (2, 0), (2, us - 1)].map(|(n, rest)| (srtt, sampled, n, rest))) {
@@ -9467,12 +9546,12 @@ mod tests {
                         m.srv.now = now;
                         let (hot, meta) = (&mut m.srv.hot_fast_path[slot], &mut m.srv.fast_path_cold_meta[slot]);
                         (hot.last_tx_us, hot.tx_slot) = ((now / us) as u32, PIPE_SLOT_CC_ACTIVE | segments);
-                        (hot.srtt_ticks, hot.rttvar_ticks, hot.rto_16us) = (srtt as u32, 0, m.srv.fast_path_rto_min_16us);
+                        (hot.srtt_ticks, hot.rttvar_ticks, hot.rto_16us) = (srtt as u32, 0, unsampled_16us);
                         hot.hot_flags = hot.hot_flags & !FAST_PATH_FLAG_HAS_SRTT | if sampled { FAST_PATH_FLAG_HAS_SRTT } else { 0 };
                         (meta.in_flight_wire_segs, meta.last_ack_progress_instant) = (u32::from(segments), now / us * us);
                         let (due, asked) = (m.pto(0).unwrap(), m.srv.fast_path_pipe_pto(srtt as u32));
                         let case = (us, single, more, rto_min, srtt, sampled, segments, rest);
-                        if !sampled { assert_eq!(due, now / us * us + u64::from(m.srv.fast_path_rto_min_16us) * 16 * us, "{case:?}"); }
+                        if !sampled { assert_eq!(due, now / us * us + u64::from(unsampled_16us) * 16 * us, "{case:?}"); }
                         assert!(now + asked <= due, "{case:?}: asks for {asked}, due after {}", due - now);
                         if segments == 2 && more >= 3 && 2 * srtt + more * us <= longest {
                             assert_eq!(asked, m.srv.fast_path_least_pto(slot), "{case:?}");
