@@ -8631,7 +8631,7 @@ impl Connection {
         kind: SendWriteKind,
     ) -> usize {
         let room = self.admission_room(lowat, self.send_space_remaining());
-        if self.send_memory_waiting {
+        if self.send_memory_throttled() {
             room.min(self.allocated_send_room_for(pool, kind))
         } else {
             room
@@ -8833,7 +8833,9 @@ impl Connection {
     }
 
     pub(crate) fn send_memory_throttled(&self) -> bool {
-        self.send_memory_waiting
+        // A draining ACK already clears backpressure and raises Writable. A heap refusal
+        // on an empty queue leaves backpressure set until the memory timer fires.
+        self.send_memory_waiting && (self.send_backpressured || !self.first_segment())
     }
 
     pub(crate) fn memory_released(&mut self) {
@@ -9225,9 +9227,15 @@ impl Connection {
         (bytes, chunk, entries, ledger)
     }
 
+    /// With nothing queued or in flight, only the heap can refuse one segment.
+    pub(crate) fn first_segment(&self) -> bool {
+        self.send.len() == 0 && self.flight() == 0
+    }
+
     #[cold]
     pub(crate) fn grow_one_segment(&mut self, pool: &mut TxPool, accepted: usize, kind: SendWriteKind, room: usize) -> usize {
         let (bytes, chunk, entries, ledger) = self.one_segment(pool, accepted, kind);
+        let room = if self.first_segment() { usize::MAX } else { room };
         if self.grow_ledgers_and_entries(entries, ledger, ledger, chunk, room).is_err()
             || chunk != 0 && !pool.open_exact(bytes)
         {

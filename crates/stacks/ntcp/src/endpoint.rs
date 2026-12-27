@@ -7892,6 +7892,9 @@ impl Endpoint {
     }
 
     fn send_growth_fit(&self, connection: &Connection, spent: usize) -> Option<usize> {
+        if connection.first_segment() {
+            return Some(0);
+        }
         let fair_share = connection
             .buffer_charge()
             .saturating_add(connection.send_chunk_bytes());
@@ -13164,11 +13167,75 @@ mod memory_wait_tests {
         (a, b, writer, server, group, base)
     }
 
+    // Leave one segment in flight. The peer read it, but its ACK is lost, so the next write needs memory.
+    fn use_up(a: &mut Endpoint, b: &mut Endpoint, (id, peer): (ConnectionId, ConnectionId)) {
+        let high = a.config.max_buffer_bytes;
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        assert_eq!(a.write_shared(id, crate::Payload::from_vec(alloc::vec![0; 8]), false, false, None), Ok(8));
+        flush(a, b, 0);
+        assert_eq!(b.read(peer, &mut [0; 8]), Ok(8));
+        drain(b, 0);
+        a.config.max_buffer_bytes = high;
+    }
+
     fn one_segment_lists() -> usize {
         let entries = crate::rack::SPARE + 1;
         crate::buffer::SendBuffer::unallocated(1024).entry_growth_bytes(1).unwrap()
             + crate::rack::Rack::storage_bytes(entries).unwrap()
             + crate::sack::Scoreboard::allocation_bytes(entries).unwrap()
+    }
+
+    #[test]
+    fn full_budget_first_copy() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        let page = a.tx_pool.arena().growth_bytes();
+        assert_eq!(a.write(id, &long_data()), Ok(8));
+        assert_eq!((a.buffer_bytes(), a.tx_pool_bytes()), (one_segment_lists() + page + 8, page + 8));
+        assert_eq!(a.write(id, b"x"), Err(Error::WouldBlock.into()));
+    }
+
+    #[test]
+    fn full_budget_first_shared() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        let send = |a: &mut Endpoint| a.write_shared(id, crate::Payload::from_vec(long_data()), false, false, None);
+        assert_eq!(send(&mut a), Ok(8));
+        assert_eq!((a.buffer_bytes(), a.tx_pool_bytes()), (one_segment_lists(), 0));
+        assert_eq!(send(&mut a), Err(Error::WouldBlock.into()));
+    }
+
+    #[test]
+    fn full_budget_draining_ack_wakes_waiting_copy() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        a.config.max_buffer_bytes = a.buffer_bytes() + one_segment_lists();
+        assert_eq!(a.write_shared(id, crate::Payload::from_vec(long_data()), false, false, None), Ok(8));
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        assert_eq!(a.write(id, b"x"), Err(Error::WouldBlock.into()));
+        woken_ids(&mut a);
+        let ready = |a: &Endpoint| a.stream_state(id).unwrap().writable_with_storage(None, TxTimestampRequest::default());
+        assert!(!ready(&a));
+        exchange(&mut a, &mut b, 1);
+        assert_eq!(a.buffer_room(), 0);
+        assert!(writable(&mut a, id) && ready(&a) && a.send_admission_room(id, None).unwrap() > 0);
+        assert_eq!(a.write(id, b"x"), Ok(1));
+    }
+
+    #[test]
+    fn full_budget_heap_refusal() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        woken_ids(&mut a);
+        let refused = crate::allocation_tests::fail_after(0, || a.write(id, b"x"));
+        assert_eq!(refused, Err(Error::WouldBlock.into()));
+        assert!(is_waiting(&a, id) && !writable(&mut a, id));
+        a.on_timeout(retry_at(&a, id).unwrap(), 64).unwrap();
+        assert!(writable(&mut a, id));
+        assert_eq!(a.write(id, b"x"), Ok(1));
     }
 
     #[test]
@@ -13189,10 +13256,11 @@ mod memory_wait_tests {
     #[test]
     fn one_segment_wake_prices_the_refused_short_copy() {
         let (mut a, mut b, l) = endpoints();
-        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        let (id, peer) = connect(&mut a, &mut b, l, 40000);
+        use_up(&mut a, &mut b, (id, peer));
         let idle = a.buffer_bytes();
         let page = a.tx_pool.arena().growth_bytes();
-        let need = page + 3 + one_segment_lists();
+        let need = page + 3 + crate::rack::Rack::storage_bytes(crate::rack::SPARE + 2).unwrap();
         a.config.max_buffer_bytes = idle + need - 1;
         woken_ids(&mut a);
         assert_eq!(a.write(id, b"abc"), Err(Error::WouldBlock.into()));
@@ -13209,10 +13277,12 @@ mod memory_wait_tests {
     #[test]
     fn one_segment_shared_retry_needs_only_lists() {
         let (mut a, mut b, l) = endpoints();
-        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        let (id, peer) = connect(&mut a, &mut b, l, 40000);
+        use_up(&mut a, &mut b, (id, peer));
         let send = |a: &mut Endpoint| a.write_shared(id, crate::Payload::from_vec(long_data()), false, false, None);
         woken_ids(&mut a);
-        a.config.max_buffer_bytes = a.buffer_bytes() + one_segment_lists() - 1;
+        let next = crate::rack::Rack::storage_bytes(crate::rack::SPARE + 2).unwrap();
+        a.config.max_buffer_bytes = a.buffer_bytes() + next - 1;
         assert_eq!(send(&mut a), Err(Error::WouldBlock.into()));
         a.on_timeout(retry_at(&a, id).unwrap(), 64).unwrap();
         assert!(!writable(&mut a, id));
@@ -13220,7 +13290,8 @@ mod memory_wait_tests {
         a.on_timeout(retry_at(&a, id).unwrap(), 64).unwrap();
         assert!(writable(&mut a, id));
         assert_eq!(send(&mut a), Ok(8));
-        assert_eq!((a.buffer_bytes(), a.tx_pool_bytes()), (one_segment_lists(), 0));
+        let old = crate::rack::Rack::storage_bytes(crate::rack::SPARE + 1).unwrap();
+        assert_eq!((a.buffer_bytes(), a.tx_pool_bytes()), (one_segment_lists() + next - old, 0));
     }
 
     #[test]
@@ -13281,7 +13352,9 @@ mod memory_wait_tests {
         // 2) Drained oversized ledgers free and wake a waiter; small ledgers stay warm.
         let (mut a, mut b, l) = endpoints();
         let (bulk, server) = connect(&mut a, &mut b, l, 40000);
-        let (waiter, _) = connect(&mut a, &mut b, l, 40001);
+        let waiting = connect(&mut a, &mut b, l, 40001);
+        let waiter = waiting.0;
+        use_up(&mut a, &mut b, waiting);
         let ledgers = |a: &Endpoint| a.slot(bulk).unwrap().connection.ledger_bytes();
         assert_eq!(a.write(bulk, &data), Ok(data.len()));
         let (held_l, held_tx) = (ledgers(&a), a.tx_pool_bytes());
@@ -13306,7 +13379,9 @@ mod memory_wait_tests {
         // 3) Drained multi-chunk send ring frees TxPool & ledgers and wakes waiter; warm tail reused.
         let (mut a, mut b, l) = endpoints();
         let (bulk, server) = connect(&mut a, &mut b, l, 40000);
-        let (waiter, _) = connect(&mut a, &mut b, l, 40001);
+        let waiting = connect(&mut a, &mut b, l, 40001);
+        let waiter = waiting.0;
+        use_up(&mut a, &mut b, waiting);
         let entries = |a: &Endpoint| a.slot(bulk).unwrap().connection.send_ring_bytes();
         let ledgers = |a: &Endpoint| a.slot(bulk).unwrap().connection.ledger_bytes();
         a.set_send_buffer(bulk, 40_000).unwrap();
@@ -13359,6 +13434,7 @@ mod memory_wait_tests {
         let (mut a, mut b, l) = endpoints();
         let (waiter, server) = connect(&mut a, &mut b, l, 40000);
         let (other, _) = connect(&mut a, &mut b, l, 40001);
+        use_up(&mut a, &mut b, (waiter, server));
         assert_eq!(a.write(other, &[2; 9]), Ok(9));
         exchange(&mut a, &mut b, 1);
         writable(&mut a, waiter);
@@ -13373,7 +13449,8 @@ mod memory_wait_tests {
         assert!(b.read(server, &mut [0; 16]) == Ok(9) && a.buffer_bytes() <= a.config.max_buffer_bytes);
 
         let (mut a, mut b, l) = endpoints();
-        let ((writer, _), (other, _), (released, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
+        let ((writer, w), (other, _), (released, r)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
+        for pair in [(writer, w), (released, r)] { use_up(&mut a, &mut b, pair); }
         a.set_rx_timestamp_capacity(other, 1024).unwrap();
         let recs = a.slot(other).unwrap().connection.rx_timestamps.storage_bytes();
         writable(&mut a, writer);
@@ -13745,7 +13822,8 @@ mod memory_wait_tests {
     fn memory_retry_vm_wait_fit_gating_and_backoff() {
         // 1) First return that fits wakes writer; too-small return does not.
         let (mut a, mut b, l) = endpoints();
-        let ((writer, _), (few, _), (many, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
+        let ((writer, w), (few, _), (many, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
+        use_up(&mut a, &mut b, (writer, w));
         a.set_rx_timestamp_capacity(few, 1).unwrap();
         a.set_rx_timestamp_capacity(many, 1024).unwrap();
         let (small, large) = (
@@ -13812,8 +13890,12 @@ mod memory_wait_tests {
         assert!(writable(&mut a, writer) && a.write(writer, &data[room..]) == Ok(data.len() - room));
 
         // 4) Lone waiter retries at varying random delays, keeps deadline on repeat refusal, and does not spin with sub-ring spare.
-        let (mut a, mut b, l) = endpoints();
+        // Nothing is sent again meanwhile.
+        let mut patient = config();
+        patient.connection.rto_min_us = 60_000_000;
+        let (mut a, mut b, l) = endpoints_cfg(patient.clone());
         let ((waiter, server), (other, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001));
+        use_up(&mut a, &mut b, (waiter, server));
         assert_eq!(a.write(other, &[2; 9]), Ok(9));
         exchange(&mut a, &mut b, 1);
         writable(&mut a, waiter);
@@ -13835,7 +13917,7 @@ mod memory_wait_tests {
         assert_eq!((a.write(waiter, &[1; 9]), retry_at(&a, waiter)), (Err(Error::WouldBlock.into()), Some(retry)));
         a.abort(other).unwrap();
         a.release(other).unwrap();
-        exchange(&mut a, &mut b, retry);
+        drain(&mut a, retry);
         let reclaimed = retry + a.config.connection.time_wait_us;
         a.on_timeout(reclaimed, 64).unwrap();
         assert!(!a.connection_exists(other) && writable(&mut a, waiter) && retry_at(&a, waiter).is_none());
@@ -13843,8 +13925,9 @@ mod memory_wait_tests {
         exchange(&mut a, &mut b, reclaimed);
         assert_eq!(b.read(server, &mut [0; 16]), Ok(9));
 
-        let (mut a, mut b, l) = endpoints();
+        let (mut a, mut b, l) = endpoints_cfg(patient);
         let ((waiter, server), (other, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001));
+        use_up(&mut a, &mut b, (waiter, server));
         a.set_rx_timestamp_capacity(other, 1024).unwrap();
         writable(&mut a, waiter);
         let spare = 100;
@@ -13905,14 +13988,16 @@ mod memory_wait_tests {
 
         // 2) Full refusal, partial prefix grant, and zero-length write under full budget.
         let (mut a, mut b, l) = endpoints();
-        let ((c1, _), (c2, _), (c3, _)) = (connect(&mut a, &mut b, l, 40011), connect(&mut a, &mut b, l, 40012), connect(&mut a, &mut b, l, 40013));
+        let ((c1, p1), (c2, _), (c3, _)) = (connect(&mut a, &mut b, l, 40011), connect(&mut a, &mut b, l, 40012), connect(&mut a, &mut b, l, 40013));
+        use_up(&mut a, &mut b, (c1, p1));
         assert_eq!(a.write(c2, &[1; 9]), Ok(9));
         let room = held(&a, c2);
         let before = a.buffer_bytes();
         a.config.max_buffer_bytes = before;
         assert_eq!((a.write(c3, b""), a.write_with_options(c3, b"", false, true), a.buffer_bytes(), a.memory_throttled_writes()), (Ok(0), Ok(0), before, 0));
         assert!(a.memory_waiters.is_empty() && retry_at(&a, c3).is_none());
-        assert_eq!((a.write(c1, b"hello"), a.send_progress(c1).unwrap().queued_end, a.buffer_bytes()), (Err(Error::WouldBlock.into()), 0, before));
+        let c1_end = a.send_progress(c1).unwrap().queued_end;
+        assert_eq!((a.write(c1, b"hello"), a.send_progress(c1).unwrap().queued_end, a.buffer_bytes()), (Err(Error::WouldBlock.into()), c1_end, before));
         assert!(a.memory_waiters.contains(c1.slot) && retry_at(&a, c1).is_some() && is_waiting(&a, c1));
         assert_eq!((a.write(c2, &long_data()), a.send_progress(c2).unwrap().queued_end), (Ok(room), (9 + room) as u64));
         assert!(a.memory_waiters.contains(c2.slot) && retry_at(&a, c2).is_some());
@@ -13920,7 +14005,9 @@ mod memory_wait_tests {
 
         // 3) Scalar write reclaiming idle tail wakes queued writers in order.
         let (mut a, mut b, l) = endpoints();
-        let ((warm, _), (first, _), (writer, _)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
+        let ((warm, _), (first, f), (writer, w)) = (connect(&mut a, &mut b, l, 40000), connect(&mut a, &mut b, l, 40001), connect(&mut a, &mut b, l, 40002));
+        for pair in [(first, f), (writer, w)] { use_up(&mut a, &mut b, pair); }
+        let end = a.send_progress(writer).unwrap().queued_end;
         let data = alloc::vec![7; 128 * 1024];
         a.set_send_buffer(writer, data.len()).unwrap();
         assert_eq!(a.write(warm, &[1]), Ok(1));
@@ -13934,7 +14021,7 @@ mod memory_wait_tests {
         a.config.max_buffer_bytes += 2 * (a.tx_pool_bytes() + retry);
         assert!(a.tx_pool.growth_bytes(data.len()) > a.buffer_room());
         let (start, count) = a.write_stream_checked(writer, &data, None, |s| Ok::<_, EndpointError>(s.queued_end())).unwrap();
-        assert!(start == 0 && count > 0 && count < data.len() && a.send_progress(writer).unwrap().queued_end == count as u64);
+        assert!(start == end && count > 0 && count < data.len() && a.send_progress(writer).unwrap().queued_end == end + count as u64);
         assert_eq!((woken_ids(&mut a), a.memory_waiters.iter().collect::<Vec<_>>()), (alloc::vec![first, writer], alloc::vec![writer.slot]));
         assert!(a.buffer_bytes() <= a.config.max_buffer_bytes);
 
@@ -13951,8 +14038,10 @@ mod memory_wait_tests {
 
         // 5) read_with_state wakes reader and peer; stop_memory_wait clears queue and retry timer.
         let (mut a, mut b, l) = endpoints();
-        let (reader, _) = connect_big(&mut a, &mut b, l, 40000, 24_576);
-        let (other, _) = connect(&mut a, &mut b, l, 40001);
+        let reading = connect_big(&mut a, &mut b, l, 40000, 24_576);
+        let others = connect(&mut a, &mut b, l, 40001);
+        let (reader, other) = (reading.0, others.0);
+        for pair in [reading, others] { use_up(&mut a, &mut b, pair); }
         woken_ids(&mut a);
         a.config.max_buffer_bytes = a.buffer_bytes();
         for id in [other, reader] {
@@ -13960,19 +14049,24 @@ mod memory_wait_tests {
         }
         let mut bytes = [0; 24_576];
         assert!(matches!(a.read_with_state(reader, &mut bytes, None).unwrap(), StreamRead::Read { state: State::Established, reason: None, available: 24_576, result: Ok((24_576, true)) }));
-        assert!(bytes.iter().all(|&x| x == 9) && woken_ids(&mut a) == [other, reader] && a.memory_waiters.is_empty() && a.deadlines.first().is_none());
+        assert!(bytes.iter().all(|&x| x == 9) && woken_ids(&mut a) == [other, reader] && a.memory_waiters.is_empty());
+        // What is left is to send again what is in flight.
+        let resend = Some(a.config.connection.rto_min_us);
+        assert_eq!((retry_at(&a, other), retry_at(&a, reader), a.next_deadline()), (None, None, resend));
 
         let (mut a, mut b, l) = endpoints();
-        let ((waiter, _), (other, _)) = (connect(&mut a, &mut b, l, 40015), connect(&mut a, &mut b, l, 40016));
+        let ((waiter, w), (other, _)) = (connect(&mut a, &mut b, l, 40015), connect(&mut a, &mut b, l, 40016));
+        use_up(&mut a, &mut b, (waiter, w));
         a.set_rx_timestamp_capacity(other, 1024).unwrap();
         writable(&mut a, waiter);
         a.config.max_buffer_bytes = a.buffer_bytes();
         a.stop_memory_wait(waiter.slot);
+        let resends = a.next_deadline();
         assert!(a.memory_waiters.is_empty());
         assert!(a.write(waiter, &[7; 9]) == Err(Error::WouldBlock.into()) && a.memory_waiters.contains(waiter.slot) && a.next_deadline() == retry_at(&a, waiter));
         a.with_owner_turn_cold(other, |ep, _| {
             ep.set_rx_timestamp_capacity(other, 0).unwrap();
-            assert_eq!(ep.next_deadline(), None);
+            assert_eq!(ep.next_deadline(), resends);
         });
         assert!(a.memory_waiters.is_empty() && retry_at(&a, waiter).is_none() && writable(&mut a, waiter) && a.write(waiter, &[7; 9]) == Ok(9));
         a.config.max_buffer_bytes = a.buffer_bytes();
@@ -13984,7 +14078,8 @@ mod memory_wait_tests {
         // 6) What a burst is promised is no room for writers. Its end wakes the one it kept waiting, and no other.
         const FREE: usize = 1 << 20;
         let (mut a, mut b, l) = endpoints();
-        let (waiter, _) = connect(&mut a, &mut b, l, 40017);
+        let (waiter, peer) = connect(&mut a, &mut b, l, 40017);
+        use_up(&mut a, &mut b, (waiter, peer));
         writable(&mut a, waiter);
         a.config.max_buffer_bytes = a.buffer_bytes() + FREE;
         assert!(!a.fast_path_promise(FREE + 1) && a.fast_path_promise(FREE) && a.buffer_room() == 0);

@@ -420,7 +420,7 @@ impl TxPool {
         false
     }
 
-    /// The budget covered this copy and any arena growth, but not a whole chunk.
+    /// Charge only the block for one segment and any arena growth.
     pub(crate) fn open_exact(&mut self, bytes: usize) -> bool {
         let Some(chunk) = ntcp_buffer::TxChunk::try_heap(bytes) else { return false };
         let Ok(handle) = self.store.arena.try_insert(chunk) else { return false };

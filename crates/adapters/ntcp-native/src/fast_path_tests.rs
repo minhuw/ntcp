@@ -1007,6 +1007,8 @@ fn write_cut_short_by_memory_fills_the_storage_it_was_granted() {
                 let (_, other) = h.connect_extra();
                 h.server.write_whole(other, b"opens a chunk", WriteOptions::default());
             }
+            // One shared segment is queued, so the budget governs all further growth.
+            assert_eq!(h.server.try_write_shared(h.s, &mut Payload::from_vec(vec![1])).unwrap().accepted, 1);
             drain_all_events(&mut h.server);
             let high = h.server.endpoint.buffer_bytes() + spare;
             h.server.endpoint.share_buffer_memory(&tight_buffer_memory(0, high - 1, high, high), 0).unwrap();
@@ -1014,7 +1016,8 @@ fn write_cut_short_by_memory_fills_the_storage_it_was_granted() {
                 if !shared { return h.server.try_write(h.s, data, WriteOptions::default()); }
                 h.server.try_write_shared(h.s, &mut Payload::from_vec(data.to_vec()))
             };
-            let wanted = block.len().min(h.server.transport_info(h.s).unwrap().send_space);
+            let info = h.server.transport_info(h.s).unwrap();
+            let wanted = block.len().min(info.send_space - info.send_used);
             let taken = write(&mut h, &block).map_or(0, |receipt| receipt.accepted);
             let (charged, case) = (h.server.endpoint.buffer_bytes(), format!("{what}, {spare} to spare: {taken} taken"));
             assert!(taken <= wanted && charged <= high, "{case}");

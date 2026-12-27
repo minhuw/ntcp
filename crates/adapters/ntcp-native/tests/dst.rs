@@ -1,5 +1,7 @@
 mod common;
 
+#[path = "../../../stacks/ntcp/src/allocation_tests.rs"]
+mod allocation_tests;
 #[path = "dst/scheduler.rs"]
 mod scheduler;
 #[path = "dst/scripted_peer.rs"]
@@ -1096,7 +1098,7 @@ fn simlink_backpressure_small_chunks_and_oom_handoff() {
             // Measure exact Client `buffer_bytes` with 2 connections + 32 KiB unread RX held in c2,
             // so `cap = held_bytes + 1448` lets c2 accept & ACK all 32 KiB cleanly (0 drops, 0 timers!)
             // even if its rings grow frame by frame here and in one step in the probe,
-            // while leaving < 2896 B headroom so c1's 2896 B fast-path pending_tx handoff hits OOM!
+            // while leaving too little room for c1's whole handoff.
             let filler = vec![0xAAu8; 32 * 1024];
             let (base_bytes, held_bytes) = {
                 let mut probe = SimCluster::new(
@@ -1304,8 +1306,8 @@ fn simlink_backpressure_small_chunks_and_oom_handoff() {
                 format!("pre-handoff c1 must have fast_ok + zero TX flight + buffered pending TX: {fp_pre:?}"),
             );
 
-            // 3. Trigger cold handoff (`set_nodelay`) -> hits OOM -> blocks handoff with ZERO TX flight!
-            let handoff_res = cluster.client.net.set_nodelay(c1, true);
+            // 3. Only a heap refusal now keeps the first segment out of the empty queue.
+            let handoff_res = allocation_tests::fail_after(0, || cluster.client.net.set_nodelay(c1, true));
             cluster.diag.check(
                 matches!(handoff_res, Err(Error::NoMemory)),
                 format!(

@@ -12,6 +12,7 @@ extern crate alloc;
 pub use ntcp_buffer::{Payload, RxFrame, TxChunkSource, TxPacket, TxPart};
 
 #[cfg(test)]
+#[path = "allocation_count_tests.rs"]
 mod allocation_tests;
 #[cfg(test)]
 pub(crate) mod test_support;

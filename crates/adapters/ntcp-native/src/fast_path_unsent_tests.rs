@@ -1061,8 +1061,9 @@ fn a_blocked_handoff_leaves_no_room_back_on_the_fast_path() {
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
     h.server.endpoint.set_embedding_charge(2 * MEMORY);
     let mut got = Vec::new();
+    // Refuse the heap block too, so the handoff stays blocked after the last ACK.
     while h.server.transport_info(s).unwrap().send_used != unsent(&h, s) {
-        h.step(100);
+        refuse::during(|size| size == 1_448, || h.step(100));
         got.extend(h.read_client_str());
         assert!(h.now < us_to_ticks(&h.server, 10_000_000), "stands still at {}", got.len());
     }
@@ -1078,7 +1079,7 @@ fn a_blocked_handoff_leaves_no_room_back_on_the_fast_path() {
         let write = h.server.try_write(s, b"x", WriteOptions::default());
         assert!(matches!(write, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{write:?}");
         let now = h.tick(20_000);
-        h.server.drive_step(now, BUDGET);
+        refuse::during(|size| size == 1_448, || h.server.drive_step(now, BUDGET));
         let events = drain_all_events(&mut h.server);
         assert!(h.server.is_fast_path_handoff_pending(slot) && !events.contains(&Event::Writable(s)), "{events:?}");
     }
@@ -1893,7 +1894,8 @@ fn what_waits_for_a_hand_over_without_memory() {
         let data_frames = |h: &FastPathHarness| h.to_client.borrow().iter().filter(|frame| frame.len() > 66).count();
         let mut left = data_frames(&h);
         for _ in 0..1_000 {
-            step_padded(&mut h);
+            // Even after the flight drains the heap refuses the first segment.
+            refuse::during(|size| size == 1_448, || step_padded(&mut h));
             assert!(data_frames(&h) <= left);
             left = data_frames(&h);
         }

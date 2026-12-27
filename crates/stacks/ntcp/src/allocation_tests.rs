@@ -6,7 +6,7 @@ use std::{alloc::System, cell::Cell};
 std::thread_local! {
     static FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
     // Net bytes allocated on this thread while `counting` runs.
-    static COUNTING: Cell<Option<isize>> = const { Cell::new(None) };
+    pub(super) static COUNTING: Cell<Option<isize>> = const { Cell::new(None) };
 }
 
 fn count(bytes: isize) {
@@ -77,15 +77,5 @@ pub(crate) fn fail_after<T>(count: usize, call: impl FnOnce() -> T) -> T {
     FAIL_AFTER.with(|remaining| remaining.set(Some(count)));
     let result = call();
     FAIL_AFTER.with(|remaining| remaining.set(None));
-    result
-}
-
-// Runs `call` with this thread's allocations counted into `live`: the net
-// bytes allocated by everything `call` does, frees of memory allocated
-// earlier included.
-pub(crate) fn counting<T>(live: &mut isize, call: impl FnOnce() -> T) -> T {
-    COUNTING.with(|count| count.set(Some(*live)));
-    let result = call();
-    *live = COUNTING.with(|count| count.take()).unwrap();
     result
 }

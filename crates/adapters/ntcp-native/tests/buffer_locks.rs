@@ -232,9 +232,13 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
         let charge = s.server.stack_counters().buffer_bytes;
         assert_eq!(s.server.stack_counters().memory_throttled_writes, 0);
         if cap.is_none() { return charge; }
+        // Keep the first segment in flight so only the holder's read makes room.
+        s.server_ctrl.lock().lose_all = true;
+        assert_eq!(write_ok(&mut s.server, waiter, b"x"), 1);
+        let held = s.server.stack_counters().buffer_bytes;
         assert!(s.server.try_write(waiter, &req, WriteOptions::default()).unwrap_err().is_would_block() && s.server.stack_counters().memory_throttled_writes == 1 && s.server.readiness(waiter).unwrap().writable);
         for _ in 0..1000 { assert!(!s.drive_server(BUDGET64, 10_000_000).contains(&Event::Writable(waiter))); s.drive_client(BUDGET64, 0); }
-        assert_eq!((s.server.stack_counters().memory_throttled_writes, s.server.stack_counters().buffer_bytes, read_all(&mut s.server, holder).len()), (1, charge, req.len()));
+        assert_eq!((s.server.stack_counters().memory_throttled_writes, s.server.stack_counters().buffer_bytes, read_all(&mut s.server, holder).len()), (1, held, req.len()));
         let mut woken = 0;
         for _ in 0..64 { woken += count_event(&s.drive_server(BUDGET64, 20_000), Event::Writable(waiter)); s.drive_client(BUDGET64, 20_000); }
         assert_eq!((woken, write_ok(&mut s.server, waiter, &req[..1000]), s.server.stack_counters().memory_throttled_writes), (1, 1000, 1));
@@ -260,9 +264,14 @@ fn a_read_after_the_drain_is_due_when_it_lets_a_writer_go_on() {
         for _ in 0..64 { s.drive_client(BUDGET64, 20_000); s.drive_server(BUDGET64, 20_000); }
         let charge = s.server.stack_counters().buffer_bytes;
         if cap.is_none() { return charge; }
+        // Lose one segment so its ACK cannot wake the writer before the read.
+        s.server_ctrl.lock().drop_next_data = true;
+        assert_eq!(write_ok(&mut s.server, writer, b"x"), 1);
+        s.drive_server(BUDGET64, 20_000);
+        let resend = s.server.next_deadline().unwrap();
         assert!(s.server.try_write(writer, &data, WriteOptions::default()).unwrap_err().is_would_block());
         for _ in 0..64 { s.drive_server(BUDGET64, 20_000); s.drive_client(BUDGET64, 20_000); }
-        assert!(s.server.next_deadline().unwrap() > s.now, "only the retry of the writer");
+        assert!(s.server.next_deadline().unwrap() > s.now);
 
         // In one read: one that leaves some would be due by itself.
         assert_eq!(s.server.try_read_len(reader, &mut vec![0; data.len()]).unwrap(), data.len());
@@ -270,7 +279,7 @@ fn a_read_after_the_drain_is_due_when_it_lets_a_writer_go_on() {
         assert!(s.server.next_deadline().is_some_and(|at| at <= s.now), "{:?}", s.server.next_deadline());
         let report = s.server.drive(s.now, BUDGET64).unwrap();
         assert!(report.events_pending && !report.more_work && report.transmitted == 0, "{report:?}");
-        assert_eq!(s.server.next_deadline(), None);
+        assert_eq!(s.server.next_deadline(), Some(resend));
         assert_eq!(drain_events(&mut s.server), [Event::Writable(writer)]);
         assert!(write_ok(&mut s.server, writer, &data) > 0);
         charge
