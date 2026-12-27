@@ -660,6 +660,18 @@ impl Sender {
     }
 }
 
+#[test]
+fn removing_the_log_publishes_a_held_answer_without_another_drive() {
+    for fast in [true, false] {
+        let mut s = Sender::new(fast, |_| {});
+        assert_eq!(s.write(5), []);
+        let h = &mut s.log.h;
+        assert_eq!(h.server.write_turn(h.s, &[7; 20], true, || h.now).unwrap().0, 20);
+        let _writer = h.server.set_arrival_log(None).unwrap().unwrap();
+        assert_eq!(s.log.recorder.entries(), [Arrival::Held { connection: s.connection, seq: s.wire, len: 20 }]);
+    }
+}
+
 /// An answer that is held has an entry that names what the wire shows later, on the fast path and
 /// off it. What isn't held has none.
 #[test]

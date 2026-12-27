@@ -1,6 +1,7 @@
 //! The arrival log (feature `arrival-log`): one entry for each TCP frame with data that a
 //! [`Network`] receives on a connection, in a ring whose memory the caller owns. A thread on
-//! another core empties the ring.
+//! another core empties the ring. A data frame that waits for its connection's output and is
+//! dropped before delivery to the stack has no entry. It counts under `DropReason::SocketBacklog`.
 //!
 //! An entry is one or three words of 64 bits; bit 0 is the lowest.
 //!
@@ -364,11 +365,12 @@ fn tcp_data(tcp: &[u8]) -> Option<((u16, u16), u32, u16)> {
 
 impl<P: PacketIo> Network<P> {
     /// Logs what arrives from now on in `log`, or nothing with `None`. Returns the log that was
-    /// set; it goes on where it stopped when it is set again.
+    /// set after publishing its pending entries. It goes on where it stopped when set again.
     pub fn set_arrival_log(&mut self, log: Option<ArrivalWriter>) -> Result<Option<ArrivalWriter>> {
         if log.is_some() && self.connections.len() > usize::from(LONG) {
             return Err(Error::Unsupported("an arrival log with more than 65535 connections"));
         }
+        self.arrival.publish();
         let counts = self.arrival_counts();
         self.arrival.fast_seen = self.fast_data_frames();
         let old = std::mem::replace(&mut self.arrival.log, log);
