@@ -807,8 +807,18 @@ impl<P: PacketIo> Network<P> {
     /// Stops the network for good. `failure` keeps the first error as the device gave it, with its OS code; what this
     /// gives back is a copy.
     pub(crate) fn stop_with_error(&mut self, error: io::Error) -> Error {
+        let returned = io::Error::new(error.kind(), error.to_string());
+        self.stop_without_report(error);
+        self.told = self.ready.queued;
+        Error::Backend(returned)
+    }
+    // A successful operation cannot return this failure. Count NetworkStopped as news
+    // until a drive or drain tells the caller.
+    #[cold]
+    pub(crate) fn stop_without_report(&mut self, error: io::Error) {
         self.stopped = true;
         self.stopped_event = true;
+        self.ready.queued += 1;
         self.empty_reader = None;
         for (index, slot) in self.connections.iter_mut().enumerate() {
             if let Some(c) = &mut slot.value {
@@ -821,9 +831,12 @@ impl<P: PacketIo> Network<P> {
                 self.stamped.push(index);
             }
         }
-        let returned = io::Error::new(error.kind(), error.to_string());
         self.failure.get_or_insert(error);
-        Error::Backend(returned)
+    }
+    #[cold]
+    pub(crate) fn report_stop(&mut self) -> Error {
+        self.told = self.ready.queued;
+        Error::Stopped
     }
     /// Ends a drive that went on after the network had stopped. A connection raises no event for what came in since.
     #[cold]
@@ -1161,7 +1174,7 @@ impl<P: PacketIo> Network<P> {
         }
     }
     /// Earliest instant the network next has work for a drive (`Some(self.now)` when work is
-    /// pending immediately, `None` when stopped or idle with no armed timers). While the backend's
+    /// pending immediately, `None` after a reported stop or when idle with no armed timers). While the backend's
     /// link is down, work to send is due a millisecond after the last drive.
     ///
     /// Does not replace `more_work` of the last report: input left for want of budget shows only
@@ -1172,7 +1185,7 @@ impl<P: PacketIo> Network<P> {
     /// said `more`, may sleep.
     pub fn next_deadline(&self) -> Option<Instant> {
         if self.stopped {
-            return None;
+            return (self.stopped_event && self.ready.queued != self.told).then_some(self.now);
         }
         let due = if self.work_pending() || self.events_untold() { Some(self.now) } else { self.timer_deadline() };
         let (refused, retry) = self.tx_retry;
@@ -1727,7 +1740,8 @@ impl<P: PacketIo> Network<P> {
         }
         if cfg!(debug_assertions) && !report.more_work {
             debug_assert!(!self.work_pending());
-            if !self.shared_neighbors && !self.events_untold() {
+            // A stopped network no longer follows its connections' timers.
+            if !self.stopped && !self.shared_neighbors && !self.events_untold() {
                 debug_assert_eq!(self.next_deadline(), self.timer_deadline());
             }
         }

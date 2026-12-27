@@ -1425,9 +1425,9 @@ impl<P: PacketIo> Network<P> {
             self.empty_reader = None;
         }
     }
-    fn running(&self) -> Result<()> {
+    fn running(&mut self) -> Result<()> {
         if self.stopped {
-            Err(Error::Stopped)
+            Err(self.report_stop())
         } else {
             Ok(())
         }
@@ -1929,7 +1929,7 @@ impl<P: PacketIo> Network<P> {
     }
     /// Level-triggered accept readiness for `listener`.
     pub fn acceptable(&self, listener: ListenerId) -> Result<bool> {
-        self.running()?;
+        if self.stopped { return Err(Error::Stopped); }
         Ok(self.endpoint.listener_queue_info(self.open_listener_core(listener)?)?.0 != 0)
     }
     pub fn send_progress(&self, id: ConnId) -> Result<SendProgress> {

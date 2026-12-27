@@ -4442,10 +4442,7 @@ impl<P: PacketIo> Network<P> {
             Err(ChunkAllocError::Exhausted | ChunkAllocError::OutOfMemory) => {
                 self.record_graduate_reject(core, idx, FastPathGraduateRejectReason::MemoryPressureOrResource);
             }
-            // Nobody here can return it, but `failure` keeps it.
-            Err(ChunkAllocError::Io(error)) => {
-                let _ = self.stop_with_error(error);
-            }
+            Err(ChunkAllocError::Io(error)) => self.stop_without_report(error),
         }
         false
     }
@@ -4890,8 +4887,7 @@ impl<P: PacketIo> Network<P> {
             self.disarm_unused_egress_if_inactive(core, idx);
         }
         if let Some(error) = device_error {
-            // Nobody here can return it, but `failure` keeps it.
-            let _ = self.stop_with_error(error);
+            self.stop_without_report(error);
         }
     }
 
@@ -6393,7 +6389,7 @@ impl<P: PacketIo> Network<P> {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = self.stop_with_error(error);
+                    self.stop_without_report(error);
                     return None;
                 }
             }
@@ -8255,7 +8251,7 @@ impl<P: PacketIo> Network<P> {
         let (hot_mss, hot_has_flight, hot_flight_bytes) = {
             let Some(hot) = self.resolve_or_graduate_fast_path_hot(id, core_slot, needs_chunk) else {
                 // The device may have told of an error when it was asked for a chunk.
-                return self.stopped.then_some(Err(Error::Stopped));
+                return self.stopped.then(|| Err(self.report_stop()));
             };
             (hot.mss, hot.has_flight(), hot.flight_bytes())
         };
@@ -8349,7 +8345,7 @@ impl<P: PacketIo> Network<P> {
         };
         let (hot_has_flight, hot_tx_slot) = {
             let Some(hot) = self.resolve_or_graduate_fast_path_hot(id, core_slot, true) else {
-                return self.stopped.then_some(Err(Error::Stopped));
+                return self.stopped.then(|| Err(self.report_stop()));
             };
             (hot.has_flight(), hot.tx_slot)
         };

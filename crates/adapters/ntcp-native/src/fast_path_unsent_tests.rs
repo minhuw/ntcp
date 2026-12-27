@@ -1526,7 +1526,12 @@ fn a_write_that_needs_no_chunk_brings_its_connection_back() {
 #[test]
 fn a_device_error_shows_when_a_write_asks_for_a_chunk() {
     let data = make_pattern(60_000, 7, 3);
-    for (i, write) in WAYS.into_iter().enumerate() {
+    let vectored: WriteCall = |h, s, data| {
+        let now = h.now;
+        let slices = [&data[..100], &data[100..]].map(io::IoSlice::new);
+        h.server.write_turn_vectored(s, &slices, true, || now).map(|(written, _)| written)
+    };
+    for (i, write) in WAYS.into_iter().chain([vectored]).enumerate() {
         // A short one asks if something is in flight.
         for (j, (flight, len)) in [(0, data.len()), (1_000, 200)].into_iter().enumerate() {
             let case = format!("way {i}, {flight} in flight");
@@ -1541,6 +1546,7 @@ fn a_device_error_shows_when_a_write_asks_for_a_chunk() {
             h.server_stats.fail_reclaim.set(true);
             let written = write(&mut h, s, &data[..len]);
             assert!(matches!(written, Err(Error::Stopped)) && h.server.is_stopped(), "{case}: {written:?}");
+            assert_eq!(h.server.next_deadline(), None, "{case}");
             assert_eq!(h.server.failure().unwrap().to_string(), "injected transmit failure");
             let events = drain_all_events(&mut h.server);
             let closed = |s: ConnId| events.iter().any(|e| matches!(e, Event::Closed { connection, .. } if *connection == s));
@@ -1598,11 +1604,21 @@ fn a_device_error_shows_whoever_brings_a_connection_back() {
             _ => answer.is_ok(),
         };
         assert!(expected && h.server.is_stopped(), "{way}: {answer:?}");
+        if answer.is_ok() {
+            assert_eq!(h.server.next_deadline(), Some(h.server.now()), "{way}");
+            if way == "push" {
+                assert!(matches!(h.server.drive(now, BUDGET), Err(Error::Stopped)));
+                assert_eq!(h.server.next_deadline(), None);
+            }
+        } else {
+            assert_eq!(h.server.next_deadline(), None, "{way}");
+        }
         assert_eq!(h.server.failure().unwrap().to_string(), "injected transmit failure");
         let events = drain_all_events(&mut h.server);
         let closed = |s: ConnId| events.iter().any(|e| matches!(e, Event::Closed { connection, .. } if *connection == s));
         assert!(events.contains(&Event::NetworkStopped) && pairs.iter().all(|&(_, s)| closed(s)), "{way}: {events:?}");
         assert_eq!(events.len(), 1 + pairs.len(), "{way}: {events:?}");
+        assert_eq!(h.server.next_deadline(), None);
     }
 }
 
