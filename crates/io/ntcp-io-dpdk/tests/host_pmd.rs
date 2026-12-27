@@ -1,12 +1,12 @@
 mod common;
 
 use common::{
-    CrossQueue, ReceiveWhole, Stepped, eal_args, lcore, make_cross_net_cfg, pools, port_named,
+    CrossQueue, ReceiveWhole, Stepped, eal_args, lcore, make_cross_net_cfg, network, pools, port_named,
     teardown_cross,
 };
 use ntcp_io::{DeviceCounters, Measurement, PacketIo, PacketLayer, TxOutcome};
 use ntcp_io_dpdk::{Eal, Port, PortConfig, Rss, RssAlgorithm};
-use ntcp_native::{Network, ReadOutcome, WorkBudget, WriteOptions};
+use ntcp_native::{ReadOutcome, WorkBudget, WriteOptions};
 use std::{cell::RefCell, io::ErrorKind, net::Ipv4Addr, rc::Rc};
 
 unsafe extern "C" {
@@ -432,8 +432,8 @@ fn hosted_network_e2e(eal: &'static Eal) {
     assert!(q0.borrow().lease_zero_copy_error().is_none());
     assert_eq!((q0.borrow().pool_in_use(), q1.borrow().pool_in_use()), (0, 0));
 
-    let mut a = Network::new(make_cross_net_cfg("10.77.0.1", 1500, 0, 1, 128 * 1024, 4 << 20), CrossQueue::plain(Rc::clone(&q0), Rc::clone(&q1)), [5; 32], 0).unwrap();
-    let mut b = Network::new(make_cross_net_cfg("10.77.0.2", 1500, 0, 2, 128 * 1024, 4 << 20), CrossQueue::plain(Rc::clone(&q1), Rc::clone(&q0)), [6; 32], 0).unwrap();
+    let mut a = network(make_cross_net_cfg("10.77.0.1", 1500, 0, 1, 128 * 1024, 4 << 20), CrossQueue::plain(Rc::clone(&q0), Rc::clone(&q1)), [5; 32]);
+    let mut b = network(make_cross_net_cfg("10.77.0.2", 1500, 0, 2, 128 * 1024, 4 << 20), CrossQueue::plain(Rc::clone(&q1), Rc::clone(&q0)), [6; 32]);
     let listener = b.listen(9200, 1).unwrap();
     let client = a.connect("10.77.0.2:9200".parse().unwrap()).unwrap();
 

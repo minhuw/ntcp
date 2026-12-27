@@ -284,6 +284,27 @@ fn configure_with_packet_ports(
         .map(|_| ())
         .map_err(std::io::Error::from_raw_os_error)
 }
+/// Writes `line` to the program's stderr, or drops it if stderr has no room or fails. The program must not
+/// notice: a pipe without a reader raises SIGPIPE in this thread, so that is blocked for the write and taken
+/// back, unless one was pending before.
+fn tell_stderr(line: &str) {
+    let (stderr, now) = (STDERR_FILENO, timespec { tv_sec: 0, tv_nsec: 0 });
+    let mut room = pollfd { fd: stderr, events: POLLOUT, revents: 0 };
+    unsafe {
+        let [mut sigpipe, mut mask, mut pending]: [sigset_t; 3] = std::mem::zeroed();
+        // A pipe that has room takes up to PIPE_BUF octets without waiting.
+        if syscall(SYS_poll, &mut room, 1, 0) != 1 || room.revents & POLLOUT == 0 { return; }
+        sigemptyset(&mut sigpipe);
+        sigaddset(&mut sigpipe, SIGPIPE);
+        if pthread_sigmask(SIG_BLOCK, &sigpipe, &mut mask) != 0 { return; }
+        sigpending(&mut pending);
+        let written = syscall(SYS_write, stderr, line.as_ptr(), line.len());
+        if written != line.len() as i64 && sigismember(&pending, SIGPIPE) == 0 {
+            sigtimedwait(&sigpipe, ptr::null_mut(), &now);
+        }
+        pthread_sigmask(SIG_SETMASK, &mask, ptr::null_mut());
+    }
+}
 fn select_config_backend(
     explicit: Option<SocketConfig>,
     factory: Option<PacketIoFactory>,

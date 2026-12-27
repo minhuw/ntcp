@@ -18,6 +18,8 @@ mod fast_path_unread_tests;
 #[cfg(test)]
 mod fast_path_unsent_tests;
 #[cfg(test)]
+mod fixed_stores_tests;
+#[cfg(test)]
 mod handle_tests;
 #[cfg(test)]
 mod stateright_acks;
@@ -882,6 +884,14 @@ impl<P: PacketIo> Network<P> {
         if config.tcp.ipv4_options_enabled {
             return Err(Error::Unsupported("IPv4 option origination on native fixed-hop ports"));
         }
+        let fixed_stores = config.fixed_stores(&io).ok_or(Error::Capacity)?;
+        // What members of a group may use is up to the group's limit.
+        if flows.is_none() {
+            let (limit, needed) = (config.tcp.max_buffer_bytes, config.buffer_budget(1, &io).ok_or(Error::Capacity)?);
+            if limit < needed {
+                return Err(Error::LimitTooSmall { limit, needed });
+            }
+        }
         let reassembly = config.reassembly().ok_or(Error::Capacity)?;
         let flows = match flows {
             Some((flows, member)) => {
@@ -997,12 +1007,22 @@ impl<P: PacketIo> Network<P> {
             _ => Self::fixed_link(&mut host, &config, receive)?,
         };
         let rx_frame_charge = config.rx_frame_charge(&io);
-        let mut endpoint = Endpoint::for_local_address(config.tcp.clone(), secret, now, local)?;
+        let mut tcp = config.tcp.clone();
+        if flows.is_none() && tcp.buffer_pressure_bytes.is_none() && tcp.buffer_low_bytes.is_none() {
+            // The default shares, of what the stores leave: a small limit would be under pressure without a connection.
+            let rest = ntcp::EndpointConfig { max_buffer_bytes: tcp.max_buffer_bytes - fixed_stores, ..tcp.clone() }.buffer_memory();
+            tcp.buffer_pressure_bytes = Some(fixed_stores + rest.pressure);
+            tcp.buffer_low_bytes = Some(fixed_stores + rest.low);
+        }
+        let mut endpoint = Endpoint::for_local_address(tcp, secret, now, local)?;
         endpoint.set_rx_frame_reserve(rx_frame_charge);
         host.attach(&mut endpoint)?;
         endpoint.enable_tx_chunk_source(io.tx_chunk_source())?;
         if let Some(member) = &flows {
             member.share_buffer_memory(&mut endpoint)?;
+        }
+        if !endpoint.charge_fixed(fixed_stores) {
+            return Err(Error::NoMemory);
         }
         let icmp_charge = host.icmp_memory();
         host.allow_icmp(0);
@@ -1173,7 +1193,7 @@ impl<P: PacketIo> Network<P> {
             icmp_packet,
             icmp_frame,
             icmp_charge,
-            rx: bytes(65575 + 14)?,
+            rx: bytes(config::RECEIVE_BYTES)?,
             completed: bytes(datagram_capacity)?,
             retained: retained_input,
             link_watch: driver::LinkWatch::default(),
@@ -1358,7 +1378,8 @@ impl<P: PacketIo> Network<P> {
             }
             None => (0, false),
         };
-        self.endpoint.assert_charge_balanced(adapter_charged, burst_active);
+        let fixed_stores = self.config.fixed_stores(&self.io).unwrap();
+        self.endpoint.assert_charge_balanced(fixed_stores + adapter_charged, burst_active);
     }
     /// Stack counters plus backend device counters (use `stack_counters` on
     /// data threads). Propagates any backend error (including

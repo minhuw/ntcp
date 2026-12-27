@@ -78,6 +78,12 @@ const SMALL_RX_SLOTS: usize = 256;
 pub(crate) const SMALL_RX_BYTES: usize = 256;
 const SMALL_RX_NONE: u16 = u16::MAX;
 
+/// Octets for data that the fast path takes when it is made: the retransmission ring, writes that are
+/// being joined, and small requests.
+pub(crate) const FAST_PATH_STORE_BYTES: usize = FAST_PATH_RETX_SLOTS * FAST_PATH_RETX_SLOT_BYTES
+    + FAST_PATH_PENDING_TX_SLOTS * FAST_PATH_PENDING_TX_BUF_BYTES
+    + SMALL_RX_SLOTS * SMALL_RX_BYTES;
+
 /// Mirrors `ntcp::fast_path::PIPE_SLOT_COUNT_MASK` for read-only pre-validation.
 pub(crate) const PIPE_SLOT_COUNT_MASK: u16 = 0x0fff;
 

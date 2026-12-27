@@ -264,6 +264,22 @@ pub fn make_cross_net_cfg(addr: &str, mtu: u32, mac_tag: u8, side: u8, cap: usiz
     cfg
 }
 
+/// A network whose limit is beside its fixed stores: what an idle one has, less its places for ICMP messages and its
+/// reservations, which counted before the stores did.
+#[track_caller]
+pub fn network<P: PacketIo>(mut cfg: NetworkConfig, io: P, secret: [u8; 32]) -> Network<P> {
+    let idle = |messages| {
+        let mut cfg = cfg.clone();
+        cfg.icmp_output_messages = messages;
+        cfg.buffer_budget(0, &io).unwrap()
+    };
+    let places = cfg.icmp_output_messages * (idle(2) - idle(1));
+    let reservations = cfg.tcp.output_reservations_charge(cfg.tcp.max_connections + 1, 0, None).unwrap();
+    let stores = idle(cfg.icmp_output_messages) - places - reservations;
+    cfg.tcp.max_buffer_bytes += stores;
+    Network::new(cfg, io, secret, 0).unwrap()
+}
+
 pub fn teardown_cross(
     mut a: Network<CrossQueue>,
     mut b: Network<CrossQueue>,

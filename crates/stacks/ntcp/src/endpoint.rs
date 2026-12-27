@@ -305,6 +305,7 @@ struct WriteSlot<'a> {
     budget: &'a mut crate::memory::Budget,
     waiters: &'a mut ReadyQueue,
     config: &'a EndpointConfig,
+    fixed_bytes: usize,
     now: Instant,
 }
 
@@ -369,7 +370,7 @@ impl WriteSlot<'_> {
     fn growth_room(&self, own_charge: usize) -> usize {
         let c = &self.slot.connection;
         Endpoint::send_growth_budget(
-            self.config, self.budget, c, own_charge.saturating_add(c.send_chunk_bytes()), self.room(false), 0,
+            self.config, self.budget, self.fixed_bytes, c, own_charge.saturating_add(c.send_chunk_bytes()), self.room(false), 0,
         )
     }
 
@@ -2000,6 +2001,8 @@ pub struct Endpoint {
     control_turn: bool,
     pub(crate) budget: crate::memory::Budget,
     embedding_charge: usize,
+    // Octets of the limit that connections have no share of, see `charge_fixed`.
+    fixed_bytes: usize,
     setup_loss_cache: VecDeque<(IpAddr, IpAddr, Option<ntcp_path::LinkId>)>,
     receive_memory: crate::memory::ReceiveMemoryEvents,
     ingress: Option<RxFrame>,
@@ -2350,6 +2353,7 @@ impl Endpoint {
             control_turn: true,
             budget,
             embedding_charge: 0,
+            fixed_bytes: 0,
             ingress: None,
             tx_pool: TxPool::heap_default(),
             tx_pool_charged: 0,
@@ -2751,6 +2755,7 @@ impl Endpoint {
         let (room, _) = Endpoint::receive_budget(
             &self.budget,
             &self.config,
+            self.fixed_bytes,
             &self.slots[index].as_ref().unwrap().connection,
             pressure,
             1,
@@ -4111,7 +4116,7 @@ impl Endpoint {
         let growth = self.tx_pool.growth_bytes(bytes);
         let c = &self.slots[slot as usize].as_ref().unwrap().connection;
         let charge = c.buffer_charge().saturating_add(c.send_chunk_bytes()).saturating_add(queued).saturating_add(unread);
-        growth <= Self::send_growth_budget(&self.config, &self.budget, c, charge, self.buffer_room(), queued)
+        growth <= Self::send_growth_budget(&self.config, &self.budget, self.fixed_bytes, c, charge, self.buffer_room(), queued)
     }
 
     #[cfg(test)]
@@ -4839,6 +4844,9 @@ impl Endpoint {
     pub fn listener_fast_open_cookie_error(&self, id: ListenerId) -> Result<Option<Error>, EndpointError> {
         Ok(self.listener(id)?.fast_open_cookie_policy.as_ref().unwrap_or(&self.fast_open_cookie_policy).error)
     }
+
+    /// Octets charged for each key that is registered.
+    pub const FAST_OPEN_KEY_BYTES: usize = core::mem::size_of::<crate::fast_open::CredentialRecord>();
 
     pub fn fast_open_key_registry_usage(&self) -> (usize, usize) {
         (self.fast_open_credentials.len(), self.fast_open_credentials.allocation_bytes())
@@ -7119,7 +7127,7 @@ impl Endpoint {
                 self.want_rest(frame_charge as usize);
                 let slot = self.slots[index].as_ref().unwrap();
                 let (mut room, low) = Self::receive_budget_slow(
-                    &self.budget, &self.config, &slot.connection, pressure, frame_size, table,
+                    &self.budget, &self.config, self.fixed_bytes, &slot.connection, pressure, frame_size, table,
                 );
                 let refused = !Connection::receive_frame_fits(room, frame_size);
                 // The connection keeps to `room`, but for the first segment, which has its reserve.
@@ -8121,6 +8129,7 @@ impl Endpoint {
             budget: &mut self.budget,
             waiters: &mut self.memory_waiters,
             config: &self.config,
+            fixed_bytes: self.fixed_bytes,
             now: self.now,
         })
     }
@@ -8258,6 +8267,7 @@ impl Endpoint {
     fn send_growth_budget(
         config: &EndpointConfig,
         budget: &crate::memory::Budget,
+        fixed_bytes: usize,
         connection: &Connection,
         charge: usize,
         room: usize,
@@ -8267,7 +8277,7 @@ impl Endpoint {
             return room;
         }
         let memory = budget.ordinary_memory(config.buffer_memory());
-        if charge.saturating_mul(budget.sockets()) < memory.high {
+        if charge.saturating_mul(budget.sockets()) < memory.high.saturating_sub(fixed_bytes) {
             room
         } else if budget.under_pressure() {
             0
@@ -8277,7 +8287,7 @@ impl Endpoint {
     }
 
     fn send_growth_room(&self, connection: &Connection, charge: usize) -> usize {
-        Self::send_growth_budget(&self.config, &self.budget, connection, charge, self.buffer_room(), 0)
+        Self::send_growth_budget(&self.config, &self.budget, self.fixed_bytes, connection, charge, self.buffer_room(), 0)
     }
 
     #[cold]
@@ -8285,6 +8295,7 @@ impl Endpoint {
     fn receive_budget_slow(
         budget: &crate::memory::Budget,
         config: &EndpointConfig,
+        fixed_bytes: usize,
         connection: &Connection,
         pressure: bool,
         frame_size: usize,
@@ -8298,12 +8309,13 @@ impl Endpoint {
                 return (usize::MAX, true);
             }
         }
-        Self::receive_budget(budget, config, connection, pressure, frame_size, arena_reserve)
+        Self::receive_budget(budget, config, fixed_bytes, connection, pressure, frame_size, arena_reserve)
     }
 
     fn receive_budget(
         budget: &crate::memory::Budget,
         config: &EndpointConfig,
+        fixed_bytes: usize,
         connection: &Connection,
         pressure: bool,
         frame_size: usize,
@@ -8337,7 +8349,7 @@ impl Endpoint {
                 && connection
                     .buffer_charge()
                     .saturating_add(connection.send_chunk_bytes())
-                    .saturating_mul(sockets) >= memory.high
+                    .saturating_mul(sockets) >= memory.high.saturating_sub(fixed_bytes)
             {
                 room = if pressure {
                     0
@@ -10244,6 +10256,16 @@ impl Endpoint {
         let taken = self.take(more);
         let taken = taken.unwrap_or_else(|| self.take_rest(false));
         self.settle_embedding(taken, bytes.min(most));
+    }
+
+    /// Charges `bytes` that the embedding program holds for as long as this endpoint is there, and that
+    /// [`Self::set_embedding_charge`] doesn't change. False if there is no room for them. Without a group,
+    /// connections share what that leaves of the limit.
+    pub fn charge_fixed(&mut self, bytes: usize) -> bool {
+        let Some(taken) = self.take_first(bytes) else { return false };
+        self.settle(taken, 0, bytes);
+        self.fixed_bytes = if self.budget.owns_share() { 0 } else { bytes };
+        true
     }
 
     /// Ends a [`Self::take`] for what the embedding program holds: that's `bytes` by now.
@@ -14419,6 +14441,30 @@ mod memory_wait_tests {
         c.connect(0, SocketAddr::new("192.0.2.3".parse().unwrap(), 40002), REMOTE).unwrap();
         flush(&mut c, &mut b, 0);
         assert_eq!((b.listen_drops(), b.memory_counters().memory_refused_opens, b.memory_counters().memory_refused_growths), (1, 1, 0));
+    }
+
+    /// Under pressure a receiver keeps its fair share of what a fixed charge leaves, not of the whole limit.
+    #[test]
+    fn a_receivers_fair_share_leaves_the_fixed_charge_out() {
+        let unread = |fixed: usize| {
+            let (mut a, mut b, l) = endpoints_cfg(tuned(16, 0));
+            // As `charge_fixed` does it, but in a charge that the recount after each step knows.
+            a.set_embedding_charge(fixed);
+            a.fixed_bytes = fixed;
+            let (_, peer) = connect_big(&mut a, &mut b, l, 40000, 8_192);
+            connect(&mut a, &mut b, l, 40001);
+            let own = a.buffer_bytes() - fixed;
+            a.config.max_buffer_bytes = fixed + 4 * own;
+            enter_pressure(&mut a, fixed + own - 1, fixed + own / 2);
+            for now in 1..200 {
+                let _ = b.write(peer, &[9; 1024]);
+                exchange(&mut a, &mut b, now * 1_000);
+            }
+            (own, a.buffer_bytes() - fixed)
+        };
+        let (own, alone) = unread(0);
+        assert!(own + 1_024 < alone && alone < 3 * own, "{own} octets became {alone}");
+        assert_eq!(unread(1 << 20), (own, alone));
     }
 
     #[test]

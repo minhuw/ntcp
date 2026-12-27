@@ -851,8 +851,10 @@ fn buffer_budget_and_memory_cap_for_tcp_init_mem() {
     let wire = Wire::ip(Queue::default(), Queue::default());
     let budget = plain.buffer_budget(3, &wire).unwrap();
     let icmp_slots = ntcp_host::IcmpOutputLimits { messages: plain.icmp_output_messages, message_bytes: 1480, hop_limit: 64 }.queue_bytes();
-    let res = plain.buffer_budget(0, &wire).map(|n| n - icmp_slots);
-    assert!(res == plain.tcp.output_reservations_charge(9, 1480, None) && plain.tcp.output_reservations_charge(9, usize::MAX, None) == res);
+    // What a network has before its first connection: its stores, the ICMP slots and the reservations.
+    let idle = Network::new(plain.clone(), Wire::ip(Queue::default(), Queue::default()), [1; 32], 0).unwrap().stack_counters().buffer_bytes;
+    let res = plain.tcp.output_reservations_charge(9, 1480, None);
+    assert!(plain.buffer_budget(0, &wire) == Some(idle) && idle > icmp_slots + res.unwrap() && plain.tcp.output_reservations_charge(9, usize::MAX, None) == res);
     let admitted = |cap| {
         let mut c = plain.clone();
         c.tcp.max_buffer_bytes = cap;

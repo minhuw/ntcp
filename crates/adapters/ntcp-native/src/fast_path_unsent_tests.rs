@@ -4,7 +4,7 @@ use super::*;
 use crate::test_support::{
     summed_memory,
     AS_A_CHUNK_GOES, BUDGET, CLIENT_MAC, FastPathHarness, NO_DEVICE, Queue, SERVER_MAC, Stepped, TestChunkPool, TestIo, TestIoStats, default_bulk_tso_caps,
-    drain_all_events, make_pattern, read_all_len, refuse, tight_buffer_memory, us_to_ticks,
+    drain_all_events, group_beside_stores, make_pattern, read_all_len, refuse, tight_buffer_memory, us_to_ticks,
 };
 use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}};
 
@@ -1012,7 +1012,7 @@ fn nobody_hears_of_room_while_a_handoff_is_blocked() {
         if only_asks {
             send(&mut h, s, &data[..sent]);
         }
-        let charged = h.server.endpoint.buffer_bytes();
+        let charged = h.charged();
         h.server.endpoint.set_embedding_charge(MEMORY - charged - room);
         assert!(!h.server.sync_fast_path_conn_to_cold(core), "{case}");
         let slot = core_slot(&h, s);
@@ -1072,7 +1072,7 @@ fn blocked_handoff_leaves_no_room(alone: bool, port: u16) {
     let (s, core, slot) = (h.s, h.server_core(), core_slot(&h, h.s));
     send(&mut h, s, &data[..100_000]);
     // The stack takes over what is in flight and a part of the rest, and all of that is acknowledged.
-    let charged = h.server.endpoint.buffer_bytes();
+    let charged = h.charged();
     h.server.endpoint.set_embedding_charge(MEMORY - charged - 40_000);
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
     // What its peer acknowledges makes room for the server again. That's too little here for what is left to hand over.
@@ -1154,7 +1154,7 @@ fn asking_for_readiness_starts_a_handoff_only_once() {
         });
         let (s, slot) = (h.s, core_slot(&h, h.s));
         send(&mut h, s, &data[..100]);
-        let charged = h.server.endpoint.buffer_bytes();
+        let charged = h.charged();
         h.server.endpoint.set_embedding_charge(MEMORY - charged);
         assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_none());
         assert!(h.server.endpoint.fast_path_slot_sync_pending(slot) && !h.server.is_fast_path_handoff_pending(slot));
@@ -2020,7 +2020,7 @@ fn a_device_error_ends_the_drive_that_sends_for_a_parked_connection() {
     let ways = ["timer", "ACK", "ACK out of place", "ACK from another member", "ACKs from another member, and memory", "ACK, and it fails again"];
     for (i, way) in ways.into_iter().enumerate() {
         let (another, memory) = (way.contains("another member"), way.contains("memory"));
-        let limits = SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64, summed_memory(2, &ntcp::EndpointConfig { max_buffer_bytes: FULL, ..Default::default() })) };
+        let limits = group_beside_stores(SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64, summed_memory(2, &ntcp::EndpointConfig { max_buffer_bytes: FULL, ..Default::default() })) });
         let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
         let mut h = FastPathHarness::builder().connect(false).port(8_040 + i as u16).server_flows(another.then(|| flows.clone())).build_with(
             |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
@@ -2221,7 +2221,7 @@ fn a_sender_without_memory_wakes_its_caller_to_try_again() {
     let (s, start) = (h.s, h.now);
     h.server.write_whole(s, &data, WriteOptions::default());
     // Less room than the data takes, but no pressure.
-    h.server.endpoint.set_embedding_charge(FULL - h.server.endpoint.buffer_bytes() - 8_192);
+    h.server.endpoint.set_embedding_charge(FULL - h.charged() - 8_192);
     assert!(fast_ok(&h, s));
     let slot = core_slot(&h, s);
     assert!(!h.server.sync_conn_fast_state_to_cold_with_reason(slot, start, ntcp::FastPathExitReason::TxFallback).unwrap());
@@ -2502,7 +2502,7 @@ fn a_refused_hand_over_leaves_the_others_their_room() {
 /// The members of a group share one budget, so memory that another one gives back is a reason as well.
 #[test]
 fn a_refused_hand_over_goes_through_once_another_member_gives_memory_back() {
-    let limits = SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64, summed_memory(2, &ntcp::EndpointConfig { max_buffer_bytes: FULL, ..Default::default() })) };
+    let limits = group_beside_stores(SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64, summed_memory(2, &ntcp::EndpointConfig { max_buffer_bytes: FULL, ..Default::default() })) });
     let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
     let mut h = FastPathHarness::builder().connect(false).port(8_068).server_flows(Some(flows.clone())).build_with(
         |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
@@ -3539,7 +3539,7 @@ fn fast_budget_return_keeps_the_original_flights_when_full() {
     h.server.maybe_graduate_fast_path(core);
     assert_eq!(returns(&h), before);
     assert!(!fast_ok(&h, s) && h.server.transport_info(s).unwrap().state == ntcp::State::Established);
-    assert_eq!((h.server.endpoint.buffer_room(), h.server.endpoint.buffer_bytes() + h.server.buffer_reserve_bytes()), (0, FULL));
+    assert_eq!((h.server.endpoint.buffer_room(), h.charged() + h.server.buffer_reserve_bytes()), (0, FULL));
     h.server.endpoint.set_embedding_charge(0);
     finish(&mut h, &pairs, &data, vec![]);
 }
@@ -3560,11 +3560,11 @@ fn fast_budget_pending_slot_survives_a_full_handoff() {
     leave_room(&mut h, 0);
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
     assert!(h.server.fast_path.as_ref().unwrap().has_tx_slot(slot));
-    assert_eq!((h.server.endpoint.buffer_room(), h.server.endpoint.buffer_bytes() + h.server.buffer_reserve_bytes()), (0, FULL));
+    assert_eq!((h.server.endpoint.buffer_room(), h.charged() + h.server.buffer_reserve_bytes()), (0, FULL));
     let now = h.now;
     h.server.drive_step(now, BUDGET);
     assert!(matches!(h.server.try_write(s, b"z", WriteOptions::default()), Err(Error::WouldBlock(_))));
-    assert_eq!((h.server.endpoint.buffer_room(), h.server.endpoint.buffer_bytes() + h.server.buffer_reserve_bytes()), (0, FULL));
+    assert_eq!((h.server.endpoint.buffer_room(), h.charged() + h.server.buffer_reserve_bytes()), (0, FULL));
     h.server.endpoint.set_embedding_charge(0);
     finish(&mut h, &pairs, &data, vec![]);
 }
@@ -3709,7 +3709,7 @@ fn accepted_octets_leave_although_the_device_takes_no_staged_copy() {
         h.server_stats.fast_path_tx_reject_remaining.set(usize::MAX);
         let data = make_pattern(len + 4_096, 7, 3);
         h.server.write_whole(h.s, &data[..len], WriteOptions::default());
-        h.server.endpoint.set_embedding_charge(LIMIT - h.server.endpoint.buffer_bytes());
+        h.server.endpoint.set_embedding_charge(LIMIT - h.charged());
         let more = h.server.try_write(h.s, &data[len..], WriteOptions::default());
         let accepted = len + more.map_or(0, |write| write.accepted);
         for _ in 0..100 { h.step(1_000); }

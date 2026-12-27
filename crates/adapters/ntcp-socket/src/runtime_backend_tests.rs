@@ -411,3 +411,48 @@ fn local_repair_and_resource_rejection_retries_and_deadlines() {
     let ip = ntcp_ip::parse(ntcp_ethernet::parse_ethernet(io.sent.front().unwrap()).unwrap().payload, false).unwrap();
     assert_eq!(ntcp::wire::parse(ip.ip, ip.payload).unwrap().payload, [&[7u8; 24][..], &[9u8; 24][..]].concat());
 }
+
+const LIMIT_CHILD: &str = "NTCP_LIMIT_CHILD";
+
+/// An owner with this limit for buffers and a port of its own.
+fn with_limit(limit: usize) -> Result<Owner> {
+    let mut config = SocketConfig::new("external", IpAddr::from([192, 0, 2, 1]));
+    (config.io.prefix, config.io.egress_capacity, config.tcp.max_buffer_bytes) = (Some(24), 4, limit);
+    let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1500);
+    wire.lock().unwrap().max_packet_len = Some(2048);
+    Owner::external_backend(&config, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) })
+}
+
+/// The program sees no more than EINVAL, so its stderr says why. This runs in a process of its own.
+#[test]
+fn limit_child() {
+    let Ok(limit) = std::env::var(LIMIT_CHILD) else { return };
+    assert_eq!(with_limit(limit.parse().unwrap()).err(), Some(EINVAL));
+}
+
+#[test]
+fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
+    let owner = with_limit(1 << 30).unwrap();
+    let slots = owner.egress.as_ref().unwrap().slot_bytes();
+    let whole = [&owner.completed, &owner.icmp_packet, &owner.icmp_wire].map(Vec::capacity).iter().sum::<usize>();
+    let max_ip_packet = io_geometry(owner.port_io(0).unwrap(), owner.local, false).unwrap().2;
+    let stores = owner.fixed_stores(4).unwrap();
+    assert_eq!(stores, slots + whole + reassembly(max_ip_packet).buffered_bytes);
+
+    let tcp = &owner.defaults;
+    let connection = tcp.connection_charge(0, 0).unwrap() + tcp.connection_reserve(0) + EndpointConfig::network_reserve();
+    let needed = owner.endpoint.buffer_bytes() + connection;
+    assert!(owner.endpoint.buffer_bytes() > stores);
+    for limit in [1, needed - 1] {
+        let name = format!("{}::limit_child", module_path!().split_once("::").unwrap().1);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1", "-q"]).env(LIMIT_CHILD, limit.to_string()).output().unwrap();
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{text}");
+        assert_eq!(text, format!("ntcp: tcp.mem: the limit is {limit} octets, but ntcp's own buffers and one connection need {needed}\n"));
+    }
+    let mut least = with_limit(needed).unwrap();
+    let s = new(&mut least, SOCK_NONBLOCK);
+    assert_eq!(least.execute(s, Op::Connect("192.0.2.9:80".parse().unwrap())).unwrap_err(), EINPROGRESS);
+    assert!(least.endpoint.buffer_bytes() + least.endpoint.reserve_bytes() <= needed);
+}

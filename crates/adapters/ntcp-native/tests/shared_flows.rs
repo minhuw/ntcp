@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use ntcp_io::PacketLayer;
+use ntcp_io::{PacketIo, PacketLayer};
 use ntcp_native::*;
 use std::{
     collections::{HashSet, VecDeque},
@@ -857,14 +857,31 @@ fn ports_neighbors_budget_split_and_frame_pool_handoffs() {
     assert!(lan.network(0).stack_counters().rx_frames_held >= data.len().div_ceil(1460) && read_all(lan.network(1), srv_c.unwrap()) == data && (lan.network(0).stack_counters().rx_frames_held, lan.network(0).stack_counters().rx_frames_copied) == (0, 0));
 }
 
-/// What the two members hold, without what they set aside.
-fn charged_by(lan: &mut Lan) -> usize { (0..2).map(|k| lan.network(k).stack_counters().buffer_bytes).sum() }
+/// What a Network on `io` has for itself: its budget without what it has for ICMP messages and for its output.
+fn stores(c: &NetworkConfig, io: &impl PacketIo) -> usize {
+    let icmp = ntcp_host::IcmpOutputLimits { messages: c.icmp_output_messages, message_bytes: 1480, hop_limit: 64 }.queue_bytes();
+    c.buffer_budget(0, io).unwrap() - icmp - c.tcp.output_reservations_charge(c.tcp.max_connections + 1, 1480, None).unwrap()
+}
+/// Limit and thresholds as given, beside these stores of each member. The members take as much in advance as with the
+/// limit alone.
+fn beside(stores: usize, limits: SharedFlowLimits) -> SharedFlowLimits {
+    let (all, m) = (limits.members * stores, limits.buffer_memory);
+    let memory_batch_bytes = limits.memory_batch_bytes.min(m.high / 8 / limits.members);
+    SharedFlowLimits { memory_batch_bytes, buffer_memory: ntcp::BufferMemory { low: m.low + all, pressure: m.pressure + all, high: m.high + all }, ..limits }
+}
+fn station_stores() -> usize {
+    let mut c = eth_arp_config(ADDRESS, PORT_MAC, None);
+    c.tcp.max_connections = 24;
+    stores(&c, &Wire::ethernet(Queue::default(), Queue::default()))
+}
+/// What the two members hold beside their stores, without what they set aside.
+fn charged_by(lan: &mut Lan) -> usize { (0..2).map(|k| lan.network(k).stack_counters().buffer_bytes - station_stores()).sum() }
 fn shared_memory_lan(extra: usize, memory: Option<ntcp::BufferMemory>) -> (Lan, SharedFlows, Vec<ConnId>) {
     let mut c = eth_arp_config(ADDRESS, PORT_MAC, None);
     c.tcp.max_connections = 24;
     c.tcp.max_buffer_bytes = at_rest(&c, 1) + extra;
     let buffer_memory = memory.unwrap_or_else(|| summed_memory(2, &c.tcp));
-    let (flows, table) = (SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { memory_batch_bytes: 1, buffer_memory, ..flow_limits(2, 64) }).unwrap(), neighbors_for(2));
+    let (flows, table) = (SharedFlows::new(hash_ownership(2, 2), beside(station_stores(), SharedFlowLimits { memory_batch_bytes: 1, buffer_memory, ..flow_limits(2, 64) })).unwrap(), neighbors_for(2));
     let members = (0..2).map(|k| Station::build(PacketLayer::Ethernet, |w| Network::with_shared_flows(c.clone(), w, SECRET, 0, Some(&table), &flows, k)).unwrap()).collect();
     let mut lan = Lan::new(members, Dispatch::Queue0, Some(flows.clone()));
     let listener = lan.peer.network.listen(7000, 4).unwrap();
@@ -942,7 +959,7 @@ fn shared_buffer_memory_defaults_and_wakes() {
 
         let build_refused = |memory: Option<_>| {
             let buffer_memory = memory.unwrap_or_else(|| summed_memory(2, &Default::default()));
-            let (flows, table) = (SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { memory_batch_bytes: 1, buffer_memory, ..flow_limits(2, 64) }).unwrap(), neighbors_for(2));
+            let (flows, table) = (SharedFlows::new(hash_ownership(2, 2), beside(station_stores(), SharedFlowLimits { memory_batch_bytes: 1, buffer_memory, ..flow_limits(2, 64) })).unwrap(), neighbors_for(2));
             let members = (0..2).map(|k| {
                 let mut c = eth_arp_config(ADDRESS, PORT_MAC, None); c.tcp.max_connections = 24;
                 if k == 0 { (c.tx_timestamp_phases, c.rx_timestamp_ranges) = (2, 1 << 24); } else { c.tcp.connection.send_capacity = 1 << 18; }
@@ -1404,7 +1421,7 @@ impl Party {
 struct Pair { member: usize, ends: [Option<ConnId>; 2], live: bool, sent: [usize; 2], got: [usize; 2] }
 fn octet(pair: usize, end: usize, at: usize) -> u8 { (at.wrapping_mul(31) ^ (pair * 131 + end * 17) ^ (at >> 8)) as u8 }
 
-/// Members that share a limit, with one peer. After each drive their shares are counted again.
+/// Members that share a limit beside their stores, with one peer. After each drive their shares are counted again.
 struct Sharers {
     members: Vec<Option<Party>>, asleep: Vec<bool>, listeners: Vec<Option<ListenerId>>, peer: Party, peer_listener: ListenerId,
     flows: SharedFlows, table: SharedNeighbors, config: NetworkConfig, dispatch: Dispatch,
@@ -1412,7 +1429,7 @@ struct Sharers {
 }
 impl Sharers {
     fn new(n: usize, limits: SharedFlowLimits, dispatch: Dispatch, config: NetworkConfig) -> Self {
-        let flows = SharedFlows::new(hash_ownership(n, TABLE), limits).unwrap();
+        let flows = SharedFlows::new(hash_ownership(n, TABLE), beside(burst_stores(&config), limits)).unwrap();
         let mut c = config.clone();
         (c.local_address, c.tcp.max_connections, c.tcp.max_buffer_bytes) = (PEER.into(), 256, 1 << 30);
         c.link = Link::Ethernet { local_mac: PEER_MAC, next_hop: EthernetNextHop::Arp { prefix_len: 24, gateway: None } };
@@ -1439,6 +1456,7 @@ impl Sharers {
         self.check();
     }
     fn memory(&self) -> &ntcp::SharedBufferMemory { self.flows.buffer_memory() }
+    fn stores(&self) -> usize { self.members.iter().flatten().count() * burst_stores(&self.config) }
     fn check(&self) {
         let shares: usize = self.members.iter().flatten().map(|m| { m.net.assert_charge_balanced(); m.net.buffer_share() }).sum();
         let (count, limit) = (self.memory().buffer_bytes(), self.memory().buffer_memory().high);
@@ -1584,8 +1602,9 @@ impl Sharers {
 fn sharing(members: usize, high: usize, pressure: usize, batch: usize) -> SharedFlowLimits {
     SharedFlowLimits { memory_batch_bytes: batch, buffer_memory: ntcp::BufferMemory { low: pressure / 2, pressure, high }, ..flow_limits(members, 64) }
 }
-/// What a Network of this group holds and sets aside with `n` connections that have no data.
-fn at_rest(c: &NetworkConfig, n: usize) -> usize { c.buffer_budget(n, &BurstWire::new(Queue::default(), Queue::default(), 1500)).unwrap() }
+fn burst_stores(c: &NetworkConfig) -> usize { stores(c, &BurstWire::new(Queue::default(), Queue::default(), 1500)) }
+/// What a Network of this group holds and sets aside beside its stores with `n` connections that have no data.
+fn at_rest(c: &NetworkConfig, n: usize) -> usize { c.buffer_budget(n, &BurstWire::new(Queue::default(), Queue::default(), 1500)).unwrap() - burst_stores(c) }
 
 /// With the sum of what the members need each can open all of its connections: at once if nobody takes room in advance,
 /// and otherwise after the others were driven.
@@ -1711,7 +1730,7 @@ fn connections_go_on_while_a_sleeping_member_holds_all_the_room() {
     let (mut all, others) = one_sleeps_on_all_the_room(20);
     let (limit, held) = (all.memory().buffer_memory().high, all.members[0].as_ref().unwrap().net.buffer_share());
     let left = limit - all.memory().buffer_bytes();
-    assert!(held > limit / 4 * 3 && left < 1_448, "{held} of {limit}, {left} left");
+    assert!(held - burst_stores(&all.config) > (limit - all.stores()) / 4 * 3 && left < 1_448, "{held} of {limit}, {left} left");
     // Bulk both ways, and then questions with answers.
     all.exchange(&others, 100_000, 100 * SECOND, "bulk");
     eprintln!("the bulk took {} us", all.now);
@@ -1751,7 +1770,7 @@ fn buffers_in_a_group_grow_as_those_of_a_network_alone() {
             let info = net.transport_info(id).unwrap();
             sizes.push((info.send_capacity, info.receive_capacity));
         }
-        assert!(all.memory().buffer_bytes() < (64 << 20) / 10);
+        assert!(all.memory().buffer_bytes() - all.stores() < (64 << 20) / 10);
         sizes
     };
     let (alone, shared) = (grown(1), grown(2));
@@ -1761,7 +1780,9 @@ fn buffers_in_a_group_grow_as_those_of_a_network_alone() {
 
 #[test]
 fn a_full_group_builds_no_member() {
-    let config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+    let mut config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+    // One connection can fill the room for another member's stores, too.
+    config.tcp.connection.send_capacity = 1 << 24;
     let high = 2 * at_rest(&config, 0) + (at_rest(&config, 1) - at_rest(&config, 0)) + 30_000;
     let mut all = Sharers::new(2, sharing(2, high, high, 1), Dispatch::rss(2), config);
     all.leave(1);
@@ -1769,7 +1790,8 @@ fn a_full_group_builds_no_member() {
     all.connect_all(&[one]);
     while all.write(one, 0, 1_000) != 0 {}
     let before = all.memory().buffer_bytes();
-    assert!(high - before < at_rest(&all.config, 0), "{before} of {high}");
+    let limit = all.memory().buffer_memory().high;
+    assert!(limit - before < at_rest(&all.config, 0), "{before} of {limit}");
     assert!(matches!(all.join(1), Err(Error::NoMemory)));
     assert_eq!((all.memory().buffer_bytes(), all.memory().connections()), (before, 1));
     // Its place is free, for as soon as there is room.

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{CrossQueue, CrossTelemetry, Stepped, init_ring_eal, make_cross_net_cfg, teardown_cross};
+use common::{CrossQueue, CrossTelemetry, Stepped, init_ring_eal, make_cross_net_cfg, network, teardown_cross};
 use ntcp_io_dpdk::{HostedQueue, Port, PortConfig};
 use ntcp_native::{BlockReason, ConnId, Error, ListenerId, Network, WorkBudget, WriteOptions};
 use std::{cell::RefCell, io::IoSlice, rc::Rc, sync::atomic::Ordering};
@@ -37,8 +37,8 @@ impl Rig {
         let (io_s, server_tx) = CrossQueue::tracked(Rc::clone(&q1), Rc::clone(&q0));
         let mut cfg_s = make_cross_net_cfg("10.97.0.2", 1500, 0x97, 2, 128 * 1024, 4 << 20);
         (cfg_s.tcp.max_connections, cfg_s.rx_frame_budget) = (16, rx_frame_budget);
-        let client = Network::new(make_cross_net_cfg("10.97.0.1", 1500, 0x97, 1, 128 * 1024, 4 << 20), io_c, [97; 32], 0).unwrap();
-        let mut server = Network::new(cfg_s, io_s, [98; 32], 0).unwrap();
+        let client = network(make_cross_net_cfg("10.97.0.1", 1500, 0x97, 1, 128 * 1024, 4 << 20), io_c, [97; 32]);
+        let mut server = network(cfg_s, io_s, [98; 32]);
         assert!(client.fast_path_supported() && server.fast_path_supported());
         let listener = server.listen(PORT, 4).unwrap();
         Self { port, q0, q1, client, server, client_tx, server_tx, listener, now: 0 }

@@ -1,10 +1,10 @@
 mod common;
 
-use common::{CrossQueue, Stepped, init_ring_eal, make_cross_net_cfg, pools, teardown_cross};
+use common::{CrossQueue, Stepped, init_ring_eal, make_cross_net_cfg, network, pools, teardown_cross};
 use ntcp_io::PacketIo;
 use ntcp_io_dpdk::{Eal, Port, PortConfig};
 use ntcp_native::{
-    BlockReason, Error, FastPathExitReason, FastPathRxFallbackReason, Network, ReadOutcome,
+    BlockReason, Error, FastPathExitReason, FastPathRxFallbackReason, ReadOutcome,
     WorkBudget, WriteOptions,
 };
 use std::{cell::RefCell, rc::Rc};
@@ -40,8 +40,8 @@ fn dpdk_mtu_9000_bidirectional_fast_path(eal: &'static Eal) {
     let cfg_s = make_cross_net_cfg("10.88.0.2", 9000, 9, 2, 262_144, 8 << 20);
     assert_eq!((cfg_c.tcp.connection.mss, cfg_s.tcp.connection.mss), (8960, 8960));
 
-    let mut client = Network::new(cfg_c, io_c, [21; 32], 0).unwrap();
-    let mut server = Network::new(cfg_s, io_s, [22; 32], 0).unwrap();
+    let mut client = network(cfg_c, io_c, [21; 32]);
+    let mut server = network(cfg_s, io_s, [22; 32]);
     assert!(client.fast_path_supported() && server.fast_path_supported());
 
     let listener = server.listen(9300, 4).unwrap();
@@ -156,8 +156,8 @@ fn dpdk_mtu_9000_clamps_to_1500_peer_syn_mss(eal: &'static Eal) {
     let cfg_peer = make_cross_net_cfg("10.89.0.2", 1500, 9, 2, 262_144, 8 << 20);
     assert_eq!((cfg_local.tcp.connection.mss, cfg_peer.tcp.connection.mss), (8960, 1460));
 
-    let mut local = Network::new(cfg_local, io_local, [31; 32], 0).unwrap();
-    let mut peer = Network::new(cfg_peer, io_peer, [32; 32], 0).unwrap();
+    let mut local = network(cfg_local, io_local, [31; 32]);
+    let mut peer = network(cfg_peer, io_peer, [32; 32]);
     let listener = peer.listen(9301, 4).unwrap();
     let cid = local.connect("10.89.0.2:9301".parse().unwrap()).unwrap();
     let budget = WorkBudget::new(64, 64, 64, 64);

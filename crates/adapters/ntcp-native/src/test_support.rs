@@ -395,6 +395,23 @@ pub(crate) fn tight_buffer_memory(
     ntcp::SharedBufferMemory::new(2, ntcp::BufferMemory { low, pressure, high: high + set_aside }, 1).unwrap()
 }
 
+/// Limit and thresholds as given, beside the fixed stores of a network on `io`: tests set them for what connections hold.
+pub(crate) fn beside_stores(cfg: &mut NetworkConfig, io: &impl PacketIo) {
+    let (memory, stores) = (cfg.tcp.buffer_memory(), cfg.fixed_stores(io).unwrap());
+    let above = |bytes: usize| bytes.saturating_add(stores);
+    (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes, cfg.tcp.buffer_low_bytes) =
+        (above(memory.high), Some(above(memory.pressure)), Some(above(memory.low)));
+}
+
+/// The same for a group whose members have a configuration and a port like the server of [`FastPathHarness`].
+pub(crate) fn group_beside_stores(mut limits: crate::SharedFlowLimits) -> crate::SharedFlowLimits {
+    let h = FastPathHarness::builder().connect(false).build();
+    let stores = limits.members * h.server.config.fixed_stores(&h.server.io).unwrap();
+    let ntcp::BufferMemory { low, pressure, high } = limits.buffer_memory;
+    limits.buffer_memory = ntcp::BufferMemory { low: low + stores, pressure: pressure + stores, high: high + stores };
+    limits
+}
+
 pub(crate) fn make_pattern(len: usize, mul: usize, add: usize) -> Vec<u8> {
     (0..len).map(|i| ((i.wrapping_mul(mul) + add) & 0xff) as u8).collect()
 }
@@ -1261,6 +1278,8 @@ impl HarnessBuilder {
             p
         });
 
+        beside_stores(&mut client_cfg, &client_io);
+        beside_stores(&mut server_cfg, &server_io);
         let client = Network::new(client_cfg, client_io, [3; 32], 0).unwrap();
         let mut server = match &self.server_flows {
             Some(flows) => Network::with_shared_flows(server_cfg, server_io, [4; 32], 0, None, flows, 0),
@@ -1311,6 +1330,16 @@ impl HarnessBuilder {
 impl FastPathHarness {
     pub(crate) fn builder() -> HarnessBuilder { HarnessBuilder::default() }
     pub(crate) fn new() -> Self { Self::builder().build() }
+
+    /// What the server has charged beside its fixed stores, as the limits that tests give are.
+    pub(crate) fn charged(&self) -> usize {
+        self.server.endpoint.buffer_bytes() - self.server.config.fixed_stores(&self.server.io).unwrap()
+    }
+    /// `buffer_budget` of the server without its fixed stores: [`beside_stores`] adds them to each limit.
+    pub(crate) fn budget_beside_stores(&self, connections: usize) -> usize {
+        let (config, io) = (&self.server.config, &self.server.io);
+        config.buffer_budget(connections, io).unwrap() - config.fixed_stores(io).unwrap()
+    }
 
     pub(crate) fn graduated(
         configure_client: impl FnOnce(&mut NetworkConfig),
@@ -1682,6 +1711,7 @@ pub(crate) mod refuse {
     thread_local! {
         static ARMED: Cell<Option<fn(usize) -> bool>> = const { Cell::new(None) };
         static REFUSED: Cell<usize> = const { Cell::new(0) };
+        static KEPT: Cell<isize> = const { Cell::new(0) };
     }
 
     /// Whoever asks without end gets the block at last, so that its test fails instead of going on for ever.
@@ -1695,18 +1725,35 @@ pub(crate) mod refuse {
         hit
     }
 
+    /// Buffers for data are the blocks of alignment 1.
+    fn count(layout: Layout, more: isize) {
+        if layout.align() == 1 {
+            let _ = KEPT.try_with(|kept| kept.set(kept.get() + more));
+        }
+    }
+
+    /// How many octets more in blocks of alignment 1 this thread has after `call`.
+    pub(crate) fn kept<T>(call: impl FnOnce() -> T) -> (T, isize) {
+        let before = KEPT.get();
+        let value = call();
+        (value, KEPT.get() - before)
+    }
+
     struct Allocator;
     #[global_allocator]
     static ALLOCATOR: Allocator = Allocator;
     // SAFETY: all of it is `System`'s, or null, which a caller has to expect.
     unsafe impl GlobalAlloc for Allocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count(layout, layout.size() as isize);
             if refused(layout.size()) { std::ptr::null_mut() } else { unsafe { System.alloc(layout) } }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            count(layout, size as isize - layout.size() as isize);
             if refused(size) { std::ptr::null_mut() } else { unsafe { System.realloc(ptr, layout, size) } }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            count(layout, -(layout.size() as isize));
             unsafe { System.dealloc(ptr, layout) }
         }
     }

@@ -74,6 +74,8 @@ pub enum Error {
     AddressNotAvailable,
     /// Buffer budget or allocator refused storage for an open or setter (`ENOMEM`).
     NoMemory,
+    /// `tcp.max_buffer_bytes` has no room for what the network allocates for itself and one connection.
+    LimitTooSmall { limit: usize, needed: usize },
     TimeWentBackwards,
     WouldBlock(BlockReason),
     Unsupported(&'static str),
@@ -100,6 +102,11 @@ impl fmt::Display for Error {
                 f.write_str("no ephemeral port is left for this destination")
             }
             Self::NoMemory => f.write_str("native network buffer memory exhausted"),
+            Self::LimitTooSmall { limit, needed } => write!(
+                f,
+                "tcp.max_buffer_bytes is {limit} octets, but the network's own buffers and one connection need {needed}; \
+                 NetworkConfig::memory_for gives the limit for a number of connections with full buffers"
+            ),
             Self::TimeWentBackwards => f.write_str("network time went backwards"),
             Self::WouldBlock(reason) => write!(f, "operation would block: {reason:?}"),
             Self::Unsupported(s) => write!(f, "unsupported native operation: {s}"),

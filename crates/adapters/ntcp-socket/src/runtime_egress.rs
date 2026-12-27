@@ -126,6 +126,10 @@ impl Egress {
         })
     }
     #[cfg(test)]
+    pub(super) fn slot_bytes(&self) -> usize {
+        self.tx.iter().map(|s| s.bytes.capacity()).chain(self.rx.iter().map(|s| s.bytes.capacity())).sum()
+    }
+    #[cfg(test)]
     fn entry_of(&self, owner: ConnectionId) -> Option<&Entry> {
         self.tx.iter().filter_map(|s| s.entry.as_ref()).find(|e| e.owner == Some(owner))
     }
@@ -226,9 +230,9 @@ fn schedule_retry(
 }
 
 impl Owner {
-    pub(super) fn enable_egress(&mut self, capacity: usize, gso: Option<ntcp::GsoLimits>) -> Result<()> {
+    pub(super) fn packet_capacity(&self) -> usize {
         let offset = self.link_offset();
-        let packet_capacity = (0..self.ports.len())
+        (0..self.ports.len())
             .map(|i| {
                 self.port_io(i).map_or(65535 + offset, |io| {
                     let c = io.max_packet_len().unwrap_or(65535 + offset);
@@ -236,9 +240,12 @@ impl Owner {
                 })
             })
             .max()
-            .unwrap_or(0);
-        let zero_copy = self
-            .ports
+            .unwrap_or(0)
+    }
+    /// What all ports can take without a copy, and at most what the endpoint gives.
+    pub(super) fn zero_copy(&self) -> Option<ntcp_io::ZeroCopyCapabilities> {
+        let most = self.defaults.connection.send_capacity.min(ntcp::Endpoint::MAX_SHARED_SEGMENTS);
+        self.ports
             .iter()
             .map(|p| p.ethernet.as_ref().and_then(|b| b.io.zero_copy_capabilities()))
             .try_fold(None::<ntcp_io::ZeroCopyCapabilities>, |all, caps| {
@@ -248,7 +255,12 @@ impl Owner {
                     max_packet_len: a.max_packet_len.min(caps.max_packet_len),
                 })))
             })
-            .flatten();
+            .flatten()
+            .map(|caps| ntcp_io::ZeroCopyCapabilities { max_payload_segments: caps.max_payload_segments.min(most), ..caps })
+    }
+    pub(super) fn enable_egress(&mut self, capacity: usize, gso: Option<ntcp::GsoLimits>) -> Result<()> {
+        let packet_capacity = self.packet_capacity();
+        let zero_copy = self.zero_copy();
         match gso {
             Some(limits) => self.endpoint.enable_output_reservations_with_gso(capacity, limits),
             None => self.endpoint.enable_output_reservations_with_capacity(capacity),
@@ -258,10 +270,7 @@ impl Owner {
         let rx_capacity = packet_capacity.max(self.completed.len());
         let mut egress = Egress::new(capacity, packet_capacity, rx_capacity, self.defaults.max_connections)?;
         if let Some(caps) = zero_copy {
-            let segments = caps
-                .max_payload_segments
-                .min(self.defaults.connection.send_capacity)
-                .min(ntcp::Endpoint::MAX_SHARED_SEGMENTS);
+            let segments = caps.max_payload_segments;
             if segments == 0 || caps.max_packet_len < 60 { return Err(EINVAL); }
             for slot in &mut egress.tx {
                 slot.shared.payload.try_reserve_exact(segments).map_err(|_| ENOMEM)?;

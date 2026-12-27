@@ -1,9 +1,12 @@
-use crate::{EndpointConfig, Error, Result};
+use crate::{EndpointConfig, Error, Result, fast_path::FAST_PATH_STORE_BYTES};
 use ntcp_io::{PacketIo, PacketLayer};
 use std::{
     net::{IpAddr, Ipv4Addr},
     ops::RangeInclusive,
 };
+
+/// The largest packet that can be received, an IPv6 packet of 65,575 octets, in an Ethernet frame.
+pub(crate) const RECEIVE_BYTES: usize = 65575 + 14;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Link {
@@ -72,9 +75,9 @@ impl NetworkConfig {
 
     /// Minimum `tcp.max_buffer_bytes` required to open `connections` connections on `io`,
     /// covering output reservations, per-connection open charges, first-segment reserves,
-    /// and ICMP queue slots. When one of them has closed another can open, once the others have
-    /// nothing unread or unacknowledged. A group needs the sum of what its members need, and there
-    /// the room that a member gives back is anybody's. While a member holds room in advance
+    /// ICMP queue slots, and the network's own fixed stores. When one of them has closed another can open,
+    /// once the others have nothing unread or unacknowledged. A group needs the sum of what its members need,
+    /// and there the room that a member gives back is anybody's. While a member holds room in advance
     /// ([`crate::SharedFlowLimits::memory_batch_bytes`]), the last connections of the others can be
     /// refused with that sum, until it is driven and gives that back.
     pub fn buffer_budget(&self, connections: usize, io: &impl PacketIo) -> Option<usize> {
@@ -97,7 +100,30 @@ impl NetworkConfig {
                 self.reservation_packet_bytes(),
                 self.gso(io),
             )?)?
-            .checked_add(self.icmp_output().queue_bytes())
+            .checked_add(self.icmp_output().queue_bytes())?
+            .checked_add(self.fixed_stores(io)?)
+    }
+    /// Octets for data that a network on `io` has for itself, however few its connections hold: places for
+    /// packets that wait, buffers for the one packet it is working on, the fast path's own stores, and
+    /// reassembly. It takes them when it is made, but those for reassembly only as fragments arrive.
+    pub(crate) fn fixed_stores(&self, io: &impl PacketIo) -> Option<usize> {
+        let waiting = match self.retained_receive_packets {
+            Some(places) => places,
+            None => self.tcp.max_connections.checked_add(1)?,
+        };
+        let datagram = self.datagram_capacity();
+        let reassembly = self.reassembly()?;
+        // The host puts a datagram together in one buffer and hands it over in another, both for either family.
+        let whole = reassembly.datagram_capacity(false).max(reassembly.datagram_capacity(true)).unwrap_or(0);
+        // An ICMP message is built as a packet and sent as a frame.
+        let (icmp, mtu) = (self.icmp_output(), self.mtu as usize);
+        let icmp = if icmp.messages == 0 { 0 } else { icmp.message_bytes + 40 + mtu + (mtu + self.link.offset()).max(60) };
+        let fast_path = if crate::Network::should_enable_fast_path(self, io) { FAST_PATH_STORE_BYTES } else { 0 };
+        waiting
+            .checked_mul(datagram)?
+            .checked_add(reassembly.buffered_bytes)?
+            .checked_add(RECEIVE_BYTES + datagram + 2 * whole + icmp)?
+            .checked_add(fast_path)
     }
     /// Linux `tcp_init_mem` buffer thresholds `(low, pressure, max)` in bytes for `memory_bytes`.
     pub fn memory_cap_for(memory_bytes: usize) -> (usize, usize, usize) {

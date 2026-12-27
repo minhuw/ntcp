@@ -2511,7 +2511,7 @@ fn a_burst_at_the_limit_loses_nothing_that_was_acknowledged() {
                 let now = h.tick(if step == 0 { 0 } else { 100 });
                 h.server.drive_step(now, BUDGET);
                 h.client.drive_step(now, BUDGET);
-                let charged = h.server.endpoint.buffer_bytes();
+                let charged = h.charged();
                 assert!(charged <= LIMIT, "room for {room}: {} beyond", charged - LIMIT);
                 let (stack, adapter) = unread_in(&h);
                 assert!(acknowledged(&h) - before <= (stack + adapter) as u64, "room for {room}");
@@ -2716,7 +2716,7 @@ fn three_hundred_connections_at_full_limit_send_and_receive_one_segment() {
             let w = h.server.try_write(s, &s2c, crate::WriteOptions::default()).unwrap();
             assert!(w.accepted > 0, "pressure_eq_limit={pressure_eq_limit}: conn {k} stalled on first send");
             s_written[k] = w.accepted;
-            let charged = h.server.endpoint.buffer_bytes();
+            let charged = h.charged();
             assert!(
                 charged <= LIMIT_300,
                 "pressure_eq_limit={pressure_eq_limit}: after write {k}, charged {charged} > limit {LIMIT_300}"
@@ -2730,7 +2730,7 @@ fn three_hundred_connections_at_full_limit_send_and_receive_one_segment() {
             let now = h.tick(1_000);
             h.client.drive_step(now, BUDGET);
             h.server.drive_step(now, BUDGET);
-            let charged = h.server.endpoint.buffer_bytes();
+            let charged = h.charged();
             assert!(
                 charged <= LIMIT_300,
                 "pressure_eq_limit={pressure_eq_limit}: step {step}, charged {charged} > limit {LIMIT_300}"
@@ -2772,7 +2772,7 @@ fn open_refused_when_reserve_does_not_fit_and_close_returns_reserve() {
                 |cfg| cfg.tcp.max_connections = CAP_CONNS + 4,
             );
         (
-            probe.server.config.buffer_budget(CAP_CONNS, &probe.server.io).unwrap(),
+            probe.budget_beside_stores(CAP_CONNS),
             probe.server.config.tcp.connection_reserve(probe.server.config.rx_frame_charge(&probe.server.io)),
         )
     };
@@ -2913,7 +2913,7 @@ fn sixty_four_connections_share_three_segments() {
     };
     let limits = [0, 1].map(|seed| {
         let h = build(seed, None);
-        h.server.config.buffer_budget(N, &h.server.io).unwrap() + 3 * h.server.config.rx_frame_charge(&h.server.io)
+        h.budget_beside_stores(N) + 3 * h.server.config.rx_frame_charge(&h.server.io)
     });
     for seed in 1..=200u64 {
         let _seed = Seed(seed);
@@ -2983,7 +2983,7 @@ fn sixty_four_connections_share_three_segments() {
                     }
                     _ => {}
                 }
-                assert!(h.server.endpoint.buffer_bytes() <= limit);
+                assert!(h.charged() <= limit);
             }
             h.server.assert_charge_balanced();
             let us = [50, 1_000, 5_000][random(3)];
@@ -3053,14 +3053,14 @@ fn bursts_read_whole_before_the_next_drive_leave_no_promise_behind() {
 #[test]
 fn a_first_segment_is_not_promised_beyond_the_limit() {
     let (mut h, pairs) = pair_with_a_full_budget(1, 8_403);
-    let rest = LIMIT - h.server.endpoint.buffer_bytes();
+    let rest = LIMIT - h.charged();
     let taken = h.server.endpoint.take_first(rest).unwrap();
     h.server.endpoint.settle_embedding(taken, h.server.icmp_charge + rest);
     let data = make_pattern(300, 7, 5);
     segments_at_once(&mut h, pairs[0].0, &data);
     let now = h.tick(10);
     h.server.drive_step(now, BUDGET);
-    assert_eq!((unread_in(&h), h.server.endpoint.buffer_bytes()), ((0, 0), LIMIT));
+    assert_eq!((unread_in(&h), h.charged()), ((0, 0), LIMIT));
     h.server.endpoint.set_embedding_charge(0);
     for _ in 0..2_000 { h.step(1_000); }
     assert_eq!(h.read_server_str(), data);

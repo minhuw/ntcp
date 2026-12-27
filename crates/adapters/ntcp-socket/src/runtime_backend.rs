@@ -212,6 +212,18 @@ pub(super) fn backend_config_family(
     Ok(config)
 }
 
+fn reassembly(max_ip_packet: usize) -> ntcp_host::ReassemblyLimits {
+    let (ipv4_datagram, ipv6_datagram) = (max_ip_packet.clamp(576, 65535), max_ip_packet.clamp(1500, 65575));
+    let mut reassembly = ntcp_host::ReassemblyLimits {
+        assemblies: BUDGET, fragments: ipv6_datagram.div_ceil(8), buffered_bytes: 0,
+        ipv4_datagram, ipv6_datagram, ipv4_timeout_seconds: 60,
+    };
+    reassembly.buffered_bytes = reassembly
+        .datagram_charge(ipv6_datagram, true)
+        .max(reassembly.datagram_charge(ipv4_datagram, false));
+    reassembly
+}
+
 fn native_datagrams(ipv4: bool, largest: usize, connections: usize) -> ntcp_host::DatagramLimits {
     let room = if ipv4 { 68 - 20 } else { 1280 - 48 };
     let lifetime = ntcp_host::DEFAULT_LIFETIME_SECONDS;
@@ -369,15 +381,8 @@ impl Owner {
         let ports = self.ports.len();
         let (paths, limits) = ntcp_host::managed_limits(&self.defaults, ports, ports, ports, routes, 1)
             .map_err(host_error)?;
-        let (ipv4_datagram, ipv6_datagram) = (max_ip_packet.clamp(576, 65535), max_ip_packet.clamp(1500, 65575));
-        let mut reassembly = ntcp_host::ReassemblyLimits {
-            assemblies: BUDGET, fragments: ipv6_datagram.div_ceil(8), buffered_bytes: 0,
-            ipv4_datagram, ipv6_datagram, ipv4_timeout_seconds: 60,
-        };
-        reassembly.buffered_bytes = reassembly
-            .datagram_charge(ipv6_datagram, true)
-            .max(reassembly.datagram_charge(ipv4_datagram, false));
-        let largest = if self.local.is_ipv4() { ipv4_datagram - 20 } else { ipv6_datagram - 40 };
+        let reassembly = reassembly(max_ip_packet);
+        let largest = if self.local.is_ipv4() { reassembly.ipv4_datagram - 20 } else { reassembly.ipv6_datagram - 40 };
         let (paths, mut limits) = ntcp_host::managed_icmp_output_limits(
             paths,
             limits,
@@ -517,6 +522,47 @@ impl Owner {
         }
         Ok(routes)
     }
+    /// Octets that the owner allocates for packets, however few its connections hold: `capacity` slots to send from
+    /// and as many to receive into, reassembly, and one buffer each for a whole datagram, an ICMP message and its
+    /// frame. Reassembly takes its memory only as fragments arrive.
+    fn fixed_stores(&self, capacity: usize) -> Result<usize> {
+        let (mut mtu, mut overhead, mut max_ip_packet) = (0, 0, 0);
+        for i in 0..self.ports.len() {
+            let link = io_geometry(self.port_io(i).ok_or(EOPNOTSUPP)?, self.local, false)?;
+            (mtu, overhead, max_ip_packet) = (link.0.max(mtu), link.1.max(overhead), link.2.max(max_ip_packet));
+        }
+        let reassembly = reassembly(max_ip_packet);
+        let completed = reassembly.datagram_capacity(self.local.is_ipv6()).unwrap_or(0).max(max_ip_packet);
+        let datagram = if self.local.is_ipv4() { reassembly.ipv4_datagram } else { reassembly.ipv6_datagram };
+        let icmp = (datagram - crate::ip::header_len(self.local)).max(ntcp_icmp::ICMPV6_ERROR_LIMIT)
+            + crate::ip::header_len(self.local) + mtu as usize;
+        let packet = self.packet_capacity();
+        capacity
+            .checked_mul(packet + packet.max(completed))
+            .and_then(|slots| slots.checked_add(reassembly.buffered_bytes + completed + icmp + overhead + max_ip_packet.max(60)))
+            .ok_or(EINVAL)
+    }
+    /// Refuses a limit that has no room for `stores`, `capacity` packets on their way out, the Fast Open key and one
+    /// connection, and says so.
+    fn check_limit(&self, stores: usize, capacity: usize) -> Result<()> {
+        let (tcp, limit) = (&self.defaults, self.defaults.max_buffer_bytes);
+        let shared = self.zero_copy().map_or(0, |caps| caps.max_payload_segments * size_of::<ntcp_io::Payload>());
+        let needed = (|| {
+            let connection = tcp.connection_charge(0, 0)?.checked_add(tcp.connection_reserve(0))?;
+            let output = tcp.output_reservations_charge(capacity, 0, None)?.checked_add(capacity.checked_mul(shared)?)?;
+            stores
+                .checked_add(self.endpoint.buffer_bytes() + Endpoint::FAST_OPEN_KEY_BYTES)?
+                .checked_add(output)?
+                .checked_add(EndpointConfig::network_reserve())?
+                .checked_add(connection)
+        })()
+        .ok_or(EINVAL)?;
+        if needed <= limit { return Ok(()); }
+        crate::tell_stderr(&format!(
+            "ntcp: tcp.mem: the limit is {limit} octets, but ntcp's own buffers and one connection need {needed}\n"
+        ));
+        Err(EINVAL)
+    }
     pub(super) fn finish_backend(
         ports: Vec<Port>,
         config: &SocketConfig,
@@ -525,7 +571,11 @@ impl Owner {
         kernel_mtu: bool,
     ) -> Result<Self> {
         let mut owner = Self::with_ports(ports, random_secret()?, tcp)?;
+        let stores = owner.fixed_stores(config.io.egress_capacity)?;
+        // Before the Fast Open key is made: without room it fails with a message that doesn't help.
+        owner.check_limit(stores, config.io.egress_capacity)?;
         owner.initialize_socket_config(config)?;
+        if !owner.endpoint.charge_fixed(stores) { return Err(ENOMEM); }
         owner.attach_backend_host(interface)?;
         if kernel_mtu {
             owner.enable_reservations(&config.io)?;
