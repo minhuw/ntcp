@@ -805,7 +805,7 @@
       "reason": "Rack::rto (invoked on RTO expiration by Connection::timeout) unconditionally marks the first outstanding segment (r.start == ack) lost and marks later segments lost only if now >= sent + rtt + reo_window; verified at exact age boundaries by rack_tests::rto_nonzero_window_age_boundary_and_first_exception and rto_marks_first_and_age_eligible_only_and_karn_rejects_early_retx_ack.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-6.3",
       "evidence": [
-        "crates/stacks/ntcp/src/rack.rs::pub(crate) fn rto(&mut self, now: u64, ack: Seq, srtt: Option<u64>) {",
+        "crates/stacks/ntcp/src/rack.rs::pub(crate) fn rto(&mut self, now: u64, ack: Seq, srtt: Option<u64>) -> u64 {",
         "crates/stacks/ntcp/src/rack_tests.rs::fn rto_nonzero_window_age_boundary_and_first_exception() {"
       ]
     },
@@ -817,7 +817,7 @@
       "reason": "Rack::rto directly implements RACK_mark_losses_on_RTO() checking `r.start == ack || now >= r.sent.saturating_add(self.rtt).saturating_add(window)` (splitting a GSO head super-segment when needed); verified at exact 124 vs 125 age boundary and first-segment exception by rack_tests::rto_nonzero_window_age_boundary_and_first_exception.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-6.3",
       "evidence": [
-        "crates/stacks/ntcp/src/rack.rs::pub(crate) fn rto(&mut self, now: u64, ack: Seq, srtt: Option<u64>) {",
+        "crates/stacks/ntcp/src/rack.rs::pub(crate) fn rto(&mut self, now: u64, ack: Seq, srtt: Option<u64>) -> u64 {",
         "crates/stacks/ntcp/src/rack_tests.rs::fn rto_nonzero_window_age_boundary_and_first_exception() {"
       ]
     },
