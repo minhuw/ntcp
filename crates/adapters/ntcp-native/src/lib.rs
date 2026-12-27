@@ -18,6 +18,8 @@ mod fast_path_unsent_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]
+mod stateright_acks;
+#[cfg(test)]
 mod stateright_flows;
 #[cfg(test)]
 mod stateright_unread;

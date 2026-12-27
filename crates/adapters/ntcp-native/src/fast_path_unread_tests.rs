@@ -510,6 +510,12 @@ fn close_after_read_preserves_the_bursts_delayed_ack() {
     close_after_burst_read(1, true, false);
 }
 
+/// The synchronous ACK for two small segments waited for the read in this same burst.
+#[test]
+fn close_after_read_preserves_the_ack_for_two_small_segments() {
+    close_after_burst_read(2, true, false);
+}
+
 /// The first reply in the queue belongs to another connection. Count only frames for the
 /// target, whose outstanding flight cannot be handed over after the budget fills.
 fn pending_reply_ack(
@@ -629,6 +635,13 @@ fn pending_reply_ack(
         h.now = h.server.next_deadline().map_or(end, |due| due.clamp(h.now + 1, end));
     }
     first
+}
+
+/// Both drives can transmit. A competing reply gets the only slot in the first drive,
+/// and the server runs out of memory before it can send the target's buffered reply.
+#[test]
+fn two_small_segments_keep_their_deadline_behind_another_reply() {
+    assert_eq!(pending_reply_ack(false, 2, true, 1, false, false, "unread"), Some(DELACK_US));
 }
 
 #[test]
@@ -1950,4 +1963,406 @@ fn what_a_read_leaves_off_the_fast_path_is_due() {
     assert_eq!(h.server.next_deadline(), Some(now));
     assert_eq!(h.server.try_read_len(h.s, &mut [0; 64]).unwrap(), 4);
     assert!(h.server.next_deadline().is_none_or(|at| at > now));
+}
+
+/// The paths that hold an ACK back for the reader: the fast path, and the stack's own.
+const PATHS: [bool; 2] = [true, false];
+
+/// `pair` with timestamps, on the fast path or kept off it by a keepalive.
+fn pair_on(fast: bool, adaptive: bool, port: u16) -> FastPathHarness {
+    let mut h = pair(adaptive, true, port);
+    if !fast {
+        let core = h.server_core();
+        h.server.endpoint.set_keepalive(core, Some(ntcp::KeepaliveConfig::default())).unwrap();
+        h.server.sync_fast_path_conn_to_cold(core);
+        for _ in 0..4 {
+            h.exchange_transparent_rpc(b"ping", b"pong");
+        }
+    }
+    assert_eq!(h.server_fast_ok(), fast);
+    h
+}
+
+/// `unread_request`, and the next drive, which sends what the arrival asked for.
+fn small_unread(h: &mut FastPathHarness, data: &[u8]) {
+    unread_request(h, data);
+    let now = h.now;
+    h.server.drive_step(now, BUDGET);
+}
+
+#[test]
+fn a_due_ack_for_several_unread_segments_keeps_the_connection_off_the_fast_path() {
+    let mut h = pair_on(false, false, 7699);
+    small_unread(&mut h, b"first");
+    let due = h.server.next_deadline().unwrap();
+    small_unread(&mut h, b"second");
+    // Let the delay expire while the stack has no transmit budget.
+    h.server.drive_step(due, WorkBudget::new(64, 0, 64, 64));
+    assert!(sent_by_server(&h).is_empty());
+    let core = h.server_core();
+    h.server.endpoint.set_keepalive(core, None).unwrap();
+    h.server.maybe_graduate_fast_path(core);
+    assert!(!h.server_fast_ok(), "the ACK is due now and cannot wait for a reader");
+    h.server.drive_step(due, BUDGET);
+    assert_eq!(sent_by_server(&h).len(), 1);
+    h.client.drive_step(due, BUDGET);
+    assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+}
+
+#[test]
+fn small_segments_left_unread_are_acked_by_the_answer() {
+    for (i, fast) in PATHS.into_iter().enumerate() {
+        for (j, adaptive) in [false, true].into_iter().enumerate() {
+            let case = format!("fast {fast}, adaptive {adaptive}");
+            let mut h = pair_on(fast, adaptive, 7600 + (2 * i + j) as u16);
+            for query in [b"first ", b"second", b"third "] {
+                small_unread(&mut h, query);
+                assert_eq!(sent_by_server(&h), [], "{case}");
+            }
+            // One query is read and answered, two are still unread. The answer acknowledges all.
+            let mut query = [0; 6];
+            assert_eq!((h.server.try_read_len(h.s, &mut query).unwrap(), &query), (6, b"first "));
+            let now = h.now;
+            h.server.write_turn(h.s, b"answer", true, || now).unwrap();
+            h.server.drive_step(now, BUDGET);
+            assert_eq!(sent_by_server(&h).iter().map(|&(_, len)| len).collect::<Vec<_>>(), [6], "{case}");
+            h.client.drive_step(now, BUDGET);
+            assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0, "{case}");
+            assert_eq!(h.read_server_str(), b"secondthird ");
+            h.server.drive_step(now, BUDGET);
+            assert_eq!((sent_by_server(&h), h.server_fast_ok()), (vec![], fast), "{case}: nothing is owed any more");
+        }
+    }
+}
+
+#[test]
+fn the_read_that_takes_the_last_small_segment_asks_for_the_ack() {
+    for (i, fast) in PATHS.into_iter().enumerate() {
+        for (j, whole) in [false, true].into_iter().enumerate() {
+            let case = format!("fast {fast}, one read {whole}");
+            let mut h = pair_on(fast, false, 7610 + (2 * i + j) as u16);
+            small_unread(&mut h, b"first");
+            small_unread(&mut h, b"second");
+            let now = h.now;
+            if !whole {
+                let mut part = [0; 7];
+                assert_eq!(h.server.try_read_len(h.s, &mut part).unwrap(), 7);
+                h.server.drive_step(now, BUDGET);
+                assert_eq!(sent_by_server(&h), [], "{case}: some of it is unread");
+            }
+            assert_eq!(h.read_server_str().len(), if whole { 11 } else { 4 });
+            h.server.drive_step(now, BUDGET);
+            assert_eq!(sent_by_server(&h).iter().map(|&(_, len)| len).collect::<Vec<_>>(), [0], "{case}");
+            h.client.drive_step(now, BUDGET);
+            assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0, "{case}");
+            assert_eq!(h.server_fast_ok(), fast, "{case}");
+        }
+    }
+}
+
+/// RFC 5681, section 4.2: at the latest 500 ms after the first segment that is not acknowledged.
+#[test]
+fn an_ack_that_waits_for_the_reader_is_due_with_the_first_segment() {
+    for (i, fast) in PATHS.into_iter().enumerate() {
+        for (j, adaptive) in [false, true].into_iter().enumerate() {
+            let case = format!("fast {fast}, adaptive {adaptive}");
+            let mut h = pair_on(fast, adaptive, 7620 + (2 * i + j) as u16);
+            small_unread(&mut h, b"first");
+            let due = h.server.next_deadline().unwrap();
+            assert!(due > h.now + us_to_ticks(&h.server, 3_000), "{case}");
+            for query in [b"second", b"third "] {
+                small_unread(&mut h, query);
+                assert_eq!(h.server.next_deadline(), Some(due), "{case}: a later segment moved the time");
+            }
+            h.server.drive_step(due - 1, BUDGET);
+            assert_eq!(sent_by_server(&h), [], "{case}");
+            h.server.drive_step(due, BUDGET);
+            h.server.drive_step(due, BUDGET);
+            assert_eq!(sent_by_server(&h).iter().map(|&(_, len)| len).collect::<Vec<_>>(), [0], "{case}");
+            h.client.drive_step(due, BUDGET);
+            assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0, "{case}");
+            assert_eq!(h.read_server_str(), b"firstsecondthird ");
+        }
+    }
+}
+
+/// How a connection that owes the ACK of one segment comes to the fast path.
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    /// The segment is unread, or was read before.
+    Unread,
+    Read,
+    /// The read that takes it brings the connection back.
+    WithTheRead,
+    /// An answer is in flight.
+    Flight,
+    /// The segment was read with an answer in flight, whose ACK arrives. The stack leaves this move to
+    /// us, and we make it with the next read.
+    AfterTheAck,
+}
+
+/// The first segment's time comes along, whoever kept it before: a second one that arrives just before
+/// it doesn't put it off.
+#[test]
+fn an_ack_owed_at_a_move_to_the_fast_path_stays_due_with_its_segment() {
+    let mut late = Vec::new();
+    for (i, way) in [Move::Unread, Move::Read, Move::WithTheRead, Move::Flight, Move::AfterTheAck].into_iter().enumerate() {
+        for (j, adaptive) in [false, true].into_iter().enumerate() {
+            let mut h = pair_on(false, adaptive, 7660 + (2 * i + j) as u16);
+            let core = h.server_core();
+            if matches!(way, Move::Flight | Move::AfterTheAck) {
+                let now = h.tick(1_000);
+                // Two segments, which the client acknowledges at once.
+                h.server.write_turn(h.s, &[7; 2_000], true, || now).unwrap();
+                h.server.drive_step(now, BUDGET);
+            }
+            let answer = std::mem::take(&mut *h.to_client.borrow_mut());
+            small_unread(&mut h, b"first ");
+            let delay = h.server.endpoint.fast_path_delayed_ack_us(core.index() as u32);
+            let due = h.now + us_to_ticks(&h.server, u64::from(delay));
+            // With a flight that is the probe's time.
+            assert!(h.server.next_deadline() == Some(due) || !answer.is_empty(), "{way:?}, adaptive {adaptive}");
+            if matches!(way, Move::Read | Move::AfterTheAck) {
+                assert_eq!(h.read_server_str(), b"first ");
+            }
+            h.server.endpoint.set_keepalive(core, None).unwrap();
+            match way {
+                Move::Unread | Move::Read | Move::Flight => h.server.maybe_graduate_fast_path(core),
+                Move::WithTheRead => assert_eq!(h.read_server_str(), b"first "),
+                Move::AfterTheAck => {
+                    h.to_client.borrow_mut().extend(answer);
+                    let now = h.tick(10);
+                    h.client.drive_step(now, BUDGET);
+                    h.server.drive_step(now, BUDGET);
+                }
+            }
+            assert!(h.now < due && sent_by_server(&h).is_empty(), "{way:?}, adaptive {adaptive}: nothing is due yet");
+            assert!(h.server_fast_ok() || matches!(way, Move::AfterTheAck), "{way:?}, adaptive {adaptive}: it is back");
+
+            h.now = due - 1;
+            h.client.write_turn(h.c, b"second", true, || due - 1).unwrap();
+            // The client may have sent the first one again.
+            let second = h.to_server.borrow_mut().pop_back().unwrap();
+            *h.to_server.borrow_mut() = [second].into();
+            h.server.drive_step(due - 1, BUDGET);
+            while sent_by_server(&h).is_empty() {
+                let now = h.server.next_deadline().expect("an ACK is owed").max(h.server.now);
+                h.server.drive_step(now, BUDGET);
+            }
+            if h.server.now > due {
+                late.push(format!("{way:?}, adaptive {adaptive}: {} us", h.server.now - due));
+            }
+            assert!(h.read_server_str().ends_with(b"second"));
+            assert!(h.server_fast_ok() || !matches!(way, Move::AfterTheAck), "{way:?}, adaptive {adaptive}: it is back");
+        }
+    }
+    assert!(late.is_empty(), "later than the first segment's time: {late:#?}");
+}
+
+/// RFC 5681, section 4.2: a sender whose path carries only small segments gets an ACK for every second
+/// one, too. Its window may be no larger than that.
+#[test]
+fn a_sender_of_small_full_sized_segments_is_acked_though_its_data_is_unread() {
+    for (i, fast) in PATHS.into_iter().enumerate() {
+        let small = |cfg: &mut NetworkConfig| cfg.tcp.connection.mss = 128;
+        let mut h = FastPathHarness::graduated(small, |_| {}, false, 7650 + i as u16);
+        let core = h.server_core();
+        // The general path measures the size.
+        h.server.endpoint.set_keepalive(core, Some(ntcp::KeepaliveConfig::default())).unwrap();
+        h.server.sync_fast_path_conn_to_cold(core);
+        let data = make_pattern(1_024, 7, 5);
+        let now = h.tick(1_000);
+        h.client.write_turn(h.c, &data, true, || now).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            h.step(1_000);
+            got.extend(h.read_server_str());
+        }
+        assert_eq!(got, data);
+        if fast {
+            h.server.endpoint.set_keepalive(core, None).unwrap();
+        }
+        for _ in 0..4 {
+            h.exchange_transparent_rpc(b"ping", b"pong");
+        }
+        assert_eq!(h.server_fast_ok(), fast);
+
+        small_unread(&mut h, &data[..256]);
+        assert_eq!(sent_by_server(&h).iter().map(|&(_, len)| len).collect::<Vec<_>>(), [0], "fast {fast}");
+        assert_eq!(h.read_server_str(), data[..256]);
+    }
+}
+
+/// The time of an ACK that an answer has carried is not that of the next one.
+#[test]
+fn after_an_answer_the_delay_starts_anew() {
+    for (i, fast) in PATHS.into_iter().enumerate() {
+        let mut h = pair_on(fast, false, 7640 + i as u16);
+        small_unread(&mut h, b"first ");
+        let due = h.server.next_deadline().unwrap();
+        small_unread(&mut h, b"second");
+        assert_eq!(h.read_server_str(), b"first second");
+        let now = h.now;
+        h.server.write_turn(h.s, b"answer", true, || now).unwrap();
+        h.server.drive_step(now, BUDGET);
+        h.client.drive_step(now, BUDGET);
+        assert_eq!(h.read_client_str(), b"answer");
+
+        small_unread(&mut h, b"third");
+        h.to_client.borrow_mut().clear();
+        h.server.drive_step(due, BUDGET);
+        assert_eq!(sent_by_server(&h).iter().filter(|&&(_, len)| len == 0).count(), 0, "fast {fast}: due with the first one");
+        let later = h.now + us_to_ticks(&h.server, DELACK_US);
+        assert!(later > due);
+        h.server.drive_step(later, BUDGET);
+        h.server.drive_step(later, BUDGET);
+        assert_eq!(sent_by_server(&h).iter().filter(|&&(_, len)| len == 0).count(), 1, "fast {fast}");
+    }
+}
+
+/// RFC 9293, section 3.8.6.3 (SHLD-19): at least every second full-sized segment. The limit stays that of
+/// a default segment when larger ones have been measured: the sender's may have become smaller since.
+#[test]
+fn more_than_a_default_segment_is_acked_though_unread() {
+    for (i, fast) in PATHS.into_iter().enumerate() {
+        for (j, (len, waits)) in [(268, true), (269, false), (1_400, false)].into_iter().enumerate() {
+            for measured in [false, true] {
+                let case = format!("fast {fast}, two segments of {len}, larger ones measured {measured}");
+                // The general path measures the size.
+                let mut h = pair_on(false, false, 7630 + (3 * i + j) as u16);
+                let core = h.server_core();
+                if measured {
+                    let full = make_pattern(8_000, 7, 5);
+                    let now = h.tick(1_000);
+                    h.client.write_turn(h.c, &full, true, || now).unwrap();
+                    let mut got = Vec::new();
+                    for _ in 0..8 {
+                        h.step(1_000);
+                        got.extend(h.read_server_str());
+                    }
+                    assert_eq!(got, full);
+                }
+                assert_eq!(h.server.endpoint.transport_info(core).unwrap().received_mss > 1_000, measured, "{case}");
+                if fast {
+                    h.server.endpoint.set_keepalive(core, None).unwrap();
+                }
+                for _ in 0..4 {
+                    h.exchange_transparent_rpc(b"ping", b"pong");
+                }
+                assert_eq!(h.server_fast_ok(), fast, "{case}");
+
+                let data = make_pattern(2 * len, 7, 3);
+                small_unread(&mut h, &data[..len]);
+                assert_eq!(sent_by_server(&h), [], "{case}");
+                small_unread(&mut h, &data[len..]);
+                assert_eq!(sent_by_server(&h).len(), usize::from(!waits), "{case}");
+                assert_eq!(h.read_server_str(), data);
+            }
+        }
+    }
+}
+
+/// The ACK for one segment, owed as the connection comes to the fast path, is due when it was, whatever
+/// arrives there: with a flight or without, and with that segment read or not.
+#[test]
+fn a_move_to_the_fast_path_keeps_the_first_segments_time() {
+    for (i, (read, flight)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+        let case = format!("first segment read {read}, flight {flight}");
+        let mut h = pair_on(false, false, 7660 + i as u16);
+        if flight {
+            let now = h.now;
+            h.server.write_turn(h.s, b"news", true, || now).unwrap();
+            h.server.drive_step(now, BUDGET);
+        }
+        small_unread(&mut h, b"first ");
+        h.to_client.borrow_mut().clear();
+        let due = h.server.next_deadline().unwrap();
+        if read {
+            assert_eq!(h.read_server_str(), b"first ");
+        }
+        let core = h.server_core();
+        h.server.endpoint.set_keepalive(core, None).unwrap();
+        h.server.maybe_graduate_fast_path(core);
+        assert!(h.server_fast_ok(), "{case}");
+
+        // `unread_request` lets 1 ms pass.
+        h.now = due - us_to_ticks(&h.server, 1_100);
+        small_unread(&mut h, b"second");
+        assert_eq!(sent_by_server(&h), [], "{case}");
+        assert_eq!(h.server.next_deadline(), Some(due), "{case}");
+        h.server.drive_step(due, BUDGET);
+        h.server.drive_step(due, BUDGET);
+        assert_eq!(sent_by_server(&h).iter().map(|&(_, len)| len).collect::<Vec<_>>(), [0], "{case}");
+    }
+}
+
+/// Two small segments in one burst. Without a delay, and with quick ACKs on, nothing waits for the reader.
+#[test]
+fn small_unread_segments_are_acked_at_once_without_a_delay_and_with_quick_acks() {
+    for (i, quick) in [false, true].into_iter().enumerate() {
+        let mut h = if quick {
+            let mut h = pair_on(true, true, 7670);
+            // Longer than the RTO: the receiver goes back to quick ACKs.
+            h.tick(3_000_000);
+            h
+        } else {
+            FastPathHarness::graduated(|_| {}, |cfg| cfg.tcp.connection.delayed_ack_us = 0, false, 7671)
+        };
+        let now = h.tick(1_000);
+        for query in [b"first ", b"second"] {
+            h.client.write_turn(h.c, query, true, || now).unwrap();
+        }
+        h.server.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+        assert!(h.server_fast_ok(), "case {i}");
+        let acks = sent_by_server(&h);
+        assert!(!acks.is_empty() && acks.iter().all(|&(_, len)| len == 0), "quick {quick}: {acks:?}");
+        h.client.drive_step(now, BUDGET);
+        assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0, "quick {quick}");
+    }
+}
+
+/// The read that takes the last octet asks for the ACK also if it takes frames: from the small slot, from
+/// the queue, and of a connection that came to the fast path with both segments unread.
+#[test]
+fn a_frame_read_that_takes_the_last_small_segment_asks_for_the_ack() {
+    for (i, (len, moved)) in [(20, false), (200, false), (20, true)].into_iter().enumerate() {
+        let case = format!("two segments of {len}, unread before the move {moved}");
+        let mut h = pair_on(!moved, false, 7680 + i as u16);
+        let data = make_pattern(2 * len, 7, 3);
+        small_unread(&mut h, &data[..len]);
+        small_unread(&mut h, &data[len..]);
+        if moved {
+            let core = h.server_core();
+            h.server.endpoint.set_keepalive(core, None).unwrap();
+            h.server.maybe_graduate_fast_path(core);
+        }
+        assert!(h.server_fast_ok(), "{case}");
+        assert_eq!(sent_by_server(&h), [], "{case}");
+        assert_eq!(read_all_frames(&mut h.server, h.s), data, "{case}");
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(sent_by_server(&h).iter().map(|&(_, len)| len).collect::<Vec<_>>(), [0], "{case}");
+    }
+}
+
+/// A FIN behind segments whose ACK waits for their reader is answered at once.
+#[test]
+fn a_fin_does_not_wait_for_the_reader_of_small_segments() {
+    for (i, fast) in PATHS.into_iter().enumerate() {
+        for (j, adaptive) in [false, true].into_iter().enumerate() {
+            let case = format!("fast {fast}, adaptive {adaptive}");
+            let mut h = pair_on(fast, adaptive, 7690 + (2 * i + j) as u16);
+            small_unread(&mut h, b"first ");
+            small_unread(&mut h, b"second");
+            assert_eq!(sent_by_server(&h), [], "{case}");
+            h.client.shutdown_write(h.c).unwrap();
+            let now = h.now;
+            h.client.drive_step(now, BUDGET);
+            h.server.drive_step(now, BUDGET);
+            h.server.drive_step(now, BUDGET);
+            assert_eq!(sent_by_server(&h).iter().map(|&(_, len)| len).collect::<Vec<_>>(), [0], "{case}");
+            assert_eq!(h.read_server_str(), b"first second", "{case}");
+        }
+    }
 }

@@ -9676,14 +9676,7 @@ impl Endpoint {
             };
             let suppress_fast_path = (self.fast_path_active != 0
                 && self.hot_fast_path[index].fast_ok()
-                && {
-                    let hot = self.hot_fast_path[index];
-                    let meta = &self.fast_path_cold_meta[index];
-                    (hot.hot_flags & crate::FAST_PATH_FLAG_ACK_PENDING) == 0
-                        || hot.has_flight()
-                        || meta.rx_wrap_hi != 0
-                        || hot.rcv_nxt != meta.enter_rcv_nxt
-                })
+                && (self.hot_fast_path[index].has_flight() || !self.fast_path_owes_since_entry(index)))
                 || (self.fast_path_sync_pending != 0
                     && self.fast_path_cold_meta.get(index).is_some_and(|m| m.sync_pending));
             if suppress_fast_path {

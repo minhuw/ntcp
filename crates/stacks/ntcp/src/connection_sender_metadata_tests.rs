@@ -109,6 +109,8 @@ fn sender_metadata_backing_growth_oom_preservation_and_usage() {
         && used < limit + 1 + crate::rack::ENTRY_BYTES && a.rack.capacity() < crate::rack::SplitBound::entries(limit) / 4 && meta_b(&a) < 64 * 1024
         && a.check_write_admission(None, TxTimestampRequest::default()) == Err(Error::WouldBlock));
     let ack = a.snd_nxt; for bytes in &segs { b.input(150, &wire::parse(ip(a.tuple()), bytes).unwrap()).unwrap(); }
+    // The ACK for the last of these small segments waits for the read that takes them all.
+    while b.read(&mut [0; 2048]).is_ok_and(|n| n != 0) {}
     a.take_events(); while let Some(n) = b.transmit(150, &mut out).unwrap() { a.input(200, &wire::parse(ip(b.tuple()), &out[..n]).unwrap()).unwrap(); }
     assert!(a.snd_una == ack && usage(&a) == 0 && a.take_events().writable); let charged = meta_b(&a);
     let n = crate::allocation_tests::fail_after(0, || { assert_eq!(a.write(&[6; 1000]), Ok(1000)); a.transmit(200, &mut out) }).unwrap().unwrap();

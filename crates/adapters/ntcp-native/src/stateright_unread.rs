@@ -80,7 +80,7 @@ const ACTIONS: [Action; 21] = [
 /// What later steps depend on at one end, as far as it can be seen from here. Of the stack's
 /// connection that is `TransportInfo` and, while the fast path has it, the hot entry.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-struct Side {
+pub(crate) struct Side {
     hot: Option<String>,
     transport: Option<String>,
     facts: Vec<(&'static str, u64)>,
@@ -88,7 +88,7 @@ struct Side {
     frames: Vec<usize>,
 }
 
-fn side(net: &Network<TestIo>, id: ConnId, core: ntcp::ConnectionId, now: u64) -> Side {
+pub(crate) fn side(net: &Network<TestIo>, id: ConnId, core: ntcp::ConnectionId, now: u64) -> Side {
     let (endpoint, slot) = (&net.endpoint, core.index() as u32);
     let fast_path = net.fast_path.as_ref().unwrap();
     let due = |at: Option<ntcp::Instant>| at.map_or(u64::MAX, |at| at.saturating_sub(now));
@@ -110,6 +110,7 @@ fn side(net: &Network<TestIo>, id: ConnId, core: ntcp::ConnectionId, now: u64) -
         ("reassembly", due(net.host.next_reassembly_deadline())),
         ("ACKs to send", fast_path.pending_imm_acks.len() as u64),
         ("long read", u64::from(queue.long_read)),
+        ("ack waits", u64::from(queue.ack_waits)),
         ("connections with unread data", fast_path.pending_fast_rx_count as u64),
         ("unread truesize", u64::from(queue.truesize)),
         ("small unread", if small.is_active() { small.len() as u64 } else { 0 }),

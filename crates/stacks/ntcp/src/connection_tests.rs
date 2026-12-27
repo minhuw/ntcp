@@ -8900,6 +8900,31 @@ fn ecn_reordered_cwr_cannot_clear_newer_ce() {
     let mut old = seg_a(&pkts[1]); old.header.flags |= CWR; b.input(40, &old).unwrap();
     assert!(b.ecn_echo && tx(&mut b, 40).flags() & ECE != 0);
 }
+/// As in Linux's `tcp_ecn_accept_cwr`: a sender that has cut its window may have no more than one packet
+/// out, so its data does not wait for the application or the delay.
+#[test]
+fn data_with_cwr_is_acked_at_once() {
+    for (flags, second, acked) in [(ACK | PSH, &[1; 20][..], false), (ACK | PSH | CWR, &[1; 20], true), (ACK | CWR, b"", false)] {
+        for unread_first in [false, true] {
+            let (_, mut b) = pair(config(1024, 64), 100);
+            assert!(b.classic_ecn_feedback());
+            let ack = b.snd_nxt;
+            if unread_first {
+                let seq = b.receive.next();
+                inject(&mut b, 40, seq, ack, ACK | PSH, 1024, &[1; 20]);
+                no_tx(&mut b, 40);
+            }
+            let seq = b.receive.next();
+            inject(&mut b, 50, seq, ack, flags, 1024, second);
+            assert_eq!(b.ack_pending, acked, "flags {flags:#x}, {} octets, one unread before {unread_first}", second.len());
+            if acked {
+                tx(&mut b, 50);
+                assert_eq!(b.last_ack_sent, b.receive.next());
+            }
+            no_tx(&mut b, 50);
+        }
+    }
+}
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.2
 //= type=test

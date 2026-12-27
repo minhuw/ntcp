@@ -10080,6 +10080,11 @@ impl Connection {
         if self.ack_pending && self.ack_deadline.is_none() {
             return false;
         }
+        // The ACK for several segments waited for this read, which took the last octet.
+        if self.unacked_segments >= 2 && self.receive_used == 0 {
+            self.immediate_ack();
+            return true;
+        }
         let old = self.receive_window();
         if old > self.read_window_cutoff {
             return false;
@@ -10096,6 +10101,31 @@ impl Connection {
             return true;
         }
         false
+    }
+
+    /// Whether the ACK for `unacked` octets, which came in more than one segment, may wait until the
+    /// application has read them. As in Linux's `__tcp_ack_snd_check` not if they are more than one
+    /// full-sized segment of this sender, or if quick ACKs are on. A size above the default MSS counts
+    /// as that: the fast path does not measure, so the sender's may have become smaller.
+    /// Hence one difference from Linux: from a sender whose full segments have no more than half of
+    /// that, two of them wait, too, unless the general path has measured their size.
+    //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6.3
+    //= reason=Small segments do not count as full-sized; the delayed ACK's time runs from the first of them.
+    //# An ACK SHOULD be generated for at
+    //# least every second full-sized segment or 2*RMSS bytes of new data
+    pub(crate) fn ack_waits_for_reader(&self, unacked: u32) -> bool {
+        let offer = self.receive_mss();
+        unacked <= u32::from(self.received_mss.value(offer).min(crate::receive_metadata::ReceiveMss::start(offer)))
+            && self.config.delayed_ack_us != 0
+            && !(self.config.adaptive_ack && self.ack_quick != 0 && !self.ack_interactive)
+    }
+
+    /// Whether the ACK owed for several segments waits for the application, which has unread data. No peer
+    /// could tell if the two conditions on that were missing: a segment that asks is unread itself, data
+    /// resets a connection that is shut for reading (RFC 9293, SHLD-3), and a move to the fast path, which
+    /// asks as well, keeps the ACK's time.
+    fn several_wait_for_reader(&self) -> bool {
+        self.receive_used != 0 && !self.read_closed && self.ack_waits_for_reader(self.unacked_bytes)
     }
 
     /// The part of the receive side a fast connection's reads and segments ask for.
@@ -11153,7 +11183,7 @@ impl Connection {
             .unacked_segments
             .saturating_add(run_segs.min(usize::from(u8::MAX)) as u8);
         if outcome.new_bytes as u32 >= window
-            || self.unacked_segments >= 2
+            || (self.unacked_segments >= 2 && !self.several_wait_for_reader())
             || self.unacked_bytes >= 2 * u32::from(offer)
             || self.config.delayed_ack_us == 0
             || (self.config.adaptive_ack && self.ack_quick != 0 && !self.ack_interactive)
@@ -12945,6 +12975,11 @@ impl Connection {
                 {
                     self.ecn_echo = false;
                     self.cold.ecn_ce_end = None;
+                }
+                // The sender has cut its window, perhaps to one packet, so this one can't wait for its
+                // reader or the delay (Linux: `tcp_ecn_accept_cwr`).
+                if !IN_ORDER && h.flags & CWR != 0 && !segment.payload.is_empty() {
+                    self.immediate_ack();
                 }
                 //= https://www.rfc-editor.org/rfc/rfc3168#section-6.1.6
                 //= reason=Validated exact-sequence zero-window ACK probes latch CE and return ECE without admitting payload or granting receive credit; boundary tests assert invalid sequence/ACK rejection, ECN-off, failed output and unchanged receive stream. Sender probes remain Not-ECT without CWR.
@@ -16336,7 +16371,7 @@ impl Connection {
                     || flags & FIN != 0 && !fin_awaits_reply)
                 || !outcome.advanced
                 || window_empty
-                || self.unacked_segments >= 2
+                || (self.unacked_segments >= 2 && (outcome.fin || !self.several_wait_for_reader()))
                 || self.unacked_bytes >= 2 * u32::from(rmss)
                 || self.delayed_ack_disabled()
                 || (adaptive_ack && self.ack_quick != 0 && !self.ack_interactive)
@@ -22231,7 +22266,9 @@ impl Connection {
             || self.tx_timestamps_active()
             || self.has_rx_timestamps
             || self.timestamp_ambiguous
-            || self.unacked_segments > 1
+            // The adapter that hears of unread data also keeps an ACK that waits for its reader.
+            || (self.unacked_segments > 1
+                && !(allow_live_flights && self.timestamps && !self.ack_pending && self.several_wait_for_reader()))
             || (self.ack_pending
                 && (!defer_pending_ack
                     || self.config.delayed_ack_us == 0
@@ -22452,6 +22489,11 @@ impl Connection {
         .err()
     }
 
+    /// Whether something that arrived has not been acknowledged, or an ACK is due for another reason.
+    pub(crate) fn owes_ack(&self) -> bool {
+        self.ack_pending || self.ack_deadline.is_some() || self.last_ack_sent != self.receive.next()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fast_path_candidate(
         &self,
@@ -22560,8 +22602,7 @@ impl Connection {
                 hot_flags |= FAST_PATH_FLAG_ATO_AT_FLOOR;
             }
         }
-        if self.ack_pending || self.ack_deadline.is_some() || self.last_ack_sent != self.receive.next()
-        {
+        if self.owes_ack() {
             hot_flags |= FAST_PATH_FLAG_ACK_PENDING | FAST_PATH_FLAG_RX_TIME_IN_META;
             if self.last_ack_sent != self.receive.next() {
                 hot_flags |= FAST_PATH_FLAG_ACK_DELAYED;

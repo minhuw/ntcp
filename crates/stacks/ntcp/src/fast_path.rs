@@ -2264,12 +2264,16 @@ impl Endpoint {
         } else if cand.needs_cc_active {
             hot.tx_slot = PIPE_SLOT_CC_ACTIVE | wnd_rem_bit;
         }
+        let several_owed = cand.unacked_rx_segs > 1;
+        if several_owed {
+            hot.tx_slot = PIPE_SLOT_MULTI_RX | if hot.tx_slot == FAST_PATH_NONE_U16 { 0 } else { hot.tx_slot };
+        }
 
         if self.slots[idx].as_ref().is_some_and(|s| s.connection.pmtud_active()) { self.fast_path_has_pmtud = true; }
         if cand.pacing.is_some() { self.fast_path_has_pacing = true; }
         self.fast_path_update_strict_ts_budget(hot.hot_flags, cand.ts_tick_bytes);
         self.fast_path_set_meta_egress(idx, neigh_id, path_mtu_payload);
-        self.fast_path_init_cold_meta(idx, &hot, &cand, effective_now, init_ack_progress, count != 0 || cand.needs_cc_active);
+        self.fast_path_init_cold_meta(idx, &hot, &cand, effective_now, init_ack_progress, count != 0 || cand.needs_cc_active || several_owed);
 
         let meta = &mut self.fast_path_cold_meta[idx];
         let base_ip = 20u16.saturating_add(u16::from(fast_tcp_hdr_len(hot.hot_flags)));
@@ -2704,12 +2708,46 @@ impl Endpoint {
         self.fast_path_delayed_ack_ticks_slow(slot)
     }
 
+    /// The octets of the segments that `slot` owes one ACK for, if they are more than one. Without
+    /// timestamps nothing keeps the first one's length.
+    fn fast_path_owed_for_several(&self, slot: u32) -> Option<u32> {
+        let hot = self.hot_fast_path.get(slot as usize).filter(|h| h.fast_ok())?;
+        let meta = &self.fast_path_cold_meta[slot as usize];
+        let flags = FAST_PATH_FLAG_ACK_PENDING | FAST_PATH_FLAG_TIMESTAMPS;
+        (hot.hot_flags & flags == flags && pipe_slot_multi_rx(hot) && meta.unacked_rx_segs >= 2)
+            .then_some(meta.unacked_rx_bytes)
+    }
+
+    /// Whether the ACK that `slot` owes for several segments may wait for the application, which has
+    /// data of them unread. An answer then carries it, or `fast_path_read_calls_for_ack` tells when
+    /// it is due, or its delay runs out.
+    pub fn fast_path_ack_waits_for_reader(&self, slot: u32) -> bool {
+        let connection = |s: &crate::endpoint::Slot, unacked| s.connection.ack_waits_for_reader(unacked);
+        self.fast_path_owed_for_several(slot)
+            .zip(self.slots[slot as usize].as_ref())
+            .is_some_and(|(unacked, s)| connection(s, unacked))
+    }
+
+    /// Whether the application, which has just read all there was, is to be followed by an ACK if it
+    /// does not answer: more than one segment waits for it, as in Linux's `__tcp_cleanup_rbuf`.
+    pub fn fast_path_read_calls_for_ack(&self, slot: u32) -> bool {
+        self.fast_path_owed_for_several(slot).is_some()
+    }
+
+    /// Whether the ACK that a fast connection owes is the one that it already owed as it came there.
+    pub(crate) fn fast_path_owes_since_entry(&self, idx: usize) -> bool {
+        let (hot, meta) = (&self.hot_fast_path[idx], &self.fast_path_cold_meta[idx]);
+        hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING != 0 && hot.rcv_nxt == meta.enter_rcv_nxt && meta.rx_wrap_hi == 0
+    }
+
     /// When the ACK is due that a connection already owed as it came to the fast path. None if it
-    /// owes none.
+    /// owes none, or another one. The adapter has to ask as soon as the connection is there, and to
+    /// keep the time: with the next segment or flight the stack drops it.
     pub fn fast_path_owed_ack_deadline(&self, slot: u32) -> Option<Instant> {
-        let owes = self.hot_fast_path[slot as usize].hot_flags & FAST_PATH_FLAG_ACK_PENDING != 0;
-        let connection = &self.slots[slot as usize].as_ref()?.connection;
-        owes.then(|| connection.fast_path_ack_deadline().unwrap_or(self.now))
+        let idx = slot as usize;
+        let connection = &self.slots[idx].as_ref()?.connection;
+        (self.hot_fast_path[idx].fast_ok() && self.fast_path_owes_since_entry(idx))
+            .then(|| connection.fast_path_ack_deadline().unwrap_or(self.now))
     }
 
     #[inline]
@@ -4145,9 +4183,12 @@ impl Endpoint {
     pub(crate) fn fast_path_try_arm_slot_if_armed(&mut self, index: usize, from_read: bool) {
         if self.fast_path_cold_meta[index].neigh_id.is_some()
             && !self.hot_fast_path[index].fast_ok()
-            // With unread data only the adapter may, which has to know of it.
-            && self.slots.get(index).and_then(Option::as_ref)
-                .is_some_and(|s| s.connection.fast_path_zero_flight_idle() && s.connection.fast_path_unread() == 0)
+            // Only the adapter may bring back unread data. If an ACK is owed, the stack may bring
+            // the connection back only at the end of a read so the adapter can take over its deadline.
+            && self.slots.get(index).and_then(Option::as_ref).is_some_and(|s| {
+                let c = &s.connection;
+                c.fast_path_zero_flight_idle() && c.fast_path_unread() == 0 && (from_read || !c.owes_ack())
+            })
         {
             self.fast_path_try_arm_slot_inner(index, from_read, true);
         }

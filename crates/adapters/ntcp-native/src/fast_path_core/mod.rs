@@ -331,6 +331,9 @@ pub(crate) struct PendingFastRx {
     /// The connection's next read goes the long way, for what only a few reads have to look at (see
     /// `FastPathState::mark_long_read`).
     pub(crate) long_read: bool,
+    /// An ACK for several small segments waits for the application to read them. The read that takes
+    /// the last octet asks for it.
+    pub(crate) ack_waits: bool,
 }
 
 impl PendingFastRx {

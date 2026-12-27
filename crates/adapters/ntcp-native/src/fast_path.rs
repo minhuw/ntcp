@@ -2234,6 +2234,7 @@ impl FastPathState {
             self.small_rx_pool.push(pslot);
         }
         let _ = self.pending_fast_rx[conn_slot].clear();
+        self.pending_fast_rx[conn_slot].ack_waits = false;
         self.clear_long_read(conn_slot);
         if was_active {
             self.pending_fast_rx_count -= 1;
@@ -4411,7 +4412,17 @@ impl<P: PacketIo> Network<P> {
         let fast_path = self.fast_path.as_deref_mut().unwrap();
         fast_path.conn_egress_epoch[idx] = fast_path.egress_epoch;
         self.refresh_fast_path_send_cap(core);
+        self.take_over_owed_ack(core.index() as u32);
         Some(neigh_id)
+    }
+
+    /// If `core_slot` has come to the fast path and owes the ACK that it owed before, that is ours from
+    /// here on, like every one of a fast connection, and still due when it was: with the first segment
+    /// it is for.
+    fn take_over_owed_ack(&mut self, core_slot: u32) {
+        if let Some(due_at) = self.endpoint.fast_path_owed_ack_deadline(core_slot) {
+            self.fast_path.as_deref_mut().unwrap().arm_delack(core_slot, due_at);
+        }
     }
 
     /// Prepare/graduate an established TCP-eligible connection onto `FAST_PATH_OK`.
@@ -4465,6 +4476,8 @@ impl<P: PacketIo> Network<P> {
             if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_ACTIVE {
                 self.set_fast_path_active(true);
             }
+            // The stack may have brought it back itself, at the end of a read.
+            self.take_over_owed_ack(core_slot);
             if self.fast_path.as_ref().unwrap().conn_flow_mark[idx] == 0
                 && (self.fast_path.as_ref().unwrap().conn_fast_path_flags[idx] & FAST_PATH_CONN_FLOW_MARK_TRIED) == 0
             {
@@ -4865,18 +4878,13 @@ impl<P: PacketIo> Network<P> {
         if graduated {
             self.set_fast_path_active(true);
             self.maybe_install_fast_path_flow_mark(core, core_slot);
-            // The stack leaves the timers of a connection with a flight to us, so an ACK that it
-            // delayed is ours, too, and still due when it was.
-            if count_opt.is_some_and(|flights| flights != 0)
-                && let Some(due_at) = self.endpoint.fast_path_owed_ack_deadline(core_slot)
-            {
-                self.fast_path.as_deref_mut().unwrap().arm_delack(core_slot, due_at);
-            }
+            self.take_over_owed_ack(core_slot);
             if self.endpoint.fast_path_unread(core_slot) != 0 {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
                 let conn_slot = fast_path.core_to_native[idx].conn_slot as usize;
                 debug_assert!(!fast_path.conn_has_pending_rx(conn_slot), "maybe_graduate_fast_path refuses this");
                 fast_path.mark_long_read(conn_slot);
+                fast_path.pending_fast_rx[conn_slot].ack_waits = self.endpoint.fast_path_read_calls_for_ack(core_slot);
             }
         } else {
             self.disarm_unused_egress_if_inactive(core, idx);
@@ -5260,18 +5268,24 @@ impl<P: PacketIo> Network<P> {
                 );
                 fast_path.small_rx[conn_slot] = SmallRxEntry::default();
                 fast_path.small_rx_pool.push(small.pool_slot);
-                if fast_path.pending_fast_rx[conn_slot].is_empty() {
-                    fast_path.pending_fast_rx_count -= 1;
-                }
+                let queue = &fast_path.pending_fast_rx[conn_slot];
+                let (last, ack_waits) = (queue.is_empty(), queue.ack_waits);
+                fast_path.pending_fast_rx_count -= usize::from(last);
                 meta.read_cursor_delta += frame.len() as u64;
+                if last && ack_waits {
+                    self.ack_after_read(conn_slot);
+                }
                 self.clear_empty_reader_slot(conn_slot);
                 return Ok(Some(frame));
             }
             if let Some(frame) = fast_path.pending_fast_rx[conn_slot].pop_front() {
-                if fast_path.pending_fast_rx[conn_slot].is_empty() {
-                    fast_path.pending_fast_rx_count -= 1;
-                }
+                let queue = &fast_path.pending_fast_rx[conn_slot];
+                let (last, ack_waits) = (queue.is_empty(), queue.ack_waits);
+                fast_path.pending_fast_rx_count -= usize::from(last);
                 meta.read_cursor_delta += frame.len() as u64;
+                if last && ack_waits {
+                    self.ack_after_read(conn_slot);
+                }
                 self.clear_empty_reader_slot(conn_slot);
                 return Ok(Some(frame));
             }
@@ -5310,6 +5324,9 @@ impl<P: PacketIo> Network<P> {
             frame = self.take_fast_path_rx_frame(conn_slot, generation)?;
         }
         self.finish_long_read(conn_slot, generation);
+        if frame.is_some() {
+            self.ack_after_marked_read(conn_slot);
+        }
         Ok(frame)
     }
 
@@ -5327,7 +5344,17 @@ impl<P: PacketIo> Network<P> {
         if self.has_pending_fast_rx_slot(conn_slot) {
             self.fast_path.as_deref_mut().unwrap().mark_long_read(conn_slot);
         }
+        if read.is_some() {
+            self.ack_after_marked_read(conn_slot);
+        }
         read
+    }
+
+    /// `ack_after_read` for a read that took something, if that was the last octet here and in the stack.
+    fn ack_after_marked_read(&mut self, conn_slot: usize) {
+        if self.fast_path.as_deref().unwrap().pending_fast_rx[conn_slot].ack_waits && !self.has_pending_fast_rx_slot(conn_slot) {
+            self.ack_after_read(conn_slot);
+        }
     }
 
     #[cold]
@@ -5346,6 +5373,9 @@ impl<P: PacketIo> Network<P> {
             copied += self.try_read_fast_rx_slot(conn_slot, generation, &mut out[copied..]).unwrap_or(0);
         }
         self.finish_long_read(conn_slot, generation);
+        if copied != 0 {
+            self.ack_after_marked_read(conn_slot);
+        }
         (copied != 0).then_some(copied)
     }
 
@@ -5408,9 +5438,6 @@ impl<P: PacketIo> Network<P> {
     ) {
         let frame_payload_off = FAST_PATH_ETH_IPV4_LEN + usize::from(payload_offset);
         debug_assert!(frame_payload_off + usize::from(payload_len) <= usize::from(slot.len));
-        if fp.delack_ring.live_count() != 0 {
-            fp.clear_delack_slot(core_slot);
-        }
         fp.fast_rx_slots[conn_slot] = FastRxSlot {
             payload_ptr: slot.data.wrapping_add(frame_payload_off),
             generation,
@@ -6120,7 +6147,11 @@ impl<P: PacketIo> Network<P> {
                     fast_path.small_rx[conn_slot] = SmallRxEntry::default();
                     fast_path.small_rx_pool.push(small.pool_slot);
                     fast_path.pending_fast_rx_count -= 1 + usize::from(core::mem::take(&mut queue.long_read));
+                    let ack_waits = queue.ack_waits;
                     meta.read_cursor_delta += avail as u64;
+                    if ack_waits {
+                        self.ack_after_read(conn_slot);
+                    }
                     if let Some(conn) = self.connections[conn_slot].value.as_mut() {
                         conn.pending_events &= !READABLE;
                     }
@@ -6320,6 +6351,9 @@ impl<P: PacketIo> Network<P> {
                     && fast_path.fast_rx_slots[conn_slot].generation == generation);
             if !still_unread {
                 fast_path.clear_long_read(conn_slot);
+                if fast_path.pending_fast_rx[conn_slot].ack_waits {
+                    self.ack_after_read(conn_slot);
+                }
             }
             still_unread
         };
@@ -7553,7 +7587,11 @@ impl<P: PacketIo> Network<P> {
             // left, the usual paths queue immediate ACKs and arm delayed ones. A reply that
             // actually leaves clears the debt before either can send a second ACK.
             if unreplied != 0 {
-                let imm_mask = unreplied & burst_imm_mask;
+                let mut imm_mask = unreplied & burst_imm_mask;
+                if imm_mask != 0 {
+                    core::hint::cold_path();
+                    imm_mask &= !self.burst_acks_that_wait_for_readers(imm_mask);
+                }
                 let delack_mask = unreplied & !imm_mask;
                 if imm_mask != 0 {
                     core::hint::cold_path();
@@ -7581,6 +7619,49 @@ impl<P: PacketIo> Network<P> {
             self.io.release_rx_burst(rem_burst_len);
         }
         Ok(subs)
+    }
+
+    /// Those connections of the burst, among `mask`, whose ACK waits for the application to read what
+    /// it has unread here, and marks them for that read.
+    #[cold]
+    #[inline(never)]
+    fn burst_acks_that_wait_for_readers(&mut self, mask: u64) -> u64 {
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        let (mut left, mut waiting) = (mask, 0u64);
+        while left != 0 {
+            let idx = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let ActiveFastRx { conn_slot, core_slot } = fast_path.active_fast_rx[idx];
+            if fast_path.conn_has_pending_rx(conn_slot as usize)
+                && self.endpoint.fast_path_ack_waits_for_reader(core_slot)
+            {
+                fast_path.pending_fast_rx[conn_slot as usize].ack_waits = true;
+                waiting |= 1u64 << idx;
+            }
+        }
+        waiting
+    }
+
+    /// Those of `mask` whose ACK would not wait even if the application left the burst unread.
+    #[cold]
+    #[inline(never)]
+    fn burst_acks_that_do_not_wait(&self, mask: u64) -> u64 {
+        let active = &self.fast_path.as_deref().unwrap().active_fast_rx;
+        let waits = |idx: &u32| self.endpoint.fast_path_ack_waits_for_reader(active[*idx as usize].core_slot);
+        (0..u64::BITS).filter(|idx| mask >> idx & 1 != 0 && !waits(idx)).fold(0, |m, idx| m | 1 << idx)
+    }
+
+    /// The application has read all that `conn_slot` held, for which an ACK waited. It goes out with
+    /// the next drive unless an answer carries it before.
+    #[cold]
+    #[inline(never)]
+    fn ack_after_read(&mut self, conn_slot: usize) {
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        fast_path.pending_fast_rx[conn_slot].ack_waits = false;
+        let core_slot = fast_path.native_to_core[conn_slot].core_slot;
+        if self.endpoint.fast_path_read_calls_for_ack(core_slot) {
+            queue_fast_ack(&mut fast_path.pending_imm_acks, core_slot);
+        }
     }
 
     /// Emit up to `max_tx` immediate fast-path pure ACKs (RFC 5681 §4.2) for
@@ -7857,10 +7938,9 @@ impl<P: PacketIo> Network<P> {
                         && let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot)
                         && (hot.fast_ok() || self.endpoint.fast_path_slot_sync_pending(core_slot))
                     {
-                        let prev_dslot = conn_delack_slot[core_slot as usize];
-                        if prev_dslot != FAST_PATH_NONE_U16 {
-                            conn_delack_slot[core_slot as usize] = FAST_PATH_NONE_U16;
-                            ring.retire(prev_dslot);
+                        // An ACK that is owed for an earlier burst, too, is due when it was.
+                        if conn_delack_slot[core_slot as usize] != FAST_PATH_NONE_U16 {
+                            continue;
                         }
                         let delay_ticks = self
                             .endpoint
@@ -8077,19 +8157,18 @@ impl<P: PacketIo> Network<P> {
             // Emit immediate pure ACKs (RFC 5681 §4.2 / delayed_ack_us == 0)
             // inline on Synchronous backends, and defer on async backends
             // (`NextPoll` / `Counter`) so replies written in the same poll turn
-            // piggyback the ACK for free (`#327` §1(a) / `#328` §1.2).
+            // piggyback the ACK for free (`#327` §1(a) / `#328` §1.2). One that waits for the
+            // application, which has read nothing of the burst yet, stays for the next drive, too.
             if self.tx_completion == ntcp_io::TxCompletion::Synchronous {
-                let imm_mask = {
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    let m = fast_path.burst_immediate_ack_mask;
-                    if m != 0 {
-                        fast_path.burst_immediate_ack_mask = 0;
-                        fast_path.burst_replied_mask |= m;
-                    }
-                    m
-                };
+                let mut imm_mask = self.fast_path.as_ref().unwrap().burst_immediate_ack_mask;
                 if imm_mask != 0 {
                     core::hint::cold_path();
+                    imm_mask = self.burst_acks_that_do_not_wait(imm_mask);
+                    let fast_path = self.fast_path.as_deref_mut().unwrap();
+                    fast_path.burst_immediate_ack_mask &= !imm_mask;
+                    fast_path.burst_replied_mask |= imm_mask;
+                }
+                if imm_mask != 0 {
                     let tx_before = self.counters.transmitted;
                     let emitted = self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx_budget)?;
                     if emitted != 0 {
@@ -8098,7 +8177,8 @@ impl<P: PacketIo> Network<P> {
                     fast_tx_segs += (self.counters.transmitted - tx_before) as usize;
                     fast_tx_subs += emitted;
                 }
-            } else if self
+            }
+            if self
                 .fast_path
                 .as_ref()
                 .is_some_and(|r| (r.burst_immediate_ack_mask & !r.burst_replied_mask) != 0)
@@ -10983,7 +11063,7 @@ mod tests {
             h.server.drive_step(h.now, BUDGET);
             assert_eq!(h.server.fast_path.as_ref().unwrap().conn_pending_rx_segs(h.s.slot()), 2);
             assert_eq!(h.server.fast_path.as_ref().unwrap().conn_pending_rx_bytes(h.s.slot()), 200);
-            assert_eq!(h.server.fast_path_stats().fast_immediate_acks, imm0 + 1);
+            assert_eq!(h.server.fast_path_stats().fast_immediate_acks, imm0, "the ACK waits for the reads");
             let (mut b150, mut b120, mut b64) = ([0u8; 150], [0u8; 120], [0u8; 64]);
             assert_eq!(h.server.try_read_len(h.s, &mut b150).unwrap(), 150);
             assert_eq!(h.server.try_read_len(h.s, &mut b120).unwrap(), 120);
@@ -10992,6 +11072,8 @@ mod tests {
             assert_eq!([&b150[..], &b120[..], &b64[..30]].concat(), expected);
             assert!(h.server_fast_ok());
             let now = h.tick(500);
+            h.server.drive_step(now, BUDGET);
+            assert_eq!(h.server.fast_path_stats().fast_immediate_acks, imm0 + 1);
             h.client.drive_step(now, BUDGET);
             assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
 
@@ -11717,6 +11799,8 @@ mod tests {
         let now = h.tick(100);
         h.server.drive_step(now, BUDGET);
         assert_eq!(h.read_server_str(), b"pip1pip2");
+        // The read asked for the ACK of both, which leaves before the reply.
+        h.server.drive_step(now, BUDGET);
         h.server.write_turn(h.s, b"done", true, || now).unwrap();
         let now = h.tick(100);
         h.client.drive_step(now, BUDGET);
@@ -13925,8 +14009,8 @@ mod tests {
             for use_reject in [false, true] {
                 let mut h2 = FastPathHarness::graduated(|_| {}, |_| {}, false, 7052 + u16::from(use_reject));
                 h2.to_client.borrow_mut().clear();
-                h2.client.write_turn(h2.c, b"seg-one", true, || h2.now).unwrap();
-                h2.client.write_turn(h2.c, b"seg-two", true, || h2.now).unwrap();
+                // Too much for an ACK that waits for the application.
+                for _ in 0..2 { h2.client.write_turn(h2.c, &[0x5e; 300], true, || h2.now).unwrap(); }
                 if use_reject {
                     h2.server_stats.fast_path_tx_reject_remaining.set(1);
                 } else {
