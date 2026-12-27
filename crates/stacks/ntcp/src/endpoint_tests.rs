@@ -1997,7 +1997,15 @@ fn readable_bytes_and_application_timeout_controls() {
     let (mut a, mut b, _, client, server) = est(); a.set_application_timeout(client, Some(1_000)).unwrap(); a.shutdown(client).unwrap(); pump(&mut a, &mut b, 0);
     assert_eq!(a.state(client), Ok(State::FinWait2)); a.on_timeout(2_000, 64).unwrap(); assert_eq!(a.state(client), Ok(State::FinWait2));
     b.write(server, b"reply").unwrap(); pump(&mut a, &mut b, 2_000); read_eq(&mut a, client, b"reply");
-    a.on_timeout(2_000 + config().connection.user_timeout_us, 64).unwrap(); assert_eq!(a.close_reason(client), Ok(Some(CloseReason::TimedOut)));
+    let bound = config().connection.user_timeout_us;
+    let closed_at = 2_000 + bound;
+    a.on_timeout(closed_at, 64).unwrap();
+    assert_eq!((a.state(client), a.close_reason(client)), (Ok(State::FinWait2), Ok(None)));
+    a.close(client).unwrap();
+    a.on_timeout(closed_at + bound - 1, 64).unwrap();
+    assert_eq!(a.state(client), Ok(State::FinWait2));
+    a.on_timeout(closed_at + bound, 64).unwrap();
+    assert_eq!(a.close_reason(client), Ok(Some(CloseReason::TimedOut)));
 }
 
 pub(crate) fn ledgers(entries: usize) -> usize { crate::rack::Rack::storage_bytes(entries).unwrap() + crate::sack::Scoreboard::allocation_bytes(entries).unwrap() }

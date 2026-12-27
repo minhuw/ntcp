@@ -456,10 +456,71 @@ fn a_timeout_of_the_application_takes_the_place_of_the_default() {
         let mut b = Connection::passive(reverse(tuple()), config(1_000, 1_000), 900, 10, &seg_a(&syn)).unwrap(); b.set_application_timeout(own).unwrap();
         play(&mut b, Seq(900), Vanished, 2_000 * S);
         assert_eq!(end(&b), Some((10 + handshake * S, CloseReason::TimedOut)), "SYN-RECEIVED, own {own:?}");
-        let (mut a, una) = left_behind(0, true, 200_000, Connection::shutdown); a.set_application_timeout(own).unwrap(); packet(&mut a, 40);
+        let (mut a, una) = left_behind(0, true, 200_000, Connection::close); a.set_application_timeout(own).unwrap(); packet(&mut a, 40);
         ack_a(&mut a, 40, una.wrapping_add(1), 1_000); assert_eq!(a.state(), State::FinWait2); play(&mut a, una, Vanished, 2_000 * S);
         assert_eq!(end(&a), Some((40 + 300 * S, CloseReason::TimedOut)), "FIN-WAIT-2, own {own:?}");
     }
+}
+
+#[test]
+fn fin_wait_2_can_still_read_after_the_user_timeout_until_close() {
+    const S: Instant = 1_000_000;
+    for own in [None, Some(60 * S), Some(600 * S)] {
+        let (mut a, mut b) = pair(config(1_000, 1_000), 100);
+        a.set_application_timeout(own).unwrap();
+        a.shutdown().unwrap();
+        deliver(&mut a, &mut b, 40);
+        deliver(&mut b, &mut a, 50);
+        a.timeout(700 * S).unwrap();
+        assert_eq!((a.state(), a.next_deadline()), (State::FinWait2, None));
+        b.write(b"late").unwrap();
+        deliver(&mut b, &mut a, 700 * S);
+        let mut data = [0; 4];
+        assert_eq!(a.read(&mut data), Ok(4));
+        assert_eq!(&data, b"late");
+        a.immediate_ack();
+        deliver(&mut a, &mut b, 700 * S);
+        a.update_time(800 * S).unwrap();
+        a.close().unwrap();
+        assert_eq!(a.next_deadline(), Some(1100 * S));
+        a.timeout(1100 * S).unwrap();
+        assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
+    }
+}
+
+#[test]
+fn fin_wait_2_window_reopening_does_not_extend_the_orphan_deadline() {
+    const S: Instant = 1_000_000;
+    for close_at in [800 * S, 45] {
+        let (mut a, una) = left_behind(0, true, 200_000, Connection::shutdown);
+        packet(&mut a, 40);
+        let ack = una.wrapping_add(1);
+        if close_at < 50 {
+            a.update_time(close_at).unwrap();
+            a.close().unwrap();
+        }
+        ack_a(&mut a, 50, ack, 0);
+        assert_eq!((a.state(), a.snd_wnd), (State::FinWait2, 0));
+        if close_at > 50 {
+            a.update_time(close_at).unwrap();
+            a.close().unwrap();
+        }
+        let start = close_at.max(50);
+        assert_eq!(a.next_deadline(), Some(start + 300 * S));
+        ack_a(&mut a, start + 200 * S, ack, 1_000);
+        assert_ne!(a.snd_wnd, 0);
+        assert_eq!(a.next_deadline(), Some(start + 300 * S));
+        a.timeout(start + 300 * S).unwrap();
+        assert_eq!(a.close_reason(), Some(CloseReason::TimedOut));
+    }
+}
+
+#[test]
+fn unacknowledged_fin_still_times_out_after_shutdown() {
+    let (mut a, una) = left_behind(0, true, 200_000, Connection::shutdown);
+    a.set_user_timeout(120_000_000).unwrap();
+    play(&mut a, una, Vanished, 200_000_000);
+    assert_eq!((a.now, a.close_reason()), (120_000_040, Some(CloseReason::TimedOut)));
 }
 
 /// What moves the end of an orphan: the peer takes something, a late close, a flush, somebody who still waits

@@ -489,7 +489,17 @@ fn run_seed(seed: u64) -> Stats {
         accept_all(&mut b, listener, &mut ends, &mut flows);
         for (s, i) in [(&mut a, 0), (&mut b, 1)] {
             for k in 0..ends.0[i].len() {
-                if ends.0[i][k].closed.is_none() { ends.close(i, &mut s.ep, ends.0[i][k].id, false); }
+                let e = &ends.0[i][k];
+                if e.closed.is_some() { continue; }
+                if !e.closing {
+                    ends.close(i, &mut s.ep, e.id, false);
+                } else if e.read_to.is_none() && matches!(s.ep.state(e.id), Ok(State::FinWait2))
+                    && ends.peer(i, k).is_some_and(|p| ends.0[1 - i][p].cut && ends.0[1 - i][p].closed.is_some())
+                {
+                    // A cut peer cannot send its FIN. Give up the read side that shutdown left open.
+                    s.ep.close(e.id).unwrap();
+                    ends.0[i][k].read_to = Some(e.recv.len());
+                }
             }
         }
         for _ in 0..8 {

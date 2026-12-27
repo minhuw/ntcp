@@ -8094,7 +8094,7 @@ impl Connection {
     //# and the user is told.
     fn user_timer_needed(&self) -> bool {
         self.handshake_pending()
-            || self.state == State::FinWait2
+            || self.state == State::FinWait2 && self.read_closed
             || (self.synchronized()
                 && (self.send.len() != 0
                     || self.flight() != 0
@@ -8119,7 +8119,9 @@ impl Connection {
             let pending = self.send.len() != 0
                 || self.flight() != 0
                 || self.shutdown && self.cold.fin_sequence.is_none();
-            if !pending && self.state != State::FinWait2 {
+            // After shutdown the application may still read for as long as it likes. Only an
+            // orphan needs a bound on how long it can wait for the peer's FIN.
+            if !pending && !(self.state == State::FinWait2 && self.read_closed) {
                 return None;
             }
             if self.snd_wnd == 0 && pending {
@@ -9647,6 +9649,9 @@ impl Connection {
             ))
         {
             return Err(Error::InvalidState);
+        }
+        if self.state == State::FinWait2 {
+            self.progress_at = self.now;
         }
         self.read_closed = true;
         self.events.set(Signal::Readable, false);
@@ -14987,7 +14992,10 @@ impl Connection {
         //# A new state variable MAX.SND.WND is defined as the largest window that the local sender has ever received from its peer. This window may be scaled to a value larger than 65,535 bytes ([RFC1323]).
         self.max_snd_wnd = self.max_snd_wnd.max(self.snd_wnd);
         if blocked_before_or_after {
-            self.progress_at = self.now;
+            // Once the FIN is acknowledged, a window update cannot extend the wait for the peer's FIN.
+            if self.state != State::FinWait2 {
+                self.progress_at = self.now;
+            }
             self.persist_unanswered_since = None;
             if self.persist_interval != 0 {
                 self.end_persist_wait(ack);
@@ -16287,9 +16295,6 @@ impl Connection {
         self.received_total = self.received_total.saturating_add(advanced_data as u64);
         if outcome.advanced {
             self.events.set(Signal::Readable, !self.read_closed);
-            if !IN_ORDER && self.state == State::FinWait2 {
-                self.progress_at = self.now;
-            }
         }
         let fin_awaits_reply = !IN_ORDER
             && adaptive_ack
