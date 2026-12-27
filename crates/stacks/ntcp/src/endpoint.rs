@@ -399,7 +399,6 @@ impl WriteSlot<'_> {
 struct ReadUpdate {
     charge: Option<(usize, usize)>,
     settled: bool,
-    output_checked: bool,
 }
 
 impl ReadUpdate {
@@ -432,14 +431,8 @@ impl ReadUpdate {
             if finish {
                 endpoint.timer_turn = TimerTurn::Open;
             }
-            if !self.output_checked {
-                endpoint.slots[index].as_mut().unwrap().queue_output(&mut endpoint.output, index);
-            } else {
-                debug_assert!(
-                    endpoint.output.contains(index)
-                        || endpoint.slots[index].as_ref().unwrap().connection.output_idle()
-                );
-            }
+            // A settled read produced no window update or other work. Leave the
+            // output queue alone, including a reply waiting for the peer's window.
         } else {
             endpoint.finish_unsettled_read(index, finish);
         }
@@ -1248,7 +1241,6 @@ pub(crate) struct Slot {
     pub(crate) released: bool,
     pub(crate) listener_closed: bool,
     closed_output_drained: bool,
-    output_checked: bool,
     pub(crate) mapped: bool,
     time_wait: bool,
     hop_limit: u8,
@@ -1318,7 +1310,7 @@ impl Slot {
             && !reserved
             && self.steady()
             && !self.connection.refresh_work();
-        ReadUpdate { charge, settled, output_checked: self.output_checked }
+        ReadUpdate { charge, settled }
     }
 
     #[inline(always)]
@@ -1468,8 +1460,7 @@ impl Slot {
         self.listener.is_none() && !self.released && self.connection.events_pending()
     }
 
-    pub(crate) fn queue_output(&mut self, output: &mut ReadyQueue, index: usize) {
-        self.output_checked = true;
+    pub(crate) fn queue_output(&self, output: &mut ReadyQueue, index: usize) {
         if self.mapped && !output.contains(index) && !self.connection.output_idle() {
             output.push(index);
         }
@@ -4258,7 +4249,6 @@ impl Endpoint {
             released: false,
             listener_closed: false,
             closed_output_drained: false,
-            output_checked: false,
             mapped: true,
             memory_retry: None,
             time_wait: false,
@@ -11918,7 +11908,7 @@ impl Endpoint {
     #[cold]
     #[inline(never)]
     fn retire_parked_output(&mut self, id: ConnectionId) -> Result<bool, EndpointError> {
-        self.retained_slot_mut(id)?.output_checked = false;
+        self.retained_slot(id)?;
         self.output.remove(id.slot);
         Ok(self.has_pending_output())
     }
@@ -11926,7 +11916,6 @@ impl Endpoint {
     fn retire_empty_output(&mut self, index: usize) {
         let slot = self.slots[index].as_mut().unwrap();
         self.output.remove(index);
-        slot.output_checked = false;
         let closed = slot.connection.state() == State::Closed;
         if closed {
             slot.closed_output_drained = true;
@@ -14351,6 +14340,42 @@ mod deferred_timer_model_tests {
     }
 
     #[test]
+    fn eof_reads_leave_a_window_blocked_reply_asleep_until_the_peer_reads() {
+        const WINDOW: usize = 2 * 1460;
+        let client = EndpointConfig {
+            connection: ConnectionConfig {
+                receive_capacity: WINDOW,
+                receive_capacity_max: 0,
+                delayed_ack_us: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (mut cli, mut srv, _, c, s) = establish_endpoints_on(
+            client, Default::default(), addr4(1, 40000), addr4(2, 80), 0,
+        );
+        cli.shutdown(c).unwrap();
+        exchange_endpoints(&mut cli, &mut srv, 10);
+        assert_eq!(srv.state(s), Ok(State::CloseWait));
+        let reply = [7; 2 * WINDOW];
+        assert_eq!(srv.write(s, &reply), Ok(reply.len()));
+        exchange_endpoints(&mut srv, &mut cli, 20);
+        let info = srv.transport_info(s).unwrap();
+        assert_eq!(info.notsent_bytes, WINDOW);
+        assert_eq!(srv.slot(s).unwrap().connection.fast_path_test_snd_wnd(), 0);
+        let deadline = srv.next_deadline().unwrap();
+        assert!(!srv.has_pending_output());
+        assert_eq!(srv.read(s, &mut [0; 1]), Ok(0));
+        assert!(!srv.has_pending_output(), "EOF requeued a window-blocked reply");
+        assert_eq!(srv.next_deadline(), Some(deadline));
+        let mut out = [0; 2 * WINDOW];
+        assert_eq!(cli.read(c, &mut out), Ok(WINDOW));
+        exchange_endpoints(&mut cli, &mut srv, 30);
+        assert_eq!(cli.read(c, &mut out[WINDOW..]), Ok(WINDOW));
+        assert_eq!(out, reply);
+    }
+
+    #[test]
     fn deferred_timer_turns_oracle_and_denied_read_write() {
         // 1) Interposed owner turns & budget queries.
         let mut now = 1_000;
@@ -14481,9 +14506,15 @@ mod deferred_timer_model_tests {
         assert_eq!(srv.read(s3, &mut rbuf), Ok(4));
         srv.set_cork(s3, true).unwrap();
         srv.write(s3, b"x").unwrap();
-        assert!(drain_tx(&mut srv, now + 5).is_empty() && !srv.slots[s3.slot].as_ref().unwrap().output_checked);
-        assert!(srv.read(s3, &mut rbuf) == Ok(4) && srv.slots[s3.slot].as_ref().unwrap().output_checked);
+        assert!(drain_tx(&mut srv, now + 5).is_empty() && !srv.output_selectable(s3));
+        assert_eq!(srv.read(s3, &mut rbuf), Ok(4));
+        assert!(!srv.output_selectable(s3));
         assert_timer_oracle(&srv, "settled read");
+        srv.set_cork(s3, false).unwrap();
+        assert!(srv.output_selectable(s3));
+        exchange_endpoints(&mut srv, &mut cli, now + 6);
+        assert_eq!(cli.read(c3, &mut rbuf), Ok(1));
+        assert_eq!(rbuf[0], b'x');
     }
 
     #[test]
