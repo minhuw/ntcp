@@ -20,3 +20,10 @@ reason = "Scoped conservative SHOULD adjustment: sampled multi-packet flights ad
 quote = '''
 PTO = 2 * SRTT
 '''
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc8985#section-7.3"
+reason = "As in Linux tcp_send_loss_probe and tcp_rearm_rto, when the flight exceeds the window a pending probe keeps the remaining RTO until transmission. This differs from the pseudocode's unconditional now + RTO and preserves the required choice of the RTO timer."
+quote = '''
+TLP_send_probe(): If TLP.end_seq is None and Sender has taken a new RTT sample since last probe or the start of connection: TLP.is_retrans = false Segment = send buffer segment starting at SND.NXT If Segment exists and fits the peer receive window limit: /* Transmit the lowest-sequence unsent Segment */ Transmit Segment RACK_transmit_data(Segment) TLP.end_seq = SND.NXT Increase FlightSize by Segment length Else: /* Retransmit the highest-sequence Segment sent */ Segment = send buffer segment ending at SND.NXT Transmit Segment RACK_retransmit_data(Segment) TLP.end_seq = SND.NXT TLP.is_retrans = true If FlightSize is not zero: Rearm RTO timer to fire at timeout = now + RTO
+'''

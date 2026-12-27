@@ -5739,11 +5739,6 @@ impl Connection {
                 withdrawn = true;
             }
         }
-        if sequence && d.loss_probe {
-            self.cold.loss_events.loss_probes += 1;
-            self.refresh_work = true;
-            d.loss_probe = false;
-        }
         if d.ptb_repair {
             self.commit_ptb_copy(
                 now,
@@ -5755,13 +5750,18 @@ impl Connection {
             );
         }
         if sequence && d.rto {
-            self.rto_deadline = Some(if d.rto_head {
+            self.rto_deadline = Some(if d.rto_head || d.loss_probe {
                 now.saturating_add(self.rto())
             } else {
                 d.prior_rto_deadline
                     .unwrap_or(d.selected_at.saturating_add(self.rto()))
             });
             d.rto = false;
+        }
+        if sequence && d.loss_probe {
+            self.cold.loss_events.loss_probes += 1;
+            self.refresh_work = true;
+            d.loss_probe = false;
         }
         if sequence && d.shrink {
             self.cold.shrink_unanswered_since = Some(now);
@@ -21564,7 +21564,7 @@ impl Connection {
     //# MUST skip sending a loss probe and MUST proceed to re-arm the RTO
     //# timer, as specified at the end of this section.
     //= https://www.rfc-editor.org/rfc/rfc8985#section-7.3
-    //= reason=PTO expiry rearms RTO before attempting output whenever flight is nonzero; successful probe commit rearms again. Zero-window RTO expiration probes flow control without a congestion response.
+    //= reason=PTO expiry selects RTO for outstanding flight. With a shrunken window the old RTO remains the fallback until a probe actually goes out, as in Linux tcp_send_loss_probe and tcp_rearm_rto. Probe commit restarts it from transmission.
     //# After attempting to send a loss probe, regardless of whether a loss
     //# probe was sent, the sender MUST re-arm the RTO timer, not the PTO
     //# timer, if the FlightSize is not zero.
@@ -21710,8 +21710,18 @@ impl Connection {
                 && self.tlp_fresh_rtt
                 && self.cold.tlp_end.is_none()
                 && self.cold.tlp_flight.is_none();
-            if self.flight() != 0 {
-                self.rto_deadline = Some(now.saturating_add(self.rto()));
+            let flight = self.flight();
+            if flight != 0 {
+                // A shrunken window can forbid the tail probe. Keep the head's
+                // RTO until a probe commits. Give a probe due at the same time
+                // one clock tick to leave before the timer pass runs it again.
+                self.rto_deadline = Some(if self.tlp_pending && flight > self.snd_wnd
+                    && let Some(deadline) = self.rto_deadline
+                {
+                    deadline.max(now.saturating_add(1))
+                } else {
+                    now.saturating_add(self.rto())
+                });
             }
         }
         let head_sent = self

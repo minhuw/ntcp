@@ -34,7 +34,7 @@ inventory = "duvet/rfc6675-inventory.json"
 id = 8985
 document_status = "Standards Track"
 scope_kind = "full-operative"
-scope = "Full operative document: RACK-TLP time-based TCP loss detection prerequisites and per-segment/per-connection state variables, windowed min-RTT and delivery-timestamp tracking, out-of-order detection, adaptive DSACK reordering window and timer scheduling, post-RTO selective loss marking, Tail Loss Probe (TLP) PTO calculation/gating/transmission and single-loss recovery detection, mutually exclusive loss timer management, modified non-RFC6675 recovery and congestion-control/PRR/delayed-ACK interactions, and ACK-splitting security resistance (Sections 1-12); caller clock-precision / bounded SACK-split ledger contract and Linux-compatible multi-packet PTO scheduling margin are recorded as explicit exceptions"
+scope = "Full operative document: RACK-TLP time-based TCP loss detection prerequisites and per-segment/per-connection state variables, windowed min-RTT and delivery-timestamp tracking, out-of-order detection, adaptive DSACK reordering window and timer scheduling, post-RTO selective loss marking, Tail Loss Probe (TLP) PTO calculation/gating/transmission and single-loss recovery detection, mutually exclusive loss timer management, modified non-RFC6675 recovery and congestion-control/PRR/delayed-ACK interactions, and ACK-splitting security resistance (Sections 1-12); caller clock-precision / bounded SACK-split ledger contract, Linux-compatible multi-packet PTO scheduling margin and remaining RTO for a window-blocked probe are recorded as explicit exceptions"
 extraction = "all"
 inventory = "duvet/rfc8985-inventory.json"
 

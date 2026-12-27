@@ -1,7 +1,7 @@
 {
   "rfc": 8985,
   "document_status": "Standards Track",
-  "scope": "Full operative document: RACK-TLP time-based TCP loss detection prerequisites and per-segment/per-connection state variables, windowed min-RTT and delivery-timestamp tracking, out-of-order detection, adaptive DSACK reordering window and timer scheduling, post-RTO selective loss marking, Tail Loss Probe (TLP) PTO calculation/gating/transmission and single-loss recovery detection, mutually exclusive loss timer management, modified non-RFC6675 recovery and congestion-control/PRR/delayed-ACK interactions, and ACK-splitting security resistance (Sections 1-12); caller clock-precision / bounded SACK-split ledger contract and Linux-compatible multi-packet PTO scheduling margin are recorded as explicit exceptions",
+  "scope": "Full operative document: RACK-TLP time-based TCP loss detection prerequisites and per-segment/per-connection state variables, windowed min-RTT and delivery-timestamp tracking, out-of-order detection, adaptive DSACK reordering window and timer scheduling, post-RTO selective loss marking, Tail Loss Probe (TLP) PTO calculation/gating/transmission and single-loss recovery detection, mutually exclusive loss timer management, modified non-RFC6675 recovery and congestion-control/PRR/delayed-ACK interactions, and ACK-splitting security resistance (Sections 1-12); caller clock-precision / bounded SACK-split ledger contract, Linux-compatible multi-packet PTO scheduling margin and remaining RTO for a window-blocked probe are recorded as explicit exceptions",
   "scope_kind": "full-operative",
   "text_sha256": "5b947b1dad18d60ed4550e36e0f474d1678412a413b4664feb5d1428e27d7c5f",
   "paragraphs": [
@@ -1099,7 +1099,7 @@
       "section": "7.3",
       "quote": "After attempting to send a loss probe, regardless of whether a loss probe was sent, the sender MUST re-arm the RTO timer, not the PTO timer, if the FlightSize is not zero.",
       "status": "covered",
-      "reason": "Connection::timeout re-arms rto_deadline = now + rto() (and clears tlp_deadline) on PTO expiry whenever flight != 0, and transmit_selected_in re-arms rto_deadline on committed probe without restarting PTO; verified for skipped, failed-output, and committed probes by connection_tests::tlp_failed_output_falls_back_to_rto_without_consuming_a_probe and pto_arming_is_independent_of_expiry_gates_and_restores_rto.",
+      "reason": "Connection::timeout clears the PTO and selects RTO for outstanding flight. A pending probe with a shrunken window retains the remaining RTO, at least one clock tick. Committing a probe restarts the RTO from transmission. Skipped probes and failed output keep the RTO fallback.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-7.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(&mut self, now: Instant) -> Result<(), Error> {",
@@ -1117,8 +1117,8 @@
       "id": "8985-7.3-tlp-send-probe-pseudocode",
       "section": "7.3",
       "quote": "TLP_send_probe(): If TLP.end_seq is None and Sender has taken a new RTT sample since last probe or the start of connection: TLP.is_retrans = false Segment = send buffer segment starting at SND.NXT If Segment exists and fits the peer receive window limit: /* Transmit the lowest-sequence unsent Segment */ Transmit Segment RACK_transmit_data(Segment) TLP.end_seq = SND.NXT Increase FlightSize by Segment length Else: /* Retransmit the highest-sequence Segment sent */ Segment = send buffer segment ending at SND.NXT Transmit Segment RACK_retransmit_data(Segment) TLP.end_seq = SND.NXT TLP.is_retrans = true If FlightSize is not zero: Rearm RTO timer to fire at timeout = now + RTO",
-      "status": "covered",
-      "reason": "Connection::timeout (PTO expiry gate checks + RTO fallback) and Connection::transmit_selected_in (new-data vs tail-retransmit selection, Rack::transmit, tlp_end/tlp_flight commit, RTO re-arm) implement TLP_send_probe(); verified by connection_tests::tlp_prefers_new_data_beyond_cwnd_and_ack_is_not_loss and tlp_four_packets_partial_byte_sack_output_retry_and_rto_sequence.",
+      "status": "exception",
+      "reason": "As in Linux tcp_send_loss_probe and tcp_rearm_rto, when the flight exceeds the window a pending probe keeps the remaining RTO until transmission. This differs from the pseudocode's unconditional now + RTO and preserves the required choice of the RTO timer.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-7.3",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::pub(crate) fn transmit_selected_in(",

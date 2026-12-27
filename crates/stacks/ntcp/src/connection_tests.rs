@@ -1203,6 +1203,55 @@ fn an_ack_has_its_own_number_while_the_window_forbids_the_resend_in_sack_recover
     }
 }
 
+#[test]
+fn a_tail_probe_outside_the_window_does_not_postpone_the_head_timeout() {
+    for margin in [2_000, 200_000] {
+        let (mut a, _) = pair(resend_cfg(|c| {
+            (c.sack, c.rack, c.tlp) = (true, true, true);
+            c.rto_min_us = 200_000;
+            c.tlp_timer_margin_us = margin;
+        }), u32::MAX - 500);
+        a.scaling = false;
+        let una = a.snd_una;
+        send_n(&mut a, 40, 7, 2_000, 2);
+        ack_a(&mut a, 50, una, 1_000);
+        let rto = a.rto_deadline.unwrap();
+        let pto = fire_pto(&mut a);
+        assert_eq!(pto == rto, margin == 200_000);
+        no_tx(&mut a, pto);
+        let due = rto.max(pto + 1);
+        assert_eq!(a.loss_timer, Some((LossTimer::Rto, due)));
+        a.timeout(due).unwrap();
+        let resend = tx(&mut a, due);
+        assert_eq!((resend.seq(), resend.len()), (una.0, 1_000));
+    }
+}
+
+#[test]
+fn a_tail_probe_that_still_fits_in_part_restarts_the_rto_on_send() {
+    for (scaled, reserved) in [(false, false), (false, true), (true, true)] {
+        let (mut a, _) = pair(resend_cfg(|c| {
+            (c.sack, c.rack, c.tlp) = (true, true, true);
+            c.rto_min_us = 200_000;
+            c.tlp_timer_margin_us = 200_000;
+        }), 100);
+        a.scaling = scaled;
+        let una = a.snd_una;
+        send_n(&mut a, 40, 7, 2_000, 2);
+        ack_a(&mut a, 50, una, 1_500);
+        let rto = a.rto_deadline.unwrap();
+        let pto = fire_pto(&mut a);
+        assert_eq!(pto, rto);
+        let mut out = [0; 2048];
+        let n = a.transmit_selected(pto, &mut out, reserved).unwrap().unwrap();
+        let probe = seg_a(&out[..n]);
+        assert_eq!((probe.header.sequence, probe.payload.len()), (s_u(una, 1_000), if scaled { 1_000 } else { 500 }));
+        let sent = if reserved { pto + 10 } else { pto };
+        if reserved { super::test_support::commit_reserved(&mut a, sent); }
+        assert_eq!(a.loss_timer, Some((LossTimer::Rto, sent + a.rto())), "scaled={scaled} reserved={reserved}");
+    }
+}
+
 // With window scaling a segment may go out once more past a window that got smaller, so it is off here.
 #[test]
 fn an_ack_has_its_own_number_while_the_window_forbids_the_tail_loss_probe() {
