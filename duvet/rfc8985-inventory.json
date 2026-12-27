@@ -814,7 +814,7 @@
       "section": "6.3",
       "quote": "RACK_mark_losses_on_RTO(): For each segment, Segment, not acknowledged yet: If SEG.SEQ == SND.UNA OR Segment.xmit_ts + RACK.rtt + RACK.reo_wnd - Now() <= 0: Segment.lost = TRUE",
       "status": "covered",
-      "reason": "Rack::rto directly implements RACK_mark_losses_on_RTO() checking `r.start == ack || now >= r.sent.saturating_add(self.rtt).saturating_add(window)` (splitting a GSO head super-segment when needed); verified at exact 124 vs 125 age boundary and first-segment exception by rack_tests::rto_nonzero_window_age_boundary_and_first_exception.",
+      "reason": "Rack::rto marks the head lost, splitting a GSO segment when needed, and checks `now >= r.sent.saturating_add(age)` for later segments. It returns age, the sum of RACK.rtt and RACK.reo_wnd. Connection::timeout uses the same age for a FIN behind the head when RACK is enabled. Tests cover the 124 versus 125 age boundary, the head exception and a recently sent FIN.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-6.3",
       "evidence": [
         "crates/stacks/ntcp/src/rack.rs::pub(crate) fn rto(&mut self, now: u64, ack: Seq, srtt: Option<u64>) -> u64 {",
