@@ -14621,6 +14621,8 @@ mod tests {
                 if sz == p_z.len() && got_z.len() == p_z.len() && h.server.transport_info(h.s).unwrap().unacked == 0 { break; }
                 h.tick(10_000);
             }
+            // Deliver the window update from the last read before checking fast-path eligibility.
+            h.server.drive_step(h.now, BUDGET);
             assert!(got_z == p_z && h.server_fast_ok());
             drop(h);
             assert_eq!(pool.live(), 0);

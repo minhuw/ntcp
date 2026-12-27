@@ -382,7 +382,7 @@
       "section": "2.4",
       "quote": "Implementations MUST ensure that they handle a shrinking window, as specified in Section 4.2.2.16 of [RFC1122].",
       "status": "covered",
-      "reason": "Receiver retains monotonic advertised_edge across scaled rounding, and sender retains in-flight payload across peer window shrinks, suppresses new data beyond the shrunk edge, retransmits within window, and avoids timing out while data past the shrunk edge awaits reopening (RFC 1122 Section 4.2.2.16); nonzero_shrink_below_flight_retains_bytes_retransmits_inside_and_reopens and shrink_liveness_rejects_stale_feedback_and_keeps_ordinary_boundary_timeout verify this behavior.",
+      "reason": "The receiver honors prior offers across scale rounding and memory shortages. The sender retains in-flight payload when the peer shrinks its window, suppresses new data beyond the edge, retransmits within the window and avoids timing out data awaiting reopening (RFC 1122 Section 4.2.2.16). See nonzero_shrink_below_flight_retains_bytes_retransmits_inside_and_reopens and shrink_liveness_rejects_stale_feedback_and_keeps_ordinary_boundary_timeout.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-2.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn advertised_window(&self, syn: bool) -> u16 {",
@@ -401,7 +401,7 @@
       "section": "2.4",
       "quote": "1) The receiver MUST honor, as in window, any segment that would have been in window for any <ACK> sent by the receiver.",
       "status": "covered",
-      "reason": "Connection::receive_window uses monotonic self.advertised_edge (advanced only on committed ACK output in commit_ack_window and preserved across fast-path demotion at connection.rs:21730) so previously promised bytes remain acceptable after scale rounding; scaled_window_accepts_previously_promised_retracted_byte and scaled_window_rounding_never_overruns_storage_or_revokes_old_credit verify acceptance and delivery across wrap.",
+      "reason": "Input first uses receive_window, which preserves the edge across scale rounding. A segment that does not fit can also use the unconsumed part of promised_edge, saved before a zero window for lack of memory. Admission and payload trimming use the same credit. Receive memory limits still apply. Tests check delivery through the last promised byte and refusal beyond it, including after 4 GiB.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-2.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if edge.after(self.advertised_edge) {",
@@ -413,7 +413,7 @@
       "section": "2.4",
       "quote": "2) When window scaling is in effect, the receiver SHOULD track the actual maximum window sequence number (which is likely to be greater than the window announced by the most recent <ACK>, if more than one segment has arrived since the application consumed any data in the receive buffer).",
       "status": "covered",
-      "reason": "Connection tracks self.advertised_edge as the actual maximum window right-edge sequence number ever successfully sent (commit_ack_window at connection.rs:19773, preserved across fast-path sync at connection.rs:21730), independent of smaller quantized windows on subsequent ACKs; scaled_window_rounding_never_overruns_storage_or_revokes_old_credit and scaled_window_accepts_previously_promised_retracted_byte assert monotonic tracking.",
+      "reason": "commit_ack_window tracks the highest right edge in advertised_edge across scale rounding. Before resetting it for lack of memory, the receiver saves the greatest prior edge in promised_edge as a 64-bit stream position. received_total advances during fast-path sync, so a sequence wrap cannot revive spent credit. Withdrawing a pure ACK leaves its window in place.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-2.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::if edge.after(self.advertised_edge) {",

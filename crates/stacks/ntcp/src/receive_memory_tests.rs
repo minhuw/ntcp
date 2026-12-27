@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use crate::test_support::{drain_endpoint, establish_endpoints};
+use crate::test_support::{drain_endpoint, establish_endpoints, poll_packet};
 use crate::{MemoryCounters, rx_queue::RX_ENTRY_TRUESIZE};
 use ntcp_buffer::RxFrame;
 use std::vec::Vec;
@@ -98,20 +98,85 @@ fn prune_drops_out_of_order_frames_from_the_top_and_resets_sack() {
 }
 
 #[test]
+fn ack_nomem_reopens_once_when_a_read_frees_a_frame() {
+    let (mut a, mut b, client, server) = pair(2400, false);
+    for (ip, data) in segments(&mut a, client, 2, 1000) { b.input(0, ip, &data).unwrap(); }
+    let (ip, ack) = poll_packet(&mut b, 0, false).unwrap();
+    a.input(0, ip, &ack).unwrap();
+    b.config.max_buffer_bytes = b.buffer_bytes();
+    let (ip, data) = segments(&mut a, client, 1, 300).pop().unwrap();
+    b.input(0, ip, &data).unwrap();
+    assert_eq!(b.drop_counts()[DropReason::ProtoMem], 1);
+    let (ip, zero) = poll_packet(&mut b, 0, false).unwrap();
+    assert_eq!(window(&zero), 0);
+    a.input(0, ip, &zero).unwrap();
+
+    // Less than half the buffer is free until the first frame is released.
+    assert_eq!(b.read(server, &mut [0; 1]), Ok(1));
+    assert!(poll_packet(&mut b, 0, false).is_none());
+    assert_eq!(b.read(server, &mut [0; 999]), Ok(999));
+    let (ip, update) = poll_packet(&mut b, 0, false).expect("window update at the read");
+    let header = wire::parse(ip, &update).unwrap().header;
+    assert_eq!(header.acknowledgment, wire::parse(ip, &zero).unwrap().header.acknowledgment);
+    assert!(header.window >= 1200);
+    assert_eq!(b.read(server, &mut [0; 1000]), Ok(1000));
+    assert!(poll_packet(&mut b, 0, false).is_none());
+}
+
+#[test]
+fn ack_nomem_read_follows_the_reserved_window() {
+    for accecn in [false, true] {
+        for (discard, reply) in [(true, false), (false, false), (false, true)] {
+            let mut config = cfg(65536, false);
+            config.connection.accecn = accecn;
+            let (mut a, mut b, client, server) = establish_endpoints(config.clone(), config, 0);
+            b.enable_output_reservations().unwrap();
+            b.config.max_buffer_bytes = b.buffer_bytes();
+            let (ip, data) = segments(&mut a, client, 1, 1000).pop().unwrap();
+            b.input(0, ip, &data).unwrap();
+            let mut buf = [0; 1500];
+            let (poll, attempt) = b.poll_reserved_transmit_for(0, server, &mut buf, 8).unwrap();
+            assert_eq!(window(&buf[..poll.packet.unwrap().len]), 0);
+            if discard {
+                assert!(b.discard_unsubmitted(0, attempt.unwrap(), None, DropReason::NeighQueueFull).unwrap());
+            } else {
+                assert!(b.reject_unsubmitted(attempt.unwrap()).unwrap());
+                assert_eq!(window(&poll_packet(&mut b, 0, true).unwrap().1), 0);
+            }
+            b.config.max_buffer_bytes = usize::MAX;
+            if reply {
+                b.write(server, b"reply").unwrap();
+                assert!(window(&poll_packet(&mut b, 0, true).unwrap().1) > 0);
+            } else if !discard {
+                assert_eq!(b.read(server, &mut [0; 500]), Ok(500));
+                let (poll, attempt) = b.poll_reserved_transmit_for(0, server, &mut buf, 8).unwrap();
+                assert!(window(&buf[..poll.packet.unwrap().len]) > 0);
+                assert!(b.discard_unsubmitted(0, attempt.unwrap(), None, DropReason::NeighQueueFull).unwrap());
+            }
+            // Withdrawing a pure ACK leaves its window in place, whether zero or open.
+            assert_eq!(b.read(server, &mut [0; 1000]), Ok(if discard || reply { 1000 } else { 500 }));
+            let update = poll_packet(&mut b, 0, true);
+            assert_eq!(update.is_some(), discard, "{accecn} {discard} {reply}");
+            if let Some((_, bytes)) = update { assert!(window(&bytes) > 0); }
+        }
+    }
+}
+
+#[test]
 fn forced_in_order_schedule_and_small_segments_filling_fresh_window() {
     let (mut a, mut b, client, server) = pair(65536, false);
     b.config.max_buffer_bytes = b.buffer_bytes();
     let sent = segments(&mut a, client, 2, 100);
-    let edge = { let c = &b.slot(server).unwrap().connection; c.receive_next().wrapping_add(c.receive_window()) };
     b.input(0, sent[0].0, &sent[0].1).unwrap();
     let nomem = drain_endpoint(&mut b, 0);
     let c = &b.slot(server).unwrap().connection;
-    assert_eq!((b.readable_bytes(server), nomem.len(), window(&nomem[0].1), c.receive_next().wrapping_add(c.receive_window())), (Ok(100), 1, 0, edge));
+    assert_eq!((b.readable_bytes(server), nomem.len(), window(&nomem[0].1), c.receive_window()), (Ok(100), 1, 0, 0));
     b.input(0, sent[1].0, &sent[1].1).unwrap();
     assert_eq!((b.readable_bytes(server), window(&drain_endpoint(&mut b, 0)[0].1), counters(&b), b.drop_counts()[DropReason::ProtoMem]), (Ok(100), 0, MemoryCounters { prune_called: 2, rcv_queue_drops: 1, ..Default::default() }, 1));
     let mut out = [0; 200];
     assert_eq!(b.read(server, &mut out), Ok(100));
-    assert!(drain_endpoint(&mut b, 0).iter().all(|(_, bytes)| window(bytes) != 0));
+    let update = drain_endpoint(&mut b, 0);
+    assert!(update.len() == 1 && window(&update[0].1) != 0);
     b.input(0, sent[1].0, &sent[1].1).unwrap();
     assert_eq!(b.read(server, &mut out), Ok(100));
 

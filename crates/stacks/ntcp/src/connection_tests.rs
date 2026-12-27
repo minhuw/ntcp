@@ -5228,7 +5228,7 @@ fn text_after_fin_is_ignored_in_closing_states() {
 //# (MUST-39).
 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
 //= type=test
-//= reason=RCV.NXT reflects accepted contiguous bytes and advertised credit; scaled rounding exception scoped in existing SHLD-14 evidence.
+//= reason=RCV.NXT advances over contiguous data. SHLD-14 records scale rounding and zero windows for lack of memory. Both preserve prior credit for input.
 //# Once the TCP endpoint takes responsibility for the data, it advances RCV.NXT over the
 //# data accepted, and adjusts RCV.WND as appropriate to the current buffer availability.
 //# The total of RCV.NXT and RCV.WND should not be reduced.
@@ -6545,12 +6545,12 @@ fn invalid_configuration_and_unscaled_peer_defaults() {
 //# Rcv.Wind.Shift bits:
 //= https://www.rfc-editor.org/rfc/rfc7323#section-2.4
 //= type=test
-//= reason=Previously committed receive promises remain valid across scaled rounding and wrap: acceptance tests the highest edge advertised, never the current free space. The out-of-order map accepts arbitrary fragmentation without an interval-count limit. Holding the data is subject to the receive memory rules, as in Linux (a segment past the limit after collapse and prune is dropped, PROTO_MEM); the limit starts at twice the window (n0bw Q2), so a promise filled with small segments is held. Tests combine delayed promised bytes, batching and complete retained delivery.
+//= reason=Scale rounding preserves the previous edge. ack_nomem_reopens_at_ssthresh_and_honors_only_unexpired_promises checks delivery up to the saved edge and refusal beyond it across sequence wrap.
 //# 1)  The receiver MUST honor, as in window, any segment that would
 //# have been in window for any <ACK> sent by the receiver.
 //= https://www.rfc-editor.org/rfc/rfc7323#section-2.4
 //= type=test
-//= reason=Tracks maximum successful advertised edge independently of current quantized field; not advanced on failed output.
+//= reason=The maximum survives rounding of the window field. ack_nomem_read_follows_the_reserved_window checks the window after withdrawal of a pure ACK.
 //# 2)  When window scaling is in effect, the receiver SHOULD track the
 //# actual maximum window sequence number (which is likely to be
 //# greater than the window announced by the most recent <ACK>, if
@@ -6765,6 +6765,42 @@ fn a_read_after_a_prune_opens_the_window_for_a_whole_segment() {
     }
     // What the window field can say in whole units is never more than the buffer.
     assert_eq!(pruned(4_096, 14, u32::MAX).rcv_ssthresh, 4_096);
+}
+
+#[test]
+fn ack_nomem_reopens_at_ssthresh_and_honors_only_unexpired_promises() {
+    // A full turn on the fast path leaves the same sequence numbers on the wire.
+    for (before, after) in [(0, 0), (1u64 << 32, 0), (0, 1u64 << 32)] {
+        let cfg = ConnectionConfig { delayed_ack_us: 0, receive_capacity_max: 131070, ..config(32768, 1460) };
+        let (_, mut b) = pair(cfg, u32::MAX - 100);
+        b.fast_path_sync_receive(b.receive.next(), before, b.receive_window(), 40);
+        take(&mut b, 1);
+        packet(&mut b, 40);
+        let (next, ack, edge) = (b.receive.next(), b.snd_una, b.advertised_edge);
+        (b.memory_pressure, b.receive_room) = (true, 0);
+        for _ in 0..2 {
+            inject(&mut b, 41, next, ack, ACK, 8192, b"x");
+            assert_eq!((b.dropped.take(), tx(&mut b, 41).h.window), (Some(DropReason::ProtoMem), 0));
+        }
+        (b.memory_pressure, b.receive_room) = (false, usize::MAX);
+        read_eq(&mut b, &[1]);
+        let opened = u32::from(tx(&mut b, 42).h.window) << b.local_scale;
+        assert_eq!(opened, b.rcv_ssthresh);
+        assert!(opened > 0 && opened < edge.distance_from(next));
+        b.fast_path_sync_receive(next, after, opened, 42);
+        inject(&mut b, 43, edge, ack, ACK, 8192, b"x");
+        assert_eq!((b.dropped.take(), b.receive_used), (Some(DropReason::TcpInvalidSequence), 0));
+        inject(&mut b, 44, edge.wrapping_add(u32::MAX), ack, ACK, 8192, b"z");
+        if after != 0 {
+            assert_eq!((b.dropped.take(), b.receive_used), (Some(DropReason::TcpInvalidSequence), 0));
+        } else {
+            assert_eq!(b.receive_used, 1);
+            let mut text = vec![1; edge.distance_from(next) as usize - 1];
+            inject(&mut b, 45, next, ack, ACK, 8192, &text);
+            text.push(b'z');
+            read_eq(&mut b, &text);
+        }
+    }
 }
 
 /// The ceiling a prune sets is far below what the peer was offered. What it was offered stays, up to

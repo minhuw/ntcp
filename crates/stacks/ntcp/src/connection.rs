@@ -1216,6 +1216,8 @@ const RX_SYNACK_TIMEOUTS_MASK: u8 = 0b11 << RX_SYNACK_TIMEOUTS_SHIFT;
 const RX_ACCECN_PREV_RX_CE: u8 = 1 << 6;
 
 pub(crate) struct ConnectionCold {
+    // Highest right edge before a memory shortage, in stream octets (zero until the first shrink).
+    promised_edge: u64,
     repair_undo: Option<ReservationUndo>,
     pub(crate) managed_path: Option<crate::PreparedPath>,
     pub(crate) managed_results: crate::endpoint::ManagedResults,
@@ -2163,6 +2165,7 @@ impl Connection {
         let cold = Box::write(
             cold_storage,
             ConnectionCold {
+                promised_edge: 0,
                 repair_undo: None, managed_path, managed_results, last_departure: None,
                 ptb: PtbRepair::default(), pmtud, tx_timestamps: TxTimestamps::default(),
                 rx_timestamps: RxTimestamps::default(), input_timestamps: RxPacketTimestamps::default(),
@@ -10230,7 +10233,7 @@ impl Connection {
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
-    //= reason=Autotuning only raises window_clamp (receive_capacity) and rcv_ssthresh; it never lowers either, so no right edge already offered moves left.
+    //= reason=Raising the receive clamp never retracts credit. A lower rcv_ssthresh after a prune limits new offers, and a zero window for lack of memory restarts them from zero.
     //# A TCP receiver SHOULD NOT shrink the window, i.e., move the right window
     //# edge to the left (SHLD-14).
     fn raise_receive_clamp(&mut self, target: usize) {
@@ -11817,10 +11820,19 @@ impl Connection {
             + u64::from(h.flags & SYN != 0)
             + u64::from(h.flags & FIN != 0);
         let next = self.receive.next();
-        let window = if self.state == State::TimeWait {
+        let mut window = if self.state == State::TimeWait {
             0
         } else {
-            self.receive_window()
+            let current = self.receive_window();
+            // An empty ACK may sit on the right edge, but a reset must be inside it.
+            let end = u64::from(seq.distance_from(next)) + len.max(u64::from(h.flags & RST != 0));
+            if end <= u64::from(current) {
+                current
+            } else {
+                core::hint::cold_path();
+                let position = self.received_total.saturating_add(u64::from(self.receive.eof()));
+                current.max(self.cold.promised_edge.saturating_sub(position) as u32)
+            }
         };
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
         //# A TCP receiver MUST process the RST and URG fields of all incoming segments,
@@ -12298,6 +12310,8 @@ impl Connection {
             );
             self.update_no_iss_check();
             self.establish(pool);
+            // Promoting data from the SYN may have advanced RCV.NXT since admission.
+            window = window.saturating_sub(self.receive.next().distance_from(next));
             //= https://www.rfc-editor.org/rfc/rfc9768#section-3.2.2.2
             //# The TCP Server then triggers the congestion control actions necessary to respond to the CE feedback.
             if accecn_synack_ce && self.data_flight() == 0 {
@@ -15632,7 +15646,7 @@ impl Connection {
     //# This should not occur since a FIN has been received from the remote side. Ignore the
     //# URG.
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
-    //= reason=RCV.NXT reflects accepted contiguous bytes and advertised credit; scaled rounding exception scoped in existing SHLD-14 evidence.
+    //= reason=RCV.NXT advances over contiguous data. SHLD-14 records scale rounding and zero windows for lack of memory. Both preserve prior credit for input.
     //# Once the TCP endpoint takes responsibility for the data, it advances RCV.NXT over the
     //# data accepted, and adjusts RCV.WND as appropriate to the current buffer availability.
     //# The total of RCV.NXT and RCV.WND should not be reduced.
@@ -15867,11 +15881,7 @@ impl Connection {
             return;
         }
         let next = if IN_ORDER { seq } else { self.receive.next() };
-        let window = if IN_ORDER {
-            admitted_window
-        } else {
-            self.receive_window()
-        };
+        let window = admitted_window;
         debug_assert!(!IN_ORDER || (next == self.receive.next() && window == self.receive_window()));
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
         //# This field is only to be interpreted in segments
@@ -16608,7 +16618,7 @@ impl Connection {
             return retained as u16;
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
-        //= reason=Retains prior acceptance credit; RFC 7323 rounding can retract the encoded edge by less than one scale unit.
+        //= reason=Normally only scale rounding retracts the wire edge, by less than one unit. When memory cannot back in-order data, advertising zero stops further sends. Reads reopen from zero under the usual SWS rule, while input still honors earlier offers.
         //# A TCP receiver SHOULD NOT shrink the window, i.e., move the right window
         //# edge to the left (SHLD-14).
         let old_field = (old + (unit - 1)) >> shift;
@@ -21210,6 +21220,13 @@ impl Connection {
         //# last segment sent.  Last.ACK.sent will equal RCV.NXT except when
         //# <ACK>s have been delayed.
         self.last_ack_sent = self.receive.next();
+        if self.ack_nomem && window == 0 {
+            core::hint::cold_path();
+            let position = self.received_total.saturating_add(u64::from(self.receive.eof()));
+            let edge = position.saturating_add(u64::from(self.receive_window()));
+            self.cold.promised_edge = self.cold.promised_edge.max(edge);
+            self.advertised_edge = self.last_ack_sent;
+        }
         self.ack_nomem = false;
         self.ack_pending = self.receive.has_pending_report() || self.sack_send && sack_limited;
         self.ack_deadline = None;
@@ -21222,11 +21239,11 @@ impl Connection {
         };
         let edge = self.receive.next().wrapping_add((window as u32) << shift);
         //= https://www.rfc-editor.org/rfc/rfc7323#section-2.4
-        //= reason=Previously committed receive promises remain valid across scaled rounding and wrap: acceptance tests the highest edge advertised, never the current free space. The out-of-order map accepts arbitrary fragmentation without an interval-count limit. Holding the data is subject to the receive memory rules, as in Linux (a segment past the limit after collapse and prune is dropped, PROTO_MEM); the limit starts at twice the window (n0bw Q2), so a promise filled with small segments is held. Tests combine delayed promised bytes, batching and complete retained delivery.
+        //= reason=Input honors the highest offered edge across scale rounding, sequence wrap and zero windows for lack of memory. Segments beyond the current window use the remaining promise for both admission and text. Storage still requires receive memory after collapse and pruning.
         //# 1)  The receiver MUST honor, as in window, any segment that would
         //# have been in window for any <ACK> sent by the receiver.
         //= https://www.rfc-editor.org/rfc/rfc7323#section-2.4
-        //= reason=Tracks maximum successful advertised edge independently of current quantized field; not advanced on failed output.
+        //= reason=advertised_edge retains the high edge across scale rounding. Before a memory shortage resets it, commit_ack_window saves the greatest prior edge as a 64-bit stream position. Withdrawing a pure ACK leaves its window in place.
         //# 2)  When window scaling is in effect, the receiver SHOULD track the
         //# actual maximum window sequence number (which is likely to be
         //# greater than the window announced by the most recent <ACK>, if

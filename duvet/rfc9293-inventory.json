@@ -2669,7 +2669,7 @@
       "section": "3.8.6",
       "quote": "A TCP receiver SHOULD NOT shrink the window, i.e., move the right window edge to the left (SHLD-14).",
       "status": "covered",
-      "reason": "Preserved existing SHLD-14 obligation and source/test annotations. select_receive_window retains prior advertised credit (with RFC 7323 scale-unit rounding bounded under one unit), raise_receive_clamp is monotonic, and TIME-WAIT repeats its final window field.",
+      "reason": "Ordinarily select_receive_window retains prior credit with less than one scale unit of rounding, raise_receive_clamp only increases capacity, and TIME-WAIT repeats its final window. When memory cannot back in-order data, the receiver deliberately advertises zero to stop further sends. A read reopens from zero under the usual SWS rule and current rcv_ssthresh. Input still honors the highest earlier offer subject to receive memory limits.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::let old_field = (old + (unit - 1)) >> shift;",
@@ -6361,7 +6361,7 @@
       "section": "3.10.7.4",
       "quote": "Once the TCP endpoint takes responsibility for the data, it advances RCV.NXT over the data accepted, and adjusts RCV.WND as appropriate to the current buffer availability. The total of RCV.NXT and RCV.WND should not be reduced.",
       "status": "covered",
-      "reason": "RCV.NXT reflects accepted contiguous bytes and advertised credit; scaled rounding exception scoped in existing SHLD-14 evidence.",
+      "reason": "RCV.NXT advances over contiguous data. SHLD-14 records scale rounding and zero windows for lack of memory. Both preserve prior credit for input.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::fn receive_text<const IN_ORDER: bool>(",
