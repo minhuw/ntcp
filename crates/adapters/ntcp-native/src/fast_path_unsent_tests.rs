@@ -3116,3 +3116,44 @@ fn a_write_that_finds_no_place_is_refused() {
         assert!(got.iter().all(|got| *got == data[..sent + 1_000]) && slots(&h) == (0, 0), "{:?}", slots(&h));
     }
 }
+
+/// What an aborted connection had in flight and unsent is dropped at once: none of its chunks waits for the connection
+/// to be reclaimed.
+#[test]
+fn an_abort_gives_every_chunk_back_at_once() {
+    let (mut h, pairs, _) = pairs_with_chunks(1, 8_061, 2_048, |_| {}, |_| {});
+    let kept = |h: &FastPathHarness| h.server.endpoint.tx_store().arena().live_uncounted();
+    send(&mut h, pairs[0].1, &make_pattern(40_000, 7, 3));
+    let slot = core_slot(&h, pairs[0].1);
+    assert!(h.server.fast_path.as_ref().unwrap().conn_has_chunk_retx(slot) && unsent(&h, pairs[0].1) != 0 && kept(&h) != 0);
+    h.server.abort(pairs[0].1).unwrap();
+    assert_eq!(kept(&h), 0);
+}
+
+/// A return to the fast path copies what is in flight. If it has a chunk for the first segments only, it gives those up
+/// again, and the connection goes on in the stack.
+#[test]
+fn a_return_that_runs_out_of_chunks_half_way_leaves_nothing_behind() {
+    const PIECE: usize = 3_000;
+    let data = make_pattern(3 * PIECE, 7, 3);
+    let (mut h, pairs, pool) = pairs_with_chunks(1, 8_140, 4_096, |_| {}, |_| {});
+    let (s, core) = (pairs[0].1, h.server_core());
+    let slot = core_slot(&h, s);
+    let _ = h.server.endpoint.fast_path_invalidate_slot(slot);
+    for piece in data.chunks(PIECE) {
+        assert_eq!(h.server.endpoint.write(core, piece), Ok(PIECE));
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+    }
+    assert!(!fast_ok(&h, s) && h.server.transport_info(s).unwrap().unacked >= 3);
+
+    // The stack gives back all but its open chunk first. So there is one for three segments that need three.
+    allow(&pool, 2);
+    let before = returns(&h);
+    h.server.maybe_graduate_fast_path(core);
+    let fast_path = h.server.fast_path.as_ref().unwrap();
+    assert!(returns(&h) == before + 1 && !fast_ok(&h, s), "the return didn't begin, or found every chunk it needs");
+    assert!(!fast_path.conn_has_chunk_retx(slot) && h.server.endpoint.tx_store().arena().live_uncounted() == 0);
+    allow(&pool, 4_096);
+    finish(&mut h, &pairs, &data, vec![]);
+}

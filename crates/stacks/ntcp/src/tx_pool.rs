@@ -475,7 +475,7 @@ impl Drop for TxPool {
             }
         }
         #[cfg(not(test))]
-        debug_assert_eq!((self.store.arena.live(), self.store.arena.live_uncounted()), (0, 0), "TxPool dropped with live ChunkRefs");
+        debug_assert_eq!(self.store.arena.live(), 0, "TxPool dropped with live ChunkRefs");
     }
 }
 

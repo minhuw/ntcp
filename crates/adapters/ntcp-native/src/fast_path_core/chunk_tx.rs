@@ -1393,6 +1393,23 @@ mod tests {
     use super::super::complete_tcp_checksum_from_pseudo_parts;
     use ntcp_buffer::TxChunkSource;
 
+    /// Connections share the open chunk. One whose last octets end in an older chunk just where the open one is filled to
+    /// writes on in the open one: what follows its octets in the older chunk is another connection's.
+    #[test]
+    fn a_span_does_not_grow_into_the_chunk_of_another() {
+        let (mut store, mut open) = (TxStore::new(Box::new(ntcp_io::HeapChunkSource::new(32))), FastPathOpenChunk::default());
+        let mut queues = [0, 1, 2].map(|slot| ChunkUnsentQueue::new(slot, 1, 0));
+        for (queue, octets) in [(0, [b'a'; 10].as_slice()), (1, &[b'b'; 22]), (2, &[b'c'; 10]), (0, &[b'd'; 10])] {
+            queues[queue].push_bytes(&mut store, &mut open, octets, 0, &mut || Ok(0)).unwrap();
+        }
+        let mut sent = [0; 20];
+        queues[0].copy_prefix_into(&store, &mut sent);
+        assert_eq!(sent, *b"aaaaaaaaaadddddddddd");
+        queues.iter_mut().for_each(|queue| queue.clear(&mut store));
+        open.release(&mut store);
+        assert_eq!(store.arena().live_uncounted(), 0);
+    }
+
     #[test]
     fn the_first_queued_write_and_flight_need_no_connection_tables() {
         use crate::test_support::{FastPathHarness, Stepped, dpdk_tso_caps};
