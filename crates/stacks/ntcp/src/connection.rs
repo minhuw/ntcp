@@ -8970,6 +8970,11 @@ impl Connection {
     }
 
     #[inline]
+    fn shared_segments_full(&self) -> bool {
+        self.send.shared_spans() >= crate::Endpoint::MAX_SHARED_SEGMENTS
+    }
+
+    #[inline]
     pub(crate) fn stream_writable(&self, lowat: Option<u32>) -> bool {
         self.writable_with(lowat, self.send_usage(), self.send_space())
     }
@@ -8982,6 +8987,7 @@ impl Connection {
         }
         usage < space
             && space - usage >= usage / 2
+            && !self.shared_segments_full()
             && lowat
                 .filter(|&lowat| lowat != u32::MAX)
                 .is_none_or(|lowat| (self.notsent_bytes() as u64) << 1 < u64::from(lowat))
@@ -10787,7 +10793,8 @@ impl Connection {
     }
 
     pub(crate) fn record_send_backpressure(&mut self) {
-        self.send_backpressured |= self.send_space_remaining() == 0;
+        self.send_backpressured |=
+            self.send_space_remaining() == 0 || self.shared_segments_full();
     }
 
     #[cfg(test)]

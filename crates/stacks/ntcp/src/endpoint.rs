@@ -7939,7 +7939,9 @@ impl Endpoint {
             } else {
                 let conn = &endpoint.slot(id)?.connection;
                 if !conn.admits_shared(&payload, Self::MAX_SHARED_SEGMENTS) {
-                    return Err(Error::InvalidArgument.into());
+                    conn.write_prefix(0, None, None)?;
+                    endpoint.slots[id.slot].as_mut().unwrap().connection.record_send_backpressure();
+                    return Err(Error::WouldBlock.into());
                 }
                 conn.needed_entries_for_shared(&payload)
             };

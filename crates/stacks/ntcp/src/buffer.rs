@@ -69,9 +69,9 @@ impl EntryMode {
 pub(crate) struct SendBuffer {
     mode: EntryMode,
     len: usize,
+    shared_spans: usize,
     entries: VecDeque<TxSeg>,
     shared_entries: usize,
-    shared_spans: usize,
     push_end: usize,
     single_push_len: usize,
     eor_end: usize,
@@ -944,7 +944,7 @@ impl SendBuffer {
         }
     }
 
-    #[cfg(test)]
+    #[inline]
     pub(crate) fn shared_spans(&self) -> usize { self.shared_spans }
 
     /// Entries in use and entries the ring holds.

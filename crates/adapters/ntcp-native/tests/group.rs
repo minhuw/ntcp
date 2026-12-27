@@ -719,8 +719,38 @@ fn write_shutdown_half_close_idempotency_and_shared_payload_admission() {
     let (mut pair, client, _) = make_pair_addrs([10, 73, 0, 1].into(), [10, 73, 0, 2].into(), false, 4096);
     let (max, base) = (ntcp::Endpoint::MAX_SHARED_SEGMENTS, Payload::from_vec(vec![3; 2 * ntcp::Endpoint::MAX_SHARED_SEGMENTS + 2]));
     for n in 0..max { assert_eq!(pair.client.try_write_shared(client, &mut base.slice(2 * n..2 * n + 1).unwrap()).unwrap().accepted, 1); }
-    assert!(matches!(pair.client.try_write_shared(client, &mut base.slice(2 * max..2 * max + 1).unwrap()), Err(Error::Tcp(ntcp::EndpointError::Connection(ntcp::Error::InvalidArgument)))));
+    assert!(matches!(pair.client.try_write_shared(client, &mut base.slice(2 * max..2 * max + 1).unwrap()), Err(Error::WouldBlock(BlockReason::SendBuffer))));
     assert_eq!(pair.client.try_write_shared(client, &mut base.slice(2 * max - 1..2 * max).unwrap()).unwrap().accepted, 1);
+}
+
+#[test]
+fn shared_segment_limit_wakes_once_and_does_not_spin() {
+    let (mut pair, client, server) = make_pair_addrs([10, 73, 0, 1].into(), [10, 73, 0, 2].into(), false, 4096);
+    drain_events(&mut pair.client);
+    let (max, base) = (ntcp::Endpoint::MAX_SHARED_SEGMENTS, Payload::from_vec(vec![3; 2 * ntcp::Endpoint::MAX_SHARED_SEGMENTS + 4]));
+    for n in 0..max {
+        assert_eq!(pair.client.try_write_shared(client, &mut base.slice(2 * n..2 * n + 1).unwrap()).unwrap().accepted, 1);
+    }
+    let mut extra = base.slice(2 * max..2 * max + 1).unwrap();
+    assert!(matches!(pair.client.try_write_shared(client, &mut extra), Err(Error::WouldBlock(BlockReason::SendBuffer))));
+    for _ in 0..8 {
+        pair.now += pair.step_us;
+        pair.client.drive_step(pair.now, BUDGET);
+        assert!(drain_events(&mut pair.client).is_empty());
+    }
+    let mut writable = 0;
+    for _ in 0..100 {
+        pair.step();
+        let _ = read_all(&mut pair.server, server);
+        writable += count_event(&drain_events(&mut pair.client), Event::Writable(client));
+        if writable != 0 { break; }
+    }
+    assert_eq!(writable, 1);
+    for _ in 0..4 {
+        pair.step();
+        assert_eq!(count_event(&drain_events(&mut pair.client), Event::Writable(client)), 0);
+    }
+    assert_eq!(pair.client.try_write_shared(client, &mut extra).unwrap().accepted, 1);
 }
 
 #[test]

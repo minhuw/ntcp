@@ -80,7 +80,49 @@ fn registered_send_ack_reclaim_abort_mixed_concurrent_and_bounds() {
     let big = crate::RegisteredPayload::register(Payload::from_vec(vec![9; 2 * max + 4])).unwrap();
     let (addr, mut q, copied) = (big.as_slice().as_ptr() as usize, 0, [5u8; 3]);
     while q < max { q += try_send_zc(&mut a, c, (q..max).map(|n| (addr + 2 * n, 1)).collect()).unwrap() as usize; }
-    assert_eq!((try_send_zc(&mut a, c, vec![(addr + 2 * max, 1)]), try_send_zc(&mut a, c, vec![(copied.as_ptr() as usize, 3)])), (Err(EINVAL), Ok(3)));
+    assert_eq!((try_send_zc(&mut a, c, vec![(addr + 2 * max, 1)]), try_send_zc(&mut a, c, vec![(copied.as_ptr() as usize, 3)])), (Err(EAGAIN), Ok(3)));
+}
+
+#[test]
+fn registered_send_segment_limit_returns_eagain_and_signals_epollout_after_ack() {
+    let (mut a, mut b, c, srv, _) = pair();
+    let st = attach(&mut a, 2048, 4096);
+    a.execute(c, Op::Set(SOL_SOCKET, SO_ZEROCOPY, 1)).unwrap();
+    a.execute(c, Op::Set(IPPROTO_TCP, TCP_NODELAY, 1)).unwrap();
+    let max = ntcp::Endpoint::MAX_SHARED_SEGMENTS;
+    let big = crate::RegisteredPayload::register(Payload::from_vec(vec![9; 2 * max + 4])).unwrap();
+    let (addr, mut q) = (big.as_slice().as_ptr() as usize, 0);
+    while q < max { q += try_send_zc(&mut a, c, (q..max).map(|n| (addr + 2 * n, 1)).collect()).unwrap() as usize; }
+    assert_eq!(try_send_zc(&mut a, c, vec![(addr + 2 * max, 1)]), Err(EAGAIN));
+    let before = a.execute(c, Op::Ready).unwrap();
+    assert_eq!(before.value & EPOLLOUT, 0);
+    a.service_egress().unwrap();
+    assert!(!st.lock().unwrap().held_zc.is_empty());
+    for _ in 0..8 {
+        a.events();
+        let r = a.execute(c, Op::Ready).unwrap();
+        assert_eq!((r.value & EPOLLOUT, r.readiness_generations[1]), (0, before.readiness_generations[1]));
+    }
+
+    for pkt in &st.lock().unwrap().held_zc {
+        let mut wire = pkt.header.clone();
+        for part in &pkt.payload { wire.extend_from_slice(part.as_slice()); }
+        let ip = ntcp_ip::parse(&wire[14..14 + ntcp_ip::ipv4_bounds(&wire[14..]).unwrap().1], false).unwrap();
+        b.input(b.now(), ip.ip, ip.traffic_class, ip.payload).unwrap();
+    }
+    b.advance_clock(210_000);
+    b.endpoint.on_timeout(b.now(), BUDGET).unwrap();
+    for _ in 0..BUDGET {
+        let mut bytes = [0; 2048];
+        let Some(tx) = b.endpoint.poll_transmit(b.now(), &mut bytes, BUDGET).unwrap().packet else { break };
+        a.input(a.now(), tx.ip, tx.dscp << 2 | tx.ecn, &bytes[..tx.len]).unwrap();
+    }
+    a.events();
+    assert_ne!(a.sockets[&c].readiness & EPOLLOUT, 0);
+    assert_ne!(a.sockets[&c].readiness_generations[1], before.readiness_generations[1]);
+    assert_ne!(a.execute(c, Op::Ready).unwrap().value & EPOLLOUT, 0);
+    assert_eq!(try_send_zc(&mut a, c, vec![(addr + 2 * max, 1)]), Ok(1));
+    let _ = b.execute(srv, Op::Read(BYTES)).unwrap();
 }
 
 #[test]

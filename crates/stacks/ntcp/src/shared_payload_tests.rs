@@ -127,7 +127,7 @@ fn shared_buffer_coalescing_partial_ack_truncate_and_iov_max() {
     let base = Payload::from_vec((0..2 * max + 4).map(|n| n as u8).collect());
     let one = |n: usize| base.slice(n..n + 1).unwrap();
     for n in 0..max { assert_eq!(a.write_shared(client, one(2 * n), true, false, None), Ok(1)); }
-    let (charge, refused) = (a.buffer_bytes(), Err(EndpointError::Connection(Error::InvalidArgument)));
+    let (charge, refused) = (a.buffer_bytes(), Err(EndpointError::Connection(Error::WouldBlock)));
     assert_eq!((a.write_shared(client, one(2 * max), true, false, None), a.write_shared(client, Payload::from_vec(vec![1]), true, false, None), a.buffer_bytes()), (refused, refused, charge));
     assert_eq!((a.write_shared(client, one(2 * max - 1), true, false, None), a.write(client, &[0xff]), a.write_shared(client, one(2 * max), true, false, None)), (Ok(1), Ok(1), refused));
     let mut expected: Vec<u8> = (0..max).map(|n| (2 * n) as u8).chain([(2 * max - 1) as u8, 0xff]).collect();
@@ -144,4 +144,33 @@ fn shared_buffer_coalescing_partial_ack_truncate_and_iov_max() {
     let mut result = vec![0; expected.len()];
     assert!(b.read(server, &mut result) == Ok(expected.len()) && result == expected);
     assert_eq!((a.enable_shared_output(max + 1), a.enable_shared_output(max)), (Err(EndpointError::Connection(Error::InvalidArgument)), Ok(())));
+}
+
+#[test]
+fn shared_segment_limit_backpressures_and_wakes_on_ack() {
+    let ((mut a, mut b, client, _), max) = (connected(Some(4096)), Endpoint::MAX_SHARED_SEGMENTS);
+    drain_ev(&mut a);
+    let base = Payload::from_vec((0..2 * max + 4).map(|n| n as u8).collect());
+    let one = |n: usize| base.slice(n..n + 1).unwrap();
+    assert_eq!(a.write_shared(client, one(0), false, false, None), Ok(1));
+    let first = packets(&mut a, 101);
+    assert_eq!((first.len(), a.acknowledged(client)), (1, Ok(0)));
+    for n in 1..max {
+        assert_eq!(a.write_shared(client, one(2 * n), true, false, None), Ok(1));
+    }
+    assert_eq!(a.write_shared(client, one(2 * max), true, false, None), Err(EndpointError::Connection(Error::WouldBlock)));
+    assert_eq!(a.writable(client, None, TxTimestampRequest::default()), Ok(false));
+    assert_eq!(a.write(client, &[0xff]), Ok(1));
+    for _ in 0..8 { assert!(a.next_event().is_none()); }
+
+    deliver(&mut b, 101, first);
+    b.on_timeout(210_101, 32).unwrap();
+    deliver(&mut a, 210_101, packets(&mut b, 210_101));
+    assert_eq!(a.acknowledged(client), Ok(1));
+    let writable_events = core::iter::from_fn(|| a.next_event())
+        .filter(|ev| matches!(ev, Event::Connection(id, e) if *id == client && e.writable))
+        .count();
+    assert_eq!(writable_events, 1);
+    assert_eq!(a.writable(client, None, TxTimestampRequest::default()), Ok(true));
+    assert_eq!(a.write_shared(client, one(2 * max), true, false, None), Ok(1));
 }
