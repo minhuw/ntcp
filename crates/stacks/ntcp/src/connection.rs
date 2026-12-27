@@ -1341,6 +1341,8 @@ pub(crate) struct ConnectionCold {
     /// If the last stay on the fast path ended with all its places taken, the stream offset up to which
     /// the peer has to acknowledge before the next one; else 0.
     pub(crate) fast_path_full_until: u64,
+    send_wait_bytes: u16,
+    send_wait_entries: Option<u8>,
     send_min: usize,
     send_max: usize,
     receive_min: usize,
@@ -2204,6 +2206,7 @@ impl Connection {
                 #[cfg(feature = "arrival-log")]
                 pruned_from: None,
                 fast_path_full_until: 0,
+                send_wait_bytes: 0, send_wait_entries: None,
                 send_min: send_sizes.min, send_max: send_sizes.max,
                 receive_min: receive_sizes.min, receive_max: receive_sizes.max,
                 rcvq_space: 0, rcvq_seq: 0,
@@ -8618,7 +8621,7 @@ impl Connection {
     }
 
     pub(crate) fn send_admission_room_in(&self, pool: &TxPool, lowat: Option<u32>) -> usize {
-        self.send_admission_room_for(pool, lowat, SendWriteKind::Copy)
+        self.send_admission_room_for(pool, lowat, self.waiting_kind())
     }
 
     fn send_admission_room_for(
@@ -8759,8 +8762,15 @@ impl Connection {
         self.rack.split_refusals
     }
 
+    fn waiting_kind(&self) -> SendWriteKind {
+        match self.cold.send_wait_entries {
+            Some(n) => SendWriteKind::Shared { new_entries: n as usize },
+            None => SendWriteKind::Copy,
+        }
+    }
+
     pub(crate) fn allocated_send_room_in(&self, pool: &TxPool) -> usize {
-        self.allocated_send_room_for(pool, SendWriteKind::Copy)
+        self.allocated_send_room_for(pool, self.waiting_kind())
     }
 
     fn allocated_send_room_for(&self, pool: &TxPool, kind: SendWriteKind) -> usize {
@@ -8894,7 +8904,12 @@ impl Connection {
         }
     }
 
-    pub(crate) fn throttle_send(&mut self) {
+    pub(crate) fn throttle_send(&mut self, kind: SendWriteKind, bytes: usize) {
+        self.cold.send_wait_entries = match kind {
+            SendWriteKind::Copy => None,
+            SendWriteKind::Shared { new_entries } => Some(new_entries as u8),
+        };
+        self.cold.send_wait_bytes = bytes.min(self.mss) as u16;
         self.send_memory_waiting = true;
         self.send_backpressured = true;
     }
@@ -9033,7 +9048,7 @@ impl Connection {
             let (approved, refused) =
                 c.prepare_send_storage_in(pool, bytes, lowat, max_additional, timestamp)?;
             if approved > 0 && !pool.ensure_tail_for(approved) {
-                c.throttle_send();
+                c.throttle_send(SendWriteKind::Copy, approved);
                 return Ok(true);
             }
             Ok(refused.is_some())
@@ -9061,7 +9076,9 @@ impl Connection {
         timestamp: Option<TxTimestampRequest>,
     ) -> Result<(usize, Option<usize>), Error> {
         let accepted = self.write_prefix(bytes, lowat, timestamp)?;
-        Ok(self.grow_send_prefix_in(pool, accepted, SendWriteKind::Copy, max_additional))
+        let grant = self.grow_send_prefix_in(pool, accepted, SendWriteKind::Copy, max_additional);
+        if grant.0 < accepted { self.throttle_send(SendWriteKind::Copy, accepted - grant.0); }
+        Ok(grant)
     }
 
     pub(crate) fn write_prefix(
@@ -9187,17 +9204,45 @@ impl Connection {
         }
         if approved == accepted {
             self.memory_released();
-        } else {
-            self.throttle_send();
         }
         (approved, Some(wanted))
+    }
+
+    /// Price the same first segment for a refused write and for the waiter. A shared write
+    /// needs only lists. A copy takes the open tail first, or one exact block and its arena slot.
+    fn one_segment(&self, pool: &TxPool, bytes: usize, kind: SendWriteKind) -> (usize, usize, Option<usize>, usize) {
+        let mut bytes = bytes.min(self.mss);
+        let (chunk, extra) = match kind {
+            SendWriteKind::Copy if pool.tail_remaining() == 0 => (pool.arena().growth_bytes().saturating_add(bytes), 1),
+            SendWriteKind::Copy => {
+                bytes = bytes.min(pool.tail_remaining());
+                (0, self.send.needed_entries_for_copy(pool, bytes))
+            }
+            SendWriteKind::Shared { new_entries } => (0, new_entries),
+        };
+        let entries = (!self.send.has_entry_room(extra)).then(|| self.send.exact_entry_target(extra));
+        let ledger = self.ledger_entries(self.send.len() + bytes) + SPARE;
+        (bytes, chunk, entries, ledger)
+    }
+
+    #[cold]
+    pub(crate) fn grow_one_segment(&mut self, pool: &mut TxPool, accepted: usize, kind: SendWriteKind, room: usize) -> usize {
+        let (bytes, chunk, entries, ledger) = self.one_segment(pool, accepted, kind);
+        if self.grow_ledgers_and_entries(entries, ledger, ledger, chunk, room).is_err()
+            || chunk != 0 && !pool.open_exact(bytes)
+        {
+            return 0;
+        }
+        if bytes == accepted { self.memory_released(); }
+        bytes
     }
 
     pub(crate) fn send_next_growth_in(&self, pool: &TxPool) -> Option<usize> {
         if self.allocated_send_room_in(pool) != 0 {
             return Some(0);
         }
-        self.send_growth_cost_in(pool, 1, SendWriteKind::Copy)
+        let (_, chunk, entries, ledger) = self.one_segment(pool, self.cold.send_wait_bytes as usize, self.waiting_kind());
+        self.storage_growth_cost(entries, ledger, ledger, chunk)
     }
 
     fn send_growth_cost_in(
@@ -9214,8 +9259,13 @@ impl Connection {
             ),
             SendWriteKind::Shared { new_entries } => (0, new_entries),
         };
-        let entries = self.send.entry_growth_bytes(needed_entries)?;
+        let entries = (!self.send.has_entry_room(needed_entries)).then(|| self.send.entry_target(needed_entries));
         let (wanted, target) = self.ledger_growth(live);
+        self.storage_growth_cost(entries, wanted, target, chunk_cost)
+    }
+
+    fn storage_growth_cost(&self, entries: Option<usize>, wanted: usize, target: usize, chunk_cost: usize) -> Option<usize> {
+        let entries = SendBuffer::entry_bytes(entries.unwrap_or(0))?;
         let rack = if self.rack.capacity() >= wanted {
             0
         } else {
@@ -9247,38 +9297,18 @@ impl Connection {
 
     fn grow_ledgers_and_entries(
         &mut self,
-        needed_entries: usize,
+        entries: Option<usize>,
         wanted: usize,
         target: usize,
         chunk_cost: usize,
         max_additional: usize,
     ) -> Result<(), usize> {
-        let grow_entries = !self.send.has_entry_room(needed_entries);
         let grow_rack = self.rack.capacity() < wanted;
         let grow_sb = !self.scoreboard.admits_entries(wanted);
-        if chunk_cost == 0 && !grow_entries && !grow_rack && !grow_sb {
+        if chunk_cost == 0 && entries.is_none() && !grow_rack && !grow_sb {
             return Ok(());
         }
-        let entries_est = if grow_entries {
-            self.send.entry_growth_bytes(needed_entries).ok_or(usize::MAX)?
-        } else {
-            0
-        };
-        let rack_est = if grow_rack {
-            self.rack.growth_bytes(target).ok_or(usize::MAX)?
-        } else {
-            0
-        };
-        let sb_est = if grow_sb {
-            Scoreboard::allocation_bytes(target).ok_or(usize::MAX)?
-        } else {
-            0
-        };
-        let staged = chunk_cost
-            .checked_add(entries_est)
-            .and_then(|v| v.checked_add(rack_est))
-            .and_then(|v| v.checked_add(sb_est))
-            .ok_or(usize::MAX)?;
+        let staged = self.storage_growth_cost(entries, wanted, target, chunk_cost).ok_or(usize::MAX)?;
         if staged > max_additional {
             return Err(staged);
         }
@@ -9296,13 +9326,13 @@ impl Connection {
             .as_ref()
             .map_or(0, |g| g.allocation_bytes())
             .saturating_add(sb_g.as_ref().map_or(0, Scoreboard::storage_bytes))
-            .saturating_add(entries_est)
+            .saturating_add(SendBuffer::entry_bytes(entries.unwrap_or(0)).ok_or(usize::MAX)?)
             .saturating_add(chunk_cost);
         if actual > max_additional {
             return Err(actual);
         }
-        if grow_entries {
-            let result = self.send.reserve_entries(needed_entries);
+        if let Some(target) = entries {
+            let result = self.send.grow_entries(target);
             self.send_entries_charged = self.send.entries_storage_bytes();
             self.large_send_ring = self.send_entries_charged > SEND_RING_RESERVE;
             result.map_err(|_| staged)?;
@@ -9334,7 +9364,8 @@ impl Connection {
             ),
             SendWriteKind::Shared { new_entries } => (0, new_entries),
         };
-        self.grow_ledgers_and_entries(needed_entries, wanted, target, chunk_cost, max_additional)
+        let entries = (!self.send.has_entry_room(needed_entries)).then(|| self.send.entry_target(needed_entries));
+        self.grow_ledgers_and_entries(entries, wanted, target, chunk_cost, max_additional)
     }
 
     pub(crate) fn admits_shared(&self, payload: &crate::Payload, max_spans: usize) -> bool {
@@ -9466,6 +9497,7 @@ impl Connection {
         let room = if !self.send_memory_waiting {
             let accepted = self.write_prefix(input_len, lowat, None)?;
             let (approved, _) = self.grow_send_prefix_in(pool, accepted, kind, usize::MAX);
+            if approved < accepted { self.throttle_send(kind, accepted - approved); }
             approved
         } else {
             self.send_admission_room_for(pool, lowat, kind)
@@ -9527,7 +9559,7 @@ impl Connection {
         } else {
             let accepted = self.send.append(pool, &data[..count]);
             if accepted < count {
-                self.throttle_send();
+                self.throttle_send(SendWriteKind::Copy, count - accepted);
                 if accepted == 0 {
                     return Err(Error::WouldBlock);
                 }
@@ -23571,8 +23603,9 @@ impl Connection {
         let target = byte_target.max(flight_needed.checked_next_power_of_two().unwrap_or(flight_needed));
         let chunk_cost = pool.growth_bytes(total_bytes);
         let needed_entries = self.send.needed_entries_for_copy(pool, total_bytes);
+        let entries = (!self.send.has_entry_room(needed_entries)).then(|| self.send.entry_target(needed_entries));
         if self
-            .grow_ledgers_and_entries(needed_entries, wanted, target, chunk_cost, max_additional_budget)
+            .grow_ledgers_and_entries(entries, wanted, target, chunk_cost, max_additional_budget)
             .is_err()
         {
             return Err(NoMemory { old_charge, new_charge: old_charge });

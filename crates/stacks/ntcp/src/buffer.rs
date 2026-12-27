@@ -201,7 +201,11 @@ impl SendBuffer {
         match self.mode { EntryMode::Copied { .. } => 1, EntryMode::Deque { .. } => self.entries.len(), _ => 0 }
     }
 
-    fn entry_target(&self, new_entries: usize) -> usize {
+    pub(crate) fn exact_entry_target(&self, new_entries: usize) -> usize {
+        (self.entry_count() + new_entries + ENTRY_SPLIT_SPARE).max(SEND_ENTRY_RESERVE)
+    }
+
+    pub(crate) fn entry_target(&self, new_entries: usize) -> usize {
         let needed = self.entry_count().saturating_add(new_entries).saturating_add(ENTRY_SPLIT_SPARE);
         if self.entries.capacity() >= needed { return self.entries.capacity(); }
         needed.max(SEND_ENTRY_RESERVE).max(self.entries.capacity().saturating_mul(2))
@@ -220,14 +224,22 @@ impl SendBuffer {
     pub(crate) fn entry_growth_bytes(&self, new_entries: usize) -> Option<usize> {
         let needed = self.entry_count().checked_add(new_entries)?.checked_add(ENTRY_SPLIT_SPARE)?;
         if self.entries.capacity() >= needed { return Some(0); }
-        self.entry_target(new_entries).checked_mul(size_of::<TxSeg>())
+        Self::entry_bytes(self.entry_target(new_entries))
+    }
+
+    pub(crate) fn entry_bytes(target: usize) -> Option<usize> {
+        target.checked_mul(size_of::<TxSeg>())
     }
 
     pub(crate) fn reserve_entries(&mut self, new_entries: usize) -> Result<(), ()> {
         let needed = self.entry_count().checked_add(new_entries)
             .and_then(|n| n.checked_add(ENTRY_SPLIT_SPARE)).ok_or(())?;
         if self.entries.capacity() >= needed { return Ok(()); }
-        let additional = self.entry_target(new_entries).saturating_sub(self.entries.len());
+        self.grow_entries(self.entry_target(new_entries))
+    }
+
+    pub(crate) fn grow_entries(&mut self, target: usize) -> Result<(), ()> {
+        let additional = target.saturating_sub(self.entries.len());
         self.entries.try_reserve_exact(additional).map_err(|_| ())?;
         if matches!(self.mode, EntryMode::Unallocated) { self.mode = EntryMode::Empty; }
         Ok(())

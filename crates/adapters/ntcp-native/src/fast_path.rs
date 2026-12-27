@@ -13199,8 +13199,11 @@ mod tests {
 
             let mss = usize::from(h.server.endpoint.fast_path_slot_hot(cs1).unwrap().mss);
             let mut expected = Vec::new();
-            for seg in 0u8..32 {
-                let len = if seg == 31 { 31 } else { 32 };
+            // For a refusal *after* sync, fit the flights in the existing ledger and
+            // use the last 1,023 octets of the chunk, leaving none for the unsent data.
+            let flights = if refuse_flight_sync { 32u8 } else { 16 };
+            for seg in 0..flights {
+                let len = 1024 / usize::from(flights) - usize::from(seg + 1 == flights);
                 let pkt = make_pattern(len, 3, usize::from(0x10u8 + seg));
                 expected.extend_from_slice(&pkt);
                 assert_eq!(h.server.write_turn(h.s, &pkt, true, || h.now).unwrap().0, len);
@@ -13213,8 +13216,7 @@ mod tests {
             assert_eq!(h.server.try_write(h.s, &tail, WriteOptions::default()).unwrap().accepted, tail.len());
 
             let base = h.server.endpoint.buffer_bytes();
-            let room = if refuse_flight_sync { 0 } else { 8_192 };
-            let shared = tight_buffer_memory(base, base / 2, base + room, base + room);
+            let shared = tight_buffer_memory(base, base / 2, base, base);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
             h.server_stats.fast_path_tx_reject_remaining.set(1);
             let pr = h.server.push(h.s, h.now).unwrap();

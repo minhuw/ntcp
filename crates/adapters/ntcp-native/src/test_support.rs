@@ -807,16 +807,23 @@ impl PacketIo for TestIo {
         let (mut has_chunk, mut foreign) = (false, false);
         for part in packet.payload {
             if let TxPart::Chunk(cs) = part {
-                foreign |= !core::ptr::eq(cs.chunk().vtable(), &TEST_CHUNK_VTABLE);
+                if !core::ptr::eq(cs.chunk().vtable(), &TEST_CHUNK_VTABLE) {
+                    let pool = self.chunk_pool.as_ref().unwrap();
+                    if cs.chunk().capacity() == pool.chunk_size {
+                        assert_ne!(pool.refusals.load(Ordering::Relaxed), 0);
+                    } else {
+                        // A writer short of memory can also send a fully used, exact block.
+                        assert_eq!(cs.chunk().capacity(), cs.chunk().len());
+                        assert!(cs.chunk().len() < pool.chunk_size);
+                    }
+                    foreign = true;
+                }
                 has_chunk = true;
             }
         }
         if foreign {
-            // Only what is handed over while the device has no chunk is in none of its chunks. As iavf and
-            // mlx5 do, an aggregate is copied into one, until it is sent, or refused if there is none. A
-            // frame has a buffer of its own for that.
+            // As on iavf and mlx5, copy aggregates into a device chunk. A frame has its own buffer.
             let pool = self.chunk_pool.as_ref().unwrap();
-            assert_ne!(pool.refusals.load(Ordering::Relaxed), 0);
             if request.segmentation.is_some() {
                 let Some(copy) = pool.try_alloc_chunk() else { return Err(TransmitError::Unsupported) };
                 self.reclaimable_chunks.push(copy);

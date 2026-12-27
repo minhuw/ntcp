@@ -219,7 +219,8 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
         charge
     };
     let charge = run_waiter(None);
-    assert_eq!(run_waiter(Some(charge + 65536)), charge);
+    // Three 16 KiB chunks and their lists, with less than one more segment left.
+    assert_eq!(run_waiter(Some(charge + (3 * 16 + 9) * 1024)), charge);
 
     // 3. Refused writer gets no Writable until holder frees enough receive memory.
     let req = pattern(32768);

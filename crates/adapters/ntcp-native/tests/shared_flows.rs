@@ -947,7 +947,8 @@ fn shared_buffer_memory_defaults_and_wakes() {
             (lan, flows, id)
         };
         let (lan, flows, _) = build_refused(None);
-        let high = flows.buffer_memory().unwrap().buffer_bytes() + (8 << 10); drop((lan, flows));
+        // Leave less than a segment, so even an exact block is refused.
+        let high = flows.buffer_memory().unwrap().buffer_bytes() + 1024; drop((lan, flows));
         let (mut lan, flows, id) = build_refused(Some(ntcp::BufferMemory { low: high / 2, pressure: high, high }));
         let (mem, wake) = (flows.buffer_memory().unwrap().clone(), WakeFd::new());
         lan.network(1).set_neighbor_wake_fd(wake.clone_fd()).unwrap();

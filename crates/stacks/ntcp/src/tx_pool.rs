@@ -420,6 +420,17 @@ impl TxPool {
         false
     }
 
+    /// The budget covered this copy and any arena growth, but not a whole chunk.
+    pub(crate) fn open_exact(&mut self, bytes: usize) -> bool {
+        let Some(chunk) = ntcp_buffer::TxChunk::try_heap(bytes) else { return false };
+        let Ok(handle) = self.store.arena.try_insert(chunk) else { return false };
+        self.chunk_bytes += bytes;
+        self.storage_bytes = self.store.arena.storage_bytes() + self.chunk_bytes;
+        self.tail_remaining = bytes as u32;
+        self.tail = Some(handle);
+        true
+    }
+
     pub(crate) fn ensure_tail_for(&mut self, min_bytes: usize) -> bool {
         let needed = min_bytes.min(self.chunk_size());
         if needed == 0 || self.tail_remaining() >= needed {

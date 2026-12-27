@@ -368,8 +368,12 @@ impl WriteSlot<'_> {
         available: usize,
     ) -> WriteGrant {
         let before = self.budget.allocated();
-        let (approved, refused) =
-            self.slot.connection.grow_send_prefix_in(self.pool, accepted, kind, available);
+        let c = &mut self.slot.connection;
+        let (mut approved, refused) = c.grow_send_prefix_in(self.pool, accepted, kind, available);
+        if approved == 0 {
+            approved = c.grow_one_segment(self.pool, accepted, kind, available);
+        }
+        if approved < accepted { c.throttle_send(kind, accepted - approved); }
         WriteGrant {
             approved,
             refused_total: refused
@@ -8161,7 +8165,7 @@ impl Endpoint {
             if approved > 0 {
                 if !endpoint.tx_pool.ensure_tail_for(approved) {
                     let slot = endpoint.slots[id.slot].as_mut().unwrap();
-                    slot.connection.throttle_send();
+                    slot.connection.throttle_send(SendWriteKind::Copy, approved);
                     if slot.memory_retry.is_none() {
                         endpoint.memory_throttled(id.slot);
                     }
@@ -13158,6 +13162,94 @@ mod memory_wait_tests {
         a.share_buffer_memory(&group, 0).unwrap();
         b.share_buffer_memory(&group, 1).unwrap();
         (a, b, writer, server, group, base)
+    }
+
+    fn one_segment_lists() -> usize {
+        let entries = crate::rack::SPARE + 1;
+        crate::buffer::SendBuffer::unallocated(1024).entry_growth_bytes(1).unwrap()
+            + crate::rack::Rack::storage_bytes(entries).unwrap()
+            + crate::sack::Scoreboard::allocation_bytes(entries).unwrap()
+    }
+
+    #[test]
+    fn one_segment_copy_fits_without_a_whole_chunk() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, peer) = connect(&mut a, &mut b, l, 40000);
+        let page = a.tx_pool.arena().growth_bytes();
+        a.config.max_buffer_bytes = a.buffer_bytes() + page + 8 + one_segment_lists();
+        assert_eq!(a.write(id, &[7; 512]), Ok(8));
+        assert_eq!(a.tx_pool_bytes(), page + 8);
+        assert_eq!(a.buffer_bytes(), page + 8 + one_segment_lists());
+        assert_eq!(a.write(id, &[7; 512]), Err(Error::WouldBlock.into()));
+        exchange(&mut a, &mut b, 1);
+        let mut out = [0; 8];
+        assert_eq!((b.read(peer, &mut out), out), (Ok(8), [7; 8]));
+    }
+
+    #[test]
+    fn one_segment_wake_prices_the_refused_short_copy() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        let idle = a.buffer_bytes();
+        let page = a.tx_pool.arena().growth_bytes();
+        let need = page + 3 + one_segment_lists();
+        a.config.max_buffer_bytes = idle + need - 1;
+        woken_ids(&mut a);
+        assert_eq!(a.write(id, b"abc"), Err(Error::WouldBlock.into()));
+        a.wake_memory_waiters();
+        assert_eq!((a.buffer_bytes(), writable(&mut a, id)), (idle, false));
+        a.config.max_buffer_bytes += 1;
+        a.wake_memory_waiters();
+        assert!(writable(&mut a, id));
+        assert_eq!(a.write(id, b"abc"), Ok(3));
+        assert_eq!(a.tx_pool_bytes(), page + 3);
+        assert!(!is_waiting(&a, id) && !writable(&mut a, id));
+    }
+
+    #[test]
+    fn one_segment_shared_retry_needs_only_lists() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        let send = |a: &mut Endpoint| a.write_shared(id, crate::Payload::from_vec(long_data()), false, false, None);
+        woken_ids(&mut a);
+        a.config.max_buffer_bytes = a.buffer_bytes() + one_segment_lists() - 1;
+        assert_eq!(send(&mut a), Err(Error::WouldBlock.into()));
+        a.on_timeout(retry_at(&a, id).unwrap(), 64).unwrap();
+        assert!(!writable(&mut a, id));
+        a.config.max_buffer_bytes += 1;
+        a.on_timeout(retry_at(&a, id).unwrap(), 64).unwrap();
+        assert!(writable(&mut a, id));
+        assert_eq!(send(&mut a), Ok(8));
+        assert_eq!((a.buffer_bytes(), a.tx_pool_bytes()), (one_segment_lists(), 0));
+    }
+
+    #[test]
+    fn one_segment_extends_full_ledgers_by_one() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        let ledgers = |n| crate::rack::Rack::storage_bytes(n).unwrap() + crate::sack::Scoreboard::allocation_bytes(n).unwrap();
+        a.config.max_buffer_bytes = ledgers(32) + 3_072;
+        let send = |a: &mut Endpoint, n| a.write_shared(id, crate::Payload::from_vec(alloc::vec![1; n]), false, false, None);
+        assert_eq!(send(&mut a, 80), Ok(80));
+        assert_eq!(send(&mut a, 160), Ok(160));
+        assert_eq!(a.slot(id).unwrap().connection.ledger_bytes(), ledgers(32));
+        assert_eq!(send(&mut a, 64), Ok(8));
+        assert_eq!(a.slot(id).unwrap().connection.ledger_bytes(), ledgers(33));
+        assert!(a.buffer_bytes() <= a.config.max_buffer_bytes);
+    }
+
+    #[test]
+    fn one_segment_grows_a_full_list_by_one_entry() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        let send = |a: &mut Endpoint| a.write_shared(id, crate::Payload::from_vec(alloc::vec![1]), false, false, None);
+        let capacity = crate::buffer::SEND_ENTRY_RESERVE;
+        for _ in 0..capacity - crate::buffer::ENTRY_SPLIT_SPARE { assert_eq!(send(&mut a), Ok(1)); }
+        let list = a.slot(id).unwrap().connection.send_ring_bytes();
+        let new_list = list + list / capacity;
+        a.config.max_buffer_bytes = a.buffer_bytes() + new_list;
+        assert_eq!(send(&mut a), Ok(1));
+        assert_eq!(a.slot(id).unwrap().connection.send_ring_bytes(), new_list);
     }
 
     #[test]
