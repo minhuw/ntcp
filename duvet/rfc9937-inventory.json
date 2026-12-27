@@ -326,7 +326,7 @@
       "section": "6.2",
       "quote": "if (DeliveredData is 0) Return",
       "status": "covered",
-      "reason": "Prr::acknowledge returns immediately when delivered == 0 before modifying prr_delivered, credit, or forcing first transmit, and Connection::process_recovery_ack preserves prr_window_before on ordinary zero-delivery ACKs; verified by rfc9937_safe_unsafe_zero_delivery_and_forced_first_transmit and rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion.",
+      "reason": "Prr::acknowledge returns immediately when delivered == 0 before modifying prr_delivered, credit, or forcing first transmit, and Connection::process_recovery_ack preserves prr_window_before on ordinary zero-delivery ACKs. Without SACK, a partial ACK that reaches an octet with zero recorded retries still gets one packet when DeliveredData is 0. An advance inside a previous resend gets no extra credit (see 9937-6.2-forced-first). Ordinary zero delivery is verified by rfc9937_safe_unsafe_zero_delivery_and_forced_first_transmit and rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion.",
       "target": "https://www.rfc-editor.org/rfc/rfc9937#section-6.2",
       "evidence": [
         "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn acknowledge(&mut self, delivered: u32, pipe: u32, threshold: u32, safe_ack: bool) {",
@@ -374,7 +374,7 @@
       "section": "6.2",
       "quote": "if (inflight > ssthresh) { // Proportional Rate Reduction // This uses integer division, rounding up: #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d)) out = DIV_ROUND_UP(prr_delivered * ssthresh, RecoverFS) SndCnt = out - prr_out",
       "status": "covered",
-      "reason": "When pipe > threshold, Prr::acknowledge computes widened ceiling division (u128::from(self.delivered) * u128::from(threshold)).div_ceil(u128::from(self.recover_fs.max(1))) and subtracts self.out (saturating at 0); verified by rfc9937_zero_entry_and_credit_across_pipe_branches, 2000-trial randomized oracle prr_crb_banked_credit_and_linux_model, u32::MAX overflow check in rfc9937_safe_unsafe_zero_delivery_and_forced_first_transmit, and strict_ack wire traces.",
+      "reason": "When pipe > threshold, Prr::acknowledge computes widened ceiling division (u128::from(self.delivered) * u128::from(threshold)).div_ceil(u128::from(self.recover_fs.max(1))) and subtracts self.out (saturating at 0); verified by rfc9937_zero_entry_and_credit_across_pipe_branches, 2000-trial randomized oracle prr_crb_banked_credit_and_linux_model, u32::MAX overflow check in rfc9937_safe_unsafe_zero_delivery_and_forced_first_transmit, and strict_ack wire traces. Without SACK, only the first resend of a hole exposed by a NewReno partial ACK can raise this result from zero to one packet (see 9937-6.2-forced-first).",
       "target": "https://www.rfc-editor.org/rfc/rfc9937#section-6.2",
       "evidence": [
         "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn acknowledge(&mut self, delivered: u32, pipe: u32, threshold: u32, safe_ack: bool) {",
@@ -386,7 +386,7 @@
       "section": "6.2",
       "quote": "} else { // PRR-CRB by default SndCnt = MAX(prr_delivered - prr_out, DeliveredData) if (SafeACK) { // PRR-SSRB when recovery is making good progress SndCnt += SMSS } // Attempt to catch up, as permitted SndCnt = MIN(ssthresh - inflight, SndCnt) }",
       "status": "covered",
-      "reason": "When pipe <= threshold, Prr::acknowledge computes PRR-CRB max(prr_delivered - prr_out, delivered), adds 1 packet (packet form of SMSS) iff safe_ack (PRR-SSRB), and caps at threshold - pipe; verified by rfc9937_safe_unsafe_zero_delivery_and_forced_first_transmit, prr_crb_banked_credit_and_linux_model, rfc9937_safe_ack_pacing_and_cubic_lost_retransmission, and prr_delivery_snapshot_short_tail_target_and_stall.",
+      "reason": "When pipe <= threshold, Prr::acknowledge computes PRR-CRB max(prr_delivered - prr_out, delivered), adds 1 packet (packet form of SMSS) iff safe_ack (PRR-SSRB), and caps at threshold - pipe; verified by rfc9937_safe_unsafe_zero_delivery_and_forced_first_transmit, prr_crb_banked_credit_and_linux_model, rfc9937_safe_ack_pacing_and_cubic_lost_retransmission, and prr_delivery_snapshot_short_tail_target_and_stall. Without SACK, only the first resend of a hole exposed by a NewReno partial ACK can raise this result from zero to one packet (see 9937-6.2-forced-first).",
       "target": "https://www.rfc-editor.org/rfc/rfc9937#section-6.2",
       "evidence": [
         "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn acknowledge(&mut self, delivered: u32, pipe: u32, threshold: u32, safe_ack: bool) {",
@@ -398,7 +398,7 @@
       "section": "6.2",
       "quote": "if (prr_out is 0 AND SndCnt is 0) { // Force a fast retransmit upon entering recovery SndCnt = SMSS }",
       "status": "covered",
-      "reason": "When self.out == 0 && self.credit == 0 after a nonzero-delivery update, Prr::acknowledge forces credit = 1 packet (and failed transmits preserve out == 0 while any committed short transmit increments out to 1 and prevents re-forcing); verified by rfc9937_forced_credit_failed_and_short_output_does_not_force_again.",
+      "reason": "When self.out == 0 && self.credit == 0 after a nonzero-delivery update, Prr::acknowledge forces credit = 1 packet (and failed transmits preserve out == 0 while any committed short transmit increments out to 1 and prevents re-forcing); verified by rfc9937_forced_credit_failed_and_short_output_does_not_force_again. ntcp deliberately goes beyond this RFC and Linux for NewReno partial ACKs without SACK (RFC 6582 section 3.2, step 3). The guarantee applies only when original_retry_span records zero successful_retries at the new SND.UNA. While that first resend is pending, Prr::admit_resend raises zero credit to one packet even when DeliveredData is 0 or a duplicate arrives before output. Prr::sent charges the data resend to prr_out and clears partial_ack_pending. Further advances inside that resend wait for ordinary credit. prr_without_sack_gives_the_next_hole_a_packet_and_new_data_none checks this on the wire.",
       "target": "https://www.rfc-editor.org/rfc/rfc9937#section-6.2",
       "evidence": [
         "crates/stacks/ntcp/src/recovery.rs::pub(crate) fn acknowledge(&mut self, delivered: u32, pipe: u32, threshold: u32, safe_ack: bool) {",
@@ -410,10 +410,10 @@
       "section": "6.2",
       "quote": "cwnd = inflight + SndCnt",
       "status": "covered",
-      "reason": "Connection::set_prr_window sets cwnd = (pipe + prr.credit()) * SMSS in packets after Prr::acknowledge on every nonzero-delivery ACK (and on timer/post-undo fresh-entry repair); verified by rfc9937_safe_ack_short_output_window_stall_and_ending_ack and the per-ACK strict_ack oracle.",
+      "reason": "Connection::set_prr_window sets cwnd = (pipe + prr.credit()) * SMSS in packets after Prr::acknowledge on every nonzero-delivery ACK, while the first resend at SND.UNA requested by a NewReno partial ACK is pending even with DeliveredData of 0, and on timer/post-undo fresh-entry repair; verified by rfc9937_safe_ack_short_output_window_stall_and_ending_ack and the per-ACK strict_ack oracle.",
       "target": "https://www.rfc-editor.org/rfc/rfc9937#section-6.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::if delivered != 0 {",
+        "crates/stacks/ntcp/src/connection.rs::if delivered != 0 || prr.partial_ack_pending {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn rfc9937_safe_ack_short_output_window_stall_and_ending_ack() {"
       ]
     },

@@ -14876,7 +14876,10 @@ impl Connection {
             //# SafeACK = (SND.UNA advances and no further loss indicated)
             let safe_ack = advancing && !further_loss && !self.retx_pending && !rescue_indicated;
             prr.acknowledge(delivered, pipe, self.prr_target(), safe_ack);
-            if delivered != 0 {
+            if delivered != 0 || prr.partial_ack_pending {
+                if prr.partial_ack_pending {
+                    prr.admit_resend();
+                }
                 self.set_prr_window(pipe, prr);
             } else if rack_fresh_entry || sack_fresh_entry {
                 prr.admit_timer_repair();
@@ -15576,6 +15579,13 @@ impl Connection {
         if retransmit {
             self.note_probe_loss(ack, false);
             self.retx_pending = true;
+            if let Some(prr) = &mut self.prr {
+                // Only a new hole gets a packet. Repeated advances inside a resend must wait for PRR.
+                prr.partial_ack_pending = self
+                    .rack
+                    .original_retry_span(ack, ack.wrapping_add(1))
+                    .is_some_and(|span| span.successful_retries == 0);
+            }
         }
         self.rto_deadline = if DRAINED || self.flight() == 0 {
             if self.snd_wnd == 0 && self.persist_interval != 0 {

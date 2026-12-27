@@ -2368,7 +2368,7 @@ fn rfc9937_no_sack_wire_delivery_cap_zero_ack_and_completion() {
             a.send_ip_payload_limit = 270; let mut sm = [0; 270]; let sz = a.transmit(200_000, &mut sm).unwrap().unwrap();
             let r = seg_a(&sm[..sz]); assert_eq!((r.header.sequence, r.payload.len(), a.prr.unwrap().counters().2, a.rack.pipe(), a.prr.unwrap().credit()), (base.0, 250, 1, 9250, 0));
             a.send_ip_payload_limit = 1500; no_tx(&mut a, 200_000); let prior = a.congestion.cwnd();
-            ack_off(&mut a, 200_001, base, 1000, w); assert!(prior > 6000 && (a.prr.unwrap().counters().1, a.prr.unwrap().credit(), a.congestion.cwnd()) == (2, 0, 6000));
+            ack_off(&mut a, 200_001, base, 1000, w); assert!(prior > 6000 && (a.prr.unwrap().counters().1, a.prr.unwrap().credit(), a.congestion.cwnd()) == (2, 1, 7000));
             // Nine packets are out and one of them is the hole, so eight duplicates count: two are left from before the
             // partial ACK, and six of these twenty.
             for _ in 0..20 { ack_off(&mut a, 200_002, base, 1000, w); }
@@ -3542,7 +3542,7 @@ fn rack_peer_without_sack_uses_newreno_selection_with_packet_prr() {
 #[test]
 //= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
 //= type=test
-//= reason=SACK offered but not taken up by the peer, PRR on, 4 or 16 of 80 segments lost in a row or spread, two more flights unsent behind them. Each partial ACK resends the next hole at once, although the duplicate ACKs before it let new data out, and no timeout comes.
+//= reason=SACK offered but not taken up by the peer, PRR on, 4 or 16 of 80 segments lost in a row or spread, two more flights unsent behind them; and a captured loss of 8 segments and then 10 of the new data that this recovery sent. Each partial ACK resends the next hole at once, although the duplicate ACKs before it let new data out, and no timeout comes.
 //# In this case, retransmit the first unacknowledged segment.
 fn prr_without_sack_repairs_each_hole_with_unsent_data_behind() {
     use alloc::collections::{BTreeSet, VecDeque};
@@ -3553,27 +3553,121 @@ fn prr_without_sack_repairs_each_hole_with_unsent_data_behind() {
         wire.extend(sent.iter().filter(|&i| !lost.remove(i)).map(|&i| (now + RTT, i))); sent
     }
     for iss in [0, u32::MAX - 99_999] {
-        for (losses, step) in [(4u32, 1u32), (4, 12), (16, 1), (16, 3)] {
+        let row = |losses: u32, step: u32| -> Vec<u32> { (0..losses).map(|i| 20 + i * step).collect() };
+        // The last one is from a capture: the second recovery begins as the first one ends, with half as much again out as
+        // the window. PRR then allows less than half a packet for each one delivered, so its duplicates soon run out.
+        for (flight, total, holes, recoveries) in [(80, 240, row(4, 1), 1), (80, 240, row(4, 12), 1), (80, 240, row(16, 1), 1), (80, 240, row(16, 3), 1), (149, 1040, (0..8).chain(752..762).collect(), 2)] {
             let cfg = ConnectionConfig { sack: true, rack: true, tlp: true, prr: true, congestion_algorithm: CongestionAlgorithm::Cubic, initial_window: InitialWindow::Iw10, nagle: false, ..config(1 << 20, 1000) };
             let (mut a, _) = pair_cfg(cfg, config(1 << 20, 1000), iss, 0, RTT); assert!(a.sack_receive && !a.sack_send);
             let (w, mut now, mut wire) = (u16::MAX, 2 * RTT, VecDeque::new());
-            let start = a.snd_una; a.write(&vec![0x55; 70_000]).unwrap(); emit(&mut a, now, start, &mut BTreeSet::new(), &mut wire);
+            let start = a.snd_una; a.write(&vec![0x55; (flight as usize - 10) * 1000]).unwrap(); emit(&mut a, now, start, &mut BTreeSet::new(), &mut wire);
             while let Some((at, i)) = wire.pop_front() { now = at; ack_off(&mut a, now, start, (i + 1) * 1000, w); emit(&mut a, now, start, &mut BTreeSet::new(), &mut wire); }
-            assert_eq!((a.flight(), a.congestion.cwnd()), (0, 80_000));
+            assert_eq!(a.flight(), 0); a.congestion.prr_window(flight * 1000);
 
-            let holes: Vec<u32> = (0..losses).map(|i| 20 + i * step).collect();
             let (base, mut lost, mut have, mut next) = (a.snd_una, holes.iter().copied().collect(), BTreeSet::new(), 0u32);
-            a.write(&vec![0x55; 240_000]).unwrap(); assert_eq!(emit(&mut a, now, base, &mut lost, &mut wire).len(), 80);
+            a.write(&vec![0x55; total as usize * 1000]).unwrap(); assert_eq!(emit(&mut a, now, base, &mut lost, &mut wire).len(), flight as usize);
             let (mut resent, mut waited) = (Vec::new(), 0);
-            while a.snd_una != s_add(base, 240_000) {
+            while a.snd_una != s_add(base, total * 1000) {
                 let Some((at, i)) = wire.pop_front() else {
-                    panic!("silence with {losses} lost (every {step}): resent {resent:?}, segment {next} is missing, {} are unsent, credit {}, RTO due in {} us", 240 - a.snd_nxt.distance_from(base) / 1000, a.prr.map_or(0, |p| p.credit()), a.rto_deadline.unwrap() - now);
+                    panic!("silence with {holes:?} lost: resent {resent:?}, segment {next} is missing, {} are unsent, credit {}, RTO due in {} us", total - a.snd_nxt.distance_from(base) / 1000, a.prr.map_or(0, |p| p.credit()), a.rto_deadline.unwrap() - now);
                 };
                 now = at; have.insert(i); let before = next; while have.remove(&next) { next += 1; }
+                let unsent = a.snd_nxt.distance_from(base) / 1000;
                 ack_off(&mut a, now, base, next * 1000, w); let sent = emit(&mut a, now, base, &mut lost, &mut wire);
-                resent.extend(sent.iter().filter(|&&i| i < 80)); waited += u32::from(next != before && a.congestion.in_recovery() && sent.first() != Some(&next));
+                resent.extend(sent.iter().filter(|&&i| i < unsent)); waited += u32::from(next != before && a.congestion.in_recovery() && sent.first() != Some(&next));
             }
-            assert_eq!((resent, waited, a.cold.loss_events.timeouts, a.cold.loss_events.reno_recoveries), (holes, 0, 0, 1));
+            assert_eq!((resent, waited, a.cold.loss_events.timeouts, a.cold.loss_events.reno_recoveries), (holes, 0, 0, recoveries));
+        }
+    }
+}
+
+#[test]
+//= https://www.rfc-editor.org/rfc/rfc6582#section-3.2
+//= type=test
+//= reason=No SACK, PRR on, 40 segments and two of Limited Transmit out, the first two lost, 0 to 18 duplicates before the partial ACK. The next hole leaves at that ACK also where PRR allows nothing, and also if a duplicate comes before the output. PRR counts the resend against later credit. ACKs inside that resend draw nothing. A duplicate can release the suffix only with ordinary PRR credit.
+//# In this case, retransmit the first unacknowledged segment.
+fn prr_without_sack_gives_the_next_hole_a_packet_and_new_data_none() {
+    // PRR's sum of what may be sent, with ssthresh 20 and RecoverFS 42
+    let allowed = |delivered: u32| (delivered * 20).div_ceil(42);
+    for iss in [0, u32::MAX - 49_999] {
+        for (dups, together) in (0..=18).flat_map(|n| [(n, false), (n, true)]) {
+            let cfg = ConnectionConfig { sack: true, rack: true, prr: true, initial_window: InitialWindow::Iw10, nagle: false, ..config(1 << 20, 1000) };
+            let (mut a, _) = pair_cfg(cfg, config(1 << 20, 1000), iss, 0, 1000); let w = u16::MAX;
+            let start = a.snd_una; a.write(&[0x44; 30_000]).unwrap(); drain_pkts(&mut a, 2000);
+            for n in 1..=30 { ack_off(&mut a, 3000, start, n * 1000, w); drain_pkts(&mut a, 3000); } assert_eq!((a.flight(), a.congestion.cwnd()), (0, 40_000));
+
+            let base = a.snd_una; a.write(&vec![0x55; 100_000]).unwrap(); assert_eq!(drain_pkts(&mut a, 5000).len(), 40);
+            let segments = |a: &mut Connection| -> Vec<u32> { drain_pkts(a, 6000).iter().map(|p| Seq(p.seq()).distance_from(base) / 1000).collect() };
+            for new in [40, 41, 0] { ack_off(&mut a, 6000, base, 0, w); assert_eq!(segments(&mut a), [new]); }
+            assert_eq!((a.prr.unwrap().counters(), a.prr_target()), ((42, 1, 1), 20));
+            let (mut delivered, mut out) = (1, 1);
+            for _ in 0..dups { ack_off(&mut a, 6000, base, 0, w); delivered += 1; let n = segments(&mut a).len() as u32; assert_eq!(n, allowed(delivered) - out); out += n; }
+
+            ack_off(&mut a, 6000, base, 1000, w); delivered += 1;
+            if together { ack_off(&mut a, 6000, base, 1000, w); delivered += 1; }
+            let sent = segments(&mut a); assert_eq!((sent[0], sent.len() as u32), (1, (allowed(delivered) - out).max(1)), "{dups} {together}"); out += sent.len() as u32;
+            for _ in 0..6 { ack_off(&mut a, 6000, base, 1000, w); delivered += 1; let n = segments(&mut a).len() as u32; assert_eq!(n, allowed(delivered).saturating_sub(out), "{dups} {together}"); out += n; }
+            for part in [250, 500, 750] {
+                ack_off(&mut a, 6000, base, 1000 + part, w);
+                assert_eq!(a.prr.unwrap().counters().1, u64::from(delivered));
+                if together { ack_off(&mut a, 6000, base, 1000 + part, w); delivered += 1; }
+                // At equality the reduction branch caps ordinary credit at zero.
+                let pipe = a.prr.unwrap().non_sack_pipe(a.prr_in_flight());
+                assert!(pipe >= 20);
+                if pipe > 20 && allowed(delivered) > out {
+                    let repair = tx(&mut a, 6000);
+                    assert_eq!((repair.seq(), repair.len()), (s_u(base, 1000 + part), (1000 - part) as usize));
+                    out += 1;
+                }
+                assert_eq!(a.prr.unwrap().counters().2, u64::from(out));
+                no_tx(&mut a, 6000);
+            }
+        }
+    }
+}
+
+#[test]
+fn prr_partial_ack_guarantees_only_the_first_resend_of_a_hole() {
+    for (scaling, tso) in [(true, true), (true, false), (false, true), (false, false)] {
+        for (shrink_window, shrink_mss) in [(false, false), (true, false), (false, true)] {
+            for next in [1000, 1001] {
+                let cfg = ConnectionConfig { sack: true, rack: true, tlp: true, prr: true, nagle: false, initial_window: InitialWindow::Iw10, ..config(65_536, 1000) };
+                let (w, options) = (u16::MAX, [2, 4, 3, 232, 1, 3, 3, 0]);
+                let mut a = Connection::active(tuple(), cfg, 0, 0).unwrap(); packet(&mut a, 0);
+                raw_in(&mut a, 10, hdr_b(900, 1, SYN | ACK, w), &options[..if scaling { 8 } else { 4 }], &[]);
+                packet(&mut a, 10);
+                let base = a.snd_una; ack_a(&mut a, 20, base, w);
+                assert_eq!((a.scaling, a.sack_send), (scaling, false));
+                if tso {
+                    a.write(&[1; 2000]).unwrap();
+                    let limits = crate::GsoLimits { max_bytes: 8000, max_segments: 2 };
+                    a.transmit_selected_with_gso(30, &mut [0; 4096], true, Some(limits)).unwrap().unwrap();
+                    let mut d = a.last_departure.unwrap();
+                    assert_eq!(d.segmentation.unwrap().segment_payload_len, 1000);
+                    a.with_local_tx(|c, pool| c.accept_reserved_group_in(pool, 30, &mut d, 0, 2000, true));
+                } else { send_n(&mut a, 30, 1, 2000, 2); }
+                for _ in 0..8 { assert_eq!(send_w(&mut a, 30, &[2; 100]).len(), 100); }
+                for _ in 0..3 { ack_a(&mut a, 40, base, w); }
+                assert_eq!(tx(&mut a, 40).len(), 1000);
+                a.write(&[3; 6000]).unwrap();
+                let entries = a.rack.len(); assert!(a.rack.capacity() < 80);
+                // Each shorter retry used to split the ledger until PRR disappeared on advance 55.
+                for off in 1..=80 {
+                    let limit = 1000 - 2 * off as u16;
+                    if shrink_mss { a.lower_mss(limit).unwrap(); }
+                    ack_off(&mut a, 50, base, off, if shrink_window && off < 55 { limit } else { w });
+                    no_tx(&mut a, 50);
+                    assert!(a.prr.is_some() && a.rack.len() <= entries + 1);
+                }
+                ack_off(&mut a, 60, base, next, w);
+                assert_eq!(tx(&mut a, 60).seq(), s_u(base, next));
+                assert_eq!(a.prr.unwrap().counters(), (10, 2, 2)); no_tx(&mut a, 60);
+                if shrink_mss { // The remaining bytes of this original packet have never been resent.
+                    ack_off(&mut a, 61, base, next + 840, w);
+                    assert_eq!(tx(&mut a, 61).seq(), s_u(base, next + 840)); no_tx(&mut a, 61);
+                }
+                assert!(a.prr.is_some() && a.rack.len() <= entries + 1);
+            }
         }
     }
 }
@@ -10552,15 +10646,14 @@ fn rfc9937_abandoned_rack_nonsack_prr_init_and_zero_credit_pure_ack_seq() {
         assert_eq!(a.prr.unwrap().counters(), (10, 1, 1));
         assert_eq!(a.prr.unwrap().credit(), 0);
 
-        // Partial ACK advances SND.UNA by 1000 B: NewReno arms retx_pending, while PRR proportional
-        // reduction gives out = ceil(2 * 5 / 10) = 1 == prr_out -> credit == 0.
-        ack_off(&mut a, 60, base, 1_000, win);
+        // The ACK stops inside the first resend. NewReno arms retx_pending but gets no extra credit.
+        ack_off(&mut a, 60, base, 500, win);
         assert!(a.retx_pending && a.prr.unwrap().credit() == 0);
         let out_before = a.prr.unwrap().counters().2;
 
         // Peer data arrives -> arms ack_pending while retx_pending && prr.credit() == 0.
         let rcv_next = a.receive.next();
-        inject(&mut a, 61, rcv_next, base.wrapping_add(1_000), ACK | PSH, win, b"ping");
+        inject(&mut a, 61, rcv_next, base.wrapping_add(500), ACK | PSH, win, b"ping");
         assert!(a.ack_pending && a.retx_pending && a.prr.unwrap().credit() == 0);
 
         let pure_ack = tx(&mut a, 61);
@@ -10575,11 +10668,13 @@ fn rfc9937_abandoned_rack_nonsack_prr_init_and_zero_credit_pure_ack_seq() {
         assert!(a.retx_pending, "pure ACK must preserve retx_pending until PRR grants credit");
         assert_eq!(a.prr.unwrap().counters().2, out_before);
 
-        // Next duplicate ACK grants PRR credit == 1 -> pending retransmit emits immediately at snd_una.
-        ack_off(&mut a, 65, base, 1_000, win);
+        // The first duplicate still leaves credit at zero. The second grants an ordinary retry.
+        ack_off(&mut a, 64, base, 500, win);
+        no_tx(&mut a, 64);
+        ack_off(&mut a, 65, base, 500, win);
         assert_eq!(a.prr.unwrap().credit(), 1);
         let r2 = tx(&mut a, 65);
-        assert_eq!((r2.seq(), r2.len()), (base.wrapping_add(1_000).0, 1_000));
+        assert_eq!((r2.seq(), r2.len()), (base.wrapping_add(500).0, 500));
         assert!(!a.retx_pending);
     }
 }

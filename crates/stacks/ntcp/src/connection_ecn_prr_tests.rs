@@ -68,6 +68,27 @@ fn local_sender() -> Connection {
 fn no_tx(a: &mut Connection, now: u64) { assert_eq!(a.transmit(now, &mut [0; 1500]), Ok(None)); }
 
 #[test]
+fn ecn_prr_mss_repair_waits_for_credit_with_and_without_sack() {
+    assert_eq!(core::mem::size_of::<Prr>(), 32);
+    for sack in [false, true] {
+        let mut a = ecn_sender(sack, false, 0, 10_000);
+        let base = a.snd_una;
+        a.write(&[2; 8000]).unwrap();
+        for i in 1..=3 {
+            eack(&mut a, 50 + i, base.wrapping_add(i as u32 * 1000), i == 1, &[]);
+            assert_eq!(drain_d(&mut a, 50 + i).len(), 1);
+        }
+        a.lower_mss(900).unwrap();
+        // A duplicate or a new SACK delivers one packet. Credit is ceil(4 * 7 / 10) - 3 = 0.
+        let blocks = [(s_u(base, 4000), s_u(base, 5000))];
+        eack(&mut a, 60, base.wrapping_add(3000), false, if sack { &blocks } else { &[] });
+        assert!(a.retx_pending && a.congestion.ecn_prr_end().is_some() && !a.congestion.in_recovery());
+        assert_eq!(a.prr.unwrap().counters(), (10, 4, 3));
+        no_tx(&mut a, 60);
+    }
+}
+
+#[test]
 fn ecn_echo_in_loss_recovery_allows_new_data_when_prr_finishes() {
     for sack in [true, false] {
         let mut a = ecn_sender(sack, false, 0, 4000);

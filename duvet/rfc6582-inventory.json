@@ -189,11 +189,11 @@
       "section": "3.2",
       "quote": "In this case, retransmit the first unacknowledged segment.",
       "status": "covered",
-      "reason": "On a NewReno partial ACK, on_delivery_ack returns true, Connection::accept_ack_inner sets retx_pending = true, and transmit_selected_in/select_output_into retransmits starting at snd_una; newreno_partial_ack_wire_timer_and_exit_boundaries asserts exact wire sequence, payload bytes, wraparound, and failed-output rollback for each partial-ACK repair.",
+      "reason": "A NewReno partial ACK schedules retransmission at SND.UNA. Without SACK, Connection::accept_ack_inner checks the retry history of the first unacknowledged octet. Only an octet with zero recorded retries gets a guaranteed packet under PRR, even if DeliveredData is 0. An ACK inside a previous resend leaves the remaining bytes waiting for ordinary PRR credit. prr_partial_ack_guarantees_only_the_first_resend_of_a_hole checks both cases with plain and TSO packets, with and without scaling, including shrinking windows and MSS.",
       "target": "https://www.rfc-editor.org/rfc/rfc6582#section-3.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::fn accept_ack(",
-        "crates/stacks/ntcp/src/connection_tests.rs::fn newreno_partial_ack_wire_timer_and_exit_boundaries()"
+        "crates/stacks/ntcp/src/connection.rs::fn accept_ack_inner<const DRAINED: bool>(",
+        "crates/stacks/ntcp/src/connection_tests.rs::fn prr_partial_ack_guarantees_only_the_first_resend_of_a_hole() {"
       ]
     },
     {

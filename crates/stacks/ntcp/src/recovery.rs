@@ -3277,14 +3277,14 @@ impl Congestion {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Prr { recover_fs: u32, dupacks: u32, delivered: u64, out: u64, credit: u32 }
+pub(crate) struct Prr { recover_fs: u32, dupacks: u32, delivered: u64, out: u64, credit: u32, pub(crate) partial_ack_pending: bool }
 
 impl Prr {
     //= https://www.rfc-editor.org/rfc/rfc9937#section-6.1
     //# At the beginning of a congestion control response episode initiated
     //# by the congestion control algorithm, a data sender using PRR MUST
     //# initialize the PRR state.
-    pub(crate) fn new(flight: u32) -> Self { Self { recover_fs: flight, dupacks: 0, delivered: 0, out: 0, credit: 0 } }
+    pub(crate) fn new(flight: u32) -> Self { Self { recover_fs: flight, dupacks: 0, delivered: 0, out: 0, credit: 0, partial_ack_pending: false } }
 
     //= https://www.rfc-editor.org/rfc/rfc9937#section-6.1
     //= reason=include_entry_delivery is called only for ACK-driven new episodes; later ACKs leave the denominator fixed. A new congestion response completes and replaces the old episode, not a mutation of its denominator.
@@ -3379,6 +3379,11 @@ impl Prr {
         if self.out == 0 && self.credit == 0 { self.credit = 1; }
     }
 
+    // RFC 6582 section 3.2 step 3 calls for retransmitting the next hole on a partial ACK without SACK.
+    // Unlike Linux and RFC 9937 section 6.2, ntcp guarantees a packet for the first resend at SND.UNA
+    // even if PRR gives no credit. The resend counts against subsequent credit.
+    pub(crate) fn admit_resend(&mut self) { self.credit = self.credit.max(1); }
+
     pub(crate) fn admit_timer_repair(&mut self) { if self.delivered == 0 && self.out == 0 { self.credit = 1; } }
     pub(crate) fn timer_repair(&self) -> bool { self.delivered == 0 && self.credit != 0 }
     pub(crate) fn finish_timer_repair(&mut self) { if self.timer_repair() { self.credit = 0; } }
@@ -3392,6 +3397,7 @@ impl Prr {
     //#
     //#    prr_out += (data sent)
     pub(crate) fn sent(&mut self, packets: u32) {
+        self.partial_ack_pending = false;
         self.out = self.out.saturating_add(u64::from(packets));
         self.credit = self.credit.saturating_sub(packets);
     }
