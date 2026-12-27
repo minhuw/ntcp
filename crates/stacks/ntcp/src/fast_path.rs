@@ -3266,12 +3266,12 @@ impl Endpoint {
         left
     }
 
-    /// The chunks of the stack, for the adapter's fast path to keep its own beside them.
+    /// The shared transmit arena and open chunk.
     #[inline(always)]
-    pub fn tx_store(&self) -> &crate::TxStore { self.tx_pool.store() }
+    pub fn tx_store(&self) -> &crate::TxStore { &self.tx_pool }
 
     #[inline(always)]
-    pub fn tx_store_mut(&mut self) -> &mut crate::TxStore { self.tx_pool.store_mut() }
+    pub fn tx_store_mut(&mut self) -> &mut crate::TxStore { &mut self.tx_pool }
 
     /// Connections share the chunk that is filled last. If a hand-over leaves room in it, those that
     /// wait for memory have to hear of that: nobody gave it back, which is what they wait for.

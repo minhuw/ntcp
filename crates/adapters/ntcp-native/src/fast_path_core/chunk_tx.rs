@@ -37,7 +37,8 @@ impl ChunkSpan {
         store.arena().get(&self.chunk).bytes(start..start + self.len as usize)
     }
 
-    /// `bytes` for the stack, which copies them into a chunk of its own in the same store.
+    /// Lend the stack a span to copy. Even in the same chunk, `TxChunk::append` uses a raw copy
+    /// to write only past the filled prefix that contains this span.
     ///
     /// # Safety
     /// `store` must be there for as long as the slice is used.
@@ -45,7 +46,9 @@ impl ChunkSpan {
     unsafe fn lent_bytes<'a>(&'a self, store: &TxStore) -> &'a [u8] {
         let bytes = self.bytes(store);
         // SAFETY: this span's reference, which can't be given back while the span is borrowed, keeps the chunk. Its
-        // memory stays where it is when the store grows, and what is filled is never written again (`TxChunk`).
+        // memory stays where it is when the store grows. Even if the stack appends to this same chunk,
+        // `TxChunk::append` copies through a raw pointer past the filled prefix, so the destination
+        // cannot overlap this slice and no mutable reference covers it.
         unsafe { core::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) }
     }
 }
@@ -53,64 +56,22 @@ impl ChunkSpan {
 /// Another reference to a chunk of the fast path.
 #[inline(always)]
 fn dup_ref(store: &mut TxStore, handle: &ChunkRef) -> ChunkRef {
-    debug_assert!(!store.arena().is_counted(handle), "a chunk of the stack in the fast path");
     store.arena_mut().dup(handle)
 }
 
 /// Gives a reference to a chunk of the fast path back.
 #[inline]
 fn release_ref(store: &mut TxStore, handle: ChunkRef) {
-    debug_assert!(!store.arena().is_counted(&handle), "a chunk of the stack in the fast path");
     store.arena_mut().release_drop(handle);
 }
 
-/// The chunk that the fast path fills, one of those it keeps in the stack's store (`Endpoint::tx_store`). The stack
-/// fills another: its chunks are charged to the buffer memory, these aren't.
-#[derive(Default)]
-pub(crate) struct FastPathOpenChunk {
-    tail: Option<ChunkRef>,
-    tail_remaining: u32,
-    pub(crate) refusals: u32,
-}
-
-impl FastPathOpenChunk {
-    #[inline(always)] pub(crate) fn is_none(&self) -> bool { self.tail.is_none() }
-    #[inline]
-    pub(crate) fn release(&mut self, store: &mut TxStore) {
-        if let Some(tail) = self.tail.take() {
-            self.tail_remaining = 0;
-            release_ref(store, tail);
-        }
-    }
-    #[inline]
-    pub(crate) fn release_idle(&mut self, store: &mut TxStore) {
-        if let Some(tail) = self.tail.as_ref() && store.arena().references(tail) == 1 {
-            self.release(store);
-        }
-    }
-    #[inline]
-    fn continues(&self, store: &TxStore, handle: &ChunkRef, end: u32) -> bool {
-        self.tail.as_ref().is_some_and(|tail| {
-            self.tail_remaining != 0
-                && store.arena().same_chunk(handle, tail)
-                && store.arena().get(tail).len() as u32 == end
-        })
-    }
-    /// Sees to room in the open chunk. A new one stays open for whoever writes next, or until
-    /// `release_idle`.
+impl ChunkUnsentQueue {
     pub(crate) fn ensure(
-        &mut self,
-        store: &mut TxStore,
+        endpoint: &mut Endpoint,
         reclaim: &mut impl FnMut() -> io::Result<usize>,
     ) -> Result<(), ChunkAllocError> {
-        if self.tail_remaining != 0 { Ok(()) } else { self.allocate(store, reclaim) }
-    }
-    fn allocate(
-        &mut self,
-        store: &mut TxStore,
-        reclaim: &mut impl FnMut() -> io::Result<usize>,
-    ) -> Result<(), ChunkAllocError> {
-        debug_assert!(self.tail.is_none());
+        let store = endpoint.tx_store_mut();
+        if store.tail_remaining() != 0 { return Ok(()); }
         let chunk = match store.allocate() {
             Some(c) => c,
             None => {
@@ -118,7 +79,7 @@ impl FastPathOpenChunk {
                 match store.allocate() {
                     Some(c) => c,
                     None => {
-                        self.refusals = self.refusals.saturating_add(1);
+                        store.fast_path_refusals = store.fast_path_refusals.saturating_add(1);
                         return Err(ChunkAllocError::Exhausted);
                     }
                 }
@@ -129,21 +90,12 @@ impl FastPathOpenChunk {
             drop(chunk);
             return Err(ChunkAllocError::Exhausted);
         }
-        let handle = match store.arena_mut().try_insert_uncounted(chunk) {
-            Ok(h) => h,
-            Err(c) => {
-                drop(c);
-                return Err(ChunkAllocError::OutOfMemory);
-            }
-        };
-        self.tail_remaining = cap as u32;
-        self.tail = Some(handle);
-        Ok(())
+        let store = endpoint.fast_path_tx_chunk(cap).ok_or(ChunkAllocError::OutOfMemory)?;
+        store.open_tail(chunk).then_some(()).ok_or(ChunkAllocError::OutOfMemory)
     }
 
     pub(crate) fn append_into_vec_deque(
-        &mut self,
-        store: &mut TxStore,
+        endpoint: &mut Endpoint,
         spans: &mut VecDeque<ChunkSpan>,
         mut data: &[u8],
         reclaim: &mut impl FnMut() -> io::Result<usize>,
@@ -154,38 +106,26 @@ impl FastPathOpenChunk {
         let orig_len = spans.len();
         let orig_back_len = spans.back().map(|s| s.len);
         while !data.is_empty() {
-            if self.tail_remaining == 0 {
-                self.release(store);
-                if let Err(err) = self.allocate(store, reclaim) {
+            if let Err(err) = Self::ensure(endpoint, reclaim) {
+                rollback_vec_deque(endpoint.tx_store_mut(), spans, orig_len, orig_back_len);
+                endpoint.fast_path_tx_released();
+                return Err(err);
+            }
+            let store = endpoint.tx_store_mut();
+            let taken = data.len().min(store.tail_remaining());
+            if let Some(back) = spans.back_mut() && store.tail_continues(&back.chunk, back.offset + back.len) {
+                store.append_to_tail_no_dup(&data[..taken]);
+                back.len += taken as u32;
+            } else {
+                if spans.try_reserve(1).is_err() {
                     rollback_vec_deque(store, spans, orig_len, orig_back_len);
-                    return Err(err);
+                    endpoint.fast_path_tx_released();
+                    return Err(ChunkAllocError::OutOfMemory);
                 }
+                let (chunk, offset) = store.append_to_tail_and_dup(&data[..taken]);
+                spans.push_back(ChunkSpan { chunk, offset, len: taken as u32 });
             }
-            if spans.back().is_some_and(|b| self.continues(store, &b.chunk, b.offset + b.len)) {
-                let tail_handle = self.tail.as_ref().expect("tail present");
-                let chunk = store.arena_mut().get_mut(tail_handle);
-                let taken = chunk.append(data);
-                let full = chunk.is_full();
-                self.tail_remaining = chunk.remaining() as u32;
-                spans.back_mut().expect("non-empty").len += taken as u32;
-                data = &data[taken..];
-                if full {
-                    self.release(store);
-                }
-                continue;
-            }
-            if spans.try_reserve(1).is_err() {
-                rollback_vec_deque(store, spans, orig_len, orig_back_len);
-                return Err(ChunkAllocError::OutOfMemory);
-            }
-            let tail_handle = self.tail.as_ref().expect("tail present");
-            let (offset, taken, full, dup) = store.arena_mut().append_and_dup(tail_handle, data);
-            self.tail_remaining = self.tail_remaining.saturating_sub(taken as u32);
-            spans.push_back(ChunkSpan { chunk: dup, offset, len: taken as u32 });
             data = &data[taken..];
-            if full {
-                self.release(store);
-            }
         }
         Ok(())
     }
@@ -195,7 +135,7 @@ impl FastPathOpenChunk {
     #[cold]
     #[inline(never)]
     fn append_heap_span(
-        store: &mut TxStore,
+        endpoint: &mut Endpoint,
         spans: &mut VecDeque<ChunkSpan>,
         data: &[u8],
     ) -> Result<(), ChunkAllocError> {
@@ -206,7 +146,8 @@ impl FastPathOpenChunk {
         let mut chunk = TxChunk::try_heap(data.len()).ok_or(ChunkAllocError::OutOfMemory)?;
         let taken = chunk.append(data);
         debug_assert_eq!(taken, data.len());
-        let handle = match store.arena_mut().try_insert_uncounted(chunk) {
+        let store = endpoint.fast_path_tx_chunk(data.len()).ok_or(ChunkAllocError::OutOfMemory)?;
+        let handle = match store.arena_mut().try_insert(chunk) {
             Ok(h) => h,
             Err(c) => {
                 drop(c);
@@ -218,8 +159,7 @@ impl FastPathOpenChunk {
     }
 
     pub(crate) fn alloc_flight_spans_from_slice(
-        &mut self,
-        store: &mut TxStore,
+        endpoint: &mut Endpoint,
         data: &[u8],
         allow_heap_fallback: bool,
         reclaim: &mut impl FnMut() -> io::Result<usize>,
@@ -228,11 +168,11 @@ impl FastPathOpenChunk {
             return Ok(FlightSpans::Empty);
         }
         let mut dq = VecDeque::new();
-        match self.append_into_vec_deque(store, &mut dq, data, reclaim) {
-            Ok(()) => FlightSpans::try_from_vec_deque(store, dq),
+        match Self::append_into_vec_deque(endpoint, &mut dq, data, reclaim) {
+            Ok(()) => FlightSpans::try_from_vec_deque(endpoint.tx_store_mut(), dq),
             Err(ChunkAllocError::Exhausted) if allow_heap_fallback => {
-                Self::append_heap_span(store, &mut dq, data)?;
-                FlightSpans::try_from_vec_deque(store, dq)
+                Self::append_heap_span(endpoint, &mut dq, data)?;
+                FlightSpans::try_from_vec_deque(endpoint.tx_store_mut(), dq)
             }
             Err(err) => Err(err),
         }
@@ -275,8 +215,7 @@ impl ChunkUnsentQueue {
     #[inline]
     pub(crate) fn push_bytes(
         &mut self,
-        store: &mut TxStore,
-        open_chunk: &mut FastPathOpenChunk,
+        endpoint: &mut Endpoint,
         data: &[u8],
         now: Instant,
         reclaim: &mut impl FnMut() -> io::Result<usize>,
@@ -284,7 +223,7 @@ impl ChunkUnsentQueue {
         if data.is_empty() {
             return Ok(());
         }
-        open_chunk.append_into_vec_deque(store, &mut self.spans, data, reclaim)?;
+        Self::append_into_vec_deque(endpoint, &mut self.spans, data, reclaim)?;
         self.total_bytes = self.total_bytes.saturating_add(data.len());
         self.last_now = self.last_now.max(now);
         Ok(())
@@ -296,13 +235,13 @@ impl ChunkUnsentQueue {
     #[inline(never)]
     pub(crate) fn push_cold_spill_bytes(
         &mut self,
-        store: &mut TxStore,
+        endpoint: &mut Endpoint,
         data: &[u8],
     ) -> Result<(), ChunkAllocError> {
         if data.is_empty() {
             return Ok(());
         }
-        FastPathOpenChunk::append_heap_span(store, &mut self.spans, data)?;
+        Self::append_heap_span(endpoint, &mut self.spans, data)?;
         self.total_bytes = self.total_bytes.saturating_add(data.len());
         Ok(())
     }
@@ -473,17 +412,17 @@ impl ChunkUnsentQueue {
     #[inline(never)]
     pub(crate) fn compact_prefix(
         &mut self,
-        store: &mut TxStore,
-        open_chunk: &mut FastPathOpenChunk,
+        endpoint: &mut Endpoint,
         len: usize,
         reclaim: &mut impl FnMut() -> io::Result<usize>,
     ) -> Result<(), ChunkAllocError> {
         let mut tmp = Vec::new();
         tmp.try_reserve_exact(len).map_err(|_| ChunkAllocError::OutOfMemory)?;
         tmp.resize(len, 0u8);
-        self.copy_prefix_into(store, &mut tmp);
+        self.copy_prefix_into(endpoint.tx_store(), &mut tmp);
         let mut compacted = VecDeque::new();
-        open_chunk.append_into_vec_deque(store, &mut compacted, &tmp, reclaim)?;
+        Self::append_into_vec_deque(endpoint, &mut compacted, &tmp, reclaim)?;
+        let store = endpoint.tx_store_mut();
         if compacted.len() > MAX_FAST_PATH_TX_PARTS || self.spans.try_reserve(compacted.len()).is_err() {
             let err = if compacted.len() > MAX_FAST_PATH_TX_PARTS {
                 ChunkAllocError::Exhausted
@@ -496,6 +435,7 @@ impl ChunkUnsentQueue {
             return Err(err);
         }
         self.consume_prefix(store, len);
+        endpoint.fast_path_tx_released();
         while let Some(span) = compacted.pop_back() {
             self.spans.push_front(span);
         }
@@ -760,13 +700,12 @@ impl ChunkRetxTable {
         Ok(table)
     }
     #[inline(always)] pub(crate) fn live_count(&self) -> usize { self.age.live_count }
-    #[inline(always)] pub(crate) fn total_bytes(&self) -> usize { self.total_bytes }
     #[inline(always)]
     pub(crate) fn conn_has_flights(&self, core_slot: u32) -> bool {
         self.age.live_count != 0
             && self.conn_fifos.get(core_slot as usize).is_some_and(|f| f.head != CHUNK_NODE_NONE)
     }
-    #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn conn_bytes(&self, core_slot: u32) -> usize {
         if self.age.live_count == 0 {
             return 0;
@@ -1292,6 +1231,7 @@ fn inject_conn_tx_to_cold(
         ring.commit_detach_conn_fifo(fifo);
     }
     chunk_retx.commit_detach_conn_fifo(core_slot, endpoint.tx_store_mut());
+    endpoint.fast_path_tx_released();
     outcome
 }
 
@@ -1397,17 +1337,18 @@ mod tests {
     /// writes on in the open one: what follows its octets in the older chunk is another connection's.
     #[test]
     fn a_span_does_not_grow_into_the_chunk_of_another() {
-        let (mut store, mut open) = (TxStore::new(Box::new(ntcp_io::HeapChunkSource::new(32))), FastPathOpenChunk::default());
+        let mut store = Endpoint::new(Default::default(), [7; 32], 0, |_| true).unwrap();
+        store.enable_tx_chunk_source(Box::new(ntcp_io::HeapChunkSource::new(32))).unwrap();
         let mut queues = [0, 1, 2].map(|slot| ChunkUnsentQueue::new(slot, 1, 0));
         for (queue, octets) in [(0, [b'a'; 10].as_slice()), (1, &[b'b'; 22]), (2, &[b'c'; 10]), (0, &[b'd'; 10])] {
-            queues[queue].push_bytes(&mut store, &mut open, octets, 0, &mut || Ok(0)).unwrap();
+            queues[queue].push_bytes(&mut store, octets, 0, &mut || Ok(0)).unwrap();
         }
         let mut sent = [0; 20];
-        queues[0].copy_prefix_into(&store, &mut sent);
+        queues[0].copy_prefix_into(store.tx_store(), &mut sent);
         assert_eq!(sent, *b"aaaaaaaaaadddddddddd");
-        queues.iter_mut().for_each(|queue| queue.clear(&mut store));
-        open.release(&mut store);
-        assert_eq!(store.arena().live_uncounted(), 0);
+        queues.iter_mut().for_each(|queue| queue.clear(store.tx_store_mut()));
+        store.tx_store_mut().release_idle_tail();
+        assert_eq!(store.tx_store().arena().live(), 0);
     }
 
     #[test]
@@ -1447,35 +1388,26 @@ mod tests {
         assert_eq!(hdr_parts[16..18], hdr_flat[16..18]);
 
         // ChunkUnsentQueue coalescing, SGE cap, compact_prefix, and ChunkRetxTable partial-ACK trim.
-        let (mut pool, mut pool_open) = (TxStore::new(Box::new(ntcp_io::HeapChunkSource::new(64))), FastPathOpenChunk::default());
+        let mut pool = Endpoint::new(Default::default(), [7; 32], 0, |_| true).unwrap();
+        pool.enable_tx_chunk_source(Box::new(ntcp_io::HeapChunkSource::new(64))).unwrap();
         let mut q = ChunkUnsentQueue::new(0, 1, 0);
         let mut reclaim = || Ok(0usize);
         for i in 0u8..12 {
-            q.push_bytes(&mut pool, &mut pool_open, &[i; 16], 10, &mut reclaim).unwrap();
+            q.push_bytes(&mut pool, &[i; 16], 10, &mut reclaim).unwrap();
         }
         assert_eq!(q.len(), 192);
-        let spans = q.take_prefix_flight_spans(&mut pool, 140);
+        let spans = q.take_prefix_flight_spans(pool.tx_store_mut(), 140);
         assert!(spans.span_count() >= 2 && q.len() == 52);
 
         let mut retx = ChunkRetxTable::with_connections(4).unwrap();
         retx.try_reserve_for_push(4, 2).unwrap();
         retx.push_flight(0, 100, 1000, 1140, 140, 64, spans);
-        assert!(retx.retire_conn_acked(0, 1080, 1, &mut pool));
+        assert!(retx.retire_conn_acked(0, 1080, 1, pool.tx_store_mut()));
         assert_eq!(retx.conn_bytes(0), 60);
-        assert!(!retx.retire_conn_acked(0, 1140, 0, &mut pool));
-        q.clear(&mut pool);
-        pool_open.release(&mut pool);
-        assert_eq!((retx.live_count(), pool.arena().live_uncounted()), (0, 0));
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "a chunk of the stack in the fast path")]
-    fn a_reference_to_a_chunk_of_the_stack_is_refused() {
-        let mut store = TxStore::new(Box::new(ntcp_io::HeapChunkSource::new(16)));
-        let chunk = store.allocate().unwrap();
-        let stacks = store.arena_mut().try_insert(chunk).ok().unwrap();
-        let _ = dup_ref(&mut store, &stacks);
+        assert!(!retx.retire_conn_acked(0, 1140, 0, pool.tx_store_mut()));
+        q.clear(pool.tx_store_mut());
+        pool.tx_store_mut().release_idle_tail();
+        assert_eq!((retx.live_count(), pool.tx_store().arena().live()), (0, 0));
     }
 
     struct LimitedChunkSource {
@@ -1496,7 +1428,8 @@ mod tests {
     #[test]
     fn chunk_unsent_max_bytes_within_parts_compact_prefix_and_exhaustion_rollback() {
         // 1. `max_bytes_within_parts` respects part limit and coalesces contiguous same-chunk spans.
-        let (mut pool, mut pool_open) = (TxStore::new(Box::new(ntcp_io::HeapChunkSource::new(16))), FastPathOpenChunk::default());
+        let mut pool = Endpoint::new(Default::default(), [7; 32], 0, |_| true).unwrap();
+        pool.enable_tx_chunk_source(Box::new(ntcp_io::HeapChunkSource::new(16))).unwrap();
         let mut q = ChunkUnsentQueue::new(0, 1, 0);
         let mut reclaim = || Ok(0usize);
         let mut expected = Vec::new();
@@ -1504,57 +1437,71 @@ mod tests {
             // 12 * 16B = 192B across 12 distinct chunks (> MAX_FAST_PATH_TX_PARTS = 8).
             let blk = [i.wrapping_add(1); 16];
             expected.extend_from_slice(&blk);
-            q.push_bytes(&mut pool, &mut pool_open, &blk, 1, &mut reclaim).unwrap();
+            q.push_bytes(&mut pool, &blk, 1, &mut reclaim).unwrap();
         }
-        assert_eq!(q.max_bytes_within_parts(&pool, 0, MAX_FAST_PATH_TX_PARTS), 0);
-        assert_eq!(q.max_bytes_within_parts(&pool, 192, 0), 0);
-        assert_eq!(q.max_bytes_within_parts(&pool, 192, 3), 48);
-        assert_eq!(q.max_bytes_within_parts(&pool, 192, MAX_FAST_PATH_TX_PARTS), 128);
-        assert_eq!(q.max_bytes_within_parts(&pool, 50, MAX_FAST_PATH_TX_PARTS), 50);
+        assert_eq!(q.max_bytes_within_parts(pool.tx_store(), 0, MAX_FAST_PATH_TX_PARTS), 0);
+        assert_eq!(q.max_bytes_within_parts(pool.tx_store(), 192, 0), 0);
+        assert_eq!(q.max_bytes_within_parts(pool.tx_store(), 192, 3), 48);
+        assert_eq!(q.max_bytes_within_parts(pool.tx_store(), 192, MAX_FAST_PATH_TX_PARTS), 128);
+        assert_eq!(q.max_bytes_within_parts(pool.tx_store(), 50, MAX_FAST_PATH_TX_PARTS), 50);
 
         // 2. `compact_prefix` collapses 10 fragmented chunks (160B) into <= MAX_FAST_PATH_TX_PARTS
         //    on a larger chunk source while keeping exact byte order & trailing suffix intact.
-        let (mut big_pool, mut big_pool_open) = (TxStore::new(Box::new(ntcp_io::HeapChunkSource::new(256))), FastPathOpenChunk::default());
+        let mut big_pool = Endpoint::new(Default::default(), [7; 32], 0, |_| true).unwrap();
+        big_pool.enable_tx_chunk_source(Box::new(ntcp_io::HeapChunkSource::new(256))).unwrap();
         let mut q2 = ChunkUnsentQueue::new(0, 1, 0);
         // Push 10 separate heap spans so `q2.spans.len() == 10 > MAX_FAST_PATH_TX_PARTS`.
         for i in 0u8..10 {
             q2.push_cold_spill_bytes(&mut big_pool, &[0x20 + i; 16]).unwrap();
         }
         q2.push_cold_spill_bytes(&mut big_pool, b"TAIL").unwrap();
-        assert_eq!(q2.max_bytes_within_parts(&big_pool, 160, MAX_FAST_PATH_TX_PARTS), 128);
-        q2.compact_prefix(&mut big_pool, &mut big_pool_open, 160, &mut reclaim).unwrap();
+        assert_eq!(q2.max_bytes_within_parts(big_pool.tx_store(), 160, MAX_FAST_PATH_TX_PARTS), 128);
+        let left = big_pool.buffer_room();
+        big_pool.set_embedding_charge(left);
+        let charged = big_pool.buffer_bytes();
+        let mut original = [0; 164];
+        q2.copy_prefix_into(big_pool.tx_store(), &mut original);
+        let refused = q2.compact_prefix(&mut big_pool, 160, &mut reclaim);
+        assert!(matches!(refused, Err(ChunkAllocError::OutOfMemory)));
+        assert_eq!((q2.len(), q2.spans.len(), big_pool.buffer_bytes()), (164, 11, charged));
+        let mut retained = [0; 164];
+        q2.copy_prefix_into(big_pool.tx_store(), &mut retained);
+        assert_eq!(retained, original);
+        big_pool.set_embedding_charge(0);
+        q2.compact_prefix(&mut big_pool, 160, &mut reclaim).unwrap();
         assert_eq!(q2.len(), 164);
-        assert_eq!(q2.max_bytes_within_parts(&big_pool, 160, MAX_FAST_PATH_TX_PARTS), 160);
+        assert_eq!(q2.max_bytes_within_parts(big_pool.tx_store(), 160, MAX_FAST_PATH_TX_PARTS), 160);
         let mut out = vec![0u8; 164];
-        q2.copy_prefix_into(&big_pool, &mut out);
+        q2.copy_prefix_into(big_pool.tx_store(), &mut out);
         for i in 0..10 {
             assert_eq!(&out[i * 16..(i + 1) * 16], &[0x20 + i as u8; 16]);
         }
         assert_eq!(&out[160..], b"TAIL");
-        q2.clear(&mut big_pool);
-        big_pool_open.release(&mut big_pool);
-        assert_eq!(big_pool.arena().live_uncounted(), 0);
-        q.clear(&mut pool);
-        pool_open.release(&mut pool);
-        assert_eq!(pool.arena().live_uncounted(), 0);
+        q2.clear(big_pool.tx_store_mut());
+        big_pool.tx_store_mut().release_idle_tail();
+        assert_eq!(big_pool.tx_store().arena().live(), 0);
+        q.clear(pool.tx_store_mut());
+        pool.tx_store_mut().release_idle_tail();
+        assert_eq!(pool.tx_store().arena().live(), 0);
 
-        // 3. Exhaustion `rollback_vec_deque` restores exact span count, back len, and pool.arena().live_uncounted().
-        let (mut lim_pool, mut lim_open) = (TxStore::new(Box::new(LimitedChunkSource { chunk_size: 32, remaining: 2 })), FastPathOpenChunk::default());
+        // 3. Exhaustion `rollback_vec_deque` restores exact span count, back len, and pool.tx_store().arena().live().
+        let mut lim_pool = Endpoint::new(Default::default(), [7; 32], 0, |_| true).unwrap();
+        lim_pool.enable_tx_chunk_source(Box::new(LimitedChunkSource { chunk_size: 32, remaining: 2 })).unwrap();
         let mut spans = VecDeque::new();
-        lim_open.append_into_vec_deque(&mut lim_pool, &mut spans, &[0xAA; 20], &mut reclaim).unwrap();
-        let live_before = lim_pool.arena().live_uncounted();
+        ChunkUnsentQueue::append_into_vec_deque(&mut lim_pool, &mut spans, &[0xAA; 20], &mut reclaim).unwrap();
+        let live_before = lim_pool.tx_store().arena().live();
         assert_eq!((spans.len(), spans[0].len), (1, 20));
         // Asking for 60B extends the 20B back span by 12B, fills a 2nd 32B chunk, then exhausts
         // on the 3rd chunk: rollback must undo both the new chunk and the back span extension.
-        let err = lim_open.append_into_vec_deque(&mut lim_pool, &mut spans, &[0xBB; 60], &mut reclaim);
+        let err = ChunkUnsentQueue::append_into_vec_deque(&mut lim_pool, &mut spans, &[0xBB; 60], &mut reclaim);
         assert!(matches!(err, Err(ChunkAllocError::Exhausted)));
-        assert_eq!((spans.len(), spans[0].len, lim_pool.arena().live_uncounted()), (1, 20, live_before));
-        assert_eq!(spans[0].bytes(&lim_pool), &[0xAA; 20]);
+        assert_eq!((spans.len(), spans[0].len, lim_pool.tx_store().arena().live()), (1, 20, live_before));
+        assert_eq!(spans[0].bytes(lim_pool.tx_store()), &[0xAA; 20]);
         while let Some(s) = spans.pop_front() {
-            release_ref(&mut lim_pool, s.chunk);
+            release_ref(lim_pool.tx_store_mut(), s.chunk);
         }
-        lim_open.release(&mut lim_pool);
-        assert_eq!(lim_pool.arena().live_uncounted(), 0);
+        lim_pool.tx_store_mut().release_idle_tail();
+        assert_eq!(lim_pool.tx_store().arena().live(), 0);
     }
 
     #[test]

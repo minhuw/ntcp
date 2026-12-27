@@ -567,7 +567,7 @@ fn pending_reply_ack(
     if call != "unread" {
         assert_eq!(h.server.try_read_len(h.s, &mut [0; 84]).unwrap(), 42 * segments);
     }
-    if tx == 1 {
+    if tx == 1 && call != "parked" {
         assert_eq!(h.server.try_write(other.1, b"first", WriteOptions::default()).unwrap().accepted, 5);
     }
     if buffered {
@@ -584,6 +584,13 @@ fn pending_reply_ack(
     let (server, s, now) = (&mut h.server, h.s, h.now);
     let bufs = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
     match call {
+        "parked" => {
+            let core = server.connections[s.slot()].value.as_ref().unwrap().core;
+            assert!(!server.sync_fast_path_conn_to_cold(core));
+            assert!(server.endpoint.fast_path_slot_sync_pending(slot));
+            assert!(server.fast_path.as_ref().unwrap().has_tx_slot(slot));
+            assert_eq!(server.try_write(other.1, b"first", WriteOptions::default()).unwrap().accepted, 5);
+        }
         "close" | "queued close" => server.close(s).unwrap(),
         "shutdown" => server.shutdown_write(s).unwrap(),
         "abort" => server.abort(s).unwrap(),
@@ -604,6 +611,14 @@ fn pending_reply_ack(
         _ => unreachable!(),
     }
     let report = h.server.drive(now, WorkBudget::new(64, tx, 64, 64)).unwrap();
+    if call == "parked" {
+        assert_eq!(report.transmitted, 1);
+        let frames = h.to_client.borrow();
+        let frame = frames.back().unwrap();
+        assert_ne!(frame[36..38], port.to_be_bytes());
+        assert!(frame.ends_with(b"first"));
+        assert!(h.server.fast_path.as_ref().unwrap().has_tx_slot(slot));
+    }
     if call == "close after no tx" { h.server.close(s).unwrap(); }
     if !early {
         if tx == 1 && buffered {
@@ -642,6 +657,11 @@ fn pending_reply_ack(
 #[test]
 fn two_small_segments_keep_their_deadline_behind_another_reply() {
     assert_eq!(pending_reply_ack(false, 2, true, 1, false, false, "unread"), Some(DELACK_US));
+}
+
+#[test]
+fn a_parked_reply_keeps_its_ack_when_the_flush_passes_it_by() {
+    assert_eq!(pending_reply_ack(false, 1, true, 1, true, false, "parked"), Some(DELACK_US));
 }
 
 #[test]

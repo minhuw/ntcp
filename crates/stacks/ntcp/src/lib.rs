@@ -102,7 +102,7 @@ pub use schedule::ReadyQueue;
 mod seq;
 mod time_wait;
 mod tx_pool;
-pub use tx_pool::TxStore;
+pub use tx_pool::TxPool as TxStore;
 #[cfg(test)]
 mod tx_pool_prop_tests;
 mod tx_timestamp;

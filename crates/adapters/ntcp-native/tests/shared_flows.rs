@@ -1110,7 +1110,7 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
         c
     };
 
-    // Measure baseline + 16 KiB cold write charge to size a tight SharedBufferMemory.
+    // Include the fast writer’s chunk and arena page. Leave room for the other member above pressure.
     let build_pair = |mem: Option<ntcp::BufferMemory>| {
         let flows = SharedFlows::new(
             hash_ownership(2, TABLE),
@@ -1171,10 +1171,10 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     let base_bytes = flows0.buffer_memory().unwrap().buffer_bytes();
     drop((m0, p0, flows0));
 
-    let high = base_bytes + 48_000;
+    let high = base_bytes + 48_000 + 65_536 + ntcp_buffer::ChunkArena::new().growth_bytes();
     let tight = Some(ntcp::BufferMemory {
         low: base_bytes.min(high - 2).max(1),
-        pressure: high,
+        pressure: high - 32_768,
         high,
     });
     let (flows, mut members, mut peer) = build_pair(tight);
@@ -1228,14 +1228,15 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     }
 
     // Queue 5,792 B of fast-path flights on member 0 (leaving packets held on wire)
-    // plus 4,096 B of queued unsent TX, while member 1 saturates SharedBufferMemory.
+    // and fill the remaining send space so member 1 can block a copy of the whole flight.
     let mut expected = Vec::new();
     for i in 0u8..4 {
         let seg = vec![0x30 + i; 1448];
         expected.extend_from_slice(&seg);
         assert_eq!(members[0].0.write_turn(s0, &seg, true, || now).unwrap().0, seg.len());
     }
-    let unsent = (0..4096).map(|i| ((i * 29 + 7) & 0xff) as u8).collect::<Vec<_>>();
+    let limit = members[0].0.transport_info(s0).unwrap().send_space - expected.len();
+    let unsent = (0..limit).map(|i| ((i * 29 + 7) & 0xff) as u8).collect::<Vec<_>>();
     expected.extend_from_slice(&unsent);
     assert_eq!(write_ok(&mut members[0].0, s0, &unsent), unsent.len());
     // Hold member 0's TX packets in transit so flights stay unacked while OOM hits.
@@ -1244,9 +1245,10 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     // Saturate shared BufferMemory from member 1 until WouldBlock.
     let filler = vec![0xBBu8; 65_536];
     let held_mem = write_all(&mut members[1].0, s1, &filler);
-    assert!(held_mem > 0 && held_mem < filler.len());
+    assert!(held_mem > 0 && held_mem < filler.len(), "held {held_mem} budget {} high {high}, base {base_bytes}", flows.buffer_memory().unwrap().buffer_bytes());
     // Trigger cold handoff on member 0 -> OOM blocks handoff (`Err(Error::NoMemory)`).
-    assert!(matches!(members[0].0.set_nodelay(s0, true), Err(Error::NoMemory)));
+    let transfer = members[0].0.set_nodelay(s0, true);
+    assert!(matches!(transfer, Err(Error::NoMemory)), "transfer {transfer:?} high {high} base {base_bytes} used {} held {held_mem}", flows.buffer_memory().unwrap().buffer_bytes());
     now += TICK;
     let rep = members[0].0.drive(now, BUDGET).unwrap();
     assert!(!rep.more_work, "OOM-blocked handoff must not busy-poll");

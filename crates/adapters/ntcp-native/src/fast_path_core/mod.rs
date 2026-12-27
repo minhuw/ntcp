@@ -6,7 +6,7 @@ pub(crate) mod chunk_tx;
 pub(crate) mod rings;
 
 pub(crate) use chunk_tx::{
-    ChunkAllocError, ChunkRetxTable, ChunkUnsentQueue, FastPathOpenChunk, HandoffOutcome,
+    ChunkAllocError, ChunkRetxTable, ChunkUnsentQueue, HandoffOutcome,
     HandoffTracker, MAX_FAST_PATH_TX_PARTS, PendingIcmpPtb, sync_core_slot_to_cold_with_chunks,
 };
 pub(crate) use rings::{ConnTxFifo, LazyFastPathDelayedAckRing, LazyFastPathRetxRing};

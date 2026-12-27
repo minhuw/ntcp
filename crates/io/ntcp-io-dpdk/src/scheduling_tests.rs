@@ -1987,10 +1987,14 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     io.shared_limit = Some(8);
     io.tx_release = TxRelease::LaterBurst;
     let mut ca = net_cfg("10.75.0.1", 1, None, false);
+    // Let memory refuse the write before the send buffer fills.
+    (ca.tcp.connection.send_capacity, ca.tcp.connection.send_capacity_max) = (256 * 1024, 0);
     let cap = ca.buffer_budget(1, &io).unwrap() + 3 * chunk::DEFAULT_DPDK_CHUNK_SIZE;
     ca.tcp.max_buffer_bytes = cap;
-    ca.tcp.buffer_pressure_bytes = Some(cap);
-    ca.tcp.buffer_low_bytes = Some(cap - 1);
+    // Hand over after opening one chunk, while another can still take the queued bytes.
+    let pressure = cap - 2 * chunk::DEFAULT_DPDK_CHUNK_SIZE;
+    ca.tcp.buffer_pressure_bytes = Some(pressure);
+    ca.tcp.buffer_low_bytes = Some(pressure - 1);
     let mut cb = net_cfg("10.75.0.2", 2, None, false);
     cb.tcp.max_buffer_bytes = 8 << 20;
     let mut net = NetPair::new(io, ca, cb, "10.75.0.2", 9300, (8, 9), false);

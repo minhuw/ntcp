@@ -133,6 +133,10 @@ fn automatic_rotation_exhaustion_and_entropy_failures_preserve_live_flows() {
                 let id = listen_tfo(&mut o, 8080, 16, 16);
                 let (cookie, live) = native_exchange(&mut o, id, 40000, None, false);
                 assert!(cookie.is_some());
+                // Give both runs the same exact first segment lists, then fill the budget.
+                o.endpoint.set_embedding_charge(budget - o.endpoint.buffer_bytes());
+                o.endpoint.write_shared(live, ntcp_io::Payload::from_vec(vec![1]), false, false, None).unwrap();
+                o.endpoint.set_embedding_charge(0);
                 (o, live)
             };
             let budget = open(usize::MAX / 4).0.endpoint.buffer_bytes();

@@ -1285,7 +1285,7 @@ impl<P: PacketIo> Network<P> {
             memory_pressures: memory.memory_pressures,
             memory_pressure_us: memory.memory_pressure_us,
             memory_throttled_writes: memory.memory_throttled_writes,
-            fast_path_tx_chunk_refusals: self.fast_path.as_ref().map_or(0, |fp| u64::from(fp.open_chunk.refusals)),
+            fast_path_tx_chunk_refusals: u64::from(self.endpoint.tx_store().fast_path_refusals),
             stack_tx_chunk_refusals: self.endpoint.tx_chunk_refusals(),
             memory_refused_opens: memory.memory_refused_opens + self.counters.memory_refused_opens,
             memory_refused_growths: memory.memory_refused_growths,

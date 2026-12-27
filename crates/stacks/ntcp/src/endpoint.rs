@@ -316,7 +316,7 @@ enum WriteGrowth {
 
 impl WriteSlot<'_> {
     fn recharge(&mut self, old: usize, new: usize) -> bool {
-        if !Endpoint::adjust_charge(self.budget, self.config, self.now, old, new) {
+        if !Endpoint::adjust_charge(self.budget, self.config, self.now, old, new, self.pool, self.pool_charged) {
             return false;
         }
         if self.waiters.is_empty() {
@@ -344,7 +344,9 @@ impl WriteSlot<'_> {
 
     fn growth_room(&self, own_charge: usize) -> usize {
         let c = &self.slot.connection;
-        Endpoint::send_growth_budget(self.config, self.budget, c, own_charge.saturating_add(c.send_chunk_bytes()))
+        let used = self.budget.allocated() - *self.pool_charged + self.pool.storage_bytes();
+        let room = self.budget.high(self.config.max_buffer_bytes).saturating_sub(used);
+        Endpoint::send_growth_budget(self.config, self.budget, c, own_charge.saturating_add(c.send_chunk_bytes()), room)
     }
 
     #[inline(never)]
@@ -3609,7 +3611,36 @@ impl Endpoint {
 
     /// How much more may be charged before the budget is full.
     pub fn buffer_room(&self) -> usize {
-        self.budget.high(self.config.max_buffer_bytes).saturating_sub(self.budget.allocated())
+        let used = self.budget.allocated() - self.tx_pool_charged + self.tx_pool.storage_bytes();
+        self.budget.high(self.config.max_buffer_bytes).saturating_sub(used)
+    }
+
+    /// The difference between the pool charge and live storage is the network's unused remainder.
+    #[inline]
+    pub fn fast_path_tx_chunk(&mut self, capacity: usize) -> Option<&mut TxPool> {
+        let growth = capacity.saturating_add(self.tx_pool.arena().growth_bytes());
+        let needed = self.tx_pool.storage_bytes().saturating_add(growth);
+        if needed > self.tx_pool_charged {
+            let memory = self.memory();
+            let allocated = self.budget.allocated();
+            let extra = needed - self.tx_pool_charged;
+            if extra > memory.high.saturating_sub(allocated) { return None; }
+            let step = crate::SharedBufferMemory::DEFAULT_BATCH.min(memory.pressure.saturating_sub(allocated));
+            self.budget.raise(extra.max(step), self.now, memory);
+            self.tx_pool_charged += extra.max(step);
+        }
+        Some(&mut self.tx_pool)
+    }
+
+    /// An ACK can give a waiter room before the burst ends.
+    #[inline]
+    pub fn fast_path_tx_released(&mut self) {
+        let unused = self.tx_pool_charged - self.tx_pool.storage_bytes();
+        if unused >= crate::SharedBufferMemory::DEFAULT_BATCH
+            || unused != 0 && (!self.memory_waiters.is_empty() || self.budget.has_group_waiters() || self.budget.under_pressure())
+        {
+            self.maybe_shrink_and_settle_tx_pool_slow();
+        }
     }
 
     /// Keeps `bytes` of the budget for what a burst brings, in place of what was kept before, until
@@ -3654,11 +3685,7 @@ impl Endpoint {
     }
 
     fn charge(&mut self, bytes: usize) {
-        let memory = self.memory();
-        self.budget.raise(bytes, self.now, memory);
-        if self.budget.under_pressure() {
-            self.fast_path_check_memory_pressure();
-        }
+        self.recharge(0, bytes);
     }
 
     fn uncharge(&mut self, bytes: usize) {
@@ -3667,7 +3694,7 @@ impl Endpoint {
     }
 
     pub(crate) fn recharge(&mut self, old: usize, new: usize) {
-        if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new) {
+        if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new, &self.tx_pool, &mut self.tx_pool_charged) {
             self.wake_memory_waiters();
         } else if new > old && self.budget.under_pressure() {
             self.fast_path_check_memory_pressure();
@@ -3680,10 +3707,14 @@ impl Endpoint {
         now: Instant,
         old: usize,
         new: usize,
+        pool: &TxPool,
+        pool_charged: &mut usize,
     ) -> bool {
         if new > old {
+            let paid = (new - old).min(pool_charged.saturating_sub(pool.storage_bytes()));
+            *pool_charged -= paid;
             let memory = budget.memory(config.buffer_memory());
-            budget.raise(new - old, now, memory);
+            budget.raise(new - old - paid, now, memory);
         } else if new < old {
             budget.reduce(old - new, now, config.buffer_memory().low);
             return true;
@@ -7748,10 +7779,8 @@ impl Endpoint {
         budget: &crate::memory::Budget,
         connection: &Connection,
         charge: usize,
+        room: usize,
     ) -> usize {
-        let room = budget
-            .high(config.max_buffer_bytes)
-            .saturating_sub(budget.allocated());
         if !connection.send_tuned() || connection.send_below_min() {
             return room;
         }
@@ -7766,7 +7795,7 @@ impl Endpoint {
     }
 
     fn send_growth_room(&self, connection: &Connection, charge: usize) -> usize {
-        Self::send_growth_budget(&self.config, &self.budget, connection, charge)
+        Self::send_growth_budget(&self.config, &self.budget, connection, charge, self.buffer_room())
     }
 
     #[cold]
@@ -9622,7 +9651,7 @@ impl Endpoint {
             || !self.cleanup.is_empty()
     }
     pub fn buffer_bytes(&self) -> usize {
-        self.budget.charged()
+        self.budget.charged() - self.tx_pool_charged + self.tx_pool.storage_bytes()
     }
     pub fn set_embedding_charge(&mut self, bytes: usize) {
         let old = core::mem::replace(&mut self.embedding_charge, bytes);
@@ -9669,7 +9698,7 @@ impl Endpoint {
     pub fn memory_counters(&self) -> crate::MemoryCounters {
         let (pressures, ticks) = self.budget.pressure_totals(self.now);
         crate::MemoryCounters {
-            buffer_bytes: self.budget.charged(),
+            buffer_bytes: self.buffer_bytes(),
             memory_pressure: self.budget.under_pressure(),
             memory_pressures: pressures,
             memory_pressure_us: self.config.connection.timebase.us_from_ticks(ticks),
@@ -9866,7 +9895,6 @@ impl Endpoint {
         source: Box<dyn ntcp_buffer::TxChunkSource>,
     ) -> Result<(), EndpointError> {
         if self.tx_pool.live() != 0
-            || self.tx_store().arena().live_uncounted() != 0
             || self.slots.iter().any(Option::is_some)
             || self.reservations.iter().any(|s| s.current.is_some())
         {
@@ -14885,10 +14913,11 @@ mod deferred_timer_model_tests {
         assert_eq!((a.tx_pool.chunk_size(), a.tx_pool_bytes()), (4096, 0));
         // While the fast path has a chunk, the arena must stay.
         let chunk = a.tx_store_mut().allocate().unwrap();
-        let held = a.tx_store_mut().arena_mut().try_insert_uncounted(chunk).ok().unwrap();
+        let before = a.buffer_bytes();
+        let held = a.fast_path_tx_chunk(chunk.capacity()).unwrap().arena_mut().try_insert(chunk).ok().unwrap();
         assert_eq!(a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))), Err(Error::InvalidState.into()));
-        assert_eq!(a.tx_pool_bytes(), 0);
-        a.tx_store_mut().arena_mut().release_drop(held);
+        assert_eq!(a.buffer_bytes() - before, 4096 + a.tx_store().arena().storage_bytes());
+        assert_eq!(a.tx_store_mut().arena_mut().release_drop(held), 4096);
         a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))).unwrap();
         allocs.store(0, Ordering::SeqCst);
         let l = b.listen(addr4(2, 8080), 8).unwrap();
