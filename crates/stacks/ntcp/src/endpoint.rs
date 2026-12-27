@@ -281,7 +281,14 @@ impl StreamIo<'_> {
     pub fn read_terminal(self, out: &mut [u8]) -> Result<usize, EndpointError> {
         let index = self.id.slot;
         self.endpoint.with_owner_turn_cold(self.id, |endpoint, _| {
-            endpoint.slots[index].as_mut().unwrap().read_terminal(endpoint.now, self.reserved, out)
+            let (count, charge) = endpoint.slots[index]
+                .as_mut()
+                .unwrap()
+                .read_terminal(endpoint.now, self.reserved, out)?;
+            if let Some((old, new)) = charge {
+                endpoint.recharge(old, new);
+            }
+            Ok(count)
         })
     }
 }
@@ -1342,7 +1349,12 @@ impl Slot {
             )?;
         }
         let result = if terminal {
-            self.read_terminal(now, reserved, out).map(|len| (len, false))
+            self.read_terminal(now, reserved, out).map(|(len, charge)| {
+                if charge.is_some() {
+                    *update = Some(ReadUpdate { charge, settled: true });
+                }
+                (len, false)
+            })
         } else {
             self.read_open(now, reserved, out, state, available, admitted)
                 .map(|(read, changes)| {
@@ -1382,11 +1394,12 @@ impl Slot {
         now: Instant,
         reserved: bool,
         out: &mut [u8],
-    ) -> Result<usize, EndpointError> {
+    ) -> Result<(usize, Option<(usize, usize)>), EndpointError> {
         if !reserved {
             self.connection.update_time(now)?;
         }
-        Ok(self.connection.read_terminal(out)?)
+        let count = self.connection.read_terminal(out)?;
+        Ok((count, self.connection.settle_receive_charge()))
     }
 
     #[inline(always)]
@@ -1412,7 +1425,12 @@ impl Slot {
             self.connection.peek_rx_timestamps_into(bytes, timestamps)?;
         }
         let result = if terminal {
-            self.read_frames_terminal(now, reserved, out).map(|(frames, len)| (frames, len, false))
+            self.read_frames_terminal(now, reserved, out).map(|(frames, len, charge)| {
+                if charge.is_some() {
+                    *update = Some(ReadUpdate { charge, settled: true });
+                }
+                (frames, len, false)
+            })
         } else {
             self.read_frames_open(now, reserved, out, state, available, admitted)
                 .map(|(read, changes)| {
@@ -1453,11 +1471,12 @@ impl Slot {
         now: Instant,
         reserved: bool,
         out: &mut [Option<RxFrame>],
-    ) -> Result<(usize, usize), EndpointError> {
+    ) -> Result<(usize, usize, Option<(usize, usize)>), EndpointError> {
         if !reserved {
             self.connection.update_time(now)?;
         }
-        Ok(self.connection.read_frames_terminal(out)?)
+        let (frames, count) = self.connection.read_frames_terminal(out)?;
+        Ok((frames, count, self.connection.settle_receive_charge()))
     }
 
     fn application_events_pending(&self) -> bool {
@@ -15125,6 +15144,21 @@ mod receive_forward_tests {
         exchange(&mut a, &mut b, 0);
         balanced(&b);
         assert_eq!((forward(&b, ids.1), b.buffer_bytes()), (RECEIVE_FORWARD, open + storage(&b, ids.1) + RECEIVE_FORWARD));
+    }
+
+    /// Data that came before a reset can still be read, and what it held goes back with that, not at the release.
+    #[test]
+    fn a_closed_connection_gives_back_what_is_read() {
+        let (mut a, mut b, l) = endpoints(256 << 20);
+        let (client, server) = connect(&mut a, &mut b, l, 40000);
+        assert_eq!(a.write(client, &[7; 30_000]), Ok(30_000));
+        exchange(&mut a, &mut b, 0);
+        a.abort(client).unwrap();
+        exchange(&mut a, &mut b, 0);
+        assert_eq!(b.state(server), Ok(State::Closed));
+        let held = b.buffer_bytes();
+        assert_eq!(b.read_terminal(server, &mut [0; 30_000]), Ok(30_000));
+        assert!(b.buffer_bytes() + 30_000 <= held, "{held} before, {} after", b.buffer_bytes());
     }
 
     #[test]
