@@ -221,7 +221,10 @@ impl Connection {
         } else {
             self.rto().max(self.rtt.srtt().unwrap_or(0).saturating_add(self.config.timebase.ticks_from_us(self.config.rto_min_us)))
         };
-        let epoch = self.cold.local_resource.and_then(|r| r.epoch);
+        // With octets still outstanding after withdrawal, the wait for an ACK is already running.
+        // Only a first send rolled back to an empty flight gets to wait for the local retry.
+        let epoch = self.cold.local_resource.and_then(|r| r.epoch)
+            .or_else(|| (self.flight() != 0).then_some(self.application_progress_at));
         self.cold.local_resource = Some(LocalResource { retry_at: Some(now.saturating_add(delay)), epoch });
         self.has_local_resource = true;
         self.rare_timers.set(true);
