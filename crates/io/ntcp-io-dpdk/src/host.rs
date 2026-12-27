@@ -473,7 +473,10 @@ impl Port {
     pub fn tx_ipv4_checksum(&self) -> bool { self.inner.tx_ipv4_checksum }
     pub fn fast_free_tx(&self) -> bool { self.inner.fast_free_tx }
     pub fn tcp_lro(&self) -> bool { self.inner.tcp_lro }
-    pub fn read_clock(&self) -> io::Result<u64> { read_clock(self.inner.port) }
+    pub fn read_clock(&self) -> io::Result<u64> {
+        // SAFETY: self.inner keeps the configured port open for the call.
+        unsafe { read_clock(self.inner.port) }
+    }
     pub fn mac_address(&self) -> io::Result<[u8; 6]> { mac_address(self.inner.port) }
     pub fn driver_name(&self) -> io::Result<String> {
         unsafe { driver_name(self.inner.port) }.map_err(|r| dpdk_error("rte_eth_dev_info_get", r))
@@ -579,6 +582,7 @@ fn query_resized<T>(mut sizes: (u16, u16), mut query: impl FnMut(u16, u16) -> Re
 /// The clock of port `port`, whose ticks its receive timestamps count (`rte_eth_read_clock`). For a
 /// thread that holds neither the [`Port`] nor one of its queues.
 ///
+/// # Safety
 /// The caller must see to it that the port exists and is neither closed, reset nor configured again
 /// until the call returns, and should not stop it meanwhile either. Any thread may call, registered
 /// with EAL or not.
@@ -595,7 +599,7 @@ fn query_resized<T>(mut sizes: (u16, u16), mut query: impl FnMut(u16, u16) -> Re
 /// Only assumed: that the card answers such loads in parallel with its queues' work without slowing
 /// it, and that rdma-core's call is as harmless. With `tx_pp` the driver reads a completion of its
 /// clock queue instead, and an error there writes to state it shares.
-pub fn read_clock(port: u16) -> io::Result<u64> {
+pub unsafe fn read_clock(port: u16) -> io::Result<u64> {
     let mut clock = 0;
     let res = unsafe { ntcp_dpdk_read_clock(port, &mut clock) };
     if res < 0 { Err(dpdk_error("rte_eth_read_clock", res)) } else { Ok(clock) }
@@ -711,7 +715,10 @@ impl HostedQueue {
     pub fn queue(&self) -> u16 { self.queue }
     pub fn port_id(&self) -> u16 { self.port.port }
     pub fn clock(&self) -> Option<ClockDescriptor> { self.port.clock }
-    pub fn read_clock(&self) -> io::Result<u64> { read_clock(self.port.port) }
+    pub fn read_clock(&self) -> io::Result<u64> {
+        // SAFETY: self.port keeps the configured port open for the call.
+        unsafe { read_clock(self.port.port) }
+    }
     pub fn mac_address(&self) -> io::Result<[u8; 6]> { mac_address(self.port.port) }
     pub fn dpdk(&self) -> &Dpdk { &self.io }
     pub fn tx_nombuf(&self) -> u64 { self.io.tx_nombuf() }
