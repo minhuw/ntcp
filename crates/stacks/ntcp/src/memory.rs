@@ -616,6 +616,7 @@ impl Budget {
     #[inline]
     pub(crate) fn promise(&mut self, bytes: usize, high: usize) -> bool {
         debug_assert!(bytes <= u32::MAX as usize);
+        self.reach(self.charged_plus(bytes), high, false);
         let fits = self.charged_plus(bytes) <= high;
         if fits {
             self.promised = bytes as u32;
@@ -1148,5 +1149,26 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn two_bursts_find_room_for_one() {
+        let m = BufferMemory { low: 1, pressure: 1_000, high: 1_000 };
+        let group = SharedBufferMemory::new(2, Some(m), 1).unwrap();
+        let (mut a, mut b) = (owner_of(&group, 0, 0), owner_of(&group, 1, 0));
+        assert!(a.promise(600, 1_000) && !b.promise(600, 1_000) && b.promise(400, 1_000));
+        // All of both bursts comes, and is within what they were promised.
+        for (owner, bytes) in [(&mut a, 600), (&mut b, 400)] {
+            let taken = owner.take_promised(bytes);
+            owner.settle(taken, (0, bytes), 1, |b| b.ordinary_memory(m));
+            assert_eq!((taken, owner.charged(), owner.promised_bytes()), (bytes, bytes, 0));
+        }
+        assert_eq!(group.buffer_bytes(), 1_000);
+        // A burst that brings nothing leaves its room to the other.
+        a.reduce(600, 1, 0);
+        assert!(a.promise(600, 1_000) && !b.promise(600, 1_000));
+        a.shrink_promise_to(0);
+        a.return_unused(1_000, 1);
+        assert!(b.promise(600, 1_000));
     }
 }

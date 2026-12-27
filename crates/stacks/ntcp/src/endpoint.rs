@@ -4044,9 +4044,9 @@ impl Endpoint {
         if new > old { Self::debug_check_limit(&self.budget, &self.config); }
     }
 
-    /// Charge `new` unread octets in place of `old` and release this owner's promise. Other owners
-    /// sharing the budget may have taken the room in the meantime, so these charges can exceed the
-    /// limit by up to one burst per owner.
+    /// Charge `new` unread octets in place of `old` and release this owner's promise. In a group
+    /// without a limit of its own other owners may have taken the room in the meantime, so these
+    /// charges can exceed the limit by up to one burst per owner.
     #[inline]
     pub fn fast_path_end_burst(&mut self, old: usize, new: usize) {
         let kept_waiting = !self.memory_waiters.is_empty() && self.first_waiter_lacks_room();
