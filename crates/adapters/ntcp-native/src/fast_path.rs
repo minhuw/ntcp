@@ -4243,7 +4243,6 @@ impl<P: PacketIo> Network<P> {
         let core_slot = core.index() as u32;
         self.flush_fast_conn_meta(conn_slot);
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
-            fast_path.mark_burst_conn_done(conn_slot);
             if fast_path.fast_rx_slots[conn_slot].is_active() {
                 fast_path.fast_rx_slots[conn_slot].clear();
                 fast_path.active_fast_rx_live -= 1;
@@ -4260,6 +4259,7 @@ impl<P: PacketIo> Network<P> {
         self.set_conn_write_grad_candidate(core_slot as usize, false);
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
             if synced {
+                fast_path.mark_burst_conn_done(conn_slot);
                 let generation = fast_path.native_to_core[conn_slot].generation;
                 fast_path.native_to_core[conn_slot].active = false;
                 let cmeta = &mut fast_path.core_to_native[core_slot as usize];

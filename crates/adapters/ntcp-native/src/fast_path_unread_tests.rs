@@ -439,6 +439,77 @@ fn a_parked_ack_uses_the_new_next_hop() {
     }
 }
 
+/// Lose a reply, then read the entire next request and close before the burst has finished.
+fn close_after_burst_read(segments: usize, full: bool, abort: bool) {
+    let mut h = FastPathHarness::graduated(
+        |cfg| {
+            cfg.tcp.connection.rto_min_us = 1_000_000;
+            cfg.tcp.connection.tlp = false;
+        },
+        |cfg| cfg.tcp.connection.rto_min_us = 1_000_000,
+        false,
+        7_347,
+    );
+    for _ in 0..20 {
+        h.exchange_transparent_rpc(b"ping", b"pong");
+    }
+    reply(&mut h, &[5; 1_000]);
+    h.to_client.borrow_mut().clear();
+    let arrival = h.tick(10);
+    for _ in 0..segments {
+        h.client.write_turn(h.c, &[7; 42], true, || arrival).unwrap();
+    }
+    assert_eq!(h.to_server.borrow().len(), segments);
+    h.server.drive_step(arrival, BUDGET);
+    let slot = h.server_core_slot();
+    let hot = *h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+    assert!(hot.fast_ok() && hot.has_flight() && sent_by_server(&h).is_empty());
+    assert_eq!(h.server.try_read_len(h.s, &mut [0; 84]).unwrap(), 42 * segments);
+    if full {
+        let limit = h.server.config.tcp.max_buffer_bytes;
+        h.server.endpoint.set_embedding_charge(limit - h.server.endpoint.buffer_bytes());
+    }
+    if abort {
+        h.server.abort(h.s).unwrap();
+    } else {
+        h.server.close(h.s).unwrap();
+        assert_eq!(h.server.endpoint.fast_path_slot_sync_pending(slot), full);
+    }
+    let due = arrival + us_to_ticks(&h.server, DELACK_US);
+    h.server.drive_step(arrival, BUDGET);
+    while h.now < due {
+        h.now = h.server.next_deadline().map_or(due, |at| at.clamp(h.now + 1, due));
+        h.server.drive_step(h.now, BUDGET);
+    }
+    let frames = flags_sent_by_server(&h);
+    if abort {
+        assert!(matches!(frames.as_slice(), [(_, flags)] if flags & RST != 0), "{frames:?}");
+        return;
+    }
+    assert!(
+        matches!(frames.as_slice(), [(ack, flags)] if *ack == hot.rcv_nxt && flags & 0x10 != 0),
+        "{segments} segments, full {full}: {frames:?}"
+    );
+    if full {
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+        assert_eq!(sent_by_server(&h), [(hot.rcv_nxt, 0)]);
+        h.server.endpoint.set_embedding_charge(0);
+        for _ in 0..3 {
+            let now = h.tick(DELACK_US);
+            h.server.drive_step(now, BUDGET);
+        }
+        assert!(!h.server.endpoint.fast_path_slot_sync_pending(slot));
+        assert_eq!(flags_sent_by_server(&h).iter().filter(|&&(_, flags)| flags == 0x10).count(), 1);
+    }
+}
+
+#[test]
+fn close_after_read_preserves_the_bursts_delayed_ack() {
+    close_after_burst_read(1, false, false);
+    close_after_burst_read(1, true, true);
+    close_after_burst_read(1, true, false);
+}
+
 #[test]
 fn closing_with_unread_data_resets() {
     // RFC 9293, SHLD-3, as on the general path.
