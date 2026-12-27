@@ -558,7 +558,7 @@
       "section": "4.6",
       "quote": "Implementations that use _cwnd_ MUST use other measures to prevent _cwnd_ from growing when the volume of bytes in flight is smaller than _cwnd_.",
       "status": "covered",
-      "reason": "Non-SACK 3-dupACK and ECN use logical cwnd as reduction basis while Cubic::sent/prepare_ack give growth only for bytes sent when flight >= cwnd or cwnd had no room for one more segment, so a flight that the application or the receiver window ends below cwnd gives none, in slow start too. Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit, recovery/cubic_tests.rs::cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards, and connection_ecn_prr_tests.rs::cubic_ecn_prr_lifecycle_limits_loss_exit_pacing_and_pmtu.",
+      "reason": "Non-SACK 3-dupACK and ECN use logical cwnd as the reduction basis. Cubic::sent and prepare_ack credit only octets in flight at the last send that used up the window (flight >= cwnd or no room for one more segment), also when the flight is below cwnd at their ACK. When the application or receiver limits the flight, the rest of a mixed ACK adds nothing to cwnd, even in slow start. Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit, recovery/cubic_tests.rs::cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards, recovery/cubic_tests.rs::cubic_startup_mixed_ack_credits_only_the_full_window, and connection_ecn_prr_tests.rs::cubic_ecn_prr_lifecycle_limits_loss_exit_pacing_and_pmtu.",
       "target": "https://www.rfc-editor.org/rfc/rfc9438#section-4.6",
       "evidence": [
         "crates/stacks/ntcp/src/cubic.rs::pub(crate) fn sent(&mut self, now: u64, flight: u32, cwnd: u32, end: Seq, recovery: bool, cwnd_limited: bool) {",
@@ -994,7 +994,7 @@
       "section": "5.8",
       "quote": "CUBIC does not increase its congestion window if a flow is application limited. Per Section 4.2, it is required that _t_ in Figure 1 not include application-limited periods, such as idle periods; otherwise, W_cubic(_t_) might be very high after restarting from these periods.",
       "status": "covered",
-      "reason": "Cubic::grow returns unchanged cwnd whenever can_grow() is false (app-limited or rwnd-limited), and Cubic::clock freezes elapsed time t whenever FLAG_ACTIVE is false so idle/app-limited intervals never inflate W_cubic(t). Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit.",
+      "reason": "Cubic::grow returns unchanged cwnd whenever can_grow() is false (app-limited or rwnd-limited), and Cubic::clock freezes elapsed time t whenever FLAG_ACTIVE is false so idle/app-limited intervals never inflate W_cubic(t). Only octets in flight when a send filled the window can grow cwnd. The rate-limited part of a mixed ACK adds nothing even in slow start. Verified by cubic/tests.rs::short_application_suffix_pauses_clock_not_historical_ack_credit and recovery/cubic_tests.rs::cubic_startup_mixed_ack_credits_only_the_full_window.",
       "target": "https://www.rfc-editor.org/rfc/rfc9438#section-5.8",
       "evidence": [
         "crates/stacks/ntcp/src/cubic.rs::pub(crate) fn sent(&mut self, now: u64, flight: u32, cwnd: u32, end: Seq, recovery: bool, cwnd_limited: bool) {",

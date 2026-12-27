@@ -2553,11 +2553,8 @@ impl Congestion {
                         cubic.clear_active();
                         return false;
                     }
-                    let rate_limited = flight_before < self.cwnd && !cubic.can_grow();
-                    let cap = self.max_flight_size.saturating_mul(2).min(MAX_WINDOW);
                     let (increase, exit) = hystart.ack(ack, context, cubic.slow_start_acked(), self.mss, cubic.timebase());
-                    let cwnd_new = self.cwnd.saturating_add(increase).min(MAX_WINDOW);
-                    self.cwnd = if rate_limited { self.cwnd.max(cwnd_new.min(cap)) } else { cwnd_new };
+                    self.cwnd = self.cwnd.saturating_add(increase).min(MAX_WINDOW);
                     if exit {
                         //= https://www.rfc-editor.org/rfc/rfc9406#section-4.2
                         //= reason=CSS completion sets threshold to grown cwnd and makes CA authoritative at equality.
@@ -2571,18 +2568,8 @@ impl Congestion {
                         cubic.startup_exit(self.cwnd, self.mss);
                     }
                 } else if cubic.can_grow() {
-                    let cap = self.max_flight_size.saturating_mul(2).min(MAX_WINDOW);
-                    // Apply cwnd-limited growth strictly to the cwnd-limited prefix;
-                    // any rate-limited remainder beyond limited_end stays capped by 2*maxFS.
-                    let budget = acked.min(self.mss);
-                    let uncapped = cubic.slow_start_acked().min(budget);
-                    let after_uncapped = self.cwnd.saturating_add(uncapped).min(MAX_WINDOW);
-                    self.cwnd = if flight_before < self.cwnd && uncapped < budget {
-                        let rem = budget - uncapped;
-                        after_uncapped.max(after_uncapped.saturating_add(rem).min(MAX_WINDOW).min(cap))
-                    } else {
-                        after_uncapped
-                    };
+                    let increase = cubic.slow_start_acked().min(self.mss);
+                    self.cwnd = self.cwnd.saturating_add(increase).min(MAX_WINDOW);
                 }
             } else {
                 let rate_limited = flight_before < self.cwnd && !cubic.can_grow();
@@ -2921,7 +2908,7 @@ impl Congestion {
         }
         if self.ecn_end.is_none() && self.tlp_reduction_end.is_none() {
             //= https://www.rfc-editor.org/rfc/rfc9438#section-4.6
-            //= reason=CUBIC startup/avoidance retain their committed-flight growth guard, for flights that the application or the receiver window ends below cwnd; cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards tests both before this reduction. Normal/deferred PMTU paths share this basis and MSS-scaled commit invariants.
+            //= reason=CUBIC grows cwnd only for octets in flight when a send last filled the window, also when the flight is below cwnd at their ACK. Even in slow start the rate-limited part of a mixed ACK adds nothing, as cubic_startup_mixed_ack_credits_only_the_full_window verifies. cubic_no_sack_cwnd_basis_keeps_app_and_receiver_growth_guards checks both application and receiver limits before this reduction. Normal/deferred PMTU paths share this basis and MSS-scaled commit invariants.
             //# Implementations
             //# that use _cwnd_ MUST use other measures to prevent _cwnd_ from
             //# growing when the volume of bytes in flight is smaller than

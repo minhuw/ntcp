@@ -588,3 +588,44 @@ fn cubic_ecn_and_syn_ce_below_ssthresh_employ_standard_slow_start() {
     conn.input(50_000, &wire::parse(in_ip, &b[..n]).unwrap()).unwrap();
     assert_eq!(conn.transport_info().cwnd, 1000 + sent_bytes);
 }
+
+#[test]
+fn cubic_startup_underfilled_window_earns_nothing() {
+    for hystart in [true, false] {
+        let mut c = controller(RecoveryAlgorithm::NewReno, 1000).with_cubic_hystart(hystart);
+        let end = Seq(8001);
+        c.on_data_sent(0, 8000, end, false);
+        c.prepare_ack(100, Some(100), end, 8000);
+        c.on_drained_ack(end, 8000, Some(StartupAck { rtt: Some(100), snd_nxt: end, paced: false }));
+        assert_eq!(c.cwnd(), 10_000);
+    }
+}
+
+#[test]
+fn cubic_startup_mixed_ack_credits_only_the_full_window() {
+    for hystart in [true, false] {
+        let mut c = controller(RecoveryAlgorithm::NewReno, 1000).with_cubic_hystart(hystart);
+        c.on_data_sent(0, 10_000, Seq(10_001), false);
+        c.prepare_ack(100, Some(100), Seq(9501), 9500);
+        c.on_ack_with_ecn(Seq(9501), 9500, 500, false, Some(StartupAck { rtt: Some(100), snd_nxt: Seq(10_001), paced: false }));
+        assert_eq!(c.cwnd(), if hystart { 19_500 } else { 11_000 });
+        c.on_data_sent(100, 1000, Seq(10_501), false);
+        c.prepare_ack(200, Some(100), Seq(10_501), 1000);
+        c.on_drained_ack(Seq(10_501), 1000, Some(StartupAck { rtt: Some(100), snd_nxt: Seq(10_501), paced: false }));
+        assert_eq!(c.cwnd(), if hystart { 20_000 } else { 11_500 });
+    }
+}
+
+#[test]
+fn cubic_startup_no_sack_loss_reduces_the_window_actually_used() {
+    let mut c = controller(RecoveryAlgorithm::NewReno, 1000).with_cubic_hystart(false);
+    c.on_data_sent(0, 10_000, Seq(10_001), false);
+    ack(&mut c, 100, 100, Seq(9501), 9500, 500);
+    c.on_data_sent(100, 1000, Seq(10_501), false);
+    ack(&mut c, 200, 100, Seq(10_501), 1000, 0);
+    c.on_data_sent(200, 11_500, Seq(22_001), false);
+    for d in 1..=3 {
+        assert_eq!(c.on_duplicate_ack(Seq(10_501), 11_500, Seq(22_001), false), d == 3);
+    }
+    assert_eq!(c.ssthresh(), 8050);
+}

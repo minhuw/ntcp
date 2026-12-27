@@ -2090,7 +2090,7 @@ fn ratelimited_increase_small_cwnd_limited_prefix_does_not_bypass_cap() {
         );
     }
 
-    // 3. CUBIC standard Slow Start: cwnd = 7500, maxFS = 4000 (cap = 8000), 100B cwnd-limited + 900B rate-limited.
+    // 3. CUBIC slow start without HyStart++ credits only the full-window part of a mixed ACK.
     {
         let mut c = crate::recovery::Congestion::new(
             1000,
@@ -2101,7 +2101,7 @@ fn ratelimited_increase_small_cwnd_limited_prefix_does_not_bypass_cap() {
         .with_congestion(CongestionAlgorithm::Cubic, CallerTimebase::default())
         .with_cubic_hystart(false);
         let mut seq = Seq(1);
-        // Grow cwnd to 7500 cwnd-limited with flight=4000? Send 3500B in 500B cwnd-limited steps (maxFS stays 4000).
+        // Grow cwnd from 4000 to 7500 in seven steps of 500 octets.
         for _ in 0..7 {
             c.on_data_sent(100, 500, seq.wrapping_add(500), true);
             c.prepare_ack(200, Some(100), seq.wrapping_add(500), 500);
@@ -2113,12 +2113,9 @@ fn ratelimited_increase_small_cwnd_limited_prefix_does_not_bypass_cap() {
         c.on_data_sent(310, 1000, seq.wrapping_add(1000), false);
         c.prepare_ack(400, Some(100), seq.wrapping_add(1000), 1000);
         c.on_ack(seq.wrapping_add(1000), 1000, 0);
-        assert_eq!(
-            c.cwnd(),
-            8000,
-            "CUBIC SS rate-limited remainder MUST stay capped at 2*maxFS=8000 (got {})",
-            c.cwnd()
-        );
+        // cwnd = 7500 + 100 = 7600. Only the first 100 octets were sent while the window
+        // was full. The other 900 add nothing.
+        assert_eq!(c.cwnd(), 7600, "CUBIC slow start must credit only the 100 octets sent at a full window");
     }
 }
 
