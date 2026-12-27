@@ -1342,7 +1342,8 @@ pub(crate) struct ConnectionCold {
     /// the peer has to acknowledge before the next one; else 0.
     pub(crate) fast_path_full_until: u64,
     send_wait_bytes: u16,
-    send_wait_entries: Option<u8>,
+    send_wait_entries: Option<bool>,
+    pub(crate) forced_prepare_at: u64,
     send_min: usize,
     send_max: usize,
     receive_min: usize,
@@ -2206,7 +2207,7 @@ impl Connection {
                 #[cfg(feature = "arrival-log")]
                 pruned_from: None,
                 fast_path_full_until: 0,
-                send_wait_bytes: 0, send_wait_entries: None,
+                send_wait_bytes: 0, send_wait_entries: None, forced_prepare_at: u64::MAX,
                 send_min: send_sizes.min, send_max: send_sizes.max,
                 receive_min: receive_sizes.min, receive_max: receive_sizes.max,
                 rcvq_space: 0, rcvq_seq: 0,
@@ -8909,7 +8910,7 @@ impl Connection {
     pub(crate) fn throttle_send(&mut self, kind: SendWriteKind, bytes: usize) {
         self.cold.send_wait_entries = match kind {
             SendWriteKind::Copy => None,
-            SendWriteKind::Shared { new_entries } => Some(new_entries as u8),
+            SendWriteKind::Shared { new_entries } => Some(new_entries != 0),
         };
         self.cold.send_wait_bytes = bytes.min(self.mss) as u16;
         self.send_memory_waiting = true;
@@ -9235,12 +9236,16 @@ impl Connection {
     #[cold]
     pub(crate) fn grow_one_segment(&mut self, pool: &mut TxPool, accepted: usize, kind: SendWriteKind, room: usize) -> usize {
         let (bytes, chunk, entries, ledger) = self.one_segment(pool, accepted, kind);
+        let forced = pool.preparing && self.first_segment()
+            && self.storage_growth_cost(entries, ledger, ledger, chunk).is_some_and(|cost| cost > room);
+        if forced && self.cold.forced_prepare_at == self.acknowledged { return 0; }
         let room = if self.first_segment() { usize::MAX } else { room };
         if self.grow_ledgers_and_entries(entries, ledger, ledger, chunk, room).is_err()
             || chunk != 0 && !pool.open_exact(bytes)
         {
             return 0;
         }
+        if forced { self.cold.forced_prepare_at = self.acknowledged; }
         if bytes == accepted { self.memory_released(); }
         bytes
     }

@@ -7892,7 +7892,7 @@ impl Endpoint {
     }
 
     fn send_growth_fit(&self, connection: &Connection, spent: usize) -> Option<usize> {
-        if connection.first_segment() {
+        if connection.first_segment() && connection.cold.forced_prepare_at != connection.acknowledged() {
             return Some(0);
         }
         let fair_share = connection
@@ -8158,13 +8158,10 @@ impl Endpoint {
                 .connection
                 .check_write_admission(lowat, request)?;
             let count = capacity.min(room);
-            let mut approved = endpoint.prepare_write_metadata(
-                id,
-                count,
-                lowat,
-                Some(request),
-                SendWriteKind::Copy,
-            )?;
+            endpoint.tx_pool.preparing = true;
+            let grant = endpoint.prepare_write_metadata(id, count, lowat, Some(request), SendWriteKind::Copy);
+            endpoint.tx_pool.preparing = false;
+            let mut approved = grant?;
             if approved > 0 {
                 if !endpoint.tx_pool.ensure_tail_for(approved) {
                     let slot = endpoint.slots[id.slot].as_mut().unwrap();
@@ -13183,6 +13180,91 @@ mod memory_wait_tests {
         crate::buffer::SendBuffer::unallocated(1024).entry_growth_bytes(1).unwrap()
             + crate::rack::Rack::storage_bytes(entries).unwrap()
             + crate::sack::Scoreboard::allocation_bytes(entries).unwrap()
+    }
+
+    #[test]
+    fn one_segment_preparation_is_not_renewed_without_a_write() {
+        let (mut a, mut b, l) = endpoints();
+        let (x, _) = connect(&mut a, &mut b, l, 40000);
+        let (y, _) = connect(&mut a, &mut b, l, 40001);
+        let shared = |a: &mut Endpoint, id| a.write_shared(id, crate::Payload::from_vec(alloc::vec![1]), false, false, None);
+        assert_eq!(shared(&mut a, x), Ok(1));
+        exchange(&mut a, &mut b, 1);
+        assert_eq!(shared(&mut a, y), Ok(1));
+        woken_ids(&mut a);
+        let base = a.buffer_bytes();
+        a.config.max_buffer_bytes = base;
+        let limit = base + a.tx_pool.arena().growth_bytes() + 8;
+        let prepare = |a: &mut Endpoint| a.prepare_write_admission(x, 8, None, Default::default());
+        for turn in 0..5 {
+            let grant = prepare(&mut a);
+            if turn == 0 {
+                assert_eq!(grant, Ok(8));
+                assert_eq!(prepare(&mut a), Ok(8));
+                assert_eq!(a.write(y, &[2; 8]), Ok(8));
+            } else {
+                assert_eq!(grant, Err(Error::WouldBlock.into()));
+                assert!(is_waiting(&a, x));
+            }
+            assert_eq!((a.tx_pool.live(), a.buffer_bytes()), (1, limit));
+        }
+        a.on_timeout(retry_at(&a, x).unwrap(), 64).unwrap();
+        assert!(is_waiting(&a, x) && !writable(&mut a, x));
+        a.config.max_buffer_bytes = limit + 8;
+        a.wake_memory_waiters();
+        assert!(writable(&mut a, x));
+        assert_eq!(prepare(&mut a), Ok(8));
+    }
+
+    #[test]
+    fn one_segment_direct_write_after_another_writer_took_the_prepared_block() {
+        let (mut a, mut b, l) = endpoints();
+        let (x, peer) = connect(&mut a, &mut b, l, 40000);
+        let (y, _) = connect(&mut a, &mut b, l, 40001);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        let prepare = |a: &mut Endpoint| a.prepare_write_admission(x, 8, None, Default::default());
+        assert_eq!(prepare(&mut a), Ok(8));
+        assert_eq!(a.write(y, &[2; 8]), Ok(8));
+        assert_eq!(prepare(&mut a), Err(Error::WouldBlock.into()));
+        assert_eq!(a.write(x, &[3; 8]), Ok(8));
+        exchange(&mut a, &mut b, 1);
+        let mut out = [0; 8];
+        assert_eq!((b.read(peer, &mut out), out), (Ok(8), [3; 8]));
+        assert_eq!(prepare(&mut a), Ok(8));
+    }
+
+    #[test]
+    fn one_segment_stops_at_the_open_tail() {
+        let (mut a, mut b, l) = endpoints();
+        let (x, _) = connect(&mut a, &mut b, l, 40000);
+        let (y, _) = connect(&mut a, &mut b, l, 40001);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        assert_eq!(a.prepare_write_admission(y, 8, None, Default::default()), Ok(8));
+        assert_eq!(a.write(y, &[2; 3]), Ok(3));
+        assert_eq!(a.write(x, &[3; 8]), Ok(5));
+        assert_eq!((a.tx_pool.live(), a.tx_pool.tail_remaining()), (1, 0));
+    }
+
+    #[test]
+    fn one_segment_unsolicited_retry_clears_the_wait() {
+        let (mut a, mut b, l) = endpoints();
+        let (x, _) = connect(&mut a, &mut b, l, 40000);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        let refused = crate::allocation_tests::fail_after(0, || a.write(x, b"x"));
+        assert_eq!(refused, Err(Error::WouldBlock.into()));
+        assert!(is_waiting(&a, x));
+        assert_eq!(a.write(x, b"x"), Ok(1));
+        assert!(!is_waiting(&a, x) && retry_at(&a, x).is_none());
+    }
+
+    #[test]
+    fn one_segment_prices_only_the_unwritten_suffix() {
+        let (mut a, mut b, l) = endpoints();
+        let (x, _) = connect(&mut a, &mut b, l, 40000);
+        a.config.max_buffer_bytes = a.buffer_bytes();
+        assert_eq!(a.write(x, &[1; 11]), Ok(8));
+        let next = crate::rack::Rack::storage_bytes(crate::rack::SPARE + 2).unwrap();
+        assert_eq!(a.slot(x).unwrap().connection.send_next_growth_in(&a.tx_pool), Some(next + 3));
     }
 
     #[test]
