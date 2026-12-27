@@ -3108,20 +3108,21 @@ impl Rack {
     //# If SEG.SEQ == SND.UNA OR
     //# Segment.xmit_ts + RACK.rtt + RACK.reo_wnd - Now() <= 0:
     //# Segment.lost = TRUE
-    pub(crate) fn rto(&mut self, now: u64, ack: Seq, srtt: Option<u64>) {
+    /// Return the age at which a segment behind the head counts as lost, also for a FIN outside the ledger.
+    pub(crate) fn rto(&mut self, now: u64, ack: Seq, srtt: Option<u64>) -> u64 {
         self.settle();
-        let window = self.reo_window(true, srtt);
+        let age = self.rtt.saturating_add(self.reo_window(true, srtt));
         self.deadline = None;
         if let Some(head) = self.intervals.first()
             && head.is_super() && head.start == ack
-            && now < head.sent.saturating_add(self.rtt).saturating_add(window)
+            && now < head.sent.saturating_add(age)
         {
             let ok = self.split(head.first_seg_end());
             debug_assert!(ok);
         }
         for r in self.intervals.iter_mut() {
             (r.sacked, r.delivered) = (false, false);
-            if r.start == ack || now >= r.sent.saturating_add(self.rtt).saturating_add(window) {
+            if r.start == ack || now >= r.sent.saturating_add(age) {
                 Self::mark_lost_entry(r);
             }
         }
@@ -3129,6 +3130,7 @@ impl Rack {
         self.tally = self.contribution(Hull { items: (0, len), packets: (0, len), units: (0, len) });
         self.rescan = true;
         self.verify();
+        age
     }
 
     //= https://www.rfc-editor.org/rfc/rfc5682#section-4

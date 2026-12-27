@@ -19017,14 +19017,13 @@ impl Connection {
             } else {
                 repair_packet_mss
             };
-            if self.rack_enabled() {
+            let left = if high_rxt.after(self.snd_una) { high_rxt } else { self.snd_una };
+            // The ledger and the scoreboard only hold payload.
+            if self.cold.fin_sequence == Some(left) && boundary.after(left) {
+                Some((left, boundary))
+            } else if self.rack_enabled() {
                 self.rack.lowest_lost(repair_packet_mss as u32)
             } else if !self.sack_recovery_enabled() || self.scoreboard.is_empty() {
-                let left = if high_rxt.after(self.snd_una) {
-                    high_rxt
-                } else {
-                    self.snd_una
-                };
                 boundary.after(left).then(|| {
                     let count = boundary.distance_from(left).min(repair_packet_mss as u32);
                     (left, left.wrapping_add(count))
@@ -19125,11 +19124,20 @@ impl Connection {
                     .min(repair_packet_mss)
                     .min(credit as usize),
             );
+            // Send the FIN with its original tail, or separately if it occupied a packet of its own.
+            let end = left.wrapping_add(count as u32);
+            if post_rto_segment.is_some() && self.cold.fin_sequence == Some(end)
+                && self.sack_post_rto.is_some_and(|(_, boundary)| boundary.after(end))
+                && (count == 0 || !self.cold.fin_standalone)
+                && end.distance_from(self.snd_una) < self.snd_wnd
+            {
+                flags |= FIN;
+            }
             // The window can forbid the resend. An ACK that goes out instead has SND.NXT, unless the
             // peer still lacks data of a Fast Open SYN: then a closed window begins at that data.
-            if count != 0 || self.fast_open_retry.is_some() {
+            retransmitted = count != 0 || flags & FIN != 0;
+            if retransmitted || self.fast_open_retry.is_some() {
                 seq = left;
-                retransmitted = count != 0;
             }
         } else if let Some((left, payload, fin)) = ptb_segment {
             seq = left;
@@ -20938,12 +20946,12 @@ impl Connection {
         if retransmitted
             && !syn
             && !probe
-            && count != 0
+            && (count != 0 || flags & FIN != 0)
             && !deferred_ptb
             && let Some((old, boundary)) = self.sack_post_rto
             && (!ptb_repair || self.ptb_extends_frontier(old, seq))
         {
-            let end = seq.wrapping_add(count as u32);
+            let end = seq.wrapping_add(count as u32 + u32::from(flags & FIN != 0));
             if end.after(old) {
                 self.sack_post_rto = Some((end, boundary));
             }
@@ -21600,15 +21608,15 @@ impl Connection {
     //# determining which data to retransmit." However, since the publication of
     //# [RFC2018], this has come to be viewed by some as too strong.
     //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
-    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Timeout replaces recovery with sack_guard=data_high; fresh SACKs cannot reenter until cumulative boundary is covered. Exclusive boundary equals RFC highest byte plus one.
+    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. The timeout sets sack_guard to SND.NXT, including any outstanding FIN.
     //# If an RTO occurs during loss recovery as specified in this document,
     //# RecoveryPoint MUST be set to HighData.
     //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
-    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Timeout replaces recovery with sack_guard=data_high; fresh SACKs cannot reenter until cumulative boundary is covered. Exclusive boundary equals RFC highest byte plus one.
+    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. The timeout ends recovery and preserves SND.NXT in sack_guard.
     //# Further, the new value of RecoveryPoint MUST be preserved and the loss
     //# recovery algorithm outlined in this document MUST be terminated.
     //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
-    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Timeout replaces recovery with sack_guard=data_high; fresh SACKs cannot reenter until cumulative boundary is covered. Exclusive boundary equals RFC highest byte plus one.
+    //= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Fresh SACKs cannot start another recovery until the cumulative ACK reaches sack_guard.
     //# In addition, a new recovery phase (as described in Section 5) MUST NOT be
     //# initiated until HighACK is greater than or equal to the new value of
     //# RecoveryPoint.
@@ -21828,8 +21836,15 @@ impl Connection {
             self.congestion.end_ecn_prr();
             self.prr = None;
             let early_response = self.early_response_eligible();
+            let mut recovery_end = self.snd_nxt;
             if !early_response {
-                self.rack.rto(now, self.snd_una, self.rtt.srtt());
+                let age = self.rack.rto(now, self.snd_una, self.rtt.srtt());
+                if let Some(fin) = self.cold.fin_sequence
+                    && fin.after(self.snd_una) && self.rack_enabled()
+                    && self.cold.fin_sent_at.is_some_and(|sent| now < sent.saturating_add(age))
+                {
+                    recovery_end = fin;
+                }
             }
             self.ptb_timeout();
             let first_timeout = self.consecutive_timeouts == 0;
@@ -21894,7 +21909,7 @@ impl Connection {
                 }
             }
             //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
-            //= reason=Timeout discards advisory ranges and guards a fresh recovery phase until its exclusive data boundary is covered.
+            //= reason=Timeout discards advisory ranges and guards a fresh recovery phase until the cumulative ACK reaches the recovery boundary.
             //# RecoveryPoint MUST be set to HighData.
 
             //= https://www.rfc-editor.org/rfc/rfc5682#section-3.1
@@ -21908,13 +21923,13 @@ impl Connection {
                 }
                 self.scoreboard.clear();
                 self.sack_recovery = None;
-                self.sack_guard = Some(self.data_high());
+                self.sack_guard = Some(recovery_end);
                 self.slow_path = true;
-                self.sack_post_rto = Some((self.snd_una, self.data_high()));
+                self.sack_post_rto = Some((self.snd_una, recovery_end));
                 self.congestion.cancel_sack_recovery();
             } else if !early_response && !self.handshake_pending() {
                 self.slow_path = true;
-                self.sack_post_rto = Some((self.snd_una, self.data_high()));
+                self.sack_post_rto = Some((self.snd_una, recovery_end));
             }
             self.reset_limited_transmit();
             self.rto_deadline = None;

@@ -884,7 +884,7 @@
       "section": "5.1",
       "quote": "If an RTO occurs during loss recovery as specified in this document, RecoveryPoint MUST be set to HighData.",
       "status": "covered",
-      "reason": "Negotiated SACK (rack=false, prr=false): Connection::timeout sets self.sack_guard = Some(self.data_high()) and Congestion::on_timeout sets self.recover = Some(self.snd_nxt), updating RecoveryPoint to the current HighData (including new data transmitted via NextSeg Rule (2) during loss recovery); sack_rto_during_recovery_updates_recovery_point_to_new_high_data sends new data above the initial RecoveryPoint before firing RTO and verifies reentry stays blocked past old RecoveryPoint until cumulative ACK covers the updated HighData.",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::timeout sets sack_guard to SND.NXT including a sent FIN and Congestion::on_timeout sets self.recover = Some(self.snd_nxt), updating RecoveryPoint to the current HighData (including new data transmitted via NextSeg Rule (2) during loss recovery); sack_rto_during_recovery_updates_recovery_point_to_new_high_data sends new data above the initial RecoveryPoint before firing RTO and verifies reentry stays blocked past old RecoveryPoint until cumulative ACK covers the updated HighData.",
       "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",
@@ -896,7 +896,7 @@
       "section": "5.1",
       "quote": "Further, the new value of RecoveryPoint MUST be preserved and the loss recovery algorithm outlined in this document MUST be terminated.",
       "status": "covered",
-      "reason": "Negotiated SACK (rack=false, prr=false): Connection::timeout clears self.sack_recovery = None, calls congestion.cancel_sack_recovery(), and preserves self.sack_guard = Some(self.data_high()) across post-RTO ACKs; sack_rto_discards_advice_retransmits_head_and_guards_epoch asserts sack_recovery.is_none() and preserved sack_guard across post-RTO ACK.",
+      "reason": "Negotiated SACK (rack=false, prr=false): Connection::timeout clears self.sack_recovery = None, calls congestion.cancel_sack_recovery(), and preserves the SND.NXT at timeout in sack_guard across post-RTO ACKs; sack_rto_discards_advice_retransmits_head_and_guards_epoch asserts sack_recovery.is_none() and preserved sack_guard across post-RTO ACK.",
       "target": "https://www.rfc-editor.org/rfc/rfc6675#section-5.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::pub(crate) fn timeout(",

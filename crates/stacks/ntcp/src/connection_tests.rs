@@ -4424,17 +4424,17 @@ fn sack_advancing_ack_keeps_unacked_limited_bytes_out_of_reduction() {
 //# [RFC2018], this has come to be viewed by some as too strong.
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
 //= type=test
-//= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Timeout replaces recovery with sack_guard=data_high; fresh SACKs cannot reenter until cumulative boundary is covered. Exclusive boundary equals RFC highest byte plus one.
+//= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. The timeout sets sack_guard to SND.NXT, including any outstanding FIN.
 //# If an RTO occurs during loss recovery as specified in this document,
 //# RecoveryPoint MUST be set to HighData.
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
 //= type=test
-//= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Timeout replaces recovery with sack_guard=data_high; fresh SACKs cannot reenter until cumulative boundary is covered. Exclusive boundary equals RFC highest byte plus one.
+//= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. The timeout ends recovery and preserves SND.NXT in sack_guard.
 //# Further, the new value of RecoveryPoint MUST be preserved and the loss
 //# recovery algorithm outlined in this document MUST be terminated.
 //= https://www.rfc-editor.org/rfc/rfc6675#section-5.1
 //= type=test
-//= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Timeout replaces recovery with sack_guard=data_high; fresh SACKs cannot reenter until cumulative boundary is covered. Exclusive boundary equals RFC highest byte plus one.
+//= reason=Negotiated SACK; RFC 6675 algorithm evidence is for rack=false, prr=false. Fresh SACKs cannot start another recovery until the cumulative ACK reaches sack_guard.
 //# In addition, a new recovery phase (as described in Section 5) MUST NOT be
 //# initiated until HighACK is greater than or equal to the new value of
 //# RecoveryPoint.
@@ -4798,6 +4798,65 @@ fn fin_recovery_one_loss_without_sack() { recover_lost_fin(false, &[0]); }
 fn fin_recovery_several_losses_with_sack() { recover_lost_fin(true, &[0, 2]); }
 #[test]
 fn fin_recovery_several_losses_without_sack() { recover_lost_fin(false, &[0, 2]); }
+
+#[test]
+fn fin_recovery_after_timeout_resends_the_lost_tail() {
+    for (sack, rack) in [(false, false), (true, false), (true, true)] {
+        for separate in [false, true] {
+            let cfg = ConnectionConfig { sack, rack, ..sack_config(128) };
+            let (mut a, mut b) = primed_pair(cfg, u32::MAX - 128);
+            a.write(&[7; 256]).unwrap();
+            if separate { assert_eq!(drain_pkts(&mut a, 1000).len(), 2); }
+            a.shutdown().unwrap();
+            let lost = drain_pkts(&mut a, 1000);
+            let tail = lost.last().unwrap();
+            assert_eq!((tail.len(), tail.flags() & FIN), (if separate { 0 } else { 128 }, FIN));
+            let fin = tail.seq().wrapping_add(tail.len() as u32);
+
+            // Lose both data segments and the FIN. Only the head goes out on the timeout itself.
+            let now = fire_rto(&mut a);
+            let head = del_p(&mut a, &mut b, now);
+            assert_eq!((head.len(), head.flags() & FIN), (128, 0));
+            no_tx(&mut a, now);
+            del_p(&mut b, &mut a, now + 1000);
+            let retries = drain_pkts(&mut a, now + 1000);
+            assert_eq!(retries.len(), 1 + usize::from(separate), "sack={sack} rack={rack} separate={separate}");
+            let last = retries.last().unwrap();
+            assert_eq!((last.seq().wrapping_add(last.len() as u32), last.flags() & FIN), (fin, FIN));
+            for p in &retries { in_pkt(&mut b, now + 1500, p); }
+            del_p(&mut b, &mut a, now + 2000);
+            no_tx(&mut a, now + 2000);
+            assert_eq!((a.state(), a.flight(), a.cold.loss_events.timeouts), (State::FinWait2, 0, 1),
+                "sack={sack} rack={rack} separate={separate}");
+        }
+    }
+}
+
+#[test]
+fn fin_recovery_after_timeout_respects_rack_age_and_cumulative_ack() {
+    for rack in [false, true] {
+        for acknowledged in [false, true] {
+            let (mut a, _) = pair(ConnectionConfig { rack, ..sack_config(128) }, 100);
+            let head = send_w(&mut a, 40, &[7; 128]);
+            let due = a.rto_deadline.unwrap();
+            a.shutdown().unwrap();
+            let fin = tx(&mut a, due - 1);
+            assert_eq!((fin.len(), fin.flags() & FIN), (0, FIN));
+            a.timeout(due).unwrap();
+            let retry = tx(&mut a, due);
+            assert_eq!((retry.seq(), retry.len(), retry.flags() & FIN), (head.seq(), 128, 0));
+            no_tx(&mut a, due);
+            let ack = if acknowledged { a.snd_nxt } else { Seq(fin.seq()) };
+            ack_a(&mut a, due + 1000, ack, 8192);
+            if !acknowledged && !rack {
+                let retry = tx(&mut a, due + 1000);
+                assert_eq!((retry.seq(), retry.len(), retry.flags() & FIN), (fin.seq(), 0, FIN));
+            }
+            no_tx(&mut a, due + 1000);
+            assert_eq!(a.rto_deadline.is_some(), !acknowledged);
+        }
+    }
+}
 
 #[test]
 fn fin_recovery_skips_a_received_fin_or_one_first_sent_during_recovery() {
