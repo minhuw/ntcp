@@ -835,8 +835,44 @@ pub struct EndpointConfig {
     pub max_control_packets: usize,
     pub max_setup_cache_entries: usize,
     pub max_route_policies: usize,
+    /// The limit for buffer memory, in octets: ntcp holds no more of a program's data than fits in it.
+    ///
+    /// What counts:
+    /// - Data to send, in whole chunks (64 KiB from DPDK, iavf and mlx5 by default, 16 KiB from the heap), until the
+    ///   peer has acknowledged it and the device has given the chunk back, also after the connection was closed or reset.
+    /// - Received frames until they are read, each with its whole buffer and 192 octets.
+    /// - A reserve for each open connection, so that its first segment each way always finds room: the MSS and 745
+    ///   octets to send, and one received frame. That is 4,765 octets on DPDK at an MTU of 1,500. With the first
+    ///   connection come 7,840 octets once.
+    /// - ICMP messages that wait, and 1,536 octets for each of `max_connections`, for a packet that waits.
+    /// - What ntcp-native allocates for itself when a network is made: 12.6 MB for resends and small packets on the fast
+    ///   path, reassembly, and by default one MTU for each of `max_connections`. With 256 of them that is 13.1 MB.
+    ///
+    /// What doesn't count, and who controls it:
+    /// - The driver's packet buffers, also those for its own copies of what is sent: the port's options,
+    ///   `mbufs_per_queue` for DPDK, `rx_buffers_per_queue`, `tx_chunks_per_queue` and `tx_bounce_buffers_per_queue`
+    ///   for iavf and mlx5, `frame_count` for AF_XDP. For af-packet and tun it is one burst at most.
+    /// - Chunks that the device still holds when their network is dropped. iavf and mlx5 free them at once. A DPDK port
+    ///   keeps them until it closes, at most 64 MiB for each queue of 1,024 descriptors.
+    /// - Frames that the program has borrowed with `try_read_frames`, until it drops them.
+    /// - The program's own memory in `try_write_shared`.
+    /// - Up to 64 empty chunks that a network keeps for reuse, 4 MiB on DPDK.
+    /// - What ntcp keeps of connections besides data, their records, tables and empty lists: 4.25 MB with 252
+    ///   connections, measured.
+    ///
+    /// How to choose it: ntcp-native's `NetworkConfig::memory_for` gives the limit with which connections with full
+    /// buffers of a given size are never held back. For 256 connections with 64 KiB each way on DPDK that is about
+    /// 203 MB, as each connection can keep three chunks and twice the sum is needed. With less nothing is lost:
+    /// writes wait until there is room, received frames without room are dropped and sent again by the peer, and new
+    /// connections are refused. A network whose limit has no room for its own buffers and one connection isn't made.
+    ///
+    /// The members of a group share its limit instead, and all that counts is the sum over them.
     pub max_buffer_bytes: usize,
+    /// Above this many octets there is memory pressure. It limits buffer growth without taking connections off the
+    /// fast path. The default is two thirds of the limit. If both thresholds are `None`, it is two thirds of what
+    /// ntcp-native's own buffers leave.
     pub buffer_pressure_bytes: Option<usize>,
+    /// Pressure ends at this many octets. By default half of the limit, reckoned as for `buffer_pressure_bytes`.
     pub buffer_low_bytes: Option<usize>,
     pub hop_limit: u8,
     pub dscp: u8,

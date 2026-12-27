@@ -134,6 +134,8 @@ impl NetworkConfig {
     }
     /// Network configuration with Linux TCP defaults (SACK, RACK/TLP, timestamps, CUBIC+HyStart,
     /// PRR, IW10, 200 ms RTO min, adaptive delayed ACK, 60 s TIME-WAIT reuse, and autotuned buffers).
+    ///
+    /// [`EndpointConfig::max_buffer_bytes`] says what counts against the limit for buffer memory, and how to choose it.
     pub fn new(local_address: IpAddr, mtu: u32) -> Self {
         let mut tcp = EndpointConfig {
             reuse_time_wait: true,

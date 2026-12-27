@@ -322,6 +322,10 @@ impl SocketConfig {
         Ok(())
     }
 
+    /// `tcp.mem=LOW PRESSURE LIMIT` sets the limit for buffer memory and its two thresholds, in octets, not in pages as
+    /// on Linux. [`ntcp::EndpointConfig::max_buffer_bytes`] says what counts and how to choose it. Here the packets that
+    /// wait and the buffers for reassembly count from the start, also against the thresholds. A limit without room for
+    /// them and one connection is refused when the first socket is made, with a line on stderr that says what is needed.
     pub fn parse(text: &str) -> io::Result<Self> {
         if text.len() > MAX_FILE_BYTES {
             return Err(invalid());

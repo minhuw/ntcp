@@ -17,9 +17,10 @@
 //! hugepages reserved) besides its own.
 //!
 //! Transmit chunks come out of EAL's memory as well, 64 KiB each: what a
-//! Network writes lies in them until the peer acknowledges it. They can take
-//! more than `tcp.max_buffer_bytes` for each Network, as one octet keeps its
-//! whole chunk. They come from the NUMA socket that the Network's thread is
+//! Network writes lies in them until the peer acknowledges it. They count
+//! against `tcp.max_buffer_bytes` whole, whatever lies in them, until the
+//! device has given them back. Beside the limit a Network keeps up to 64
+//! empty ones for reuse, 4 MiB. They come from the NUMA socket that the Network's thread is
 //! pinned to, not the device's, and from the others once that one has none
 //! left. EAL adds hugepages as they are needed, so `-m` and `--socket-mem`
 //! alone don't cap them. A `--socket-limit` for every socket does, or `-m`
