@@ -510,6 +510,162 @@ fn close_after_read_preserves_the_bursts_delayed_ack() {
     close_after_burst_read(1, true, false);
 }
 
+/// The first reply in the queue belongs to another connection. Count only frames for the
+/// target, whose outstanding flight cannot be handed over after the budget fills.
+fn pending_reply_ack(
+    next_poll: bool, segments: usize, buffered: bool, tx: usize, early: bool, split: bool, call: &str,
+) -> Option<u64> {
+    use std::io::IoSlice;
+    let mut h = FastPathHarness::graduated(
+        |cfg| {
+            cfg.tcp.connection.rto_min_us = 1_000_000;
+            cfg.tcp.connection.tlp = false;
+        },
+        |cfg| cfg.tcp.connection.rto_min_us = 1_000_000,
+        next_poll,
+        7_348,
+    );
+    for _ in 0..20 {
+        h.exchange_transparent_rpc(b"ping", b"pong");
+    }
+    let target = (h.c, h.s);
+    let other = h.connect_extra();
+    for (c, s) in [other, target] {
+        (h.c, h.s) = (c, s);
+        for _ in 0..3 {
+            h.exchange_transparent_rpc(b"ping", b"pong");
+        }
+        assert!(h.server_fast_ok());
+    }
+    reply(&mut h, &[5; 1_000]);
+    h.to_client.borrow_mut().clear();
+    let arrival = h.tick(10);
+    for i in 0..segments {
+        if split && i == 1 {
+            h.server.drive_step(arrival, BUDGET);
+            h.server.drive_step(arrival, BUDGET);
+            assert!(sent_by_server(&h).is_empty());
+            h.tick(DELACK_US / 2);
+        }
+        h.client.write_turn(h.c, &[7; 42], true, || h.now).unwrap();
+    }
+    let (port, ack) = {
+        let incoming = h.to_server.borrow();
+        assert_eq!(incoming.len(), if split { 1 } else { segments });
+        let tcp = &incoming.back().unwrap()[34..];
+        (u16::from_be_bytes(tcp[..2].try_into().unwrap()), u32::from_be_bytes(tcp[4..8].try_into().unwrap()).wrapping_add(42))
+    };
+    h.server.drive_step(h.now, BUDGET);
+    let slot = h.server_core_slot();
+    assert!(h.server_fast_ok() && h.server.endpoint.fast_path_slot_hot(slot).unwrap().has_flight());
+    if call != "unread" {
+        assert_eq!(h.server.try_read_len(h.s, &mut [0; 84]).unwrap(), 42 * segments);
+    }
+    if tx == 1 {
+        assert_eq!(h.server.try_write(other.1, b"first", WriteOptions::default()).unwrap().accepted, 5);
+    }
+    if buffered {
+        assert_eq!(h.server.try_write(h.s, b"x", WriteOptions::default()).unwrap().accepted, 1);
+    }
+    let fill = |h: &mut FastPathHarness| {
+        let server = &mut h.server;
+        let room = server.config.tcp.max_buffer_bytes - server.endpoint.buffer_bytes();
+        server.endpoint.set_embedding_charge(room + server.icmp_charge);
+        assert_eq!(server.endpoint.buffer_room(), 0);
+    };
+    if early { fill(&mut h); }
+    let before_call = h.to_client.borrow().len();
+    let (server, s, now) = (&mut h.server, h.s, h.now);
+    let bufs = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
+    match call {
+        "close" | "queued close" => server.close(s).unwrap(),
+        "shutdown" => server.shutdown_write(s).unwrap(),
+        "abort" => server.abort(s).unwrap(),
+        "nodelay" => assert!(matches!(server.set_nodelay(s, true), Err(Error::NoMemory))),
+        "send cap" => assert!(matches!(server.set_send_buffer(s, 65536), Err(Error::NoMemory))),
+        "receive cap" => assert!(matches!(server.set_receive_buffer(s, 65536), Err(Error::NoMemory))),
+        "push" => { let _ = server.push(s, now).unwrap(); }
+        "read" => assert!(server.try_read_len(s, &mut [0; 1]).is_err()),
+        "readiness" => { server.readiness(s).unwrap(); }
+        "try write" => assert!(server.try_write(s, b"x", WriteOptions::default()).is_err()),
+        "try vectored" => assert!(server.try_write_vectored(s, &bufs).is_err()),
+        "write turn" => assert!(server.write_turn(s, b"x", true, || now).is_err()),
+        "write vectored" => assert!(server.write_turn_vectored(s, &bufs, true, || now).is_err()),
+        "shared" => assert!(server.try_write_shared(s, &mut Payload::from_vec(vec![1])).is_err()),
+        "time" => server.advance_time(now).unwrap(),
+        "cancel" => server.cancel_timestamps(s).unwrap(),
+        "unread" | "queued" | "no tx" | "queued no tx" | "close after no tx" => {}
+        _ => unreachable!(),
+    }
+    let report = h.server.drive(now, WorkBudget::new(64, tx, 64, 64)).unwrap();
+    if call == "close after no tx" { h.server.close(s).unwrap(); }
+    if !early {
+        if tx == 1 && buffered {
+            assert_eq!(report.transmitted, 1);
+            assert_ne!(h.to_client.borrow().back().unwrap()[36..38], port.to_be_bytes());
+            assert!(h.server.fast_path.as_ref().unwrap().conn_has_pending_tx(slot));
+        }
+        fill(&mut h);
+    }
+    if call == "abort" {
+        // A synchronous receiver may already have acknowledged the second segment on arrival.
+        assert!(matches!(&flags_sent_by_server(&h)[before_call..], [(_, flags)] if flags & RST != 0));
+        return Some(0);
+    }
+    let end = arrival + us_to_ticks(&h.server, 500_001);
+    let mut first = None;
+    loop {
+        h.server.drive_step(h.now, BUDGET);
+        for frame in h.to_client.borrow().iter().filter(|f| f[36..38] == port.to_be_bytes()) {
+            assert_ne!(frame[47] & 0x10, 0);
+            assert_eq!(u32::from_be_bytes(frame[42..46].try_into().unwrap()), ack);
+            if first.is_some() {
+                assert_ne!(frame[47], 0x10, "a second pure ACK after a reply");
+            }
+            first.get_or_insert(h.now - arrival);
+        }
+        h.client.drive_step(h.now, BUDGET);
+        if h.now == end { break; }
+        h.now = h.server.next_deadline().map_or(end, |due| due.clamp(h.now + 1, end));
+    }
+    first
+}
+
+#[test]
+fn a_buffered_reply_keeps_the_bursts_ack_due() {
+    let mut late = Vec::new();
+    for next_poll in [false, true] {
+        for segments in [1, 2] {
+            let mut run = |buffered, tx, early, split, call| {
+                let wait = pending_reply_ack(next_poll, segments, buffered, tx, early, split, call);
+                if wait.is_none_or(|t| t > DELACK_US) {
+                    late.push((next_poll, segments, buffered, tx, early, split, call, wait));
+                }
+            };
+            for buffered in [false, true] {
+                for tx in [0, 1, 64] {
+                    for early in [true, false] {
+                        run(buffered, tx, early, false, "unread");
+                        if segments == 2 {
+                            run(buffered, tx, early, true, "unread");
+                        }
+                    }
+                }
+            }
+            // After reading the burst, before its ACK is armed, with the flight still here.
+            for call in [
+                "close", "shutdown", "abort", "nodelay", "send cap", "receive cap", "push", "read",
+                "readiness", "try write", "try vectored", "write turn", "write vectored", "shared",
+                "queued", "no tx", "queued no tx", "close after no tx", "queued close", "time", "cancel",
+            ] {
+                let buffered = call.starts_with("queued") || call == "close after no tx";
+                run(buffered, if call.ends_with("no tx") { 0 } else { 64 }, true, false, call);
+            }
+        }
+    }
+    assert!(late.is_empty(), "late (next poll, segments, buffered, budget, early pressure, split, call, wait): {late:?}");
+}
+
 #[test]
 fn closing_with_unread_data_resets() {
     // RFC 9293, SHLD-3, as on the general path.

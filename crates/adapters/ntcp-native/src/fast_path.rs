@@ -7542,32 +7542,16 @@ impl<P: PacketIo> Network<P> {
             } else {
                 (1u64 << count) - 1
             };
-            let (mut unreplied, burst_imm_mask) = {
+            let (unreplied, burst_imm_mask) = {
                 let fp_ref = self.fast_path.as_ref().unwrap();
                 (
                     full_mask & !fp_ref.burst_replied_mask,
                     fp_ref.burst_immediate_ack_mask,
                 )
             };
-            // Connections whose reply is still buffered in `pending_tx` (because
-            // `flush_pending_fast_path_tx_budgeted` hit `max_tx`) will flush on the
-            // next drive and piggyback the ACK; skip emitting redundant pure ACKs
-            // or arming delacks for them.
-            if unreplied != 0 && self.fast_path.as_ref().unwrap().pending_tx_live != 0 {
-                let fp = self.fast_path.as_deref_mut().unwrap();
-                let mut scan = unreplied;
-                while scan != 0 {
-                    let idx = scan.trailing_zeros() as usize;
-                    scan &= scan - 1;
-                    let conn_slot = fp.active_fast_rx[idx].conn_slot as usize;
-                    if fp.native_to_core[conn_slot].pending_tx_idx != u8::MAX {
-                        if fp.native_to_core[conn_slot].burst_idx == idx as u8 {
-                            fp.native_to_core[conn_slot].burst_idx = u8::MAX;
-                        }
-                        unreplied &= !(1u64 << idx);
-                    }
-                }
-            }
+            // A buffered reply may still be blocked on the next drive. With no transmit budget
+            // left, the usual paths queue immediate ACKs and arm delayed ones. A reply that
+            // actually leaves clears the debt before either can send a second ACK.
             if unreplied != 0 {
                 let imm_mask = unreplied & burst_imm_mask;
                 let delack_mask = unreplied & !imm_mask;
