@@ -11901,8 +11901,7 @@ impl Connection {
                 current
             } else {
                 core::hint::cold_path();
-                let position = self.received_total.saturating_add(u64::from(self.receive.eof()));
-                current.max(self.cold.promised_edge.saturating_sub(position) as u32)
+                current.max(self.promised_window(0))
             }
         };
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.4
@@ -15724,6 +15723,13 @@ impl Connection {
     pub(crate) fn receive_window(&self) -> u32 {
         let width = self.advertised_edge.distance_from(self.receive.next());
         if width < 1 << 31 { width } else { 0 }
+    }
+
+    /// What is left of the window offered before a memory shortage took it back. `octets`: what the
+    /// fast path has received since the last sync, which `received_total` doesn't have yet.
+    pub(crate) fn promised_window(&self, octets: u64) -> u32 {
+        let position = self.received_total.saturating_add(u64::from(self.receive.eof())).saturating_add(octets);
+        self.cold.promised_edge.saturating_sub(position) as u32
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4

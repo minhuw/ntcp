@@ -2980,7 +2980,10 @@ impl Endpoint {
         if has_ts && tsval.is_none_or(|value| !Seq(value).at_or_after(Seq(hot.ts_recent))) { return None; }
         let (seq, ack, next) = (Seq(h.sequence), Seq(h.acknowledgment), Seq(hot.rcv_nxt));
         let len = segment.payload.len() as u32 + u32::from(h.flags & wire::FIN != 0);
-        let window = self.fast_path_remaining_window(idx, &hot);
+        // As in the stack, what was offered before a memory shortage took the window back still counts.
+        let octets = self.fast_path_cold_meta[idx].rx_bytes_delta(hot.rcv_nxt);
+        let promised = self.slots[idx].as_ref()?.connection.promised_window(octets);
+        let window = self.fast_path_remaining_window(idx, &hot).max(promised);
         let acceptable = if window == 0 {
             seq == next
         } else if len == 0 {
@@ -5430,6 +5433,79 @@ mod tests {
         assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &seg(next, nxt, ACK | wire::RST, wnd, ts, &[])), Some((una, 0)));
         assert_eq!((fx.srv.state(fx.sid), fx.conn().close_reason()), (Ok(State::Closed), Some(crate::CloseReason::Reset)));
         assert!(!fx.srv.fast_path_slot_sync_pending(fx.slot) && !fx.hot().has_flight());
+    }
+
+    /// A shortage took the window back, and it opened again for less. A peer that had filled the old one sends
+    /// its ACKs from there. While the hand-over finds no memory they count as far as they do in the stack.
+    #[test]
+    fn a_parked_connection_honors_the_window_from_before_a_shortage() {
+        let edge = |fx: &Fx| fx.c_seq.wrapping_add(fx.srv.fast_path_remaining_window(fx.slot as usize, &fx.hot()));
+        // A segment for the stack, and what its ACK says.
+        let answer = |fx: &mut Fx, seq: u32, body: &[u8]| {
+            let ts = fx.ts_opt();
+            fx.srv.input(fx.t, c2s_ip(), &build_cli_seg(seq, fx.c_ack, ACK | PSH, fx.peer_wnd, ts, body)).unwrap();
+            fx.t += 50_000;
+            fx.srv.on_timeout(fx.t, 16).unwrap();
+            let sent = drain_tx(&mut fx.srv, fx.t);
+            let h = wire::parse_unchecked(sent.last().unwrap().0, &sent.last().unwrap().1).unwrap().header;
+            (h.acknowledgment, u32::from(h.window) << ((fx.hot().hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF))
+        };
+        // The window is taken back and opens again. Then the fast path receives `octets` and 4 GiB `wraps`
+        // times, and sends 64. The hand-over is refused, or goes through. With today's right edge and the
+        // highest one offered before.
+        let shrunk = |octets: usize, wraps: u64, parked: bool| {
+            let mut cfg = cubic_cfg(true, true, 65_536);
+            cfg.connection.receive_capacity_max = 1 << 20;
+            let mut fx = Fx::new(fp_cfg(true, false), cfg);
+            fx.arm(1, 1480);
+            fx.t += 10_000;
+            fx.grow_cwnd_to(40_000);
+            let (start, before) = (fx.c_seq, edge(&fx));
+            assert!(fx.srv.fast_path_sync_to_cold_slot(fx.slot as usize).is_some());
+            // Others leave room for one segment, not for two.
+            fx.srv.set_embedding_charge(fx.srv.buffer_room() - 1_500);
+            let (next, window) = answer(&mut fx, start, &[1; 1_000]);
+            assert_eq!(next, start.wrapping_add(1_000));
+            assert_eq!(answer(&mut fx, next, &[2; 1_000]), (next, 0));
+            fx.srv.set_embedding_charge(0);
+            assert_eq!(fx.srv.read(fx.sid, &mut [0; 2_000]), Ok(1_000));
+            let _ = drain_tx(&mut fx.srv, fx.t);
+            assert_eq!((fx.hot().fast_ok(), fx.hot().rcv_nxt), (true, next));
+            // The field of the window is rounded down, so the offer before may have gone a little further.
+            let last = next.wrapping_add(window);
+            let highest = if Seq(last).after(Seq(before)) { last } else { before };
+
+            fx.c_seq = next;
+            if octets != 0 { assert!(matches!(fx.rx_data(&vec![3; octets]), FastPathPipeRxOutcome::FastData { .. })); }
+            fx.srv.fast_path_cold_meta[fx.slot as usize].rx_wrap_hi += wraps << 32;
+            let (una, nxt, _) = fx.tx(64);
+            let today = edge(&fx);
+            assert!(highest.wrapping_sub(today) > 1 && highest.wrapping_sub(today) < 1 << 30, "it didn't shrink");
+            if parked { fx.srv.config.max_buffer_bytes = fx.srv.buffer_bytes(); }
+            let outcome = fx.srv.fast_path_inject_flights(fx.slot, &[flight(una, nxt, fx.t, &[0x5a; 64], 0)]);
+            assert_eq!(outcome, if parked { NoMemory } else { Done });
+            (fx, nxt, today, highest)
+        };
+        for (octets, wraps) in [(0, 0), (700, 0), (700, 1)] {
+            // After 4 GiB nothing is left of the old offer.
+            let old = wraps == 0;
+            for (past_today, by, taken) in [(true, 0, true), (true, 1, old), (false, 0, old), (false, 1, false)] {
+                for parked in [true, false] {
+                    let (mut fx, nxt, today, highest) = shrunk(octets, wraps, parked);
+                    let seq = if past_today { today } else { highest }.wrapping_add(by);
+                    let ts = fx.ts_opt();
+                    let ack = build_cli_seg(seq, nxt, ACK, fx.peer_wnd, ts, &[]);
+                    let acked = if parked {
+                        fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack) == Some((nxt, 0))
+                    } else {
+                        fx.srv.input(fx.t, c2s_ip(), &ack).unwrap();
+                        fx.srv.transport_info(fx.sid).unwrap().unacked == 0
+                    };
+                    let which = if past_today { "today's" } else { "the highest" };
+                    assert_eq!(acked, taken, "{by} beyond {which} edge, {octets} octets and {wraps} wraps later, parked: {parked}");
+                }
+            }
+        }
     }
 
     /// What an ACK for a parked connection renews: the timestamp to echo, and the whole of the window.
