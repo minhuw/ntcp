@@ -559,7 +559,7 @@ pub struct Network<P: PacketIo> {
     // Drop everything holding backend RxFrames before `io`.
     io: P,
     // Last: others may use the member's room only once all that it held is freed.
-    leaving: Option<Box<flows::Leaving>>,
+    leaving: Option<Box<ntcp::LeavingShare>>,
 }
 
 pub(crate) const FAST_PATH_DRIVE_INACTIVE: u8 = 0;
@@ -806,9 +806,7 @@ impl<P: PacketIo> Drop for Network<P> {
         self.check_chunks_returned();
         #[cfg(debug_assertions)]
         self.check_frames_released();
-        if let Some(flows) = &self.flows {
-            self.leaving = self.endpoint.take_buffer_share().map(|share| Box::new(flows.leaving(share)));
-        }
+        self.leaving = self.endpoint.take_buffer_share().map(Box::new);
     }
 }
 

@@ -975,11 +975,6 @@ impl<P: PacketIo> Network<P> {
         if let Some(inlet) = &self.inlet {
             inlet.begin();
         }
-        if let Some(flows) = &self.flows
-            && self.endpoint.short_of_memory()
-        {
-            flows.collect_left();
-        }
         self.endpoint.poll_shared_memory();
         match self.advance_time(now) {
             Ok(()) => {}

@@ -97,8 +97,9 @@ struct Group {
     pressure_ticks: AtomicU64,
     returns: AtomicU64,
     owners: Box<[Owner]>,
-    // Only a bare endpoint dropped without handing its source to an adapter leaves chunks here.
+    // Sources whose devices still held chunks when their owners left.
     left: AtomicPtr<Left>,
+    wake: Option<Box<dyn Fn(Option<usize>) + Send + Sync>>,
 }
 
 struct Left(Vec<(Box<dyn ntcp_buffer::TxChunkSource>, usize)>);
@@ -152,8 +153,25 @@ impl SharedBufferMemory {
                 returns: AtomicU64::new(0),
                 owners: list.into_boxed_slice(),
                 left: AtomicPtr::new(core::ptr::null_mut()),
+                wake: None,
             }),
         })
+    }
+
+    /// Register the adapter's wakeup before sharing the group. When a member drops or its device
+    /// gives memory back later, wake waiters except the owner already polling for returns, if any.
+    pub fn set_departure_wake(
+        &mut self,
+        wake: impl Fn(Option<usize>) + Send + Sync + 'static,
+    ) -> Result<(), crate::Error> {
+        let group = Arc::get_mut(&mut self.group).ok_or(crate::Error::InvalidState)?;
+        group.wake = Some(Box::new(wake));
+        Ok(())
+    }
+
+    /// Collect chunks returned by departed members' devices before checking admission.
+    pub fn collect_departed(&self) {
+        self.group.collect_left(None);
     }
 
     pub fn buffer_bytes(&self) -> usize {
@@ -244,7 +262,7 @@ impl Group {
         }
     }
 
-    fn collect_left(&self) {
+    fn collect_left(&self, polling: Option<usize>) {
         if self.left.load(Ordering::Relaxed).is_null() { return; }
         let Some(mut left) = self.take_left() else { return };
         let mut back = 0;
@@ -260,6 +278,7 @@ impl Group {
         if back != 0 {
             self.allocated.fetch_sub(back, Ordering::Release);
             self.returned();
+            if let Some(wake) = &self.wake { wake(polling); }
         }
     }
 
@@ -439,7 +458,7 @@ impl Budget {
         if self.share.is_some() || !group.owners.get(owner).is_some_and(Owner::take) {
             return Err(crate::Error::InvalidArgument);
         }
-        group.collect_left();
+        shared.collect_departed();
         // A sole owner has the whole limit, unless the device of the one before it still holds chunks.
         let owns_share = group.owners.len() > 1 || group.allocated.load(Ordering::Relaxed) != 0;
         let used = self.charged.checked_add(self.promised_bytes());
@@ -931,7 +950,7 @@ impl Budget {
     #[inline]
     pub(crate) fn poll_returns(&mut self) -> bool {
         let Some(s) = &self.share else { return false };
-        s.group.collect_left();
+        s.group.collect_left(Some(s.owner as usize));
         self.look();
         let s = self.share.as_mut().unwrap();
         let returns = s.group.returns.load(Ordering::SeqCst);
@@ -1019,11 +1038,12 @@ pub struct LeavingShare {
 impl Drop for LeavingShare {
     fn drop(&mut self) {
         let Some(share) = &self.budget.share else { return };
-        // Without an adapter to collect later completions, the next join or poll does it.
+        // Every join and shared-memory poll can collect later completions, including bare endpoints.
         let group = share.group.clone();
         if let Some(chunks) = self.leave() {
             group.put_left(Box::new(Left(alloc::vec![chunks])));
         }
+        if let Some(wake) = &group.wake { wake(None); }
     }
 }
 

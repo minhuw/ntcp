@@ -370,6 +370,128 @@ fn a_member_that_waits_hears_that_another_one_found_what_a_dropped_one_left() {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod departed {
+    use super::*;
+    use ntcp_io::{
+        TxChunk, TxChunkSource,
+        mem::{AlignedRegion, HugepagePolicy},
+        slab::{TxChunkDmaRef, TxChunkSlab, TxChunkSlabSource, TxChunkSlabVtable},
+    };
+    use std::{io::Read, os::unix::net::UnixStream};
+
+    const SIZE: usize = 4_096;
+
+    // Leave one chunk with the device and `kept` empty octets with its source.
+    fn leave_chunk(flows: &SharedFlows, kept: usize) -> TxChunkDmaRef<AlignedRegion> {
+        static VTABLE: TxChunkSlabVtable<AlignedRegion> = TxChunkSlabVtable::new();
+        struct Source(TxChunkSlabSource<AlignedRegion>, Vec<u8>);
+        impl TxChunkSource for Source {
+            fn chunk_size(&self) -> usize { self.0.chunk_size() }
+            fn allocate(&mut self) -> Option<TxChunk> { self.0.allocate() }
+            fn take_returned(&mut self) -> usize { self.0.take_returned() }
+            fn kept_bytes(&self) -> usize { self.1.len() }
+        }
+        let memory = AlignedRegion::allocate(SIZE, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(memory, 1, SIZE, &VTABLE).unwrap();
+        let mut ep = Endpoint::new(Default::default(), [1; 32], 0, |_| true).unwrap();
+        ep.share_buffer_memory(flows.buffer_memory(), 0).unwrap();
+        ep.enable_tx_chunk_source(Box::new(Source(slab.source(), vec![0; kept]))).unwrap();
+        let mut pool = ep.fast_path_tx_chunk(SIZE).unwrap();
+        let mut chunk = pool.allocate().unwrap();
+        chunk.append(&[1]);
+        let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
+        assert!(pool.open_tail(chunk));
+        dma
+    }
+
+    #[test]
+    fn a_sole_member_collects_a_bare_endpoints_chunk_before_admission() {
+        let high = config(0).buffer_budget(1, &port()).unwrap();
+        let flows = group(1, high).unwrap();
+        let dma = leave_chunk(&flows, 0);
+        assert_eq!(refused(join(&flows, 0)), (high, high + SIZE));
+        assert_eq!(flows.buffer_memory().buffer_bytes(), SIZE);
+        drop(dma);
+        for _ in 0..2 {
+            drop(join(&flows, 0).unwrap());
+            assert_eq!(flows.buffer_memory().buffer_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn a_bare_endpoint_collects_each_departed_device_once() {
+        let mut two = Two::new(8_607, ROOM);
+        two.first_one_sends(100_000);
+        let pool = two.h.server_pool.clone().unwrap();
+        let chunks = std::mem::take(&mut two.h.server.io.device_chunks);
+        two.h.server_stats.fail_reclaim.set(true);
+        let Two { h, b, flows, .. } = two;
+        drop(h);
+        // The open tail also passes to the device when the sender drops.
+        let held = pool.live() * CHUNK;
+        assert!(held >= 100_000);
+        let dma = leave_chunk(&flows, SIZE);
+        let mut ep = Endpoint::new(Default::default(), [1; 32], 0, |_| true).unwrap();
+        ep.share_buffer_memory(flows.buffer_memory(), 0).unwrap();
+        let left = || flows.buffer_memory().buffer_bytes() - INBOXES - b.buffer_share();
+        assert_eq!(left(), held + 2 * SIZE);
+        assert!(!ep.poll_shared_memory());
+        drop(chunks);
+        assert_eq!(pool.live(), 0);
+        assert!(ep.poll_shared_memory() && !ep.poll_shared_memory());
+        assert_eq!(left(), 2 * SIZE);
+        drop(dma);
+        assert!(ep.poll_shared_memory() && !ep.poll_shared_memory());
+        assert_eq!(left(), 0);
+    }
+
+    #[test]
+    fn collecting_a_bare_endpoints_chunk_wakes_a_sleeping_writer() {
+        const KEPT: usize = 1 << 20;
+        for drive in [true, false] {
+            // The group stays above low throughout. An end of pressure would itself wake the writer.
+            let high = 128 << 20;
+            let memory = BufferMemory { low: 1, pressure: high - 1, high };
+            let limits = SharedFlowLimits { memory_batch_bytes: 0, ..SharedFlowLimits::new(2, 64, 2_048, 64, memory) };
+            let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
+            let dma = leave_chunk(&flows, KEPT);
+            let mut collector = join(&flows, 0).unwrap();
+            let mut h = FastPathHarness::builder().server_flows(Some(flows.clone())).server_member(1)
+                .server_chunks(CHUNK, 128).port(8_606).build();
+            let now = h.now + 1_000;
+            let b = &mut h.server;
+            b.set_send_buffer(h.s, 4 << 20).unwrap();
+            b.endpoint.set_embedding_charge(b.icmp_charge + b.endpoint.buffer_room());
+            let data = [9; 100_000];
+            assert!(b.try_write(h.s, &data, WriteOptions::default()).unwrap().accepted < data.len());
+            b.drive_step(now, BUDGET);
+            let memory = flows.buffer_memory();
+            assert!(memory.waiting(1) && b.next_deadline().is_some_and(|at| at > now + 1));
+            let (mut read, write) = UnixStream::pair().unwrap();
+            read.set_nonblocking(true).unwrap();
+            b.set_neighbor_wake_fd(write.into()).unwrap();
+            let wake = |read: &mut UnixStream| read.read(&mut [0; 16]).map_err(|e| e.kind());
+            let before = memory.buffer_bytes();
+            collector.drive_step(now, BUDGET);
+            assert_eq!(wake(&mut read), Err(std::io::ErrorKind::WouldBlock));
+            assert_eq!(memory.buffer_bytes(), before);
+            drop(dma);
+            if drive {
+                collector.drive_step(now + 1, BUDGET);
+            } else {
+                assert!(collector.endpoint.poll_shared_memory());
+            }
+            assert!(!collector.endpoint.poll_shared_memory());
+            assert_eq!(memory.buffer_bytes(), before - KEPT - SIZE);
+            assert_eq!(wake(&mut read), Ok(8));
+            b.drive_step(now + 1, BUDGET);
+            assert!(!memory.waiting(1));
+            assert_eq!(b.try_write(h.s, &data, WriteOptions::default()).unwrap().accepted, data.len());
+        }
+    }
+}
+
 /// The next member of a group of one has no more room than the device of the one before has left.
 #[test]
 fn the_next_sole_member_waits_for_the_chunks_of_the_one_before() {
