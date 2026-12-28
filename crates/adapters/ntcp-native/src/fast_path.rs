@@ -1536,6 +1536,11 @@ impl FastPathState {
     /// `active_rx_burst_len` so the caller can invoke `io.release_rx_burst`.
     #[inline]
     pub(crate) fn take_and_reset_active_rx_burst(&mut self) -> usize {
+        for i in 0..self.active_fast_rx_count {
+            let conn_slot = self.active_fast_rx[i].conn_slot as usize;
+            self.fast_rx_slots[conn_slot].clear();
+            self.native_to_core[conn_slot].burst_idx = u8::MAX;
+        }
         let n = self.active_rx_burst_len;
         self.active_fast_rx_count = 0;
         self.active_fast_rx_live = 0;
@@ -3812,8 +3817,13 @@ impl<P: PacketIo> Network<P> {
                 && self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot].is_active()
                 && self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot].generation
                     == core_meta.generation;
-            if slot_active {
-                self.move_active_fast_rx_to_pending(conn_slot)?;
+            if slot_active && let Err(error) = self.move_active_fast_rx_to_pending(conn_slot) {
+                // During receive the caller still holds the backend's burst slots.
+                // A standalone handoff has no receive loop to clean up after it.
+                if !self.fast_path.as_ref().unwrap().in_rx_burst_loop {
+                    self.abort_unsettled_fast_path_rx_burst();
+                }
+                return Err(error);
             }
             self.flush_fast_conn_meta(conn_slot);
         }
@@ -5111,6 +5121,7 @@ impl<P: PacketIo> Network<P> {
         if let Some(flows) = &self.flows {
             flows.set_handoff_memory_waiting(false);
         }
+        let mut had_burst = false;
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
             if fast_path.flow_marks_live != 0 {
                 for entry in &mut fast_path.conn_flow_mark {
@@ -5123,15 +5134,34 @@ impl<P: PacketIo> Network<P> {
             }
             fast_path.clear_all_pending_tx();
             fast_path.release_all_chunks(self.endpoint.tx_store_mut());
+            if fast_path.pending_fast_rx_count != 0 {
+                for conn_slot in 0..fast_path.pending_fast_rx.len() {
+                    if fast_path.conn_has_pending_rx(conn_slot)
+                        || fast_path.pending_fast_rx[conn_slot].long_read
+                        || fast_path.pending_fast_rx[conn_slot].charged != 0
+                    {
+                        let _ = fast_path.clear_conn_pending_rx(conn_slot);
+                    }
+                    if fast_path.pending_fast_rx_count == 0 {
+                        break;
+                    }
+                }
+            }
+            had_burst = fast_path.active_rx_burst_len != 0 || fast_path.active_fast_rx_count != 0;
             let burst_len = fast_path.take_and_reset_active_rx_burst();
             if burst_len != 0 {
                 self.io.release_rx_burst(burst_len);
             }
         }
+        if had_burst {
+            self.endpoint.fast_path_set_promise(0);
+        }
+        self.return_unread();
     }
 
     /// Promote a full active `FastRxSlot` out of the active RX burst into an
-    /// owned payload-trimmed [`RxFrame`].
+    /// owned payload-trimmed [`RxFrame`]. The caller owns burst cleanup on error:
+    /// it may still have charges to settle before the device gets the slots back.
     #[inline]
     fn promote_fast_rx_slot_frame(&mut self, slot: FastRxSlot) -> Result<RxFrame> {
         let payload_len = usize::from(slot.payload_len);
@@ -5149,7 +5179,6 @@ impl<P: PacketIo> Network<P> {
                     // Ownership already transferred out of the burst slot:
                     // never dereference `slot.payload_ptr` (it would UAF the
                     // freed mbuf once `promoted` drops).
-                    self.maybe_release_empty_fast_path_rx_burst();
                     Err(self.stop_with_error(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "promoted fast RX frame shorter than recorded payload range",
@@ -5164,10 +5193,7 @@ impl<P: PacketIo> Network<P> {
                 let bytes = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
                 Ok(RxFrame::copy_from_slice(bytes))
             }
-            Err(error) => {
-                self.maybe_release_empty_fast_path_rx_burst();
-                Err(self.stop_with_error(error))
-            }
+            Err(error) => Err(self.stop_with_error(error)),
         }
     }
 
@@ -5314,7 +5340,8 @@ impl<P: PacketIo> Network<P> {
         }
         fast_path.fast_rx_slots[conn_slot].clear();
         fast_path.active_fast_rx_live -= 1;
-        let frame = self.promote_fast_rx_slot_frame(slot)?;
+        let frame = self.promote_fast_rx_slot_frame(slot)
+            .inspect_err(|_| self.abort_unsettled_fast_path_rx_burst())?;
         // `#263` §3.3: release active RX burst mbufs immediately once the last
         // borrowed slot is promoted/copied out of the burst.
         self.maybe_release_empty_fast_path_rx_burst();
@@ -6487,11 +6514,19 @@ impl<P: PacketIo> Network<P> {
                     }
                     // Ownership already transferred out of the burst slot:
                     // never fall through to dereference `slot.payload_ptr`.
+                    // Give the frame back before abort returns its share of the promise.
+                    drop(frame);
+                    self.stop_without_report(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "promoted fast RX frame shorter than recorded payload range",
+                    ));
+                    self.abort_unsettled_fast_path_rx_burst();
                     return None;
                 }
                 Ok(None) => {}
                 Err(error) => {
                     self.stop_without_report(error);
+                    self.abort_unsettled_fast_path_rx_burst();
                     return None;
                 }
             }
@@ -7622,7 +7657,8 @@ impl<P: PacketIo> Network<P> {
         let mut subs = 0usize;
         let mut rem_tx = max_tx;
         if rem_tx != 0 && self.fast_path.as_ref().is_some_and(|r| r.pending_tx_live != 0) {
-            let emitted = self.flush_pending_fast_path_tx_budgeted(rem_tx)?;
+            let emitted = self.flush_pending_fast_path_tx_budgeted(rem_tx)
+                .inspect_err(|_| self.abort_unsettled_fast_path_rx_burst())?;
             subs += emitted;
             rem_tx = rem_tx.saturating_sub(emitted);
         }
@@ -7632,7 +7668,8 @@ impl<P: PacketIo> Network<P> {
                 .as_ref()
                 .is_some_and(|r| !r.pending_imm_acks.is_empty())
         {
-            let emitted = self.drain_pending_imm_acks_budgeted(rem_tx)?;
+            let emitted = self.drain_pending_imm_acks_budgeted(rem_tx)
+                .inspect_err(|_| self.abort_unsettled_fast_path_rx_burst())?;
             subs += emitted;
             rem_tx = rem_tx.saturating_sub(emitted);
         }
@@ -7650,6 +7687,7 @@ impl<P: PacketIo> Network<P> {
             (charged, memory) = self.promote_unconsumed_fast_rx_slots()?;
         }
         self.endpoint.fast_path_end_burst(charged, memory);
+        // The promise is spent. A later ACK or flush failure only has to release the burst.
         let count = self.fast_path.as_ref().unwrap().active_fast_rx_count;
         if count != 0 {
             let full_mask = if count >= 64 {
@@ -7676,7 +7714,8 @@ impl<P: PacketIo> Network<P> {
                 let delack_mask = unreplied & !imm_mask;
                 if imm_mask != 0 {
                     core::hint::cold_path();
-                    subs += self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx)?;
+                    subs += self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx)
+                        .inspect_err(|_| self.release_failed_fast_path_rx_burst())?;
                 }
                 if delack_mask != 0 {
                     self.arm_unreplied_burst_delacks(delack_mask);
@@ -7684,7 +7723,8 @@ impl<P: PacketIo> Network<P> {
             }
         }
         if max_tx != 0 {
-            let _ = self.flush_fast_path_staged_only()?;
+            let _ = self.flush_fast_path_staged_only()
+                .inspect_err(|_| self.release_failed_fast_path_rx_burst())?;
         }
         let rem_burst_len = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
@@ -8128,6 +8168,48 @@ impl<P: PacketIo> Network<P> {
         Ok(())
     }
 
+    /// A standalone handoff may already have cleaned up before propagating its error.
+    #[cold]
+    fn abort_unsettled_fast_path_rx_burst(&mut self) {
+        if self.has_active_fast_path_rx_burst() {
+            self.abort_active_fast_path_rx_burst(0, 0, 0);
+        }
+    }
+
+    /// Slots before `start` have already replaced their queue charges. Include their
+    /// totals when settling the rest, while the burst still owns its promise.
+    #[cold]
+    #[inline(never)]
+    fn abort_active_fast_path_rx_burst(
+        &mut self,
+        start: usize,
+        mut charged: usize,
+        mut memory: usize,
+    ) {
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        for i in start..fast_path.active_fast_rx_count {
+            let conn_slot = fast_path.active_fast_rx[i].conn_slot as usize;
+            let queue = &mut fast_path.pending_fast_rx[conn_slot];
+            let new = queue.memory();
+            if new != queue.charged {
+                charged += core::mem::replace(&mut queue.charged, new);
+                memory += new;
+            }
+        }
+        self.endpoint.fast_path_end_burst(charged, memory);
+        self.release_failed_fast_path_rx_burst();
+    }
+
+    #[cold]
+    fn release_failed_fast_path_rx_burst(&mut self) {
+        let release_len = self.fast_path.as_deref_mut().unwrap().take_and_reset_active_rx_burst();
+        // An error preparing a drive skips its usual return of unused shared room.
+        self.wake_members_for_memory();
+        if release_len != 0 {
+            self.io.release_rx_burst(release_len);
+        }
+    }
+
     /// Promote unconsumed active `FastRxSlot`s at burst finish into owned
     /// `small_rx` / `pending_fast_rx` queues, keeping `FAST_PATH_OK` armed. Gives what was charged for
     /// these queues, and what they take now.
@@ -8137,8 +8219,11 @@ impl<P: PacketIo> Network<P> {
         let (mut charged, mut memory) = (0, 0);
         for i in 0..count {
             let conn_slot = self.fast_path.as_ref().unwrap().active_fast_rx[i].conn_slot as usize;
-            if self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot].is_active() {
-                self.move_active_fast_rx_to_pending(conn_slot)?;
+            if self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot].is_active()
+                && let Err(err) = self.move_active_fast_rx_to_pending(conn_slot)
+            {
+                self.abort_active_fast_path_rx_burst(i, charged, memory);
+                return Err(err);
             }
             if self.fast_path.as_ref().unwrap().conn_has_pending_rx(conn_slot) {
                 let queue = &mut self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot];
@@ -8273,15 +8358,7 @@ impl<P: PacketIo> Network<P> {
         })();
 
         if let Err(err) = result {
-            let release_len = self
-                .fast_path
-                .as_deref_mut()
-                .unwrap()
-                .take_and_reset_active_rx_burst();
-            self.endpoint.fast_path_set_promise(0);
-            if release_len != 0 {
-                self.io.release_rx_burst(release_len);
-            }
+            self.abort_unsettled_fast_path_rx_burst();
             return Err(err);
         }
 
@@ -16510,5 +16587,442 @@ mod tests {
         let now = h.tick(1_000);
         assert_eq!(h.server.write_turn_vectored(h.s, &slices, true, || now).unwrap().0, 2 * reply.len());
         assert!(queued(&h));
+    }
+
+    #[test]
+    fn rx_burst_error_during_read_handoff_or_late_flush_releases_once() {
+        use Failure::*;
+        use std::cell::Cell;
+        #[derive(Clone, Copy, Debug)]
+        enum Failure { ReadFrame, ShortFrame, PartialRead, ShortTail, Handoff, LateFlush }
+
+        const FRAME: u32 = 2_368;
+        thread_local! {
+            static GROUP: Cell<Option<ntcp::SharedBufferMemory>> = const { Cell::new(None) };
+            static AT_FREE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+            static AT_RELEASE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        }
+        for failure in [ReadFrame, ShortFrame, PartialRead, ShortTail, Handoff, LateFlush] {
+            let mut h = FastPathHarness::builder()
+                .connect(false)
+                .port(7913)
+                .server_rx_truesize(FRAME)
+                .server_completion(TxCompletion::NextPoll)
+                .build();
+            let pairs = h.connect_n(2, true);
+            let group = matches!(failure, ShortFrame | ShortTail).then(|| {
+                let group = ntcp::SharedBufferMemory::new(2, h.server.config.tcp.buffer_memory(), 0).unwrap();
+                h.server.endpoint.share_buffer_memory(&group, 0).unwrap();
+                group
+            });
+            let ((c0, s0), (c1, s1)) = (pairs[0], pairs[1]);
+            let now = h.tick(100);
+            for (c, byte) in [(c0, 1), (c0, 2), (c1, 3)] {
+                h.client.write_turn(c, &[byte; 300], true, || now).unwrap();
+            }
+            h.server.drive_step(now, BUDGET);
+            let stats = h.server_stats.clone();
+            let releases = stats.rx_release_calls.get();
+            let fp = h.server.fast_path.as_deref_mut().unwrap();
+            assert_eq!(fp.active_fast_rx_live, 2);
+            assert_eq!(fp.pending_fast_rx[s0.slot()].frames.len(), 1);
+            let slot = &mut fp.fast_rx_slots[s1.slot()];
+            match failure {
+                ShortFrame | ShortTail => slot.frame_payload_off = u16::MAX,
+                LateFlush => {}
+                _ => stats.fail_promote_slot.set(Some(slot.slot_token)),
+            }
+            let mut run = || match failure {
+                ReadFrame | ShortFrame => {
+                    let err = h.server.try_read_frames(s1, &mut [None]).unwrap_err();
+                    assert!(matches!(err, Error::Backend(_)));
+                }
+                PartialRead | ShortTail => {
+                    let mut prefix = [0; 10];
+                    assert_eq!(h.server.try_read_len(s1, &mut prefix).unwrap(), prefix.len());
+                    assert_eq!(prefix, [3; 10]);
+                }
+                Handoff => {
+                    let core = h.server.connections[s1.slot()].value.as_ref().unwrap().core;
+                    assert!(!h.server.sync_fast_path_conn_to_cold(core));
+                }
+                LateFlush => {
+                    // The unread slot on s0 defers this reply until after burst settlement.
+                    assert_eq!(read_all_len(&mut h.server, s1), [3; 300]);
+                    h.server.write_turn(s1, b"reply", true, || now).unwrap();
+                    assert!(h.server.fast_path.as_ref().unwrap().tx_staged_since_flush > 0);
+                    stats.fail_fast_flush.set(true);
+                    assert!(matches!(h.server.drive(now, BUDGET), Err(Error::Backend(_))));
+                    assert_eq!(h.server.failure().unwrap().raw_os_error(), Some(NO_DEVICE));
+                }
+            };
+            if let Some(group) = group {
+                // TestIo allocates exactly FRAME bytes for a promotion. Only s1 is
+                // promoted during this read. The frame on s0 stays in its queue.
+                let before = group.buffer_bytes();
+                GROUP.set(Some(group.clone()));
+                AT_FREE.set((0, 0));
+                AT_RELEASE.set((0, 0));
+                stats.on_rx_release.set(Some(Box::new(move || {
+                    AT_RELEASE.set((AT_FREE.get().0, group.buffer_bytes()));
+                })));
+                refuse::watch_frees(|size| {
+                    if size == FRAME as usize && let Some(group) = GROUP.take() {
+                        AT_FREE.set((AT_FREE.get().0 + 1, group.buffer_bytes()));
+                        GROUP.set(Some(group));
+                    }
+                }, run);
+                GROUP.take();
+                let (frees, at_free) = AT_FREE.get();
+                let (freed_by_release, at_release) = AT_RELEASE.get();
+                println!("{failure:?} before={before} at_free={at_free} at_release={at_release} freed_by_release={freed_by_release} frees={frees}");
+                assert_eq!((freed_by_release, frees), (1, 1), "{failure:?}");
+                assert_eq!(at_free, before);
+                assert_eq!(at_release, before - 2 * (FRAME as usize + ntcp::FAST_PATH_RX_ENTRY_TRUESIZE));
+            } else {
+                run();
+            }
+            assert!(h.server.is_stopped(), "{failure:?}");
+            assert!(!h.server.has_active_fast_path_rx_burst());
+            assert_eq!(h.server.endpoint.fast_path_promised(), 0);
+            let queue = &h.server.fast_path.as_ref().unwrap().pending_fast_rx[s0.slot()];
+            let retained = if matches!(failure, LateFlush) { 2 } else { 1 };
+            assert_eq!(queue.charged, retained * (FRAME as usize + ntcp::FAST_PATH_RX_ENTRY_TRUESIZE));
+            assert_eq!(queue.frames.len(), retained);
+            for (i, frame) in queue.frames.iter().enumerate() {
+                assert_eq!(frame.as_slice(), [i as u8 + 1; 300]);
+            }
+            h.server.assert_charge_balanced();
+            assert_eq!(stats.rx_release_calls.get(), releases + 1);
+            assert_eq!(stats.duplicate_promote_calls.get(), 0);
+            drop(h);
+            assert_eq!(stats.rx_release_calls.get(), releases + 1);
+        }
+    }
+
+    #[test]
+    fn rx_burst_error_retains_pending_rx_charge_through_teardown() {
+        use crate::{BufferMemory, FlowOwnership, SharedFlowLimits, SharedFlows};
+
+        const FRAME: u32 = 2_368;
+        const EACH: usize = FRAME as usize + ntcp::FAST_PATH_RX_ENTRY_TRUESIZE;
+        const INBOXES: usize = 2 * 65 * 2_048;
+        const HIGH: usize = 64 << 20;
+
+        fn cfg_client(cfg: &mut NetworkConfig) {
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.connection.delayed_ack_us = 0;
+            cfg.tcp.connection.adaptive_ack = false;
+        }
+        fn cfg_server(cfg: &mut NetworkConfig) {
+            cfg.tcp.max_connections = 8;
+            cfg.tcp.connection.delayed_ack_us = 10_000;
+            cfg.tcp.connection.adaptive_ack = false;
+        }
+        fn assert_injected_err(err: &Error, failure: Option<&io::Error>) {
+            match err {
+                Error::Backend(io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+                    assert!(io_err.to_string().contains("injected promotion failure"), "{io_err}");
+                }
+                other => panic!("expected Error::Backend, got {other:?}"),
+            }
+            let orig = failure.expect("original io::Error preserved");
+            assert_eq!(orig.kind(), io::ErrorKind::InvalidData);
+            assert!(orig.to_string().contains("injected promotion failure"), "{orig}");
+        }
+
+        let setup_pair = |port: u16| {
+            let flows = SharedFlows::new(
+                FlowOwnership::ByAddress,
+                SharedFlowLimits {
+                    memory_batch_bytes: 0,
+                    ..SharedFlowLimits::new(
+                        2,
+                        64,
+                        2_048,
+                        64,
+                        BufferMemory { low: HIGH - 2, pressure: HIGH - 1, high: HIGH },
+                    )
+                },
+            )
+            .unwrap();
+            let mut h = FastPathHarness::builder()
+                .connect(false)
+                .port(port)
+                .server_rx_truesize(FRAME)
+                .server_flows(Some(flows.clone()))
+                .build_with(cfg_client, cfg_server);
+            let (to_peer, from_peer) = (Queue::default(), Queue::default());
+            let mut peer_io = TestIo::new(&to_peer, &from_peer, TestIoStats::new());
+            peer_io.rx_frame_truesize = Some(FRAME);
+            let peer_cfg = NetworkConfig {
+                local_address: IpAddr::from([10, 99, 0, 3]),
+                ..h.server.config.clone()
+            };
+            let mut peer = Network::with_shared_flows(peer_cfg, peer_io, [5; 32], 0, None, &flows, 1).unwrap();
+            peer.endpoint.take_memory_returned();
+            let pairs = h.connect_n(2, true);
+            let ((c0, s0), (c1, s1)) = (pairs[0], pairs[1]);
+
+            let idle_server = h.server.endpoint.buffer_bytes();
+            let idle_group = flows.buffer_memory().buffer_bytes();
+            h.server.assert_charge_balanced();
+
+            // Pre-charge one already-retained >256 B frame on s0 before the burst under test.
+            let existing = make_pattern(300, 3, 1);
+            let now = h.tick(100);
+            h.client.write_turn(c0, &existing, true, || now).unwrap();
+            h.server.drive_step(now, BUDGET);
+            let now = h.tick(20_000);
+            h.server.drive_step(now, BUDGET);
+            h.client.drive_step(now, BUDGET);
+            let now = h.tick(100);
+            h.server.drive_step(now, BUDGET);
+            assert!(h.to_server.borrow().is_empty() && h.to_client.borrow().is_empty());
+            assert_eq!(h.client.transport_info(c0).unwrap().unacked, 0);
+            assert_eq!(h.server.endpoint.fast_path_promised(), 0);
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((fp.pending_fast_rx[s0.slot()].frames.len(), fp.pending_fast_rx[s0.slot()].charged, fp.pending_fast_rx[s0.slot()].memory()), (1, EACH, EACH));
+            assert_eq!((h.server.endpoint.buffer_bytes(), flows.buffer_memory().buffer_bytes()), (idle_server + EACH, idle_group + EACH));
+            h.server.assert_charge_balanced();
+
+            (h, peer, flows, (c0, s0), (c1, s1), existing, idle_server, idle_group)
+        };
+
+        // Case 1: Mid-burst failure in drive_rx_burst_fast_path after slot 0 is retained into
+        // pending_fast_rx[s0] behind an already-charged entry.
+        {
+            let (mut h, mut peer, flows, (c0, s0), (c1, s1), existing, idle_server, _idle_group) =
+                setup_pair(7910);
+            let s0_core = h.server.connections[s0.slot()].value.as_ref().unwrap().core;
+
+            // Leave exactly 4 * EACH free in the shared group so the 4-slot burst fills to HIGH.
+            let peer_room = peer.endpoint.buffer_room();
+            peer.endpoint.set_embedding_charge(peer.icmp_charge + peer_room - 4 * EACH);
+            assert_eq!(HIGH - flows.buffer_memory().buffer_bytes(), 4 * EACH);
+
+            let before_server = h.server.endpoint.buffer_bytes();
+            let before_group = flows.buffer_memory().buffer_bytes();
+            let before_s0_charged = h.server.fast_path.as_ref().unwrap().pending_fast_rx[s0.slot()].charged;
+
+            let now = h.tick(100);
+            for (c, mul, add) in [(c0, 5, 11), (c0, 7, 13), (c1, 11, 17), (c1, 13, 19)] {
+                let payload = make_pattern(300, mul, add);
+                h.client.write_turn(c, &payload, true, || now).unwrap();
+            }
+            assert_eq!(h.to_server.borrow().len(), 4);
+
+            // Slot 1 promotes slot 0 into pending_fast_rx[s0]; slot 3 fails promoting slot 2.
+            let stats = h.server_stats.clone();
+            let releases = stats.rx_release_calls.get();
+            let slots = stats.rx_released_slots.get();
+            h.server_stats.fail_promote_slot.set(Some(2));
+            let err = h.server.drive(now, BUDGET).unwrap_err();
+            assert_injected_err(&err, h.server.failure());
+            assert!(h.server.is_stopped());
+            assert!(matches!(h.server.drive(now, BUDGET), Err(Error::Stopped)));
+            assert_eq!(stats.rx_release_calls.get(), releases + 1);
+            assert_eq!(stats.rx_released_slots.get(), slots + 2);
+            assert!(!h.server.has_active_fast_path_rx_burst());
+
+            let after_err_server = h.server.endpoint.buffer_bytes();
+            let after_err_promised = h.server.endpoint.fast_path_promised();
+            let after_err_group = flows.buffer_memory().buffer_bytes();
+            let fp = h.server.fast_path.as_ref().unwrap();
+            let (s0_frames, s0_charged, s0_mem, s1_charged) = (
+                fp.pending_fast_rx[s0.slot()].frames.len(),
+                fp.pending_fast_rx[s0.slot()].charged,
+                fp.pending_fast_rx[s0.slot()].memory(),
+                fp.pending_fast_rx[s1.slot()].charged,
+            );
+            assert_eq!(after_err_promised, 0);
+            assert_eq!((s0_frames, s0_charged, s0_mem, s1_charged), (2, 2 * EACH, 2 * EACH, 0));
+            assert_eq!(fp.pending_fast_rx[s0.slot()].frames[0].as_slice(), existing);
+            assert_eq!(fp.pending_fast_rx[s0.slot()].frames[1].as_slice(), make_pattern(300, 5, 11));
+            assert_eq!((after_err_server, after_err_group), (before_server + EACH, before_group + EACH));
+            h.server.assert_charge_balanced();
+
+            // Retained bytes settled before burst credit release / peer wake: peer sees 3 * EACH, not 4 * EACH.
+            peer.endpoint.poll_shared_memory();
+            assert!(peer.endpoint.take(3 * EACH + 1).is_none());
+            let taken = peer.endpoint.take(3 * EACH).expect("unused burst credit released");
+            peer.endpoint.settle(taken, 0, 0);
+            peer.endpoint.take_memory_returned();
+            assert_eq!(flows.buffer_memory().buffer_bytes(), after_err_group);
+
+            // Teardown: drop_fast_path releases existing + retained charge once; repeat calls are no-ops.
+            h.server.drop_fast_path();
+            let after_teardown_server = h.server.endpoint.buffer_bytes();
+            assert_eq!(after_teardown_server, idle_server);
+            h.server.assert_charge_balanced();
+
+            h.server.drop_fast_path();
+            let _ = h.server.clear_fast_path_conn_state(s0.slot(), s0_core, true);
+            let after_repeat_teardown_server = h.server.endpoint.buffer_bytes();
+            assert_eq!(after_repeat_teardown_server, idle_server);
+            h.server.assert_charge_balanced();
+
+            let peer_share = peer.buffer_share();
+            drop(h);
+            let after_drop_group = flows.buffer_memory().buffer_bytes();
+            assert_eq!(after_drop_group, INBOXES + peer_share);
+            peer.assert_charge_balanced();
+            assert_eq!(stats.rx_release_calls.get(), releases + 1);
+
+            println!(
+                "case1_mid_burst_error: each={EACH} idle_server={idle_server} before_burst_server={before_server} \
+                 before_s0_charged={before_s0_charged} after_error_server={after_err_server} after_error_s0_charged={s0_charged} \
+                 after_error_promised={after_err_promised} before_group={before_group} after_error_group={after_err_group} \
+                 after_teardown_server={after_teardown_server} after_repeat_teardown_server={after_repeat_teardown_server} \
+                 after_drop_group={after_drop_group}"
+            );
+        }
+
+        // Case 2: Burst-finish failure in promote_unconsumed_fast_rx_slots after s0 promoted slot 0
+        // behind an already-charged entry and s1 fails promoting slot 1.
+        for wake in [false, true] {
+            let (mut h, peer, flows, (c0, s0), (c1, _s1), existing, idle_server, _idle_group) =
+                setup_pair(7911);
+            let peer = std::rc::Rc::new(peer);
+            let before_room = peer.endpoint.buffer_room();
+            let s0_core = h.server.connections[s0.slot()].value.as_ref().unwrap().core;
+            let before_server = h.server.endpoint.buffer_bytes();
+            let before_group = flows.buffer_memory().buffer_bytes();
+
+            let now = h.tick(100);
+            h.client.write_turn(c0, &make_pattern(300, 17, 23), true, || now).unwrap();
+            h.client.write_turn(c1, &make_pattern(300, 19, 29), true, || now).unwrap();
+            assert_eq!(h.to_server.borrow().len(), 2);
+
+            h.server.drive_step(now, BUDGET);
+            assert_eq!(h.server.fast_path.as_ref().unwrap().active_fast_rx_live, 2);
+            let mid_burst_promised = h.server.endpoint.fast_path_promised();
+            assert_eq!(mid_burst_promised, 2 * EACH);
+
+            // Returning unused promise alone need not wake a writer. Also exercise a real
+            // return of charged memory and check the waiting member at the first release.
+            if wake {
+                peer.flows.as_ref().unwrap().set_handoff_memory_waiting(true);
+                h.server.endpoint.set_embedding_charge(h.server.icmp_charge + 1);
+                h.server.endpoint.set_embedding_charge(h.server.icmp_charge);
+                assert!(!peer.flows.as_ref().unwrap().handoff_memory_woken());
+            }
+            let stats = h.server_stats.clone();
+            let releases = stats.rx_release_calls.get();
+            let slots = stats.rx_released_slots.get();
+            let observer = peer.clone();
+            let group = flows.clone();
+            stats.on_rx_release.set(Some(Box::new(move || {
+                let charged = group.buffer_memory().buffer_bytes();
+                let room = observer.endpoint.buffer_room();
+                let woken = observer.flows.as_ref().unwrap().handoff_memory_woken();
+                println!("case2_first_release: group={charged} peer_room={room} woken={woken}");
+                assert_eq!((charged, room), (before_group + EACH, before_room - EACH));
+                assert_eq!(woken, wake);
+            })));
+            h.server_stats.fail_promote_slot.set(Some(1));
+            let now = h.tick(100);
+            let err = h.server.drive(now, BUDGET).unwrap_err();
+            assert_injected_err(&err, h.server.failure());
+            assert!(h.server.is_stopped());
+            assert_eq!(stats.rx_release_calls.get(), releases + 1);
+            assert_eq!(stats.rx_released_slots.get(), slots);
+            assert!(!h.server.has_active_fast_path_rx_burst());
+
+            let after_err_server = h.server.endpoint.buffer_bytes();
+            let after_err_promised = h.server.endpoint.fast_path_promised();
+            let after_err_group = flows.buffer_memory().buffer_bytes();
+            let fp = h.server.fast_path.as_ref().unwrap();
+            let (s0_frames, s0_charged, s0_mem) = (
+                fp.pending_fast_rx[s0.slot()].frames.len(),
+                fp.pending_fast_rx[s0.slot()].charged,
+                fp.pending_fast_rx[s0.slot()].memory(),
+            );
+            assert_eq!(after_err_promised, 0);
+            assert_eq!((s0_frames, s0_charged, s0_mem), (2, 2 * EACH, 2 * EACH));
+            assert_eq!(fp.pending_fast_rx[s0.slot()].frames[0].as_slice(), existing);
+            assert_eq!(fp.pending_fast_rx[s0.slot()].frames[1].as_slice(), make_pattern(300, 17, 23));
+            assert_eq!((after_err_server, after_err_group), (before_server + EACH, before_group + EACH));
+            h.server.assert_charge_balanced();
+
+            let _ = h.server.clear_fast_path_conn_state(s0.slot(), s0_core, true);
+            let after_conn_teardown_server = h.server.endpoint.buffer_bytes();
+            assert_eq!(after_conn_teardown_server, idle_server);
+            h.server.assert_charge_balanced();
+
+            h.server.drop_fast_path();
+            let after_drop_fp_server = h.server.endpoint.buffer_bytes();
+            assert_eq!(after_drop_fp_server, idle_server);
+            h.server.assert_charge_balanced();
+
+            let peer_share = peer.buffer_share();
+            drop(h);
+            let after_drop_group = flows.buffer_memory().buffer_bytes();
+            assert_eq!(after_drop_group, INBOXES + peer_share);
+            assert_eq!(stats.rx_release_calls.get(), releases + 1);
+
+            println!(
+                "case2_burst_finish_error: each={EACH} idle_server={idle_server} before_burst_server={before_server} \
+                 mid_burst_promised={mid_burst_promised} after_error_server={after_err_server} \
+                 after_error_s0_charged={s0_charged} after_error_promised={after_err_promised} \
+                 before_group={before_group} after_error_group={after_err_group} \
+                 after_conn_teardown_server={after_conn_teardown_server} after_drop_fp_server={after_drop_fp_server} \
+                 after_drop_group={after_drop_group}"
+            );
+        }
+
+        // Case 3: Normal completion without failure leaves the normal path intact and drains back to idle.
+        {
+            let (mut h, peer, flows, (c0, s0), (c1, s1), existing, idle_server, idle_group) =
+                setup_pair(7912);
+            let before_server = h.server.endpoint.buffer_bytes();
+            let before_group = flows.buffer_memory().buffer_bytes();
+
+            let p0 = make_pattern(300, 23, 31);
+            let p1 = make_pattern(300, 29, 37);
+            let p2 = make_pattern(300, 31, 41);
+            let p3 = make_pattern(300, 37, 43);
+            let now = h.tick(100);
+            for (c, p) in [(c0, &p0), (c0, &p1), (c1, &p2), (c1, &p3)] {
+                h.client.write_turn(c, p, true, || now).unwrap();
+            }
+            assert_eq!(h.to_server.borrow().len(), 4);
+
+            h.server.drive_step(now, BUDGET);
+            assert!(!h.server.is_stopped() && h.server.failure().is_none());
+            let now = h.tick(100);
+            h.server.drive_step(now, BUDGET);
+
+            let after_normal_server = h.server.endpoint.buffer_bytes();
+            let after_normal_promised = h.server.endpoint.fast_path_promised();
+            let after_normal_group = flows.buffer_memory().buffer_bytes();
+            assert_eq!(after_normal_promised, 0);
+            assert_eq!((after_normal_server, after_normal_group), (before_server + 4 * EACH, before_group + 4 * EACH));
+            h.server.assert_charge_balanced();
+
+            assert_eq!(read_all_len(&mut h.server, s0), [&existing[..], &p0[..], &p1[..]].concat());
+            assert_eq!(read_all_len(&mut h.server, s1), [&p2[..], &p3[..]].concat());
+
+            let now = h.tick(100);
+            h.server.drive_step(now, BUDGET);
+            let after_read_server = h.server.endpoint.buffer_bytes();
+            let after_read_group = flows.buffer_memory().buffer_bytes();
+            assert_eq!((after_read_server, after_read_group), (idle_server, idle_group));
+            h.server.assert_charge_balanced();
+
+            let peer_share = peer.buffer_share();
+            drop(h);
+            let after_drop_group = flows.buffer_memory().buffer_bytes();
+            assert_eq!(after_drop_group, INBOXES + peer_share);
+
+            println!(
+                "case3_normal_completion: each={EACH} idle_server={idle_server} before_burst_server={before_server} \
+                 after_normal_server={after_normal_server} after_normal_promised={after_normal_promised} \
+                 after_read_server={after_read_server} before_group={before_group} \
+                 after_normal_group={after_normal_group} after_read_group={after_read_group} \
+                 after_drop_group={after_drop_group}"
+            );
+        }
     }
 }

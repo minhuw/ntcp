@@ -567,6 +567,7 @@ impl<P: PacketIo> Network<P> {
 pub(crate) struct TestIoStats {
     pub(crate) rx_burst_calls: Cell<usize>,
     pub(crate) rx_release_calls: Cell<usize>,
+    pub(crate) on_rx_release: Cell<Option<Box<dyn FnOnce()>>>,
     pub(crate) rx_released_slots: Cell<usize>,
     pub(crate) rx_promote_calls: Cell<usize>,
     pub(crate) duplicate_promote_calls: Cell<usize>,
@@ -579,6 +580,7 @@ pub(crate) struct TestIoStats {
     /// end of a burst for that only once so many packets have gone since the last mark. mlx5 under DPDK: 32.
     pub(crate) later_burst: Cell<usize>,
     pub(crate) fail_transmit: Cell<bool>,
+    pub(crate) fail_fast_flush: Cell<bool>,
     /// What happens elsewhere while the device fails.
     pub(crate) as_it_fails: Cell<Option<Box<dyn FnOnce()>>>,
     pub(crate) scalar_transmits: Cell<usize>,
@@ -1079,6 +1081,7 @@ impl PacketIo for TestIo {
     }
     fn release_rx_burst(&mut self, count: usize) {
         inc(&self.stats.rx_release_calls, 1);
+        if let Some(observe) = self.stats.on_rx_release.take() { observe(); }
         assert!(count <= self.active_burst.len());
         inc(&self.stats.rx_released_slots, self.active_burst.iter().filter(|s| s.is_some()).count());
         self.active_burst.clear();
@@ -1160,6 +1163,7 @@ impl PacketIo for TestIo {
     }
     fn flush_fast_path_staged(&mut self) -> io::Result<usize> {
         inc(&self.stats.tx_flush_calls, 1);
+        if self.stats.fail_fast_flush.take() { return Err(io::Error::from_raw_os_error(NO_DEVICE)); }
         let n = self.stats.fast_flush_cap.get().min(self.tx_stage.len());
         self.outgoing.borrow_mut().extend(self.tx_stage.drain(..n));
         self.burst(n);
