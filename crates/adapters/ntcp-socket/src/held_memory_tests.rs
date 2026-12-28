@@ -51,6 +51,42 @@ unsafe fn receive(fd: i32, out: &mut [u8], message: bool, flags: i32) -> isize {
     }
 }
 
+/// The first urgent mark arrives in an overlapping segment after the program has received the marked octets.
+#[test]
+fn an_urgent_mark_after_delivery_cannot_repeat_octets() {
+    if !run_child("held_memory_tests::an_urgent_mark_after_delivery_cannot_repeat_octets", "NTCP_LATE_MARK_CHILD") { return; }
+    let wire = Arc::new(start(LIMIT));
+    let open = [(); 3].map(|()| wire.connected_pair(&[]));
+    let mut tails = Vec::new();
+    for (how, (fd, mut h)) in ["recvmsg", "recvfrom", "splice"].into_iter().zip(open) {
+        deliver(&wire, &mut h, b"hello");
+        let peer = wire.clone();
+        BEFORE_SKIP.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
+            h.sequence = h.sequence.wrapping_sub(3);
+            h.flags |= wire::URG;
+            h.urgent_pointer = 1;
+            peer.inject_peer_and_flush(h, &[], b"llo!");
+        })));
+        let mut out = [0; 8];
+        unsafe {
+            if how == "splice" {
+                let pipe = program_pipe(O_NONBLOCK, 4096);
+                assert_eq!(splice_out(fd, pipe[1], out.len(), SPLICE_F_NONBLOCK), 5);
+                assert_eq!(libc::read(pipe[0], out.as_mut_ptr().cast(), out.len()), 5);
+                for end in pipe { assert_eq!(close(end), 0); }
+            } else {
+                assert_eq!(receive(fd, &mut out, how == "recvmsg", MSG_DONTWAIT), 5);
+            }
+            assert_eq!(&out[..5], b"hello");
+            let n = recv(fd, out.as_mut_ptr().cast(), out.len(), MSG_DONTWAIT);
+            assert!(n > 0, "{how}");
+            tails.push(out[..n as usize].to_vec());
+            assert_eq!(close(fd), 0);
+        }
+    }
+    assert_eq!(tails, [b"!"; 3]);
+}
+
 /// 300 sockets have each read 44,800 octets with `recvmsg` or `recvfrom`, 13.4 MB together.
 #[test]
 fn reads_with_an_address_leave_nothing_allocated_and_stay_below_the_limit() {

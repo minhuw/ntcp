@@ -2252,13 +2252,21 @@ impl Owner {
                 let count = cap.min(BYTES).min(available.max(1));
                 self.with_copy(|owner, copy| -> Result<()> {
                     let copy = &mut copy[..count];
-                    let n = match (peek, terminal) {
-                        (true, true) => owner.endpoint.peek_terminal(cid, copy),
-                        (true, false) => owner.endpoint.peek(cid, copy),
-                        (false, true) => owner.endpoint.read_terminal(cid, copy),
-                        (false, false) => owner.endpoint.read(cid, copy),
+                    let mut n = 0;
+                    loop {
+                        let rest = &mut copy[n..];
+                        let read = match (peek, terminal) {
+                            (true, true) => owner.endpoint.peek_terminal(cid, rest),
+                            (true, false) => owner.endpoint.peek(cid, rest),
+                            (false, true) => owner.endpoint.read_terminal(cid, rest),
+                            (false, false) => owner.endpoint.read(cid, rest),
+                        }.map_err(engine)?;
+                        n += read;
+                        // A new urgent mark can split a prefix already delivered to the program. Only Skip
+                        // continues past it, in this same turn, up to the number actually delivered.
+                        if n == count || !matches!(op, Op::Skip(_)) || available == 0 { break; }
+                        if read == 0 { return Err(EIO); }
                     }
-                    .map_err(engine)?;
                     out.value = n as i32;
                     let (flags, destinations, beside) = match op {
                         Op::ReadTo(_, flags, destinations, beside) => (flags, destinations, beside),

@@ -187,6 +187,7 @@ thread_local! {
     static DUP_BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static DUP_AFTER_MUTATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static READ_TO_BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_SKIP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static DUP_AFTER_KERNEL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
@@ -562,6 +563,8 @@ fn read_to(
 /// Takes octets from the stream that the program has by now. The runtime has the request before signals come in
 /// again, so a handler that jumps out of the call can't leave the octets there for another read.
 fn take_delivered(id: u64, octets: usize, signals: readiness::HeldSignals) -> Result<()> {
+    #[cfg(test)]
+    run_hook(&BEFORE_SKIP);
     let taken = runtime()?.submit(id, Op::Skip(octets), None)?;
     drop(signals);
     // Fewer if the stream has lost the rest meanwhile.
