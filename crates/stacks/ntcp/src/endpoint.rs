@@ -4095,8 +4095,8 @@ impl Endpoint {
     }
 
     /// Keeps `bytes` of the ordinary budget for what a burst brings, in place of what was kept
-    /// before, until [`Self::fast_path_end_burst`] charges it. False if there isn't that much
-    /// ordinary room (leaving the previous promise unchanged).
+    /// before, until [`Self::fast_path_end_burst`] charges it. Returns false and leaves the
+    /// promise unchanged if `bytes` exceeds `u32::MAX` or there isn't that much ordinary room.
     #[inline]
     pub fn fast_path_promise(&mut self, bytes: usize) -> bool {
         let high = self.ordinary_high();
@@ -4111,7 +4111,8 @@ impl Endpoint {
     }
 
     /// Sets the burst promise to `bytes` against the total limit (including reserves), for a
-    /// connection with nothing unread taking its reserved first segment.
+    /// connection with nothing unread taking its reserved first segment. As with
+    /// [`Self::fast_path_promise`], a promise above `u32::MAX` fails without taking room.
     #[inline]
     pub fn fast_path_promise_first(&mut self, bytes: usize) -> bool {
         let high = Self::high_in(&self.budget, &self.config, &self.tx_pool, true);
@@ -4119,6 +4120,9 @@ impl Endpoint {
     }
 
     /// Shrinks the active burst promise to `bytes` (what was actually taken).
+    ///
+    /// # Panics
+    /// Panics if `bytes` exceeds the active promise.
     #[inline]
     pub fn fast_path_set_promise(&mut self, bytes: usize) {
         self.budget.shrink_promise_to(bytes);
@@ -15168,6 +15172,42 @@ mod memory_wait_tests {
         }
         std::eprintln!("seeds {seeds}: {refused} writes refused, {full} times full");
         assert!(refused != 0 && full != 0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn an_oversized_burst_promise_takes_no_room() {
+        let max = u32::MAX as usize;
+        let memory = crate::BufferMemory::resolve(usize::MAX, None, None);
+        let group = crate::SharedBufferMemory::new(2, memory, 0).unwrap();
+        for promise in [Endpoint::fast_path_promise, Endpoint::fast_path_promise_first] {
+            let mut ep = crate::test_support::make_endpoint(config(), 1, 0);
+            ep.share_buffer_memory(&group, 0).unwrap();
+            assert!(promise(&mut ep, 7));
+            for bytes in [max + 1, usize::MAX] {
+                let accepted = promise(&mut ep, bytes);
+                assert_eq!((accepted, ep.fast_path_promised(), ep.buffer_share(), group.buffer_bytes()), (false, 7, 7, 7));
+            }
+            assert!(promise(&mut ep, max));
+            assert_eq!((ep.fast_path_promised(), group.buffer_bytes()), (max, max));
+            ep.fast_path_set_promise(max);
+            ep.fast_path_end_burst(0, 0);
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn setting_a_burst_promise_can_only_shrink_it() {
+        extern crate std;
+        let mut ep = crate::test_support::make_endpoint(config(), 1, 0);
+        assert!(ep.fast_path_promise(7));
+        for bytes in [usize::MAX, 8] {
+            let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| ep.fast_path_set_promise(bytes)));
+            assert!(result.is_err());
+            assert_eq!(ep.fast_path_promised(), 7);
+        }
+        ep.fast_path_set_promise(1);
+        assert_eq!(ep.fast_path_promised(), 1);
     }
 
     #[test]

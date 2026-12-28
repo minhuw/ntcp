@@ -760,10 +760,11 @@ impl Budget {
     /// below `high`.
     #[inline]
     pub(crate) fn promise(&mut self, bytes: usize, high: usize) -> bool {
-        debug_assert!(bytes <= u32::MAX as usize);
+        // Check the width before `fits` can claim room from the group.
+        let Ok(promised) = u32::try_from(bytes) else { return false };
         let fits = self.fits(self.counted(), bytes, high);
         if fits {
-            self.promised = bytes as u32;
+            self.promised = promised;
         }
         fits
     }
@@ -779,7 +780,7 @@ impl Budget {
 
     #[inline]
     pub(crate) fn shrink_promise_to(&mut self, bytes: usize) {
-        debug_assert!(bytes <= self.promised as usize);
+        assert!(bytes <= self.promised as usize, "a burst promise can only shrink");
         self.promised = bytes as u32;
     }
 
