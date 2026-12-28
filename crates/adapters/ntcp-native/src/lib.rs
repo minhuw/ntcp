@@ -459,7 +459,6 @@ struct Listener {
 pub struct Network<P: PacketIo> {
     config: NetworkConfig,
     instance: u64,
-    endpoint: Endpoint,
     host: Host,
     ingress: IngressContext,
     now: Instant,
@@ -556,10 +555,10 @@ pub struct Network<P: PacketIo> {
     rx_burst_slots: Option<Box<[ntcp_io::RxBurstSlot; ntcp_io::RX_BURST_MAX]>>,
     #[cfg(feature = "arrival-log")]
     arrival: arrival::Arrivals,
-    // Drop everything holding backend RxFrames before `io`.
+    // Drop runs free_buffers first, so no endpoint frame outlives the backend.
     io: P,
-    // Last: others may use the member's room only once all that it held is freed.
-    leaving: Option<Box<ntcp::LeavingShare>>,
+    // Last so the endpoint's share covers all stores and any chunks returned by io's destructor.
+    endpoint: Endpoint,
 }
 
 pub(crate) const FAST_PATH_DRIVE_INACTIVE: u8 = 0;
@@ -806,7 +805,6 @@ impl<P: PacketIo> Drop for Network<P> {
         self.check_chunks_returned();
         #[cfg(debug_assertions)]
         self.check_frames_released();
-        self.leaving = self.endpoint.take_buffer_share().map(Box::new);
     }
 }
 
@@ -1163,7 +1161,6 @@ impl<P: PacketIo> Network<P> {
         Ok(Self {
             config,
             instance,
-            endpoint,
             host,
             ingress,
             now,
@@ -1244,7 +1241,7 @@ impl<P: PacketIo> Network<P> {
             #[cfg(feature = "arrival-log")]
             arrival: Default::default(),
             io,
-            leaving: None,
+            endpoint,
         })
     }
 

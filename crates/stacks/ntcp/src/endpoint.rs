@@ -2084,7 +2084,7 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         self.free_buffers();
         debug_assert_eq!(self.tx_pool.live(), 0, "Endpoint dropped with live TxPool ChunkRefs");
-        self.leaving = self.take_buffer_share();
+        self.leaving = self.detach_buffer_share();
     }
 }
 
@@ -10436,9 +10436,11 @@ impl Endpoint {
     pub fn finish_sharing_buffer_memory(&mut self) {
         self.budget.finish_share();
     }
-    /// Frees all data of the connections, and with it the connections. For the end of an endpoint, before
-    /// [`Self::leave_buffer_memory`] lets other members of the group use that room.
+    /// Releases the connections and their buffers before the embedding program drops its device.
+    /// Only for shutdown. The endpoint still owns its stores and its share until it is dropped or
+    /// consumed by [`Self::take_buffer_share`].
     pub fn free_buffers(&mut self) {
+        drop(self.end_ingress());
         for slot in &mut self.reservations {
             slot.clear(&mut self.tx_pool);
         }
@@ -10451,6 +10453,8 @@ impl Endpoint {
         self.tx_pool.release_tail();
         self.tx_pool.shrink();
     }
+    /// Leaves the group while keeping this endpoint live. Returns false without a group or if
+    /// the local limit cannot cover the endpoint's charges and reserves.
     pub fn leave_buffer_memory(&mut self) -> bool {
         if !self.budget.in_group() { return false; }
         // Moving a live member must leave room for its first segments and arena growth.
@@ -10467,9 +10471,26 @@ impl Endpoint {
         self.wake_memory_waiters();
         left
     }
-    /// Takes this endpoint out of its group for its end, after [`Self::free_buffers`]. What it had of the group's limit
-    /// counts until [`crate::LeavingShare::leave`]. `None` without a group.
-    pub fn take_buffer_share(&mut self) -> Option<crate::LeavingShare> {
+    /// Destroys the endpoint and hands its share to the embedding program. Returns `None` without
+    /// a group. Free the remaining stores and drop the device before dropping the share or calling
+    /// [`crate::LeavingShare::leave`]. There is no need to call [`Self::free_buffers`] first.
+    ///
+    /// To keep using the endpoint, use [`Self::leave_buffer_memory`] instead.
+    /// ```compile_fail,E0382
+    /// fn rejoin(mut ep: ntcp::Endpoint, smaller: &ntcp::SharedBufferMemory) {
+    ///     assert!(ep.charge_fixed(512));
+    ///     drop(ep.take_buffer_share());
+    ///     ep.share_buffer_memory(smaller, 0).unwrap();
+    /// }
+    /// ```
+    pub fn take_buffer_share(mut self) -> Option<crate::LeavingShare> {
+        self.free_buffers();
+        self.detach_buffer_share()
+    }
+
+    // Only during destruction, after the last connection and tail have released their chunks.
+    // Detaching replaces the budget and source, so the endpoint must never be used again.
+    fn detach_buffer_share(&mut self) -> Option<crate::LeavingShare> {
         if !self.budget.in_group() { return None; }
         let chunks = self.tx_pool.take_held();
         let budget = core::mem::replace(&mut self.budget, crate::memory::Budget::new());
@@ -15249,9 +15270,7 @@ mod memory_wait_tests {
         ep.fast_path_set_promise(4096);
         ep.share_buffer_memory(&group, 0).unwrap();
         assert_eq!((ep.buffer_room(), group.buffer_bytes()), (0, 0));
-        ep.free_buffers();
         let mut leaving = ep.take_buffer_share().unwrap();
-        drop(ep);
         assert!(leaving.leave().is_none());
         assert_eq!(group.buffer_bytes(), 0);
     }
@@ -15294,9 +15313,7 @@ mod memory_wait_tests {
             assert_eq!(next.share_buffer_memory(&group, 0), Err(Error::InvalidArgument.into()));
             ep.assert_charge_balanced(0, false);
             if handoff {
-                ep.free_buffers();
                 let mut share = ep.take_buffer_share().unwrap();
-                drop(ep);
                 assert_eq!(group.buffer_bytes(), HIGH);
                 assert!(share.leave().is_none());
             } else {

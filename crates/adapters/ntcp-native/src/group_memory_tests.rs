@@ -711,31 +711,79 @@ fn check_failed_member(warm: bool) {
 
 #[test]
 fn a_dropped_endpoint_frees_its_credentials_and_shared_reservations_before_leaving() {
-    use std::cell::Cell;
-    thread_local! {
-        static GROUP: Cell<Option<ntcp::SharedBufferMemory>> = const { Cell::new(None) };
-        static LEAST: Cell<[usize; 2]> = const { Cell::new([usize::MAX; 2]) };
-    }
+    check_endpoint_stores(false);
+}
+
+#[test]
+fn an_explicit_handoff_frees_endpoint_stores_before_leaving() {
+    check_endpoint_stores(true);
+}
+
+#[test]
+fn a_member_keeps_its_share_until_the_device_has_dropped() {
+    let high = INBOXES + config(0).buffer_budget(0, &port()).unwrap();
+    let flows = group(2, high).unwrap();
+    let network = join(&flows, 0).unwrap();
+    assert_eq!(flows.buffer_memory().buffer_bytes(), high);
+    // A packet of a distinct size in the backend's own queue marks the drop of the backend.
+    const PACKET: usize = 1_497;
+    network.io.incoming.borrow_mut().push_back(vec![0; PACKET]);
+    let sizes = [config::RECEIVE_BYTES, FAST_PATH_RETX_SLOTS * FAST_PATH_RETX_SLOT_BYTES, PACKET];
+    check_charge_at_free(flows.buffer_memory(), sizes, || drop(network));
+    assert_eq!(flows.buffer_memory().buffer_bytes(), INBOXES);
+}
+
+fn check_endpoint_stores(handoff: bool) {
     const PARTS: usize = 37;
     let mut ep = Endpoint::new(Default::default(), [1; 32], 0, |_| true).unwrap();
     ep.try_set_fast_open_hmac_key([2; 32]).unwrap();
     assert_eq!(ep.fast_open_key_registry_usage(), (2, Endpoint::FAST_OPEN_KEY_BYTES));
+    let before = ep.buffer_bytes();
+    ep.enable_fast_open().unwrap();
+    let cache = ep.buffer_bytes() - before;
     ep.enable_output_reservations_with_capacity(2).unwrap();
     ep.enable_shared_output(PARTS).unwrap();
     let held = ep.buffer_bytes();
     let group = ntcp::SharedBufferMemory::new(2, BufferMemory { low: 1, pressure: 2, high: held }, 0).unwrap();
     ep.share_buffer_memory(&group, 0).unwrap();
+    let sizes = [Endpoint::FAST_OPEN_KEY_BYTES, cache, PARTS * size_of::<ntcp::Payload>()];
+    assert_eq!(group.buffer_bytes(), held);
+    assert!(group.memory_pressure());
+    check_charge_at_free(&group, sizes, || {
+        if handoff {
+            ep.free_buffers();
+            let mut share = ep.take_buffer_share().unwrap();
+            assert_eq!(group.take_packet(1), None);
+            assert!(group.memory_pressure());
+            assert!(share.leave().is_none());
+        } else {
+            drop(ep);
+        }
+    });
+    assert_eq!(group.buffer_bytes(), 0);
+    assert!(!group.memory_pressure());
+}
+
+fn check_charge_at_free(group: &ntcp::SharedBufferMemory, sizes: [usize; 3], release: impl FnOnce()) {
+    use std::cell::Cell;
+    thread_local! {
+        static GROUP: Cell<Option<ntcp::SharedBufferMemory>> = const { Cell::new(None) };
+        static SIZES: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+        static LEAST: Cell<[usize; 3]> = const { Cell::new([usize::MAX; 3]) };
+    }
+    let held = group.buffer_bytes();
     GROUP.set(Some(group.clone()));
+    SIZES.set(sizes);
+    LEAST.set([usize::MAX; 3]);
     refuse::watch_frees(|bytes| {
-        let stores = [Endpoint::FAST_OPEN_KEY_BYTES, PARTS * size_of::<ntcp::Payload>()];
-        let Some(i) = stores.iter().position(|&size| size == bytes) else { return };
+        let Some(i) = SIZES.get().iter().position(|&size| size == bytes) else { return };
         if let Some(memory) = GROUP.take() {
             LEAST.update(|mut least| { least[i] = least[i].min(memory.buffer_bytes()); least });
             GROUP.set(Some(memory));
         }
-    }, || drop(ep));
+    }, release);
     GROUP.take();
-    assert_eq!((LEAST.get(), group.buffer_bytes()), ([held; 2], 0));
+    assert_eq!(LEAST.get(), [held; 3]);
 }
 
 // Run another member between taking the share and counting the stores, or just before the last allocations.

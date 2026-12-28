@@ -1185,6 +1185,24 @@ mod tests {
     }
 
     #[test]
+    fn live_leave_keeps_the_source_and_embedding_charge_on_rejoin() {
+        let first = SharedBufferMemory::new(2, BufferMemory::resolve(1024, None, None), 0).unwrap();
+        let smaller = SharedBufferMemory::new(1, BufferMemory::resolve(256, None, None), 0).unwrap();
+        let mut ep = crate::test_support::make_endpoint(Default::default(), 1, 0);
+        ep.share_buffer_memory(&first, 0).unwrap();
+        ep.enable_tx_chunk_source(Box::new(ntcp_buffer::HeapChunkSource::new(8))).unwrap();
+        ep.set_embedding_charge(1);
+        assert!(ep.leave_buffer_memory());
+        assert_eq!((first.buffer_bytes(), ep.buffer_bytes()), (0, 513));
+        assert_eq!(ep.share_buffer_memory(&smaller, 0), Err(crate::Error::NoMemory.into()));
+        assert_eq!(smaller.group.fixed.load(Ordering::Relaxed), 0);
+        ep.enable_tx_chunk_source(Box::new(ntcp_buffer::HeapChunkSource::uncached(8))).unwrap();
+        ep.share_buffer_memory(&smaller, 0).unwrap();
+        assert_eq!((ep.buffer_bytes(), smaller.buffer_bytes()), (1, 1));
+        ep.assert_charge_balanced(0, false);
+    }
+
+    #[test]
     fn bare_endpoint_frees_the_source_before_returning_its_share() {
         struct Source(SharedBufferMemory, Arc<AtomicUsize>);
         impl crate::TxChunkSource for Source {
@@ -1252,9 +1270,7 @@ mod tests {
                 assert_eq!((next.buffer_room(), group.buffer_bytes()), (high, 0));
                 continue;
             }
-            ep.free_buffers();
             let mut leaving = ep.take_buffer_share().unwrap();
-            drop(ep);
             let (mut source, held) = leaving.leave().unwrap();
             assert_eq!((held, group.buffer_bytes()), (SIZE, 2 * SIZE));
             assert_eq!(source.take_returned(), 0);
