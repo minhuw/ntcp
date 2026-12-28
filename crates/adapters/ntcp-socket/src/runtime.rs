@@ -94,8 +94,8 @@ pub enum Op {
     Peek(usize),
     /// Copies unread octets into this pipe, which must not block.
     Stage(i32, usize),
-    /// Takes that many octets from the stream.
-    Skip(usize),
+    /// Takes the delivered prefix from the stream and gives the turn to the next reader.
+    Skip(usize, Arc<Input>),
     /// Empties this pipe, which must not block.
     Discard(i32),
     SetTimeout(bool, u64),
@@ -1032,6 +1032,8 @@ impl Owner {
     fn admission_full(&self, request: &Request) -> bool {
         if self.admission_command(&request.op) { return false; }
         match request.op {
+            // Delivery is irrevocable. There can be at most one such request per socket.
+            Op::Skip(..) => false,
             Op::Wait(..) => self.pending.waits() >= self.wait_limit(),
             Op::Close => self.pending.closes >= self.request_limit(),
             _ => self.pending.others() >= self.request_limit(),
@@ -1153,6 +1155,7 @@ impl Owner {
             }))
             .flatten();
         let result = self.execute(request.id, op.clone());
+        if let Op::Skip(_, input) = op { input.skipping.store(false, Ordering::Release); }
         if result.is_ok() && let Some((cid, linger)) = closing {
             let _ = self.endpoint.set_lingering(cid, linger != LingerWait::Off);
             request.closing = closing;
@@ -2219,12 +2222,12 @@ impl Owner {
             //# If no OPEN precedes this command or the
             //# calling process is not authorized to use this connection, an error is
             //# returned.
-            Op::Read(_) | Op::Peek(_) | Op::ReadTo(..) | Op::Readable | Op::Stage(..) | Op::Skip(_) => {
+            Op::Read(_) | Op::Peek(_) | Op::ReadTo(..) | Op::Readable | Op::Stage(..) | Op::Skip(..) => {
                 let cap = match op {
-                    Op::Read(cap) | Op::Peek(cap) | Op::ReadTo(cap, ..) | Op::Stage(_, cap) | Op::Skip(cap) => cap,
+                    Op::Read(cap) | Op::Peek(cap) | Op::ReadTo(cap, ..) | Op::Stage(_, cap) | Op::Skip(cap, _) => cap,
                     _ => 1,
                 };
-                let peek = !matches!(op, Op::Read(_) | Op::Skip(_));
+                let peek = !matches!(op, Op::Read(_) | Op::Skip(..));
                 let Handle::Connection(cid) = s.handle else {
                     return Err(if s.deferred_peer.is_some() { EAGAIN } else { ENOTCONN });
                 };
@@ -2264,7 +2267,7 @@ impl Owner {
                         n += read;
                         // A new urgent mark can split a prefix already delivered to the program. Only Skip
                         // continues past it, in this same turn, up to the number actually delivered.
-                        if n == count || !matches!(op, Op::Skip(_)) || available == 0 { break; }
+                        if n == count || !matches!(op, Op::Skip(..)) || available == 0 { break; }
                         if read == 0 { return Err(EIO); }
                     }
                     out.value = n as i32;
@@ -2274,7 +2277,7 @@ impl Owner {
                             out.value = raw(unsafe { syscall(SYS_write, pipe, copy.as_ptr(), n) })? as i32;
                             return Ok(());
                         }
-                        Op::Stage(..) | Op::Skip(_) | Op::Readable => return Ok(()),
+                        Op::Stage(..) | Op::Skip(..) | Op::Readable => return Ok(()),
                         _ => { out.bytes = copy[..n].to_vec(); return Ok(()); }
                     };
                     let mut at = 0;

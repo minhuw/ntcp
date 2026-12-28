@@ -103,7 +103,6 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
     let dontwait = !blocking(id)?;
     let mut deadline = Deadline::socket(id, false, false)?;
     let input = TOKENS.lock().map_err(|_| EIO)?.get(&fd).ok_or(EBADF)?.input.clone();
-    let _turn = lock_input(&input, id, 0, &deadline)?;
     loop {
         let events = pipe_poll(output, POLLOUT, 0)?;
         if events & POLLERR != 0 {
@@ -116,13 +115,14 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
             pipe_wait(output, POLLOUT, &mut deadline)?;
             continue;
         }
+        let turn = lock_input(&input, id, 0, &deadline, true)?;
         let urgent = call(id, Op::UrgentRemaining)?.timeout_us;
         // splice stops before the urgent octet; ordinary reads remain unchanged.
         if n != 0 && urgent == 1 {
             return Ok(0);
         }
         let count = if urgent > 1 { n.min((urgent - 1) as usize) } else { n };
-        match receive_once(id, output, count, flags) {
+        match receive_once(id, output, count, flags, turn) {
             Ok(Some(moved)) => return Ok(moved),
             Ok(None) if pipe_nonblock => return Err(EAGAIN),
             Ok(None) => pipe_wait(output, POLLOUT, &mut deadline)?,
@@ -142,12 +142,11 @@ pub(crate) const STAGING_BYTES: usize = runtime::BYTES;
 /// up the other callers here, never the runtime.
 pub(crate) static STAGING: Mutex<()> = Mutex::new(());
 /// Moves unread octets to the program's pipe and takes from the stream what went. None if the pipe has no room.
-fn receive_once(id: u64, output: i32, count: usize, flags: u32) -> Result<Option<i64>> {
+fn receive_once(id: u64, output: i32, count: usize, flags: u32, turn: ReadTurn<'_>) -> Result<Option<i64>> {
     // A handler that doesn't return would keep the turn for ever. While the caller waits for its turn, signals wait
     // as they do for the lock of a pipe in the kernel. The six signals of faults still come through: a handler for one
     // that another thread sends and that jumps out of here keeps the turn. Held, a fault that the program handles, as
     // for pages of the heap that it protects or for the system calls of a sandbox, would end the process.
-    let signals = readiness::HeldSignals::hold()?;
     let moved = {
         let _turn = STAGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let pipe = Pipe::new()?;
@@ -170,7 +169,7 @@ fn receive_once(id: u64, output: i32, count: usize, flags: u32) -> Result<Option
     if moved == Err(EAGAIN) { return Ok(None); }
     let moved = moved?;
     // This may wait until the connection's output has left, so it comes after the turn.
-    take_delivered(id, moved as usize, signals)?;
+    take_delivered(id, moved as usize, turn)?;
     Ok(Some(moved))
 }
 #[cfg(test)]

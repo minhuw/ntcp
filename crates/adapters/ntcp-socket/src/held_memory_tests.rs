@@ -699,9 +699,13 @@ fn callers_of_splice_dont_wait_for_the_output_of_another_connection() {
     assert_eq!(unsafe { pthread_kill(std::os::unix::thread::JoinHandleExt::as_pthread_t(&caller), SIGUSR1) }, 0);
     while COUNTED.load(Ordering::SeqCst) == 0 && began.elapsed() < std::time::Duration::from_millis(700) { std::thread::yield_now(); }
     assert!(COUNTED.load(Ordering::SeqCst) == 1 && !caller.is_finished(), "the signal waited, too");
+    // The runtime still has to consume the splice. Even a peek that bypasses reserved output must wait.
+    let mut out = [0; 4];
+    assert_eq!((unsafe { receive(slow, &mut out, true, MSG_PEEK | MSG_DONTWAIT) }, errno()), (-1, EAGAIN));
     wire.state.lock().unwrap().block = false;
     assert_eq!(join(caller, "the slow caller"), SEGMENT as isize);
     assert_eq!(unread(slow), 4);
+    assert_eq!((unsafe { receive(slow, &mut out, true, MSG_DONTWAIT) }, &out), (4, b"more"));
 }
 
 #[test]

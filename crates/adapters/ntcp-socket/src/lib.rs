@@ -18,7 +18,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
 };
 #[cfg(test)]
@@ -232,8 +232,19 @@ struct Token {
     ino: ino_t,
     input: Arc<Input>,
 }
-/// Locked by the reader whose turn it is, also while it waits.
-type Input = Mutex<()>;
+/// Shared by all aliases. A two-step read hands the turn to the runtime after delivery.
+#[derive(Default)]
+pub(crate) struct Input {
+    reader: Mutex<()>,
+    skipping: AtomicBool,
+}
+impl Input {
+    fn try_lock(&self) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.reader.try_lock()?;
+        if self.skipping.load(Ordering::Acquire) { return Err(std::sync::TryLockError::WouldBlock); }
+        Ok(guard)
+    }
+}
 impl Token {
     fn matches(&self, fd: i32) -> bool {
         let mut st: stat = unsafe { std::mem::zeroed() };
@@ -476,17 +487,24 @@ fn store_array<T: Copy>(p: *mut T, values: &[T]) -> Result<()> {
 fn get_input(fd: i32, id: u64) -> Result<Arc<Input>> {
     Ok(TOKENS.lock().map_err(|_| EIO)?.get(&fd).filter(|t| t.id == id).ok_or(EBADF)?.input.clone())
 }
-fn lock_input<'a>(input: &'a Input, id: u64, flags: i32, deadline: &Deadline) -> Result<std::sync::MutexGuard<'a, ()>> {
+struct ReadTurn<'a> {
+    input: &'a Arc<Input>,
+    // Drop the guard before restoring signals. A handler may jump out of the call.
+    _guard: std::sync::MutexGuard<'a, ()>,
+    _signals: Option<readiness::HeldSignals>,
+}
+fn lock_input<'a>(input: &'a Arc<Input>, id: u64, flags: i32, deadline: &Deadline, two_step: bool) -> Result<ReadTurn<'a>> {
     loop {
+        let signals = two_step.then(readiness::HeldSignals::hold).transpose()?;
         match input.try_lock() {
-            Ok(guard) => return Ok(guard),
+            Ok(guard) => return Ok(ReadTurn { input, _guard: guard, _signals: signals }),
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(EIO),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if flags & MSG_DONTWAIT != 0 || !blocking(id)? { return Err(EAGAIN); }
-                wait_until(id, EPOLLIN, deadline)?;
-                std::thread::yield_now();
-            }
+            Err(std::sync::TryLockError::WouldBlock) => (),
         }
+        drop(signals);
+        if flags & MSG_DONTWAIT != 0 || !blocking(id)? { return Err(EAGAIN); }
+        wait_until(id, EPOLLIN, deadline)?;
+        std::thread::yield_now();
     }
 }
 /// What a read stores beside the octets, which it then leaves for `Op::Skip`.
@@ -538,35 +556,38 @@ fn read_to(
     #[cfg(test)]
     run_hook(&READ_TO_BEFORE_LOCK);
     let deadline = Deadline::socket(id, false, flags & MSG_DONTWAIT != 0)?;
-    let _turn = lock_input(&input, id, flags, &deadline)?;
     if beside.is_empty() {
+        let _turn = lock_input(&input, id, flags, &deadline, false)?;
         return Ok(retry_until(id, Op::ReadTo(n.min(runtime::BYTES), flags, destinations, beside), flags & MSG_DONTWAIT != 0, EPOLLIN, &deadline)?.value as i64);
     }
     loop {
         // A handler may jump out of the call. So the runtime has the program's addresses only while signals are held,
         // and answers such a request at once. The call waits without them.
-        let signals = readiness::HeldSignals::hold()?;
+        let turn = lock_input(&input, id, flags, &deadline, true)?;
         match call(id, Op::ReadTo(n.min(runtime::BYTES), flags, destinations.clone(), beside.clone())) {
             Ok(reply) => {
-                if flags & MSG_PEEK == 0 && reply.value != 0 { take_delivered(id, reply.value as usize, signals)?; }
+                if flags & MSG_PEEK == 0 && reply.value != 0 { take_delivered(id, reply.value as usize, turn)?; }
                 return Ok(reply.value as i64);
             }
             // Without room for an octet they never wait.
             Err(EAGAIN) if flags & MSG_DONTWAIT == 0 && n != 0 => {
-                drop(signals);
+                drop(turn);
                 wait_readable(id, &deadline)?;
             }
             Err(error) => return Err(error),
         }
     }
 }
-/// Takes octets from the stream that the program has by now. The runtime has the request before signals come in
-/// again, so a handler that jumps out of the call can't leave the octets there for another read.
-fn take_delivered(id: u64, octets: usize, signals: readiness::HeldSignals) -> Result<()> {
+/// The runtime may have to wait for output before taking the octets. It owns the turn by the time a
+/// signal can jump out of this wait, so the next reader cannot overtake it or be locked out for good.
+fn take_delivered(id: u64, octets: usize, turn: ReadTurn<'_>) -> Result<()> {
     #[cfg(test)]
     run_hook(&BEFORE_SKIP);
-    let taken = runtime()?.submit(id, Op::Skip(octets), None)?;
-    drop(signals);
+    let runtime = runtime()?;
+    turn.input.skipping.store(true, Ordering::Release);
+    let taken = runtime.submit(id, Op::Skip(octets, turn.input.clone()), None)
+        .inspect_err(|_| turn.input.skipping.store(false, Ordering::Release))?;
+    drop(turn);
     // Fewer if the stream has lost the rest meanwhile.
     taken.recv().unwrap_or(Err(EIO)).map(|_| ())
 }

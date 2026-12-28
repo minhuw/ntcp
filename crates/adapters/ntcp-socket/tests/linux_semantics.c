@@ -665,7 +665,9 @@ static void jump_out_of_a_message(void) {
         j.m.msg_name = &j.peer; j.m.msg_namelen = sizeof(j.peer); j.m.msg_iov = &j.v; j.m.msg_iovlen = 1; j.m.msg_control = j.control; j.m.msg_controllen = sizeof(j.control);
         memcpy(before, &j, sizeof(j)); aside_start(&call, from ? "recvfrom" : "recvmsg", jump_from_call, &j); usleep(100000);
         CHECK(!atomic_load(&call.done) && !pthread_kill(call.thread, SIGUSR2) && aside_join(&call, 2000) == 7);
-        tell("send %d 5 0", from); await_unread(j.fd, 5); usleep(20000); CHECK(unread(j.fd) == 5 && !memcmp(&j, before, sizeof(j)) && !close(j.fd));
+        tell("send %d 5 0", from); await_unread(j.fd, 5); usleep(20000); CHECK(unread(j.fd) == 5 && !memcmp(&j, before, sizeof(j)));
+        unsigned char data[5]; CHECK(recv(j.fd, data, sizeof(data), MSG_DONTWAIT) == 5 && !memcmp(data, "\0\1\2\3\4", 5));
+        CHECK(unread(j.fd) == 0 && !close(j.fd));
     }
 }
 

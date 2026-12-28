@@ -29,6 +29,8 @@ fn admission_bounds_full_queue_close_and_backlog_clamp() {
     let mut o = native_owner(cfg.clone());
     for op in [Op::Accept(0), Op::Close] { for _ in 0..o.request_limit() { let (r, _) = req(1, op.clone()); assert!(!o.admission_full(&r)); o.pending.push_back(r); } assert!(o.admission_full(&req(1, op).0)); }
     assert_eq!(o.pending.len(), 2 * o.request_limit());
+    // A full queue cannot refuse the second half of a read that has already delivered its data.
+    assert!(!o.admission_full(&req(1, Op::Skip(5, Arc::new(Input::default()))).0));
     for (connections, listeners, waits) in [(1, 1, REQUESTS), (512, 512, 1536), (100_000, 64, 200_064)] {
         let mut cfg = cfg.clone();
         (cfg.max_connections, cfg.max_listeners) = (connections, listeners);
