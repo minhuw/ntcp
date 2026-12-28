@@ -4020,3 +4020,41 @@ fn a_larger_buffer_comes_only_after_the_smaller_one_has_gone() {
     crate::fast_path_core::free_scratch(endpoint, &mut buffer);
     endpoint.settle(ntcp::Taken::default(), rest, 0);
 }
+
+/// The one connection of a server fills the window while the program doesn't read, until there is no memory
+/// for more and the window is taken back. Then the program reads and answers. The answer keeps the connection
+/// on the fast path, but the peer sends its ACK from the old right edge, so the stack has to take it, and
+/// finds no memory for the answer. The ACK has to count nevertheless. If it doesn't, the peer's first
+/// repeat only brings it again, and its data wait for the second one.
+#[test]
+fn an_ack_from_beyond_a_smaller_window_ends_the_wait_for_memory() {
+    const RTO: u64 = 200_000;
+    for room in [8_000, 12_000, 20_000] {
+        let (mut h, pairs) = pairs(1, 7_650, |_| {}, |_| {});
+        let ((c, s), data) = (pairs[0], make_pattern(40_000, 7, 3));
+        // Others hold the rest of the memory all along.
+        let free = h.server.endpoint.buffer_room();
+        h.server.endpoint.set_embedding_charge(free - room);
+        let now = h.now;
+        h.client.write_whole(c, &data, WriteOptions::default());
+        h.client.push_step(c, now);
+        for _ in 0..4 { h.step(500); }
+
+        let begin = h.now;
+        let mut got = read_all_len(&mut h.server, s);
+        assert!(got.len() < data.len(), "there was room for all");
+        h.server.push_step(s, begin);
+        h.server.write_whole(s, &[7; 100], WriteOptions::default());
+        h.server.push_step(s, begin);
+        assert!(fast_ok(&h, s));
+        while got.len() < data.len() && h.now - begin < us_to_ticks(&h.server, 10 * RTO) {
+            h.step(500);
+            got.extend(read_all_len(&mut h.server, s));
+        }
+        assert_eq!(got, data);
+        // What was lost comes again after one RTO, and the rest within a round trip per segment.
+        let us = (h.now - begin) / us_to_ticks(&h.server, 1);
+        assert!(us < RTO + 50_000 && h.client.endpoint.loss_counters().timeouts == 1, "{us} us with room for {room} octets");
+        assert_eq!(read_all_len(&mut h.client, c), [7; 100]);
+    }
+}
