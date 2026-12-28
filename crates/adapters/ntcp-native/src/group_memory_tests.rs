@@ -439,3 +439,45 @@ fn the_advance_is_for_everybody_together() {
     let used = memory.buffer_bytes();
     assert!(used <= needed + allowed, "{used} taken, {needed} needed and {allowed} allowed in advance");
 }
+
+/// Refuse the receive buffer or the completed datagram just after it. Even on the way out, the group
+/// cannot spend the room of the datagrams that this member has yet to free.
+#[test]
+fn a_failed_member_keeps_its_room_until_the_last_datagram_is_freed() {
+    use std::cell::Cell;
+    thread_local! {
+        static GROUP: Cell<Option<ntcp::SharedBufferMemory>> = const { Cell::new(None) };
+        static RX: Cell<bool> = const { Cell::new(false) };
+        static TARGET: Cell<usize> = const { Cell::new(0) };
+        static FREED: Cell<usize> = const { Cell::new(0) };
+        static LEAST: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+    let high = INBOXES + config(0).buffer_budget(0, &port()).unwrap();
+    let flows = group(2, high).unwrap();
+    let least = [config::RECEIVE_BYTES, 1_500].map(|target| {
+        GROUP.set(Some(flows.buffer_memory().clone()));
+        RX.set(false);
+        TARGET.set(target);
+        FREED.set(0);
+        LEAST.set(usize::MAX);
+        let mut error = None;
+        let refused = refuse::watch_frees(|bytes| {
+            if bytes != 1_500 || !RX.get() { return; }
+            if let Some(memory) = GROUP.take() {
+                LEAST.set(LEAST.get().min(memory.buffer_bytes()));
+                FREED.set(FREED.get() + 1);
+                GROUP.set(Some(memory));
+            }
+        }, || refuse::during(|bytes| {
+            if bytes == config::RECEIVE_BYTES { RX.set(true); }
+            RX.get() && bytes == TARGET.get()
+        }, || error = join(&flows, 0).err()));
+        GROUP.take();
+        assert!(matches!(error, Some(Error::Capacity)), "{error:?}");
+        assert_eq!((refused, flows.buffer_memory().buffer_bytes()), (1, INBOXES));
+        assert!(FREED.get() >= config(0).tcp.max_connections + 1);
+        LEAST.get()
+    });
+    assert_eq!(least, [high; 2]);
+    drop(join(&flows, 0).unwrap());
+}

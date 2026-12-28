@@ -1814,6 +1814,7 @@ pub(crate) mod refuse {
 
     thread_local! {
         static ARMED: Cell<Option<fn(usize) -> bool>> = const { Cell::new(None) };
+        static FREE: Cell<Option<fn(usize)>> = const { Cell::new(None) };
         static REFUSED: Cell<usize> = const { Cell::new(0) };
         static KEPT: Cell<isize> = const { Cell::new(0) };
         static PEAK: Cell<isize> = const { Cell::new(0) };
@@ -1868,9 +1869,18 @@ pub(crate) mod refuse {
             if refused(size) { std::ptr::null_mut() } else { unsafe { System.realloc(ptr, layout, size) } }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if let Some(free) = FREE.try_with(Cell::get).ok().flatten() { free(layout.size()); }
             count(layout, -(layout.size() as isize));
             unsafe { System.dealloc(ptr, layout) }
         }
+    }
+
+    /// Calls `free` just before this thread frees each block. The callback mustn't allocate or panic.
+    pub(crate) fn watch_frees<T>(free: fn(usize), call: impl FnOnce() -> T) -> T {
+        FREE.set(Some(free));
+        let value = call();
+        FREE.set(None);
+        value
     }
 
     /// Runs `call` without memory for a block whose size `hit` picks. Returns how often it asked.

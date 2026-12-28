@@ -1152,6 +1152,10 @@ impl<P: PacketIo> Network<P> {
             .as_ref()
             .zip(io.rx_rss_toeplitz_key())
             .is_some_and(|(member, key)| member.rss_key_matches(key));
+        // Finish every fallible allocation before moving the endpoint. On error it must give the
+        // group its room back only after the receive buffers and fast path have been freed.
+        let rx = bytes(config::RECEIVE_BYTES)?;
+        let completed = bytes(datagram_capacity)?;
         Ok(Self {
             config,
             instance,
@@ -1209,8 +1213,8 @@ impl<P: PacketIo> Network<P> {
             icmp_packet,
             icmp_frame,
             icmp_charge,
-            rx: bytes(config::RECEIVE_BYTES)?,
-            completed: bytes(datagram_capacity)?,
+            rx,
+            completed,
             retained: retained_input,
             link_watch: driver::LinkWatch::default(),
             receive_free,
