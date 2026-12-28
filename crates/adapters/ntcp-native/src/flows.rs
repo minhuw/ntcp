@@ -770,12 +770,16 @@ pub struct SharedFlowLimits {
     /// Max flows of each member's share concurrently held elsewhere via SYN redirect.
     pub redirected_flows: usize,
     /// The limit for the buffer memory of all members together, which they never pass: what is queued to
-    /// send or unread, the lists for it, what is set aside for the connections, and the packets that one
-    /// member hands to another. Only the program knows what it can spare, so there is no default. The limits
+    /// send or unread, the lists for it, what is set aside for the connections, what each member allocates for
+    /// itself, the inboxes, and the packets that one member hands to another. Only the program knows what it can spare, so there is no default. The limits
     /// in the members' own `tcp` don't hold in a group, nor does this grow or shrink with its members.
+    ///
+    /// An inbox takes `inbox_packets + 1` times `packet_bytes`, and a sole member has none. A member that finds no
+    /// room for what it allocates for itself isn't built: [`Error::LimitTooSmall`].
     pub buffer_memory: ntcp::BufferMemory,
-    /// The most that a member takes of `buffer_memory` in advance. All members together take less than an
-    /// eighth of it. With `0` each takes just what it needs.
+    /// The most that a member takes of `buffer_memory` in advance. All members together take at most an eighth of
+    /// what the inboxes and the members' own memory leave of it, and nothing while a member is missing. With `0`
+    /// each takes just what it needs.
     pub memory_batch_bytes: usize,
 }
 
@@ -1441,6 +1445,14 @@ impl SharedFlows {
                 hashed_ownership(key, table, Some((prefix, prefix_mask)), limits.members)?
             }
         };
+        // Nobody hands a packet to a sole member. The others' inboxes hold a packet more each, the one being read.
+        let (packets, bytes) = if limits.members == 1 { (1, 0) } else { (limits.inbox_packets, limits.packet_bytes) };
+        let inboxes = packets.checked_add(1).and_then(|n| n.checked_mul(bytes)?.checked_mul(limits.members)).ok_or(Error::Capacity)?;
+        let memory = ntcp::SharedBufferMemory::new(limits.members, limits.buffer_memory, limits.memory_batch_bytes)
+            .map_err(|_| Error::InvalidConfig("shared buffer memory needs low < pressure <= its cap"))?;
+        if !memory.take_fixed(inboxes) {
+            return Err(Error::LimitTooSmall { limit: limits.buffer_memory.high, needed: inboxes });
+        }
         let pending_bound = limits.inbox_packets.max(limits.redirected_flows);
         let mut slots = reserve_vec(limits.members)?;
         for _ in 0..limits.members {
@@ -1448,7 +1460,7 @@ impl SharedFlows {
                 address: AtomicU64::new(0),
                 counts: AtomicU64::new(0),
                 redirected: Mutex::new(Redirected::new(limits.redirected_flows, pending_bound, limits.members)?),
-                inbox: Inbox::new(limits.inbox_packets, limits.packet_bytes)?,
+                inbox: Inbox::new(packets, bytes)?,
                 wake: Wake::default(),
                 handoff_memory_waiting: AtomicBool::new(false),
                 handoff_memory_woken: AtomicBool::new(false),
@@ -1457,8 +1469,6 @@ impl SharedFlows {
         let reassembly = reserve_with(limits.members, || None)?;
         let listened = reserve_with(1 << 10, AtomicU64::default)?;
         let cookie_listened = reserve_with(1 << 10, AtomicU64::default)?;
-        let memory = ntcp::SharedBufferMemory::new(limits.members, limits.buffer_memory, limits.memory_batch_bytes)
-            .map_err(|_| Error::InvalidConfig("shared buffer memory needs low < pressure <= its cap"))?;
         Ok(Self {
             shared: Arc::new(Shared {
                 ownership,
@@ -1482,6 +1492,10 @@ impl SharedFlows {
     pub fn limits(&self) -> SharedFlowLimits { self.shared.limits }
     /// The buffer memory that the group shares.
     pub fn buffer_memory(&self) -> &ntcp::SharedBufferMemory { &self.shared.memory }
+    /// The group's limit, and what a member needs of it that takes `bytes` beside what is taken by now.
+    pub(crate) fn limit_and_need(&self, bytes: usize) -> (usize, usize) {
+        (self.shared.memory.buffer_memory().high, self.shared.memory.buffer_bytes().saturating_add(bytes))
+    }
     /// What the packets in all inboxes have taken of the shared memory. For tests that stand still meanwhile.
     #[doc(hidden)]
     pub fn inbox_bytes(&self) -> usize { self.shared.slots.iter().map(|slot| slot.inbox.sum(|&(_, taken)| taken)).sum() }
@@ -3365,9 +3379,16 @@ mod tests {
         );
     }
 
+    /// A limit as given, beside the inboxes.
     fn sharing(high: usize, inbox_packets: usize) -> SharedFlows {
+        let high = high + 2 * (inbox_packets + 1) * limits(2).packet_bytes;
         let buffer_memory = ntcp::BufferMemory { low: 1, pressure: high, high };
         SharedFlows::new(FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: vec![0, 1] }, SharedFlowLimits { inbox_packets, buffer_memory, ..limits(2) }).unwrap()
+    }
+    /// What the group has taken beside the inboxes.
+    fn used(flows: &SharedFlows) -> usize {
+        let l = flows.limits();
+        flows.buffer_memory().buffer_bytes() - l.members * (l.inbox_packets + 1) * l.packet_bytes
     }
 
     #[test]
@@ -3380,35 +3401,35 @@ mod tests {
         let frame = |bytes: &[u8]| ntcp::RxFrame::from_vec({ let mut v = Vec::with_capacity(2_048); v.extend_from_slice(bytes); v });
         let size = |bytes: &[u8]| frame(bytes).truesize();
         // One that fits lies in the inbox's own storage. A longer one and a frame have memory of their own.
-        assert!(members[0].hand_off(1, &short, handoff()) && memory.buffer_bytes() == 0);
-        assert!(members[0].hand_off(1, &long, handoff()) && memory.buffer_bytes() == long.len());
+        assert!(members[0].hand_off(1, &short, handoff()) && used(&flows) == 0);
+        assert!(members[0].hand_off(1, &long, handoff()) && used(&flows) == long.len());
         assert!(matches!(members[0].hand_off_frame(1, frame(&short), handoff()), Ok(true)));
         let held = long.len() + size(&short);
         assert!(size(&short) >= 2_048);
-        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (held, held));
+        assert_eq!((used(&flows), flows.inbox_bytes()), (held, held));
 
         // The rest of the limit is used up. There is no room for what would allocate, but an ACK gets through.
         let rest = memory.take_packet(40_000 - held).unwrap();
         assert!(!members[0].hand_off(1, &long, handoff()));
         assert!(matches!(members[0].hand_off_frame(1, frame(&long), handoff()), Err(back) if back[..] == long));
         assert!(matches!(members[0].hand_off_frame(1, frame(&short), handoff()), Ok(false)));
-        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (40_000, held));
+        assert_eq!((used(&flows), flows.inbox_bytes()), (40_000, held));
         memory.return_packet(rest);
 
         // Whoever takes them out has what they took.
         let mut got = Vec::new();
         members[1].inlet().drain(usize::MAX, |packet, (_, taken)| got.push((match packet { Handed::Bytes(b) => b.to_vec(), Handed::Frame(f) => f.to_vec() }, taken)));
         assert_eq!(got, [(short.clone(), 0), (long.clone(), long.len()), (short.clone(), size(&short)), (short.clone(), 0)]);
-        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (held, 0));
+        assert_eq!((used(&flows), flows.inbox_bytes()), (held, 0));
         memory.return_packet(held);
 
         // A full inbox takes none, and its room is as before. A member that leaves frees all that it had not taken.
         while matches!(members[0].hand_off_frame(1, frame(&short), handoff()), Ok(true)) {}
-        assert_eq!(memory.buffer_bytes(), 8 * size(&short));
-        assert!(!members[0].hand_off(1, &long, handoff()) && memory.buffer_bytes() == 8 * size(&short));
+        assert_eq!(used(&flows), 8 * size(&short));
+        assert!(!members[0].hand_off(1, &long, handoff()) && used(&flows) == 8 * size(&short));
         members.pop();
-        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (0, 0));
-        assert!(!members[0].hand_off(1, &long, handoff()) && memory.buffer_bytes() == 0);
+        assert_eq!((used(&flows), flows.inbox_bytes()), (0, 0));
+        assert!(!members[0].hand_off(1, &long, handoff()) && used(&flows) == 0);
     }
 
     /// The sender has seen the member, the member leaves, and only then the packet is there. Nobody drains that inbox any
@@ -3425,11 +3446,11 @@ mod tests {
                 let taken = memory.take_packet(frame.as_ref().map_or(long.len(), ntcp::RxFrame::truesize)).unwrap();
                 let inbox = &flows.shared.slots[1].inbox;
                 assert!(match frame { Some(frame) => inbox.push_frame(frame, (handoff(), taken)).is_ok(), None => inbox.push(&long, (handoff(), taken)) });
-                assert!(taken != 0 && memory.buffer_bytes() == taken);
+                assert!(taken != 0 && used(&flows) == taken);
                 // A new member finds nothing of its predecessor's, and the sender leaves the inbox to it.
                 if joined_again { members.push(flows.join(1, LOCAL.into(), MTU, 0).unwrap()); }
                 members[0].woke(1);
-                assert_eq!((memory.buffer_bytes(), flows.inbox_bytes(), flows.shared.slots[1].inbox.is_empty()), (0, 0, true));
+                assert_eq!((used(&flows), flows.inbox_bytes(), flows.shared.slots[1].inbox.is_empty()), (0, 0, true));
                 members.truncate(1);
             }
         }
@@ -3445,13 +3466,13 @@ mod tests {
         let (sent, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
         std::thread::scope(|scope| {
             for long in [false, true] {
-                let (sender, sent, stop, memory) = (&sender, &sent, &stop, &memory);
+                let (sender, sent, stop, flows) = (&sender, &sent, &stop, &flows);
                 scope.spawn(move || {
                     let bytes = vec![3; if long { MTU + 1 } else { 100 }];
                     while !stop.load(Ordering::Relaxed) {
                         let went = if long { sender.hand_off(1, &bytes, handoff()) } else { sender.hand_off_frame(1, ntcp::RxFrame::copy_from_slice(&bytes), handoff()).is_ok() };
                         sent.fetch_add(usize::from(went), Ordering::Relaxed);
-                        assert!(memory.buffer_bytes() <= HIGH);
+                        assert!(used(flows) <= HIGH);
                     }
                 });
             }
@@ -3468,6 +3489,6 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
         });
         assert!(sent.into_inner() > 1_000);
-        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (0, 0));
+        assert_eq!((used(&flows), flows.inbox_bytes()), (0, 0));
     }
 }

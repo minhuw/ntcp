@@ -74,7 +74,9 @@ pub enum Error {
     AddressNotAvailable,
     /// Buffer budget or allocator refused storage for an open or setter (`ENOMEM`).
     NoMemory,
-    /// `tcp.max_buffer_bytes` has no room for what the network allocates for itself and one connection.
+    /// The limit for buffer memory has no room for what the network allocates for itself and one connection. In a
+    /// group of several it is the group's limit, and `needed` is what the inboxes and the other members have taken by
+    /// now and what this one allocates for itself.
     LimitTooSmall { limit: usize, needed: usize },
     TimeWentBackwards,
     WouldBlock(BlockReason),
@@ -104,8 +106,9 @@ impl fmt::Display for Error {
             Self::NoMemory => f.write_str("native network buffer memory exhausted"),
             Self::LimitTooSmall { limit, needed } => write!(
                 f,
-                "tcp.max_buffer_bytes is {limit} octets, but the network's own buffers and one connection need {needed}; \
-                 NetworkConfig::memory_for gives the limit for a number of connections with full buffers"
+                "the limit for buffer memory (tcp.max_buffer_bytes, or a group's own) is {limit} octets, but {needed} are needed: the network's own buffers and \
+                 one connection, or in a group these buffers and what it has taken by now; NetworkConfig::memory_for gives the limit for a \
+                 number of connections with full buffers"
             ),
             Self::TimeWentBackwards => f.write_str("network time went backwards"),
             Self::WouldBlock(reason) => write!(f, "operation would block: {reason:?}"),

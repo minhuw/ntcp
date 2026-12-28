@@ -862,10 +862,12 @@ fn stores(c: &NetworkConfig, io: &impl PacketIo) -> usize {
     let icmp = ntcp_host::IcmpOutputLimits { messages: c.icmp_output_messages, message_bytes: 1480, hop_limit: 64 }.queue_bytes();
     c.buffer_budget(0, io).unwrap() - icmp - c.tcp.output_reservations_charge(c.tcp.max_connections + 1, 1480, None).unwrap()
 }
-/// Limit and thresholds as given, beside these stores of each member. The members take as much in advance as with the
-/// limit alone.
+/// The inboxes' own storage: a sole member has none.
+fn inboxes(l: &SharedFlowLimits) -> usize { if l.members == 1 { 0 } else { l.members * (l.inbox_packets + 1) * l.packet_bytes } }
+/// Limit and thresholds as given, beside the inboxes and these stores of each member. The members take as much in
+/// advance as with the limit alone.
 fn beside(stores: usize, limits: SharedFlowLimits) -> SharedFlowLimits {
-    let (all, m) = (limits.members * stores, limits.buffer_memory);
+    let (all, m) = (limits.members * stores + inboxes(&limits), limits.buffer_memory);
     let memory_batch_bytes = limits.memory_batch_bytes.min(m.high / 8 / limits.members);
     SharedFlowLimits { memory_batch_bytes, buffer_memory: ntcp::BufferMemory { low: m.low + all, pressure: m.pressure + all, high: m.high + all }, ..limits }
 }
@@ -895,10 +897,10 @@ fn shared_buffer_memory_defaults_and_wakes() {
     let limit = ntcp::BufferMemory { low: 1, pressure: 2, high: 3 };
     assert_eq!(SharedFlowLimits::new(2, 64, 1500, 8, limit).memory_batch_bytes, 1 << 20);
     // Also without anything in advance the limit holds.
-    let limits = SharedFlowLimits { memory_batch_bytes: 0, buffer_memory: limit, ..flow_limits(2, 64) };
-    assert_eq!(SharedFlows::new(hash_ownership(2, 2), limits).unwrap().buffer_memory().buffer_memory(), limit);
+    let limits = beside(0, SharedFlowLimits { memory_batch_bytes: 0, buffer_memory: limit, ..flow_limits(2, 64) });
+    assert_eq!(SharedFlows::new(hash_ownership(2, 2), limits).unwrap().buffer_memory().buffer_memory(), limits.buffer_memory);
     for (low, pressure, high, valid) in [(1, 2, 3, true), (2, 2, 3, false), (1, 4, 3, false), (0, 0, 0, false)] {
-        assert_eq!(SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { buffer_memory: ntcp::BufferMemory { low, pressure, high }, ..flow_limits(2, 64) }).is_ok(), valid);
+        assert_eq!(SharedFlows::new(hash_ownership(2, 2), beside(0, SharedFlowLimits { buffer_memory: ntcp::BufferMemory { low, pressure, high }, ..flow_limits(2, 64) })).is_ok(), valid);
     }
 
     let data = vec![5u8; 2896];
@@ -984,7 +986,7 @@ fn shared_buffer_memory_defaults_and_wakes() {
         lan.step(); drain_events(lan.network(1)); wake.poll_and_reset(0);
         assert!(matches!(lan.network(0).connect(SocketAddr::new(PEER.into(), 7000)), Err(Error::NoMemory)));
         assert!(wake.poll_and_reset(0), "member 1 isn't told");
-        assert!(lan.network(0).stack_counters().memory_refused_opens == 1 && mem.buffer_bytes() == lan.network(0).stack_counters().buffer_bytes + lan.network(1).stack_counters().buffer_bytes + set_aside);
+        assert!(lan.network(0).stack_counters().memory_refused_opens == 1 && mem.buffer_bytes() == lan.network(0).stack_counters().buffer_bytes + lan.network(1).stack_counters().buffer_bytes + set_aside + inboxes(&flows.limits()));
     }
 }
 
@@ -1456,11 +1458,12 @@ impl Sharers {
         self.check();
     }
     fn memory(&self) -> &ntcp::SharedBufferMemory { self.flows.buffer_memory() }
-    fn stores(&self) -> usize { self.members.iter().flatten().count() * burst_stores(&self.config) }
+    /// What counts whatever the connections hold.
+    fn stores(&self) -> usize { self.members.iter().flatten().count() * burst_stores(&self.config) + inboxes(&self.flows.limits()) }
     fn check(&self) {
         let shares: usize = self.members.iter().flatten().map(|m| { m.net.assert_charge_balanced(); m.net.buffer_share() }).sum();
         let (count, limit) = (self.memory().buffer_bytes(), self.memory().buffer_memory().high);
-        if self.members.len() > 1 { assert_eq!(shares + self.flows.inbox_bytes(), count, "the shares, the inboxes and the group's count"); }
+        if self.members.len() > 1 { assert_eq!(shares + self.flows.inbox_bytes() + inboxes(&self.flows.limits()), count, "the shares, the inboxes and the group's count"); }
         assert!(count <= limit, "{count} octets held at a limit of {limit}");
     }
     fn random(&mut self, below: usize) -> usize { xorshift(&mut self.seed) as usize % below }
@@ -1665,7 +1668,7 @@ fn random_runs_of_members_that_share_a_small_limit() {
                 56..=57 => if let Some(i) = some { let abort = !all.arrived(i); all.close(i, abort); },
                 58 if all.members[k].is_some() => { all.leave(k); left += 1; }
                 // There may be no room for it now.
-                59..=61 if all.members[k].is_none() => if !matches!(all.join(k), Err(Error::NoMemory)) { assert!(all.members[k].is_some()); },
+                59..=61 if all.members[k].is_none() => if !matches!(all.join(k), Err(Error::LimitTooSmall { .. })) { assert!(all.members[k].is_some()); },
                 _ => {}
             }
             all.step();
@@ -1691,7 +1694,7 @@ fn random_runs_of_members_that_share_a_small_limit() {
         all.connect_all(&new);
         all.exchange(&new, 5_000, 400 * SECOND, "all members");
         for k in 0..MEMBERS { all.leave(k); }
-        assert_eq!((all.memory().buffer_bytes(), all.memory().connections()), (0, 0));
+        assert_eq!((all.memory().buffer_bytes() - all.stores(), all.memory().connections()), (0, 0));
     }
     eprintln!("growths refused {full}, handed over {handed}, left {left}, opens refused {refused}, open {opened}");
     assert!(full != 0 && handed != 0 && left != 0 && opened > 4 * refused);
@@ -1792,7 +1795,7 @@ fn a_full_group_builds_no_member() {
     let before = all.memory().buffer_bytes();
     let limit = all.memory().buffer_memory().high;
     assert!(limit - before < at_rest(&all.config, 0), "{before} of {limit}");
-    assert!(matches!(all.join(1), Err(Error::NoMemory)));
+    assert!(matches!(all.join(1), Err(Error::LimitTooSmall { limit: l, needed }) if l == limit && needed > limit));
     assert_eq!((all.memory().buffer_bytes(), all.memory().connections()), (before, 1));
     // Its place is free, for as soon as there is room.
     all.exchange(&[one], 0, SECOND, "drained");
@@ -1801,7 +1804,7 @@ fn a_full_group_builds_no_member() {
     let two = all.open_from(1).unwrap();
     all.exchange(&[two, one], 50_000, 100 * SECOND, "both");
     all.leave(0); all.leave(1);
-    assert_eq!((all.memory().buffer_bytes(), all.memory().connections()), (0, 0));
+    assert_eq!((all.memory().buffer_bytes() - all.stores(), all.memory().connections()), (0, 0));
 }
 
 #[test]

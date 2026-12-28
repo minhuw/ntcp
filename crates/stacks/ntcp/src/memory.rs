@@ -2,7 +2,7 @@ use crate::Instant;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     fmt,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +86,10 @@ struct Group {
     reserved: AtomicUsize,
     limits: BufferMemory,
     batch: usize,
+    /// How much of `batch` an owner of a share may take in advance by now, from [`Group::weigh`].
+    advance: AtomicUsize,
+    /// Octets of `allocated` that connections have no share of: what owners hold for themselves, and the inboxes.
+    fixed: AtomicUsize,
     sockets: AtomicUsize,
     pressure_since: AtomicU64,
     pressures: AtomicU64,
@@ -103,7 +107,9 @@ impl SharedBufferMemory {
     pub const DEFAULT_BATCH: usize = 1 << 20;
 
     /// A group for up to `owners`, which never hold more than `limits.high` together. An owner takes up to `batch`
-    /// more than it needs in advance, or with 0 nothing.
+    /// more than it needs in advance, or with 0 nothing. That is at most an eighth, for all together, of what the
+    /// limit leaves beside [`Self::take_fixed`] and [`crate::Endpoint::charge_fixed`], and nothing while an owner is
+    /// missing.
     pub fn new(owners: usize, limits: BufferMemory, batch: usize) -> Result<Self, crate::Error> {
         if owners == 0 || limits.low >= limits.pressure || limits.pressure > limits.high {
             return Err(crate::Error::InvalidArgument);
@@ -114,14 +120,14 @@ impl SharedBufferMemory {
             taken: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
         });
-        // All owners together leave less than an eighth of the limit unused in their shares.
-        let batch = if owners > 1 { batch.min(limits.high / 8 / owners) } else { batch };
         Ok(Self {
             group: Arc::new(Group {
                 allocated: AtomicUsize::new(0),
                 reserved: AtomicUsize::new(0),
                 limits,
                 batch,
+                advance: AtomicUsize::new(0),
+                fixed: AtomicUsize::new(0),
                 sockets: AtomicUsize::new(0),
                 pressure_since: AtomicU64::new(0),
                 pressures: AtomicU64::new(0),
@@ -164,6 +170,16 @@ impl SharedBufferMemory {
         (taken == bytes).then_some(taken)
     }
 
+    /// Takes room for what the group itself holds for good, beside its owners. False if there is less.
+    pub fn take_fixed(&self, bytes: usize) -> bool {
+        let taken = self.group.claim(|free| if bytes <= free { bytes } else { 0 }) == bytes;
+        if taken {
+            self.group.fixed.fetch_add(bytes, Ordering::Relaxed);
+            self.group.weigh();
+        }
+        taken
+    }
+
     /// Gives back what [`Self::take_packet`] took for a packet that has been freed, or stays where it was.
     pub fn return_packet(&self, taken: usize) {
         if taken != 0 {
@@ -176,6 +192,23 @@ impl SharedBufferMemory {
 impl Group {
     fn returned(&self) {
         self.returns.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Works out [`Self::advance`]. Whoever joins, leaves or changes `fixed` does so after that. An owner that is
+    /// missing will need room for what it holds for itself, and nobody knows how much.
+    fn weigh(&self) {
+        let advance = || {
+            fence(Ordering::SeqCst);
+            let all = self.owners.iter().all(|o| o.taken.load(Ordering::Relaxed));
+            let rest = self.limits.high - self.fixed.load(Ordering::Relaxed);
+            if all { self.batch.min(rest / 8 / self.owners.len()) } else { 0 }
+        };
+        // Of two at the same time the last one that writes has seen what the other one changed, or looks again.
+        loop {
+            let found = advance();
+            self.advance.store(found, Ordering::Relaxed);
+            if advance() == found { return; }
+        }
     }
 
     /// Counts as much more as `amount` takes of what is free, in one step, so that two owners can't take the same
@@ -347,6 +380,7 @@ impl Budget {
             returned: false,
             waiting: false,
         });
+        group.weigh();
         self.count_reserve(0);
         self.pressure_since = if owns_share {
             0
@@ -394,7 +428,7 @@ impl Budget {
         let missing = used - high;
         let pressure = self.under_pressure();
         let s = self.share.as_mut().unwrap();
-        let batch = missing.max(if pressure { 0 } else { s.group.batch });
+        let batch = missing.max(if pressure { 0 } else { s.group.advance.load(Ordering::Relaxed) });
         let got = s.group.claim(|free| {
             if batch <= free { batch } else if missing <= free { missing } else if rest { free } else { 0 }
         });
@@ -402,12 +436,12 @@ impl Budget {
         self.look();
     }
 
-    /// Makes what a packet from another owner has taken a part of this share.
-    pub(crate) fn take_over(&mut self, taken: usize) {
+    /// Makes what a packet from another owner has taken a part of this share, or room that was taken without one.
+    pub(crate) fn take_over(&mut self, taken: usize, packet: bool) {
         if let Some(s) = &mut self.share && taken != 0 {
             debug_assert!(self.owns_share);
             s.reserve += taken as isize;
-            self.freed = true;
+            self.freed |= packet;
         }
     }
 
@@ -419,8 +453,8 @@ impl Budget {
         }
     }
 
-    /// Gives the group what the share has left over below `high`, but for up to a batch. While memory is short or
-    /// somebody waits for it, all of that. This is the only place where a share shrinks, so what an owner has taken
+    /// Gives the group what the share has left over below `high`, but for up to what it may have in advance. While
+    /// memory is short or somebody waits for it, all of that. This is the only place where a share shrinks, so what an owner has taken
     /// stays there until its endpoint calls this. What is given back has been freed before, or was never used.
     pub(crate) fn return_unused(&mut self, high: usize, now: Instant) {
         if !self.owns_share {
@@ -430,7 +464,8 @@ impl Budget {
         let unused = high.saturating_sub(self.allocated());
         let all = short || self.has_group_waiters();
         let s = self.share.as_mut().unwrap();
-        let keep = if all { 0 } else if unused > s.group.batch { s.group.batch / 2 } else { unused };
+        let advance = s.group.advance.load(Ordering::Relaxed);
+        let keep = if all { 0 } else if unused > advance { advance / 2 } else { unused };
         if unused > keep {
             s.reserve -= (unused - keep) as isize;
             s.group.allocated.fetch_sub(unused - keep, Ordering::Release);
@@ -604,6 +639,23 @@ impl Budget {
     #[inline]
     pub(crate) fn promised_bytes(&self) -> usize {
         self.promised as usize
+    }
+
+    /// What connections have no share of: `own` octets of this owner, or all that there is of that in the group.
+    pub(crate) fn fixed(&self, own: usize) -> usize {
+        if self.owns_share {
+            self.share.as_ref().unwrap().group.fixed.load(Ordering::Relaxed)
+        } else {
+            own
+        }
+    }
+
+    /// The group counts `own` octets more or less among those that connections have no share of.
+    pub(crate) fn count_fixed(&self, own: usize, more: bool) {
+        if let Some(s) = &self.share {
+            if more { s.group.fixed.fetch_add(own, Ordering::Relaxed) } else { s.group.fixed.fetch_sub(own, Ordering::Relaxed) };
+            s.group.weigh();
+        }
     }
 
     pub(crate) fn sockets(&self) -> usize {
@@ -811,6 +863,7 @@ impl Budget {
         }
         group.returned();
         owner.taken.store(false, Ordering::Release);
+        group.weigh();
         true
     }
 }
@@ -821,6 +874,28 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
+
+    /// What an owner holds for itself lowers the others' fair share until it leaves, however it does.
+    #[test]
+    fn what_connections_have_no_share_of_goes_with_its_owner() {
+        let shared = SharedBufferMemory::new(2, BufferMemory { low: 1, pressure: 2, high: 1 << 20 }, 0).unwrap();
+        let fixed = || shared.group.fixed.load(Ordering::Relaxed);
+        assert!(shared.take_fixed(1_000) && !shared.take_fixed(1 << 20));
+        let member = |before: bool| {
+            let mut a = crate::test_support::make_endpoint(Default::default(), 3, 0);
+            if before { assert!(a.charge_fixed(5_000)); }
+            a.share_buffer_memory(&shared, 1).unwrap();
+            if !before { assert!(a.charge_fixed(5_000)); }
+            assert_eq!(fixed(), 6_000);
+            a
+        };
+        for before in [false, true] {
+            drop(member(before));
+            assert_eq!(fixed(), 1_000);
+            assert!(member(before).leave_buffer_memory());
+            assert_eq!((fixed(), shared.buffer_bytes()), (1_000, 1_000));
+        }
+    }
 
     #[test]
     fn share_and_budget_sizes_and_sole_owner_fast_path() {

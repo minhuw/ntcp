@@ -2096,15 +2096,15 @@ fn a_long_packet_from_another_member_leaves_no_room_behind() {
         timestamps: Default::default(), tcp_segment_size: None, fragment: false, reassembled: None, syn: false,
         ack: false, rst: false, held: false, redirected: false, pending_cookie: false, cookie_hops: 0,
     };
-    let before = memory.buffer_bytes();
-    assert_eq!(before, h.server.endpoint.buffer_share());
+    let (before, inboxes) = (memory.buffer_bytes(), 2 * 65 * 2_048);
+    assert_eq!(before, inboxes + h.server.endpoint.buffer_share());
     // Nobody can read it, which is all the same for its memory.
     assert!(h.server.flows.as_ref().unwrap().hand_off(0, &[0; 3_000], handoff));
     assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (before + 3_000, 3_000));
     let now = h.tick(10);
     h.server.drive_step(now, BUDGET);
     assert_eq!((h.server.stack_counters().handoffs_received, flows.inbox_bytes()), (1, 0));
-    assert_eq!(memory.buffer_bytes(), h.server.endpoint.buffer_share());
+    assert_eq!(memory.buffer_bytes(), inboxes + h.server.endpoint.buffer_share());
 }
 
 /// A peer that aborts ends the connection, whether or not there is memory.

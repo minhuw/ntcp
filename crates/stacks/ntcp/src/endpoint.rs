@@ -2072,6 +2072,7 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         self.free_buffers();
         debug_assert_eq!(self.tx_pool.live(), 0, "Endpoint dropped with live TxPool ChunkRefs");
+        self.budget.count_fixed(self.fixed_bytes, false);
         self.budget.leave_group(self.now);
     }
 }
@@ -8331,7 +8332,7 @@ impl Endpoint {
             return room;
         }
         let memory = budget.ordinary_memory(config.buffer_memory());
-        if charge.saturating_mul(budget.sockets()) < memory.high.saturating_sub(fixed_bytes) {
+        if charge.saturating_mul(budget.sockets()) < memory.high.saturating_sub(budget.fixed(fixed_bytes)) {
             room
         } else if budget.under_pressure() {
             0
@@ -8403,7 +8404,7 @@ impl Endpoint {
                 && connection
                     .buffer_charge()
                     .saturating_add(connection.send_chunk_bytes())
-                    .saturating_mul(sockets) >= memory.high.saturating_sub(fixed_bytes)
+                    .saturating_mul(sockets) >= memory.high.saturating_sub(budget.fixed(fixed_bytes))
             {
                 room = if pressure {
                     0
@@ -10268,7 +10269,13 @@ impl Endpoint {
     /// ([`crate::SharedBufferMemory::take_packet`]). For a frame before it is received, so that one that is kept is
     /// paid for already, and for a copy once it is freed.
     pub fn take_over_packet(&mut self, taken: usize) {
-        self.budget.take_over(taken);
+        self.budget.take_over(taken, true);
+    }
+
+    /// [`Self::take_over_packet`] for room that was taken in the same way, but not for a packet: for what this endpoint
+    /// needs from the start, before [`Self::share_buffer_memory`].
+    pub fn take_over_room(&mut self, taken: usize) {
+        self.budget.take_over(taken, false);
     }
 
     /// Counts again what is charged, and panics if the count differs or passes the limit.
@@ -10313,12 +10320,13 @@ impl Endpoint {
     }
 
     /// Charges `bytes` that the embedding program holds for as long as this endpoint is there, and that
-    /// [`Self::set_embedding_charge`] doesn't change. False if there is no room for them. Without a group,
-    /// connections share what that leaves of the limit.
+    /// [`Self::set_embedding_charge`] doesn't change. False if there is no room for them. Connections
+    /// share what that leaves of the limit, in a group what all members' leave.
     pub fn charge_fixed(&mut self, bytes: usize) -> bool {
         let Some(taken) = self.take_first(bytes) else { return false };
         self.settle(taken, 0, bytes);
-        self.fixed_bytes = if self.budget.owns_share() { 0 } else { bytes };
+        self.fixed_bytes += bytes;
+        self.budget.count_fixed(bytes, true);
         true
     }
 
@@ -10339,6 +10347,7 @@ impl Endpoint {
         // Nothing that is only taken in advance has to fit.
         self.settle_tx_pool_charge();
         self.budget.share(shared, owner, self.now)?;
+        self.budget.count_fixed(self.fixed_bytes, true);
         if !self.memory_waiters.is_empty() {
             self.budget.set_waiting(true);
         }
@@ -10361,6 +10370,7 @@ impl Endpoint {
         self.tx_pool.shrink();
     }
     pub fn leave_buffer_memory(&mut self) -> bool {
+        self.budget.count_fixed(self.fixed_bytes, false);
         if !self.budget.leave_group(self.now) {
             return false;
         }

@@ -20,6 +20,8 @@ mod fast_path_unsent_tests;
 #[cfg(test)]
 mod fixed_stores_tests;
 #[cfg(test)]
+mod group_memory_tests;
+#[cfg(test)]
 mod handle_tests;
 #[cfg(test)]
 mod held_chunks_tests;
@@ -889,12 +891,13 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("IPv4 option origination on native fixed-hop ports"));
         }
         let fixed_stores = config.fixed_stores(&io).ok_or(Error::Capacity)?;
-        // What members of a group may use is up to the group's limit.
-        if flows.is_none() {
-            let (limit, needed) = (config.tcp.max_buffer_bytes, config.buffer_budget(1, &io).ok_or(Error::Capacity)?);
-            if limit < needed {
-                return Err(Error::LimitTooSmall { limit, needed });
-            }
+        let group = flows.map(|(flows, _)| flows);
+        // One connection too, unless other members can give back the room for that.
+        let connections = if group.is_some_and(|g| g.limits().members > 1) { 0 } else { 1 };
+        let own = config.buffer_budget(connections, &io).ok_or(Error::Capacity)?;
+        let (limit, needed) = group.map_or((config.tcp.max_buffer_bytes, own), |g| g.limit_and_need(own));
+        if limit < needed {
+            return Err(Error::LimitTooSmall { limit, needed });
         }
         let reassembly = config.reassembly().ok_or(Error::Capacity)?;
         let flows = match flows {
@@ -1022,12 +1025,19 @@ impl<P: PacketIo> Network<P> {
         endpoint.set_rx_frame_reserve(rx_frame_charge);
         host.attach(&mut endpoint)?;
         endpoint.enable_tx_chunk_source(io.tx_chunk_source())?;
+        // Another member may have taken the room meanwhile.
+        let small = || {
+            let (limit, needed) = group.map_or((limit, needed), |g| g.limit_and_need(own));
+            Error::LimitTooSmall { limit, needed }
+        };
         if let Some(member) = &flows {
-            member.share_buffer_memory(&mut endpoint)?;
+            // Before it counts as there: from then on the others take room in advance.
+            let memory = group.unwrap().buffer_memory();
+            let taken = memory.take_packet(own).ok_or_else(small)?;
+            member.share_buffer_memory(&mut endpoint).inspect_err(|_| memory.return_packet(taken))?;
+            endpoint.take_over_room(taken);
         }
-        if !endpoint.charge_fixed(fixed_stores) {
-            return Err(Error::NoMemory);
-        }
+        if !endpoint.charge_fixed(fixed_stores) { return Err(small()); }
         let icmp_charge = host.icmp_memory();
         host.allow_icmp(0);
         let taken = endpoint.take_first(icmp_charge).ok_or(Error::NoMemory)?;

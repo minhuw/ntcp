@@ -63,7 +63,8 @@ fn a_member_gives_its_stores_back_when_it_goes() {
         config.local_address = [10, 0, 0, 1 + k].into();
         Network::with_shared_flows(config, port(), [k; 32], 0, None, &flows, k.into()).unwrap()
     };
-    let count = || flows.buffer_memory().buffer_bytes();
+    // Beside the inboxes, of two places each.
+    let count = || flows.buffer_memory().buffer_bytes() - 2 * 2 * 1500;
     let first = member(0);
     let one = first.stack_counters().buffer_bytes;
     assert!(one > first.config().fixed_stores(first.backend()).unwrap());

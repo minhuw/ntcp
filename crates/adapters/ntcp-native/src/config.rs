@@ -76,10 +76,12 @@ impl NetworkConfig {
     /// Minimum `tcp.max_buffer_bytes` required to open `connections` connections on `io`,
     /// covering output reservations, per-connection open charges, first-segment reserves,
     /// ICMP queue slots, and the network's own fixed stores. When one of them has closed another can open,
-    /// once the others have nothing unread or unacknowledged. A group needs the sum of what its members need,
-    /// and there the room that a member gives back is anybody's. While a member holds room in advance
-    /// ([`crate::SharedFlowLimits::memory_batch_bytes`]), the last connections of the others can be
-    /// refused with that sum, until it is driven and gives that back.
+    /// once the others have nothing unread or unacknowledged. A group needs the sum of what its members need
+    /// and its inboxes, and there the room that a member gives back is anybody's. With that sum all
+    /// members can be built, also while some have connections. What members hold in advance
+    /// ([`crate::SharedFlowLimits::memory_batch_bytes`]), at most an eighth of what the inboxes and the fixed
+    /// stores leave, can refuse the last connections of the others, or a member that takes the place of one that
+    /// has gone, until those members are driven and give it back.
     pub fn buffer_budget(&self, connections: usize, io: &impl PacketIo) -> Option<usize> {
         let reservations = self.tcp.max_connections.checked_add(1)?;
         let reserve = if connections == 0 {
