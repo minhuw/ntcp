@@ -3453,7 +3453,8 @@ mod tests {
                     }
                 });
             }
-            for round in 0..3_000 {
+            // On a busy machine the senders can start late.
+            for round in (0..1_000_000).take_while(|&round| round < 3_000 || sent.load(Ordering::Relaxed) <= 1_000) {
                 let member = flows.join(1, LOCAL.into(), MTU, 0).unwrap();
                 for _ in 0..round % 4 {
                     member.inlet().drain(1, |packet, (_, taken)| { drop(packet); memory.return_packet(taken); });
