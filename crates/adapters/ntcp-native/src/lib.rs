@@ -534,10 +534,14 @@ pub struct Network<P: PacketIo> {
     // again; none while a check found it at or over the threshold, and
     // never zero without a budget.
     frame_slack: usize,
+    // The held count that the last collapse for an arriving frame left, and how many frames have
+    // found the count over the threshold since.
+    frame_collapse_left: u32,
+    frame_collapse_since: u8,
     // The held count the last release_held_frames left. Keyed on the count
     // alone: a count that returns to this value with other frames held is
     // not retried until an arrival or promotion moves it.
-    frame_release_seen: usize,
+    frame_release_seen: u32,
     // Device frames that left ntcp: read out by try_read_frames, handed to
     // another member.
     #[cfg(debug_assertions)]
@@ -1186,7 +1190,9 @@ impl<P: PacketIo> Network<P> {
             frame_threshold,
             frame_target,
             frame_slack: if frame_threshold.is_some() { 0 } else { usize::MAX },
-            frame_release_seen: usize::MAX,
+            frame_collapse_left: 0,
+            frame_collapse_since: 0,
+            frame_release_seen: u32::MAX,
             #[cfg(debug_assertions)]
             frames_handed_out: 0,
             fast_path,

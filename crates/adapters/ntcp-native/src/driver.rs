@@ -2754,9 +2754,10 @@ impl<P: PacketIo> Network<P> {
         } else if self.frame_slack != 0 {
             self.frame_slack -= 1;
         } else if let Some(mut out) = self.io.rx_frames_outstanding() {
-            if out > threshold {
+            if out > threshold && self.collapse_due(out) {
                 self.collapse_held_frames(out - self.frame_target);
                 out = self.io.rx_frames_outstanding().unwrap_or(0);
+                (self.frame_collapse_left, self.frame_collapse_since) = (out as u32, 0);
             }
             self.frame_slack = threshold.saturating_sub(out);
             if out > threshold {
@@ -2765,6 +2766,13 @@ impl<P: PacketIo> Network<P> {
             }
         }
         true
+    }
+
+    /// A collapse walks over all connections. After one that freed too few of the `held` frames the next is worth it
+    /// if more are held by now, or after a burst: there may be room to copy by then, or others may be held.
+    fn collapse_due(&mut self, held: usize) -> bool {
+        self.frame_collapse_since += 1;
+        held > self.frame_collapse_left as usize || usize::from(self.frame_collapse_since) > RX_BURST_MAX
     }
 
     // Copies held device frames to the heap until `goal` are released: the
@@ -2794,14 +2802,14 @@ impl<P: PacketIo> Network<P> {
             self.frame_slack = usize::MAX;
             return;
         };
-        if out > threshold && out != self.frame_release_seen {
+        if out > threshold && out as u32 != self.frame_release_seen {
             self.collapse_held_frames(out - self.frame_target);
             out = self.io.rx_frames_outstanding().unwrap_or(0);
             if out > threshold {
                 self.endpoint.prune_device_frames(out - threshold);
                 out = self.io.rx_frames_outstanding().unwrap_or(0);
             }
-            self.frame_release_seen = out;
+            self.frame_release_seen = out as u32;
         }
         self.frame_slack = threshold.saturating_sub(out);
     }

@@ -41,8 +41,8 @@ fn card<T>(call: impl FnOnce() -> T) -> T {
     result
 }
 
-// The most buffers of the card that ntcp had at once.
-thread_local! { static OUT: Cell<usize> = const { Cell::new(0) }; }
+// The most buffers of the card that ntcp had at once, and how often it asked how many it has.
+thread_local! { static OUT: Cell<usize> = const { Cell::new(0) }; static ASKED: Cell<usize> = const { Cell::new(0) }; }
 
 /// A card with buffers of `size` octets, which come back when their frames go. Unless it is `told`, nobody knows how many
 /// it has.
@@ -71,7 +71,7 @@ impl<P: PacketIo> PacketIo for Card<P> {
     }
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> { card(|| self.io.transmit(packet)) }
     fn rx_frame_budget(&self) -> Option<usize> { self.told.then_some(HELD + 4) }
-    fn rx_frames_outstanding(&self) -> Option<usize> { self.told.then(|| self.out.load(Relaxed)) }
+    fn rx_frames_outstanding(&self) -> Option<usize> { ASKED.set(ASKED.get() + 1); self.told.then(|| self.out.load(Relaxed)) }
     fn rx_frame_truesize(&self) -> Option<u32> { Some(self.size as u32) }
     fn fast_path_burst_supported(&self) -> bool { self.io.fast_path_burst_supported() }
     fn rx_next_batch_hint(&mut self, max: usize) -> Option<usize> { self.io.rx_next_batch_hint(max) }
@@ -150,7 +150,8 @@ impl<P: PacketIo> Ends<P> {
 /// many there are. They were offered a window for them before the server's program wrote until there is room for none of
 /// them, for a few, or for all. In order and behind a hole; in a burst IPv6 and what lies behind a hole go to the stack in
 /// runs, but alone if the server marks what it sends with a DSCP. The card never waits for more than one buffer of the frames that come then, but for those that the fast path
-/// keeps unread until the end of the burst.
+/// keeps unread until the end of the burst. The program holds the buffers, so walking over the connections to free some is
+/// in vain, and isn't done for each frame: ntcp looks how many are held once for a frame, and once more after a walk.
 #[test]
 fn a_frame_that_is_not_kept_is_copied_only_within_the_limit() {
     fn run<P: PacketIo>(name: &str, told: bool, mtu: usize, rooms: &[usize], wire: impl Fn(Queue, Queue) -> P) {
@@ -173,9 +174,13 @@ fn a_frame_that_is_not_kept_is_copied_only_within_the_limit() {
                     let free = left(&h).saturating_sub(h.server.buffer_reserve_bytes() + room);
                     if free == 0 || [idle.1, busy.1].iter().all(|&s| write_all(&mut h.server, s, &pattern(free.min(16_384))) == 0) { break; }
                 }
-                let (left, now, held, server) = (left(&h), h.now, h.server.stack_counters().rx_frames_held, &mut h.server);
+                let (left, now, held) = (left(&h), h.now, h.server.stack_counters().rx_frames_held);
                 OUT.set(0);
-                let copied = taken(|| { let _report = server.drive(now, WorkBudget::new(64, 0, 64, 64)).unwrap(); });
+                let before = h.server.stack_counters().rx_frames_copied;
+                ASKED.set(0);
+                let copied = taken(|| { let _report = h.server.drive(now, WorkBudget::new(64, 0, 64, 64)).unwrap(); });
+                let (asked, frames) = (ASKED.get(), h.server.stack_counters().rx_frames_copied - before);
+                assert!(!told || asked as u64 <= frames + 4, "{case}: asked {asked} times for {frames} frames");
                 assert!(copied <= left, "{case}: {copied} octets allocated with {left} left below the limit");
                 assert!(!told || h.server.stack_counters().rx_frames_held <= held + 1, "{case}");
                 assert!(!told || !(v6 || hole) || OUT.get() <= held + 1, "{case}: at most {} with {held} held", OUT.get());
@@ -196,6 +201,30 @@ fn a_frame_that_is_not_kept_is_copied_only_within_the_limit() {
     run("one frame at a time", true, 1_500, &[0], single);
     run("a burst", true, 9_000, &[0], |a, b| BurstWire::new(a, b, 9_000));
     run("one frame at a time", true, 9_000, &[0, 400_000], |a, b| Wire::ethernet(a, b).with_max_packet_len(9_014));
+}
+
+/// After a collapse that freed nothing, as the program had all the buffers, others get held in a queue. The next one frees
+/// them, and comes within a burst of frames. After that one it's the first frame over the mark again.
+#[test]
+fn a_collapse_in_vain_is_tried_again_after_a_burst() {
+    let card = |a, b| Card { io: Wire::ethernet(a, b), told: true, size: 1_844, out: Arc::default() };
+    let (mut h, [idle, busy], mut kept) = Ends::holding(None, (false, 0), 1_500, card);
+    let send = |h: &mut Ends<_>, c, count| for _ in 0..count { write_all(&mut h.client, c, &pattern(h.segment)); h.step(); };
+    let state = |h: &Ends<_>| { let c = h.server.stack_counters(); (c.rx_frames_held, c.rx_frames_collapsed) };
+    send(&mut h, busy.0, 1);
+    let (held, collapsed) = state(&h);
+    kept.truncate(10);
+    let free = held - state(&h).0;
+    assert!(held == 27 && free >= 10, "{held} held, {free} given back");
+    send(&mut h, idle.0, free);
+    assert_eq!(state(&h), (held, collapsed));
+    send(&mut h, idle.0, 65);
+    assert!(state(&h).1 >= collapsed + 9 && state(&h).0 < held, "{collapsed} collapsed, then {:?}", state(&h));
+    let (still, collapsed) = state(&h);
+    send(&mut h, idle.0, held - still);
+    assert_eq!(state(&h), (held, collapsed));
+    send(&mut h, idle.0, 1);
+    assert!(state(&h).1 > collapsed && state(&h).0 < held, "{collapsed} collapsed, then {:?}", state(&h));
 }
 
 /// Eight connections send 100,000 octets each way through a card with 16 buffers, with room for three segments beside what
