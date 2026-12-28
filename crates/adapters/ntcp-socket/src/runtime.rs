@@ -31,7 +31,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     time::Instant,
 };
-use timestamps::{ClockPair, Completion, TimestampState};
+use timestamps::{ClockPair, Completion, KeptPackets, TimestampState};
 
 /// The requests that may be on their way to the runtime, and those of one kind that may
 /// wait in it because their socket's output is reserved. See `Owner::wait_limit` for calls
@@ -662,6 +662,7 @@ struct Owner {
     reservation_timeout_us: u64,
     timestamp_cookie: u64,
     timestamp_total: usize,
+    kept_packets: KeptPackets,
     child_timestamps: HashMap<ConnectionId, crate::timestamping::Options>,
     rx_software_children: usize,
     pending: pending::Pending,
@@ -937,7 +938,7 @@ impl Owner {
             port_index: ports::PortIndex::new(), port_sockets: BTreeSet::new(),
             port_connections: HashMap::new(), ephemeral, ephemeral_ports: ports::RANGE,
             next_id: 1, detached: Vec::new(), detached_waiting: HashSet::new(), egress: None,
-            reservation_timeout_us: 1_000_000, timestamp_cookie: 1, timestamp_total: 0,
+            reservation_timeout_us: 1_000_000, timestamp_cookie: 1, timestamp_total: 0, kept_packets: KeptPackets::default(),
             child_timestamps: HashMap::new(), rx_software_children: 0, pending: Default::default(),
             child_timeouts: HashMap::new(), children_reclaimed: 0,
             connection_options: HashMap::new(), pending_dscp_rebinds: HashMap::new(), options_reclaimed: 0, backend_mark_nonzero: false,
@@ -1486,6 +1487,10 @@ impl Owner {
         result
     }
     fn events(&mut self) {
+        // First, because room that comes back wakes writers, which are among the events.
+        if self.kept_packets.unsettled() {
+            self.kept_packets.settle(&mut self.endpoint, ntcp::Taken::default());
+        }
         for _ in 0..BUDGET {
             let Some(event) = self.endpoint.next_event() else { break };
             let holder = match &event {

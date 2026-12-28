@@ -5,24 +5,51 @@ use ntcp::{
     TxTimestampClock as Clock, TxTimestampOutcome as Outcome, TxTimestampSource as Source,
     TxTimestampStage as Stage,
 };
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
 pub(super) const PHASES: usize = 128;
 const RECORD: usize = 256;
-const PACKET_HANDLE: usize = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Vec<u8>>();
+const PACKET_HANDLE: usize = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Packet>();
 pub(super) const RUNTIME_BYTES: usize = 32 * 1024 * 1024;
 
+/// What all packets kept for the error queue hold, for the limit of buffer memory.
+#[derive(Debug, Default)]
+pub(super) struct KeptPackets {
+    bytes: Arc<AtomicUsize>,
+    /// What the endpoint has been told of them. It hears in `events` of a packet that has gone.
+    charged: usize,
+}
+impl KeptPackets {
+    fn none(&self) -> PacketPayload {
+        PacketPayload(Some(Arc::new(Packet { bytes: Vec::new(), kept: self.bytes.clone() })))
+    }
+    pub(super) fn unsettled(&self) -> bool { self.bytes.load(Ordering::Relaxed) != self.charged }
+    pub(super) fn settle(&mut self, endpoint: &mut Endpoint, taken: ntcp::Taken) {
+        self.charged = self.bytes.load(Ordering::Relaxed);
+        endpoint.settle_embedding(taken, self.charged);
+    }
+}
+#[derive(Debug)]
+struct Packet { bytes: Vec<u8>, kept: Arc<AtomicUsize> }
+impl Drop for Packet {
+    fn drop(&mut self) { self.kept.fetch_sub(self.bytes.capacity(), Ordering::Relaxed); }
+}
+impl PartialEq for Packet {
+    fn eq(&self, other: &Self) -> bool { self.bytes == other.bytes }
+}
+impl Eq for Packet {}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct PacketPayload(Option<Arc<Vec<u8>>>);
+pub(super) struct PacketPayload(Option<Arc<Packet>>);
 impl PacketPayload {
     fn charge(&self) -> usize {
-        self.0.as_ref().map_or(0, |p| PACKET_HANDLE + p.capacity())
+        self.0.as_ref().map_or(0, |p| PACKET_HANDLE + p.bytes.capacity())
     }
 }
 impl std::ops::Deref for PacketPayload {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
+        self.0.as_deref().map_or(&[], |p| &p.bytes)
     }
 }
 
@@ -188,6 +215,18 @@ impl Owner {
         self.timestamp_total -= s.timestamp_charged;
         Some(s)
     }
+    /// The count of what kept packets hold, what the endpoint was told, and what the sockets hold, each packet once.
+    #[cfg(test)]
+    pub(super) fn recount_kept_packets(&self) -> (usize, usize, usize) {
+        let mut seen = HashMap::new();
+        for s in self.sockets.values() {
+            let completed = s.completions.iter().filter_map(|c| match c { Completion::Timestamp { payload, .. } => Some(payload), _ => None });
+            for p in s.timestamps.pending.iter().map(|p| &p.payload).chain(completed) {
+                if let Some(p) = &p.0 { seen.insert(Arc::as_ptr(p) as usize, p.bytes.capacity()); }
+            }
+        }
+        (self.kept_packets.bytes.load(Ordering::Relaxed), self.kept_packets.charged, seen.values().sum())
+    }
     #[cfg(test)]
     pub(super) fn recount_timestamp_charge(&mut self, id: u64) {
         let s = self.sockets.get_mut(&id).unwrap();
@@ -293,7 +332,7 @@ impl Owner {
             acknowledged: bits & TX_ACK != 0,
         };
         let phases = (bits & TX_RECORD).count_ones() as usize;
-        let payload = (phases != 0).then(|| PacketPayload(Some(Arc::new(Vec::new()))));
+        let payload = (phases != 0).then(|| self.kept_packets.none());
         if phases != 0 {
             self.endpoint.set_tx_timestamp_capacity(cid, PHASES).map_err(engine)?;
         }
@@ -355,9 +394,14 @@ impl Owner {
                         if let Some(pkt) = &retained {
                             p.payload = pkt.clone();
                         } else {
-                            let v = Arc::get_mut(p.payload.0.as_mut().unwrap()).unwrap();
-                            if v.try_reserve_exact(bytes.len()).is_err() { return false; }
-                            v.extend_from_slice(bytes);
+                            // Without room this timestamp is lost, as with a full SO_RCVBUF.
+                            let Some(taken) = self.endpoint.take(bytes.len()) else { return false };
+                            let packet = Arc::get_mut(p.payload.0.as_mut().unwrap()).unwrap();
+                            let reserved = packet.bytes.try_reserve_exact(bytes.len()).is_ok();
+                            packet.kept.fetch_add(packet.bytes.capacity(), Ordering::Relaxed);
+                            self.kept_packets.settle(&mut self.endpoint, taken);
+                            if !reserved { return false; }
+                            packet.bytes.extend_from_slice(bytes);
                             retained = Some(p.payload.clone());
                         }
                         true

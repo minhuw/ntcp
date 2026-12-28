@@ -88,6 +88,101 @@ fn timestamp_runtime_phases_partial_per_send_budget_and_errorqueue() {
     }
 }
 
+/// All phases of a send share its packet, which counts until the last of them has been read, or the socket closed.
+#[test]
+fn a_packet_kept_for_the_error_queue_counts_until_its_last_reference_goes() {
+    for close in [false, true] {
+        let (mut a, mut b, c, _, _) = pair();
+        timestamp_set(&mut a, c, ts::TX_SCHED | ts::TX_SOFTWARE | ts::TX_ACK | ts::SOFTWARE | ts::OPT_ID);
+        for _ in 0..8 { a.execute(c, Op::Write(vec![7; 1000])).unwrap(); ack_round(&mut a, &mut b); }
+        a.events();
+        let records = timestamp_records(&a, c); assert_eq!(records.len(), 24);
+        let mut kept: usize = records.iter().filter(|r| r.0 == 0).map(|r| r.4).sum(); assert!(kept >= 8 * 1040);
+        let others = a.endpoint.buffer_bytes() - kept;
+        if close { a.execute(c, Op::Close).unwrap(); a.events(); assert!(a.endpoint.buffer_bytes() <= others); continue; }
+        for (i, r) in records.iter().enumerate() {
+            let mut m: msghdr = unsafe { std::mem::zeroed() };
+            a.execute(c, Op::ErrorQueueTo(&mut m as *mut _ as usize)).unwrap(); a.events();
+            if i % 3 == 2 { kept -= r.4; }
+            assert_eq!(a.endpoint.buffer_bytes(), others + kept, "{i}");
+        }
+        assert_eq!(kept, 0);
+    }
+}
+
+/// Random sends, reads of the error queue, options, closes, and lack of room of both kinds. At each step the count is what
+/// the sockets hold, each packet once, and the endpoint knows it after `events`.
+#[test]
+fn kept_packets_are_counted_once_whatever_happens() {
+    let (mut kept_most, mut lost, mut closes, mut records) = (0, 0, 0, 0);
+    for seed in 1..=150u64 {
+        let mut x = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+        let mut random = move |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 24) as usize % n };
+        let (mut a, mut b, c, srv, l) = pair();
+        let base = ts::SOFTWARE | ts::OPT_ID;
+        let mut open = vec![(c, srv)];
+        timestamp_set(&mut a, c, ts::TX_SCHED | ts::TX_SOFTWARE | ts::TX_ACK | base);
+        let mut filled = 0;
+        for step in 0..120 {
+            if open.is_empty() || (open.len() < 4 && random(12) == 0) {
+                let c = new(&mut a, SOCK_NONBLOCK);
+                if a.execute(c, Op::Connect("10.73.0.3:16379".parse().unwrap())).unwrap_err() != EINPROGRESS { a.execute(c, Op::Close).unwrap(); continue; }
+                pump(&mut a, &mut b);
+                let Ok(accepted) = b.execute(l, Op::Accept(SOCK_NONBLOCK)) else { a.execute(c, Op::Close).unwrap(); continue };
+                let _ = a.execute(c, Op::Set(SOL_SOCKET, ts::OLD, (ts::TX_SCHED | ts::TX_ACK | base) as i32));
+                open.push((c, accepted.value as u64));
+            }
+            let i = random(open.len());
+            let (c, srv) = open[i];
+            match random(12) {
+                0..=4 => { let _ = a.execute(c, Op::Write(vec![7; 1 + random(4000)])); }
+                5 | 6 => { ack_round(&mut a, &mut b); while b.execute(srv, Op::Read(BYTES)).is_ok_and(|r| r.value > 0) {} }
+                7 => { for _ in 0..random(6) { let mut m: msghdr = unsafe { std::mem::zeroed() }; if a.execute(c, Op::ErrorQueueTo(&mut m as *mut _ as usize)).is_err() { break; } records += 1; } }
+                8 => { let f = [ts::TX_SCHED | ts::TX_SOFTWARE | ts::TX_ACK, ts::TX_ACK, 0, ts::TX_ACK | ts::OPT_TSONLY][random(4)]; let _ = a.execute(c, Op::Set(SOL_SOCKET, ts::OLD, (f | base) as i32)); }
+                9 => { a.sockets.get_mut(&c).unwrap().receive_capacity = [1, 3000, 60000][random(3)]; }
+                10 => { if filled == 0 { let room = a.endpoint.buffer_room(); let room = room - random(3000).min(room); let t = a.endpoint.take(room).unwrap(); a.endpoint.settle(t, 0, room); filled = room; lost += 1; } else { a.endpoint.settle(ntcp::Taken::default(), filled, 0); filled = 0; } }
+                _ => { if random(2) == 0 { let on = random(2) as i32; a.execute(c, Op::SetLinger(on, 0)).unwrap(); a.execute(c, Op::Close).unwrap(); let _ = b.execute(srv, Op::Close); open.swap_remove(i); closes += 1; } }
+            }
+            let (count, charged, held) = a.recount_kept_packets();
+            assert_eq!(count, held, "seed {seed} step {step}");
+            assert!(charged >= count, "seed {seed} step {step}: {charged} known, {count} held");
+            assert!(a.endpoint.buffer_bytes() <= a.defaults.max_buffer_bytes);
+            a.events();
+            let (count, charged, held) = a.recount_kept_packets();
+            assert_eq!((count, charged), (held, held), "seed {seed} step {step} after events");
+            kept_most = kept_most.max(held);
+        }
+        for (c, _) in open { a.execute(c, Op::Close).unwrap(); }
+        a.events();
+        assert_eq!(a.recount_kept_packets(), (0, 0, 0), "seed {seed}: all closed");
+    }
+    eprintln!("at most {kept_most} octets, {lost} times without room, {closes} closes, {records} records read");
+    assert!(kept_most > 0 && lost > 0 && closes > 0 && records > 0);
+}
+
+/// The program can't tell whether the limit or its own SO_RCVBUF left no room for the packet: no record, no
+/// EPOLLERR, and a read of the error queue answers at once. Later sends get theirs, with the right number.
+#[test]
+fn a_timestamp_lost_at_a_full_limit_is_lost_as_at_a_full_receive_buffer() {
+    for limit in [false, true] {
+        let (mut a, mut b, c, _, _) = pair();
+        timestamp_set(&mut a, c, ts::TX_SCHED | ts::TX_SOFTWARE | ts::TX_ACK | ts::SOFTWARE | ts::OPT_ID | ts::OPT_ID_TCP);
+        a.execute(c, Op::Write(b"lost".to_vec())).unwrap();
+        let (capacity, room) = (a.sockets[&c].receive_capacity, a.endpoint.buffer_room());
+        if limit { let all = a.endpoint.take(room).unwrap(); a.endpoint.settle(all, 0, room); } else { a.sockets.get_mut(&c).unwrap().receive_capacity = 1; }
+        ack_round(&mut a, &mut b); a.events();
+        let mut m: msghdr = unsafe { std::mem::zeroed() };
+        assert_eq!((timestamp_records(&a, c), a.execute(c, Op::Ready).unwrap().value & EPOLLERR), (vec![], 0), "{limit}");
+        assert_eq!(a.execute(c, Op::ErrorQueueTo(&mut m as *mut _ as usize)).unwrap_err(), EAGAIN, "{limit}");
+        assert_eq!(a.sockets[&c].timestamps.reserved(), 0, "{limit}");
+        if limit { a.endpoint.settle(ntcp::Taken::default(), room, 0); } else { a.sockets.get_mut(&c).unwrap().receive_capacity = capacity; }
+        a.execute(c, Op::Write(b"kept".to_vec())).unwrap(); ack_round(&mut a, &mut b); a.events();
+        let records = timestamp_records(&a, c);
+        assert!(records.len() == 3 && records.iter().all(|r| r.1 == 7 && r.4 >= 44), "{limit} {records:?}");
+        assert_ne!(a.execute(c, Op::Ready).unwrap().value & EPOLLERR, 0);
+    }
+}
+
 #[test]
 fn timestamp_runtime_hw_rx_tx_listener_epochs_tsonly_and_alloc_limits() {
     let (mut a, mut b, c, srv, _) = pair();

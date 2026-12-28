@@ -313,3 +313,100 @@ fn a_blocked_message_sleeps_beside_a_record_in_the_error_queue() {
         assert!(sleeps < 40, "{sleeps} sleeps in one call");
     }
 }
+
+const STAMPED: usize = 32;
+const SENDS: usize = 120;
+unsafe fn read_error_queue(fd: i32, out: &mut [u8]) -> isize {
+    let mut v = iovec { iov_base: out.as_mut_ptr().cast(), iov_len: out.len() };
+    let mut m: msghdr = unsafe { std::mem::zeroed() };
+    (m.msg_iov, m.msg_iovlen) = (&mut v, 1);
+    unsafe { recvmsg(fd, &mut m, MSG_ERRQUEUE) }
+}
+/// Each socket sends its share with a timestamp for every send, and all of it is acknowledged. Nobody reads the
+/// error queues. Answers the most that was allocated meanwhile.
+fn send_stamped(wire: &Wire, open: &mut [(i32, wire::Header)], flags: u32) -> usize {
+    for (fd, _) in &mut *open {
+        for (name, value) in [(SO_RCVBUF, 1 << 20), (timestamping::OLD, flags as i32)] {
+            assert_eq!(unsafe { setsockopt(*fd, SOL_SOCKET, name, (&raw const value).cast(), 4) }, 0);
+        }
+    }
+    forget_frames(wire);
+    let (idle, octets) = (held::now(), [7u8; SEGMENT]);
+    held::take_peak();
+    for (fd, h) in open {
+        let mut done = 0;
+        while done < SENDS {
+            let mut out = 0;
+            for turn in 0..10.min(SENDS - done) {
+                let n = unsafe { send(*fd, octets.as_ptr().cast(), SEGMENT, MSG_DONTWAIT) };
+                // At a full limit a socket with nothing on its way can still send.
+                assert!(n > 0 || (turn != 0 && errno() == EAGAIN), "{turn} {n} {}", errno());
+                if n < 0 { break; }
+                (out, done) = (out + n as usize, done + 1);
+            }
+            let end = h.acknowledgment.wrapping_add(out as u32);
+            while h.acknowledgment != end {
+                let ip = wire.capture_ip();
+                let (_, segment) = crate::test_support::parse_tcp(&ip);
+                if segment.header.source_port != h.destination_port || segment.header.sequence != h.acknowledgment { continue; }
+                h.acknowledgment = h.acknowledgment.wrapping_add(segment.payload.len() as u32);
+                if h.acknowledgment == end { wire.inject_peer_and_flush(*h, &[], &[]); } else { wire.inject_peer(*h, &[], &[]); }
+            }
+        }
+        forget_frames(wire);
+    }
+    held::take_peak() - idle
+}
+
+/// Each timed send keeps its packet until the program reads the error queue. They stop at the limit, and the
+/// timestamps of further sends are lost. A writer that found no room beside them goes on once they are read, or
+/// their sockets closed.
+#[test]
+fn packets_kept_for_the_error_queue_stay_below_the_limit_and_leave_it_to_a_writer() {
+    if !run_child("held_memory_tests::packets_kept_for_the_error_queue_stay_below_the_limit_and_leave_it_to_a_writer", "NTCP_HELD_STAMPS_CHILD") { return; }
+    const FULL: usize = 4 << 20;
+    const WRITTEN: usize = 200_000;
+    const { assert!(STAMPED * SENDS * SEGMENT > FULL + FULL / 4) };
+    let wire = start(FULL);
+    let stamps = timestamping::TX_ACK | timestamping::SOFTWARE | timestamping::OPT_ID;
+    // The peer's MSS is 1,460.
+    let mut open: Vec<_> = (0..3 * STAMPED + 2).map(|_| wire.connected_pair(&[2, 4, 5, 180])).collect();
+    let writers: Vec<_> = open.drain(..2).map(|(fd, _)| fd).collect();
+    // A closed socket is gone at once, with a reset.
+    let abort = linger { l_onoff: 1, l_linger: 0 };
+    for (fd, _) in &open { assert_eq!(unsafe { setsockopt(*fd, SOL_SOCKET, SO_LINGER, (&raw const abort).cast(), 8) }, 0); }
+    // The same records without their packets.
+    let records = send_stamped(&wire, &mut open[..STAMPED], stamps | timestamping::OPT_TSONLY);
+    for (fd, _) in open.drain(..STAMPED) { assert_eq!(unsafe { close(fd) }, 0); }
+    let mut out = [0; 2048];
+    for (close_them, writer) in [false, true].into_iter().zip(writers) {
+        let mut group: Vec<_> = open.drain(..STAMPED).collect();
+        let left = left(FULL, writer);
+        let packets = send_stamped(&wire, &mut group, stamps).saturating_sub(records);
+        assert!(packets <= left, "{packets} octets where the limit leaves {left}");
+        assert!(packets > FULL / 4, "the packets, {packets} octets, don't fill the limit");
+
+        let large = 4 * WRITTEN as i32;
+        assert_eq!(unsafe { setsockopt(writer, SOL_SOCKET, SO_SNDBUF, (&raw const large).cast(), 4) }, 0);
+        set_blocking(writer);
+        let sender = std::thread::spawn(move || unsafe { send(writer, vec![7u8; WRITTEN].as_ptr().cast(), WRITTEN, 0) });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!sender.is_finished(), "the limit wasn't full");
+        let mut read = 0;
+        for &(fd, _) in &group {
+            set_blocking(fd);
+            if close_them { assert_eq!(unsafe { close(fd) }, 0); continue; }
+            loop {
+                let n = unsafe { read_error_queue(fd, &mut out) };
+                // The queue never makes its reader wait, whether it has been read or never got a record.
+                if n < 0 { assert_eq!(errno(), EAGAIN); break; }
+                assert!(n > 40 && n <= 1500, "{n}");
+                read += 1;
+            }
+        }
+        assert_eq!(join(sender, "the writer"), WRITTEN as isize);
+        eprintln!("limit {FULL}: at most {packets} octets of packets, {read} of {} timestamps read", STAMPED * SENDS);
+        assert!(close_them || read > 0 && read < STAMPED * SENDS);
+        if !close_them { for (fd, _) in group { assert_eq!(unsafe { close(fd) }, 0); } }
+    }
+}
