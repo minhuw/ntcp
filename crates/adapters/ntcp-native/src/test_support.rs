@@ -664,6 +664,7 @@ pub(crate) struct TestIo {
     pub(crate) chunk_pool: Option<Arc<TestChunkPool>>,
     /// Chunks come from the heap, as with a backend that has none of its own.
     pub(crate) heap_chunks: bool,
+    pub(crate) chunk_source: Option<fn() -> Box<dyn TxChunkSource>>,
     pub(crate) reclaimable_chunks: Vec<TxChunk>,
     pub(crate) device_chunks: Vec<DeviceChunk>,
     /// How many of `device_chunks` lie before the last mark, and the packets since then.
@@ -698,6 +699,7 @@ impl TestIo {
             in_place_max_inline: None,
             chunk_pool: None,
             heap_chunks: false,
+            chunk_source: None,
             reclaimable_chunks: Vec::new(),
             device_chunks: Vec::new(),
             marked: (0, 0),
@@ -794,6 +796,7 @@ impl PacketIo for TestIo {
     fn tx_completion(&self) -> TxCompletion { self.tx_completion }
     fn tcp_segmentation_capabilities(&self) -> Option<TcpSegmentationCapabilities> { self.tso }
     fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
+        if let Some(source) = self.chunk_source { return source(); }
         if self.heap_chunks { return Box::new(ntcp_io::HeapChunkSource::default()); }
         let pool = self.chunk_pool.clone().unwrap_or_else(|| TestChunkPool::new(65_536, usize::MAX));
         Box::new(TestChunkSource(pool))

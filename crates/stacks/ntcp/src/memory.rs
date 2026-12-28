@@ -2,7 +2,7 @@ use crate::Instant;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     fmt,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,7 +97,11 @@ struct Group {
     pressure_ticks: AtomicU64,
     returns: AtomicU64,
     owners: Box<[Owner]>,
+    // Only a bare endpoint dropped without handing its source to an adapter leaves chunks here.
+    left: AtomicPtr<Left>,
 }
+
+struct Left(Vec<(Box<dyn ntcp_buffer::TxChunkSource>, usize)>);
 
 struct Owner {
     state: AtomicU8,
@@ -147,6 +151,7 @@ impl SharedBufferMemory {
                 pressure_ticks: AtomicU64::new(0),
                 returns: AtomicU64::new(0),
                 owners: list.into_boxed_slice(),
+                left: AtomicPtr::new(core::ptr::null_mut()),
             }),
         })
     }
@@ -201,7 +206,52 @@ impl SharedBufferMemory {
     }
 }
 
+impl Drop for Group {
+    fn drop(&mut self) {
+        drop(self.take_left());
+    }
+}
+
 impl Group {
+    // Transfer the entire list to one collector. Source callbacks run outside any lock.
+    fn take_left(&self) -> Option<Box<Left>> {
+        let ptr = self.left.swap(core::ptr::null_mut(), Ordering::Acquire);
+        // SAFETY: put_left publishes an owned box. Only the swap that removes it can
+        // access it again, and TxChunkSource is Send.
+        (!ptr.is_null()).then(|| unsafe { Box::from_raw(ptr) })
+    }
+
+    fn put_left(&self, mut left: Box<Left>) {
+        loop {
+            let ptr = Box::into_raw(left);
+            if self.left.compare_exchange(core::ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed).is_ok() {
+                return;
+            }
+            // SAFETY: on failure the box was never published. Merge any other departures.
+            left = unsafe { Box::from_raw(ptr) };
+            if let Some(mut more) = self.take_left() { left.0.append(&mut more.0); }
+        }
+    }
+
+    fn collect_left(&self) {
+        if self.left.load(Ordering::Relaxed).is_null() { return; }
+        let Some(mut left) = self.take_left() else { return };
+        let mut back = 0;
+        left.0.retain_mut(|(source, held)| {
+            let bytes = source.take_returned();
+            back += bytes;
+            *held -= bytes;
+            if *held == 0 { back += source.kept_bytes(); }
+            *held != 0
+        });
+        if !left.0.is_empty() { self.put_left(left); }
+        // Every source whose allowance goes back has been dropped by now.
+        if back != 0 {
+            self.allocated.fetch_sub(back, Ordering::Release);
+            self.returned();
+        }
+    }
+
     fn returned(&self) {
         self.returns.fetch_add(1, Ordering::SeqCst);
     }
@@ -377,6 +427,7 @@ impl Budget {
         if self.share.is_some() || !group.owners.get(owner).is_some_and(Owner::take) {
             return Err(crate::Error::InvalidArgument);
         }
+        group.collect_left();
         // A sole owner has the whole limit, unless the device of the one before it still holds chunks.
         let owns_share = group.owners.len() > 1 || group.allocated.load(Ordering::Relaxed) != 0;
         let held = if owns_share { self.allocated().checked_add(self.reserved) } else { Some(self.charged) };
@@ -841,10 +892,10 @@ impl Budget {
 
     #[inline]
     pub(crate) fn poll_returns(&mut self) -> bool {
+        let Some(s) = &self.share else { return false };
+        s.group.collect_left();
         self.look();
-        let Some(s) = &mut self.share else {
-            return false;
-        };
+        let s = self.share.as_mut().unwrap();
         let returns = s.group.returns.load(Ordering::SeqCst);
         if returns == s.seen {
             return false;
@@ -925,6 +976,17 @@ pub struct LeavingShare {
     pub(crate) fixed: usize,
     pub(crate) now: Instant,
     pub(crate) chunks: Option<(Box<dyn ntcp_buffer::TxChunkSource>, usize)>,
+}
+
+impl Drop for LeavingShare {
+    fn drop(&mut self) {
+        let Some(share) = &self.budget.share else { return };
+        // Without an adapter to collect later completions, the next join or poll does it.
+        let group = share.group.clone();
+        if let Some(chunks) = self.leave() {
+            group.put_left(Box::new(Left(alloc::vec![chunks])));
+        }
+    }
 }
 
 impl LeavingShare {
@@ -1050,7 +1112,7 @@ mod tests {
         let memory = AlignedRegion::allocate(SIZE, HugepagePolicy::RegularOnly).unwrap();
         let slab = TxChunkSlab::from_memory(memory, 1, SIZE, &VTABLE).unwrap();
         let high = 4 * SIZE;
-        for owners in [1, 2] {
+        for (owners, handoff) in [(1, false), (2, false), (1, true), (2, true)] {
             let group = SharedBufferMemory::new(owners, BufferMemory::resolve(high, None, None), high * 2).unwrap();
             let mut ep = crate::test_support::make_endpoint(Default::default(), 1, 0);
             ep.share_buffer_memory(&group, 0).unwrap();
@@ -1060,6 +1122,17 @@ mod tests {
             chunk.append(&[1]);
             let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
             assert!(pool.open_tail(chunk));
+            if !handoff {
+                drop(ep);
+                assert_eq!(group.buffer_bytes(), 2 * SIZE);
+                let mut next = crate::test_support::make_endpoint(Default::default(), 2, 0);
+                next.share_buffer_memory(&group, 0).unwrap();
+                assert_eq!(next.buffer_room(), high - 2 * SIZE);
+                drop(dma);
+                assert!(next.poll_shared_memory());
+                assert_eq!((next.buffer_room(), group.buffer_bytes()), (high, 0));
+                continue;
+            }
             ep.free_buffers();
             let mut leaving = ep.take_buffer_share().unwrap();
             drop(ep);

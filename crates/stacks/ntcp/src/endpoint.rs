@@ -2077,16 +2077,16 @@ pub struct Endpoint {
     pub(crate) fast_path_rx_frame_truesize: u32,
     pub(crate) fast_path_pipe_delay: u32,
     pub(crate) fast_path_diag: crate::fast_path::FastPathEndpointDiag,
+    // Last to drop. Clearing a reservation releases its chunks but keeps its storage, and the
+    // Fast Open credentials and other charged fields also have to go before the share does.
+    leaving: Option<crate::LeavingShare>,
 }
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.free_buffers();
         debug_assert_eq!(self.tx_pool.live(), 0, "Endpoint dropped with live TxPool ChunkRefs");
-        if self.budget.in_group() {
-            self.tx_pool.take_held();
-            self.budget.leave_group_but(self.now, self.fixed_bytes, 0);
-        }
+        self.leaving = self.take_buffer_share();
     }
 }
 
@@ -2390,6 +2390,7 @@ impl Endpoint {
             fast_path_min_rto,
             fast_path_rx_frame_truesize: 0,
             fast_path_diag: crate::fast_path::FastPathEndpointDiag::default(),
+            leaving: None,
             free,
             listeners,
             listener_generations,

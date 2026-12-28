@@ -440,46 +440,133 @@ fn the_advance_is_for_everybody_together() {
     assert!(used <= needed + allowed, "{used} taken, {needed} needed and {allowed} allowed in advance");
 }
 
+#[test]
+fn the_advance_leaves_room_for_members_with_different_stores() {
+    let io = |m| {
+        let mut io = port();
+        io.heap_chunks = m == 0;
+        io.burst_supported = m == 0;
+        io
+    };
+    let stores = [0, 1].map(|m| config(m).fixed_stores(&io(m)).unwrap());
+    assert!(stores[0] > stores[1]);
+    let fixed = INBOXES + stores.iter().sum::<usize>();
+    let need = INBOXES + [0, 1].map(|m| config(m).buffer_budget(16, &io(m)).unwrap()).iter().sum::<usize>();
+    let high = need + (need - fixed).div_ceil(7);
+    let limits = SharedFlowLimits::new(2, 64, 2_048, 64, BufferMemory { low: high - 2, pressure: high - 1, high });
+    let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
+    for order in [[0, 1], [1, 0]] {
+        let mut pair = order.map(|m| Network::with_shared_flows(config(m), io(m), [m; 32], 0, None, &flows, m.into()).unwrap());
+        for network in &mut pair {
+            assert_eq!(open(network, 16), 16);
+            network.assert_charge_balanced();
+        }
+        let ahead = pair.iter().map(|n| n.buffer_share() - n.endpoint.buffer_bytes() - n.buffer_reserve_bytes()).sum::<usize>();
+        assert!(ahead <= (high - fixed) / 8);
+        drop(pair);
+        assert_eq!(flows.buffer_memory().buffer_bytes(), INBOXES);
+    }
+}
+
 /// Refuse the receive buffer or the completed datagram just after it. Even on the way out, the group
-/// cannot spend the room of the datagrams that this member has yet to free.
+/// cannot spend the room of any store that this member has yet to free.
 #[test]
 fn a_failed_member_keeps_its_room_until_the_last_datagram_is_freed() {
+    for warm in [false, true] { check_failed_member(warm); }
+}
+
+fn check_failed_member(warm: bool) {
+    use ntcp_io::TxChunkSource;
     use std::cell::Cell;
     thread_local! {
         static GROUP: Cell<Option<ntcp::SharedBufferMemory>> = const { Cell::new(None) };
         static RX: Cell<bool> = const { Cell::new(false) };
         static TARGET: Cell<usize> = const { Cell::new(0) };
-        static FREED: Cell<usize> = const { Cell::new(0) };
+        static SLOTS: Cell<usize> = const { Cell::new(0) };
+        static FREED: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
         static LEAST: Cell<usize> = const { Cell::new(usize::MAX) };
     }
-    let high = INBOXES + config(0).buffer_budget(0, &port()).unwrap();
+    // Identify the reservation array by its allocation in the same production constructor.
+    let count = config(0).tcp.max_connections + 1;
+    let mut ep = Endpoint::new(EndpointConfig { max_buffer_bytes: 1 << 20, ..config(0).tcp }, [0; 32], 0, |_| true).unwrap();
+    refuse::during(|bytes| { SLOTS.set(SLOTS.get().max(bytes)); false }, || {
+        ep.enable_output_reservations_with_capacity(count).unwrap();
+    });
+    assert!(SLOTS.get() > count * 64);
+    drop(ep);
+    let make_port = || {
+        let mut io = port();
+        if !warm { return io; }
+        io.chunk_source = Some(|| {
+            let mut source = ntcp_io::HeapChunkSource::default();
+            drop(source.allocate().unwrap());
+            Box::new(source)
+        });
+        io
+    };
+    let high = INBOXES + config(0).buffer_budget(0, &make_port()).unwrap();
     let flows = group(2, high).unwrap();
+    let build = || Network::with_shared_flows(config(0), make_port(), [0; 32], 0, None, &flows, 0);
     let least = [config::RECEIVE_BYTES, 1_500].map(|target| {
         GROUP.set(Some(flows.buffer_memory().clone()));
         RX.set(false);
         TARGET.set(target);
-        FREED.set(0);
+        FREED.set([0; 5]);
         LEAST.set(usize::MAX);
         let mut error = None;
         let refused = refuse::watch_frees(|bytes| {
-            if bytes != 1_500 || !RX.get() { return; }
+            if !RX.get() { return; }
+            let stores = [1_500, SLOTS.get(), CHUNK, FAST_PATH_RETX_SLOTS * FAST_PATH_RETX_SLOT_BYTES, config::RECEIVE_BYTES];
+            let Some(i) = stores.iter().position(|&size| size == bytes) else { return };
             if let Some(memory) = GROUP.take() {
                 LEAST.set(LEAST.get().min(memory.buffer_bytes()));
-                FREED.set(FREED.get() + 1);
+                FREED.update(|mut freed| { freed[i] += 1; freed });
                 GROUP.set(Some(memory));
             }
         }, || refuse::during(|bytes| {
             if bytes == config::RECEIVE_BYTES { RX.set(true); }
             RX.get() && bytes == TARGET.get()
-        }, || error = join(&flows, 0).err()));
+        }, || error = build().err()));
         GROUP.take();
         assert!(matches!(error, Some(Error::Capacity)), "{error:?}");
         assert_eq!((refused, flows.buffer_memory().buffer_bytes()), (1, INBOXES));
-        assert!(FREED.get() >= config(0).tcp.max_connections + 1);
+        let [datagrams, slots, cached, fast, rx] = FREED.get();
+        assert!(datagrams >= count && slots >= 1 && cached >= usize::from(warm) && fast >= 1, "{:?}", FREED.get());
+        assert_eq!(rx, usize::from(target == 1_500));
+        drop(build().unwrap());
+        assert_eq!(flows.buffer_memory().buffer_bytes(), INBOXES);
         LEAST.get()
     });
     assert_eq!(least, [high; 2]);
-    drop(join(&flows, 0).unwrap());
+}
+
+#[test]
+fn a_dropped_endpoint_frees_its_credentials_and_shared_reservations_before_leaving() {
+    use std::cell::Cell;
+    thread_local! {
+        static GROUP: Cell<Option<ntcp::SharedBufferMemory>> = const { Cell::new(None) };
+        static LEAST: Cell<[usize; 2]> = const { Cell::new([usize::MAX; 2]) };
+    }
+    const PARTS: usize = 37;
+    let mut ep = Endpoint::new(Default::default(), [1; 32], 0, |_| true).unwrap();
+    ep.try_set_fast_open_hmac_key([2; 32]).unwrap();
+    assert_eq!(ep.fast_open_key_registry_usage(), (2, Endpoint::FAST_OPEN_KEY_BYTES));
+    ep.enable_output_reservations_with_capacity(2).unwrap();
+    ep.enable_shared_output(PARTS).unwrap();
+    let held = ep.buffer_bytes();
+    let group = ntcp::SharedBufferMemory::new(2, BufferMemory { low: 1, pressure: 2, high: held }, 0).unwrap();
+    ep.share_buffer_memory(&group, 0).unwrap();
+    GROUP.set(Some(group.clone()));
+    refuse::watch_frees(|bytes| {
+        let stores = [Endpoint::FAST_OPEN_KEY_BYTES, PARTS * size_of::<ntcp::Payload>()];
+        let Some(i) = stores.iter().position(|&size| size == bytes) else { return };
+        if let Some(memory) = GROUP.take() {
+            LEAST.update(|mut least| { least[i] = least[i].min(memory.buffer_bytes()); least });
+            GROUP.set(Some(memory));
+        }
+    }, || drop(ep));
+    GROUP.take();
+    assert_eq!((LEAST.get(), group.buffer_bytes()), ([held; 2], 0));
 }
 
 // Run another member between taking the share and counting the stores, or just before the last allocations.
