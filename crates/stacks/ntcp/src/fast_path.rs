@@ -3365,6 +3365,7 @@ impl Endpoint {
             Ok(charge) => {
                 let (old, new) = charge.unwrap_or_default();
                 self.settle(taken, old + charged, new);
+                self.slots[idx].as_mut().unwrap().connection.reserve_used |= self.over_ordinary();
             }
             Err(_) => self.settle(taken, 0, 0),
         }
@@ -3446,6 +3447,7 @@ impl Endpoint {
         let (count, charge) = self.slots[slot as usize].as_mut().unwrap().connection.fast_path_read_unread(out);
         self.fast_path_renew_receive_view(slot as usize);
         if let Some((old, new)) = charge { self.recharge(old, new); }
+        self.settle_reserve(slot as usize);
         count
     }
 
@@ -3457,6 +3459,7 @@ impl Endpoint {
         let (frames, count, charge) = self.slots[slot as usize].as_mut().unwrap().connection.fast_path_read_unread_frames(out);
         self.fast_path_renew_receive_view(slot as usize);
         if let Some((old, new)) = charge { self.recharge(old, new); }
+        self.settle_reserve(slot as usize);
         (frames, count)
     }
 

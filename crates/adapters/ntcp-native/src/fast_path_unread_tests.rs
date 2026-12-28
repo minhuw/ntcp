@@ -2912,3 +2912,68 @@ fn bursts_read_whole_before_the_next_drive_leave_no_promise_behind() {
         assert!(h.server.endpoint.buffer_bytes() <= h.server.config.tcp.max_buffer_bytes);
     }
 }
+
+/// 64 connections at the least limit for them and three segments. After random traffic all is read and acknowledged,
+/// and one closes. The next SYN gets its place, although none of the others has closed.
+#[test]
+fn a_connection_that_closes_makes_room_for_another_after_random_traffic() {
+    const N: usize = 64;
+    let data = make_pattern(1 << 20, 13, 7);
+    let build = |limit: usize| FastPathHarness::builder().port(9_470).connect(false).server_rx_truesize(FRAME)
+        .build_with(|cfg| cfg.tcp.max_connections = N + 8, |cfg| {
+            (cfg.tcp.max_connections, cfg.tcp.connection.nagle, cfg.tcp.max_buffer_bytes) = (N + 8, false, limit);
+        });
+    let limit = { let h = build(8 << 20); h.server.config.buffer_budget(N, &h.server.io).unwrap() + 3 * EACH };
+    let step = |h: &mut FastPathHarness, us| {
+        h.step(us);
+        drain_all_events(&mut h.client);
+        drain_all_events(&mut h.server);
+    };
+    let open = |h: &mut FastPathHarness| {
+        let c = h.client.connect(h.peer_addr).unwrap();
+        for _ in 0..2_000 {
+            step(h, 10_000);
+            if let Ok(s) = h.server.accept(h.listener) { return (c, s); }
+        }
+        panic!("not open after 20 s: {} octets of {limit}, {} set aside", h.server.endpoint.buffer_bytes(), h.server.buffer_reserve_bytes());
+    };
+    for seed in 1..=4u64 {
+        let mut h = build(limit);
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut random = move |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 33) as usize % n };
+        let pairs: Vec<_> = (0..N).map(|_| open(&mut h)).collect();
+        // What each end has sent and read.
+        let mut octets = vec![[[0usize; 2]; 2]; N];
+        let read = |h: &mut FastPathHarness, k: usize, octets: &mut Vec<[[usize; 2]; 2]>, most: usize| {
+            let mut out = vec![0; most];
+            octets[k][0][1] += h.client.try_read_len(pairs[k].0, &mut out).unwrap_or(0);
+            octets[k][1][1] += h.server.try_read_len(pairs[k].1, &mut out).unwrap_or(0);
+        };
+        for _ in 0..300 {
+            for _ in 0..1 + random(24) {
+                let most = [200, 1_448, 6_000][random(3)];
+                let (k, len) = (random(N), 1 + random(most));
+                match random(4) {
+                    0 => octets[k][0][0] += h.client.try_write(pairs[k].0, &data[..len], WriteOptions::default()).map_or(0, |w| w.accepted),
+                    1 => octets[k][1][0] += h.server.try_write(pairs[k].1, &data[..len], WriteOptions::default()).map_or(0, |w| w.accepted),
+                    _ => read(&mut h, k, &mut octets, 1 + len),
+                }
+            }
+            let us = [50, 1_000, 5_000][random(3)];
+            step(&mut h, us);
+        }
+        let mut steps = 0;
+        while octets.iter().any(|[c, s]| c[0] != s[1] || s[0] != c[1]) {
+            step(&mut h, 10_000);
+            for k in 0..N { read(&mut h, k, &mut octets, 1 << 16); }
+            steps += 1;
+            assert!(steps < 12_000, "seed {seed}: not all arrived after two minutes");
+        }
+        for _ in 0..200 { step(&mut h, 10_000); }
+        let (c, s) = pairs[0];
+        h.client.close(c).unwrap();
+        h.server.close(s).unwrap();
+        for _ in 0..200 { step(&mut h, 10_000); }
+        open(&mut h);
+    }
+}

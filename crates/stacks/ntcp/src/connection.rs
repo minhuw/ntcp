@@ -1760,6 +1760,8 @@ pub(crate) struct Connection {
     pub(crate) receive_memory_low: bool,
     /// Whether the limit has room for one segment if the ordinary budget, `receive_room`, has none.
     pub(crate) receive_first_fits: bool,
+    /// A segment was sent or taken in from the reserve ([`Self::give_back_reserve`]).
+    pub(crate) reserve_used: bool,
     // Keep these 20 output/TX/read flags contiguous for single unaligned word loads in
     // output_idle, selects_stream, stream_output_only, commit_single_pushed_tail,
     // submit_immediate_stream_in, and consume_stream/consume_frames_stream.
@@ -2261,7 +2263,7 @@ impl Connection {
             slow_path: true, refresh_work: false, send_purge_pending: false,
             large_send_ring: false, large_ledgers, send_backpressured: false,
             send_memory_waiting: false, send_tuned, send_expand_pending: false, receive_tuned,
-            memory_pressure: false, receive_memory_low: true, receive_first_fits: true, syn_pending: true,
+            memory_pressure: false, receive_memory_low: true, receive_first_fits: true, reserve_used: false, syn_pending: true,
             challenge_ack_pending: false, retx_pending: false, probe_pending: false,
             keepalive_pending: false, tlp_pending: false, empty_ack_pending: false, ack_pending: false,
             ack_engine_initialized: false, ack_interactive: false, ack_nomem: false,
@@ -8765,8 +8767,8 @@ impl Connection {
         debug_assert!(self.refresh_work || self.cold.send_ptb_charged as usize == self.send.ptb_charge());
         self.refresh_work
             || self.send.entries_storage_bytes() != self.send_entries_charged
-            || (self.large_send_ring | self.large_ledgers)
-                && (self.send_ring_reclaimable() || self.ledgers_reclaimable())
+            || (self.large_send_ring | self.large_ledgers | self.reserve_used)
+                && (self.send_ring_reclaimable() || self.ledgers_reclaimable() || self.reserve_reclaimable())
             || self.receive_spare_reclaimable()
     }
 
@@ -16649,9 +16651,44 @@ impl Connection {
                 self.accepted_metadata = false;
                 true
             } else {
+                self.reserve_used = true;
                 false
             }
         }
+    }
+
+    /// Whether all is read and acknowledged of a connection that used its reserve.
+    pub(crate) fn reserve_reclaimable(&self) -> bool {
+        self.reserve_used
+            && !self.receive.has_held_frames()
+            && self.first_segment()
+            && self.rack.len() == 0
+            && self.scoreboard.is_empty()
+    }
+
+    /// If the count is still `over` the ordinary room then, the connection goes back to what it was opened with. Its
+    /// lists and its credit would otherwise stay in the reserve, and when a connection closes there would be no room
+    /// for the next.
+    #[cold]
+    pub(crate) fn give_back_reserve(&mut self, over: bool) -> Option<(usize, usize)> {
+        debug_assert!(self.reserve_reclaimable());
+        self.reserve_used = false;
+        if !over { return None; }
+        let old = self.buffer_charge();
+        self.reclaim_ledgers();
+        self.reclaim_send_ring();
+        if self.receive.spare() { self.reclaim_receive_spare(); }
+        let storage = self.receive.storage();
+        (self.receive_settled_storage, self.receive_charged) = (storage, storage);
+        self.keep_open_charge(old);
+        Some((old, self.buffer_charge()))
+    }
+
+    /// A connection that had `old` octets keeps as many as it was opened with, now as credit, so that closing it
+    /// makes room for another.
+    pub(crate) fn keep_open_charge(&mut self, old: usize) {
+        let open = Self::open_bytes(self.mss).unwrap_or(0).min(old);
+        self.receive_charged += open.saturating_sub(self.buffer_charge());
     }
 
     #[cold]

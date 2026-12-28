@@ -73,7 +73,8 @@ impl NetworkConfig {
     /// Minimum `tcp.max_buffer_bytes` required to open `connections` connections on `io`,
     /// covering output reservations, per-connection open charges, first-segment reserves,
     /// and ICMP queue slots. A group that shares its memory sets no reserves aside yet, so there they
-    /// are room for everybody.
+    /// are room for everybody. When one of them has closed another can open, once the others have
+    /// nothing unread or unacknowledged.
     pub fn buffer_budget(&self, connections: usize, io: &impl PacketIo) -> Option<usize> {
         let reservations = self.tcp.max_connections.checked_add(1)?;
         let reserve = if connections == 0 {

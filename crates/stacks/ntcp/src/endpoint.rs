@@ -406,6 +406,7 @@ impl WriteSlot<'_> {
         let (mut approved, refused) = c.grow_send_prefix_in(self.pool, accepted, kind, available);
         if approved == 0 {
             approved = c.grow_one_segment(self.pool, accepted, kind, available, reserve_room);
+            c.reserve_used |= approved != 0;
         }
         if approved < accepted { c.throttle_send(kind, accepted - approved); }
         // The chunks for what is approved come with the copy. A group is charged for them afterwards.
@@ -3735,6 +3736,19 @@ impl Endpoint {
             .saturating_sub(self.arena_table_reserve())
     }
 
+    /// Whether first segments have taken from the reserves.
+    pub(crate) fn over_ordinary(&self) -> bool { self.budget.allocated() > self.ordinary_high() }
+
+    /// Takes back what a connection has left of its reserve, once it needs nothing of that any more.
+    pub(crate) fn settle_reserve(&mut self, index: usize) {
+        let over = self.over_ordinary();
+        if let Some(slot) = self.slots[index].as_mut().filter(|slot| slot.connection.reserve_reclaimable())
+            && let Some((old, new)) = slot.connection.give_back_reserve(over)
+        {
+            self.recharge(old, new);
+        }
+    }
+
     /// Up to where a charge may go: below the reserves, or for a connection's `first` segment, and for one
     /// chunk to collapse into, up to the limit. A group doesn't bound first segments yet.
     #[inline]
@@ -5782,6 +5796,7 @@ impl Endpoint {
         {
             self.recharge(old, new);
         }
+        self.settle_reserve(index);
         if self.slots[index]
             .as_ref()
             .is_some_and(|s| s.connection.ledgers_reclaimable() || s.connection.send_ring_reclaimable())
@@ -5794,6 +5809,7 @@ impl Endpoint {
             if c.send_ring_reclaimable() {
                 c.reclaim_send_ring();
             }
+            c.keep_open_charge(old);
             let new = c.buffer_charge();
             self.recharge(old, new);
         }

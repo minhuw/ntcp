@@ -511,3 +511,61 @@ fn a_collapse_allocates_nothing_beyond_the_limit() {
         }
     }
 }
+
+/// At the least limit for eight connections each may send a segment and take one in, out of its reserve. What they hold
+/// once all of that is read and acknowledged leaves room for a ninth when one has closed. Its SYN was refused while
+/// they were busy, and comes again after its timeout.
+#[test]
+fn a_connection_that_closes_makes_room_for_another_after_traffic() {
+    const N: usize = 8;
+    for small in [false, true] {
+        let mut config = cfg(65_536, true);
+        config.max_connections = 2 * N;
+        let (mut a, mut b) = (crate::test_support::make_endpoint(config.clone(), 1, 0), crate::test_support::make_endpoint(config, 2, 0));
+        let (from, to) = (|port| crate::test_support::addr4(1, port), crate::test_support::addr4(2, 80));
+        let listener = b.listen(to, N).unwrap();
+        let exchange = |a: &mut Endpoint, b: &mut Endpoint, now| { crate::test_support::exchange_endpoints(a, b, now); b.assert_charge_balanced(0, false); };
+        let mut pairs: Vec<_> = (0..N).map(|k| {
+            let c = a.connect(0, from(40_000 + k as u16), to).unwrap();
+            exchange(&mut a, &mut b, 0);
+            (c, b.accept(listener).unwrap())
+        }).collect();
+        b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes();
+        assert_eq!(b.buffer_room(), 0);
+        let (mut now, mut waiting, mut out) = (0, None, [0; 1460]);
+        for round in 0..6u8 {
+            now += 1_000;
+            let len = if small { 1 + 7 * usize::from(round) } else { 1460 };
+            for &(c, s) in &pairs {
+                assert_eq!(a.write(c, &[round; 1460][..len]), Ok(len));
+                assert_eq!(b.write(s, &[!round; 1460][..len]), Ok(len));
+            }
+            exchange(&mut a, &mut b, now);
+            if round == 5 {
+                waiting = Some(a.connect(now, from(41_000), to).unwrap());
+                exchange(&mut a, &mut b, now);
+                assert_eq!(b.memory_counters().memory_refused_opens, 1);
+            }
+            now += 1_000;
+            for &(c, s) in &pairs {
+                assert_eq!((b.read(s, &mut out), out[..len] == [round; 1460][..len]), (Ok(len), true));
+                assert_eq!((a.read(c, &mut out), out[..len] == [!round; 1460][..len]), (Ok(len), true));
+            }
+            exchange(&mut a, &mut b, now);
+        }
+        let (c, s) = pairs.remove(3);
+        a.close(c).unwrap();
+        exchange(&mut a, &mut b, now);
+        b.close(s).unwrap();
+        exchange(&mut a, &mut b, now);
+        b.release(s).unwrap();
+        while a.state(waiting.unwrap()) != Ok(State::Established) {
+            now = [a.next_deadline(), b.next_deadline()].into_iter().flatten().min().expect("a timer").max(now + 1);
+            assert!(now < 2_000_000, "small {small}: {} octets of {}, and {} set aside", b.buffer_bytes(), b.config.max_buffer_bytes, b.reserve_bytes());
+            a.on_timeout(now, 64).unwrap();
+            b.on_timeout(now, 64).unwrap();
+            exchange(&mut a, &mut b, now);
+        }
+        assert!(b.accept(listener).is_ok() && b.memory_counters().memory_refused_opens == 1);
+    }
+}
