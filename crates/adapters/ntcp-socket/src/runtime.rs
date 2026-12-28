@@ -876,7 +876,10 @@ impl Owner {
     #[cfg(test)]
     fn with_ports(ports: Vec<backend::Port>, secret: [u8; 32], config: EndpointConfig) -> Result<Self> {
         let (mut owner, source) = Self::prepare_ports(ports, secret, config)?;
-        owner.endpoint.enable_tx_chunk_source(source).map_err(engine)?;
+        // An owner with no packet I/O uses the bare endpoint's uncached heap.
+        if (0..owner.ports.len()).any(|i| owner.port_io(i).is_some()) {
+            owner.endpoint.enable_tx_chunk_source(source).map_err(engine)?;
+        }
         owner.allocate_copy()?;
         Ok(owner)
     }
