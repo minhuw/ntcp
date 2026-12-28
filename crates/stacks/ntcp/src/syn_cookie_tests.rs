@@ -5149,3 +5149,62 @@ fn model6_bidirectional_receive_capability_and_config_asymmetry_matrix() {
         );
     }
 }
+
+/// A child that a cookie brings needs room for its reserve beside itself and its timestamp ranges.
+#[test]
+fn a_cookie_child_that_leaves_no_room_for_its_reserve_is_refused() {
+    let (client_addr, server_addr) = (addr4(1, 42000), addr4(2, 8080));
+    let arrive = |limit: Option<usize>| {
+        let mut srv = make_endpoint(cookie_cfg(SynCookies::Always, true, true, true), 101, 1_000_000);
+        let listener = srv.listen(server_addr, 4).unwrap();
+        srv.set_listener_rx_timestamp_capacity(listener, 100).unwrap();
+        let mut cli = make_endpoint(client_cfg(true, true, false, true), 102, 1_000_000);
+        cli.connect(1_000_000, client_addr, server_addr).unwrap();
+        for (tx, b) in drain_endpoint(&mut cli, 1_000_000) { srv.input(1_000_000, tx.ip, &b).unwrap(); }
+        for (tx, b) in drain_endpoint(&mut srv, 1_000_000) { cli.input(1_000_000, tx.ip, &b).unwrap(); }
+        if let Some(limit) = limit { srv.config.max_buffer_bytes = limit; }
+        for (tx, b) in drain_endpoint(&mut cli, 1_000_000) { srv.input(1_000_000, tx.ip, &b).unwrap(); }
+        srv.assert_charge_balanced(0, false);
+        (srv.accept(listener).is_ok(), srv.memory_counters().memory_refused_opens, srv.buffer_bytes() + srv.reserve_bytes())
+    };
+    let (opened, _, needed) = arrive(None);
+    assert!(opened);
+    assert_eq!(arrive(Some(needed)), (true, 0, needed));
+    assert!(matches!(arrive(Some(needed - 1)), (false, 1, _)));
+}
+
+/// A child that takes the place of a SYN is made before that one goes. It may use the reserve meanwhile, but not more.
+#[test]
+fn a_cookie_child_in_the_place_of_a_syn_stays_within_the_limit() {
+    let (client_addr, filler_addr, server_addr) = (addr4(1, 49301), addr4(1, 49399), addr4(2, 8080));
+    for room in [false, true] {
+        let mut srv = make_endpoint(cookie_cfg(SynCookies::Overflow, true, false, true), 132, 1_000_000);
+        let listener = srv.listen(server_addr, 0).unwrap();
+        // More than the reserve.
+        srv.set_listener_rx_timestamp_capacity(listener, 2_000).unwrap();
+        let ip = IpMetadata { source: filler_addr.ip(), destination: server_addr.ip() };
+        let mss = Options { mss: Some(1460), ..Options::default() };
+        let filler = encode_seg(ip, seg_hdr(filler_addr.port(), server_addr.port(), 9_000, 0, SYN, 65535), mss, &[]);
+        srv.input(1_000_000, ip, &filler).unwrap();
+        drain_endpoint(&mut srv, 1_000_000);
+        let mut cli = make_endpoint(client_cfg(true, false, false, true), 133, 1_000_000);
+        cli.connect(1_000_000, client_addr, server_addr).unwrap();
+        let syn = drain_endpoint(&mut cli, 1_000_000);
+        srv.input(1_001_000, syn[0].0.ip, &syn[0].1).unwrap();
+        let cookie = drain_endpoint(&mut srv, 1_001_000);
+        let reset = encode_seg(ip, seg_hdr(filler_addr.port(), server_addr.port(), 9_001, 0, RST, 0), Options::default(), &[]);
+        srv.input(1_002_000, ip, &reset).unwrap();
+        drain_endpoint(&mut srv, 1_002_000);
+        // The SYN comes again and gets a connection. Then the answer to the cookie arrives.
+        srv.input(1_003_000, syn[0].0.ip, &syn[0].1).unwrap();
+        let old = drain_endpoint(&mut srv, 1_003_000)[0].0.connection.expect("a connection for the SYN");
+        cli.input(1_004_000, cookie[0].0.ip, &cookie[0].1).unwrap();
+        let held = srv.buffer_bytes();
+        assert!(held > srv.reserve_bytes());
+        srv.config.max_buffer_bytes = held + srv.reserve_bytes() + if room { held } else { 0 };
+        for (tx, b) in drain_endpoint(&mut cli, 1_004_000) { srv.input(1_005_000, tx.ip, &b).unwrap(); }
+        srv.assert_charge_balanced(0, false);
+        assert_eq!((srv.connection_exists(old), srv.memory_counters().memory_refused_opens), (!room, u64::from(!room)));
+        assert_eq!(srv.accept(listener).is_ok(), room);
+    }
+}

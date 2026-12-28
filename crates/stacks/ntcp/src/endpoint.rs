@@ -13869,6 +13869,61 @@ mod memory_wait_tests {
         assert_eq!(a.write(id, b"x"), Err(Error::WouldBlock.into()));
     }
 
+    /// The page table doubles after 8,192 chunks. No chunk is granted that leaves the doubling after that without its
+    /// reserve, and with no ordinary room left the first segment pays for a page and the doubled table.
+    #[test]
+    fn full_budget_first_copy_doubles_the_page_table() {
+        let (mut a, mut b, l) = endpoints();
+        let (id, _) = connect(&mut a, &mut b, l, 40000);
+        let taken = a.take_rest(true);
+        let held: Vec<_> = (0..128 * 64).map(|_| a.tx_pool.arena_mut().insert(ntcp_buffer::TxChunk::heap(8))).collect();
+        a.settle(taken, 0, 0);
+        let (table, growth) = (a.tx_pool.arena().table_doubling_reserve(), 8 + a.tx_pool.arena().growth_bytes());
+        a.config.max_buffer_bytes = a.buffer_bytes() + a.reserve_bytes() + table + growth;
+        assert_eq!(a.buffer_room(), growth);
+        assert!(a.fast_path_tx_chunk(8).is_none());
+        a.config.max_buffer_bytes -= growth;
+        assert_eq!((a.buffer_room(), a.write(id, &[1; 8])), (0, Ok(8)));
+        assert!(a.tx_pool.arena().table_doubling_reserve() > table && a.buffer_bytes() <= a.config.max_buffer_bytes);
+        for chunk in held { a.tx_pool.arena_mut().release_drop(chunk); }
+    }
+
+    /// The pool takes room for many chunks at once, but not what doubling the page table will need.
+    #[test]
+    fn a_batch_for_the_pool_leaves_the_page_table_its_room() {
+        let (mut a, mut b, l) = endpoints();
+        connect(&mut a, &mut b, l, 40000);
+        let taken = a.take_rest(true);
+        let mut held = Vec::new();
+        while a.tx_pool.arena().next_table_doubling_reserve_delta() == 0 {
+            held.push(a.tx_pool.arena_mut().insert(ntcp_buffer::TxChunk::heap(8)));
+        }
+        a.settle(taken, 0, 0);
+        let arena = a.tx_pool.arena();
+        let next = 8 + arena.growth_bytes() + arena.table_doubling_reserve() + arena.next_table_doubling_reserve_delta();
+        let limit = a.buffer_bytes() + a.reserve_bytes() + next + 100;
+        (a.config.max_buffer_bytes, a.config.buffer_pressure_bytes) = (limit, Some(limit));
+        assert!(a.fast_path_tx_chunk(8).is_some());
+        held.push(a.tx_pool.arena_mut().insert(ntcp_buffer::TxChunk::heap(8)));
+        assert!(!a.over_ordinary(), "{} octets of {limit}, {} set aside", a.buffer_bytes(), a.reserve_bytes());
+        for chunk in held { a.tx_pool.arena_mut().release_drop(chunk); }
+    }
+
+    /// What is set aside for sending pays for a whole segment with its chunk and its lists, and there is nothing else.
+    #[test]
+    fn the_reserve_for_sending_pays_for_a_whole_segment() {
+        for mss in [536, 1460, 8960] {
+            let mut cfg = config();
+            (cfg.connection.mss, cfg.connection.send_capacity) = (mss, 65_536);
+            let (mut a, mut b, l) = endpoints_cfg(cfg);
+            let (x, _) = connect(&mut a, &mut b, l, 40000);
+            let reserve = Connection::send_reserve(mss) + ntcp_buffer::ChunkArena::FIRST_PAGE_BYTES;
+            a.config.max_buffer_bytes = a.buffer_bytes() + reserve;
+            assert_eq!(a.write(x, &alloc::vec![1; 2 * usize::from(mss)]), Ok(usize::from(mss)));
+            assert!(a.buffer_bytes() <= a.config.max_buffer_bytes);
+        }
+    }
+
     /// That an open or a chunk is refused is pressure, although no charge has passed the threshold.
     #[test]
     fn a_refused_open_or_chunk_is_pressure() {
@@ -13885,6 +13940,20 @@ mod memory_wait_tests {
             }
             assert!(a.memory_pressure());
         }
+    }
+
+    /// Reserves can leave less ordinary room than the threshold for pressure, here two thirds of the limit. Then
+    /// that a take is refused is pressure, until the count is low again.
+    #[test]
+    fn a_refused_take_is_pressure_below_the_threshold() {
+        let (mut a, mut b, l) = endpoints();
+        connect(&mut a, &mut b, l, 40000);
+        a.config.max_buffer_bytes = a.buffer_bytes() + a.reserve_bytes() + 100;
+        assert!(a.buffer_bytes() + 100 < a.config.buffer_memory().pressure);
+        assert_eq!((a.buffer_room(), a.memory_pressure()), (100, false));
+        assert!(a.take(101).is_none() && a.memory_pressure());
+        a.charge(1);
+        assert!(!a.memory_pressure());
     }
 
     #[test]

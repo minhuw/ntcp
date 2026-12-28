@@ -1400,6 +1400,14 @@ impl FastPathHarness {
         other.set_embedding_charge(2 * memory.high);
         other
     }
+    /// The same for a server alone, for which nobody else can hold the limit: charges what it has given back since
+    /// the last time. `charged` starts at 0.
+    pub(crate) fn fill_again(&mut self, charged: &mut usize) {
+        if *charged == 0 { self.server.endpoint.set_embedding_charge(0); }
+        *charged += self.server.endpoint.buffer_room();
+        self.server.endpoint.set_embedding_charge(*charged);
+        assert_eq!(self.server.endpoint.buffer_room(), 0);
+    }
     pub(crate) fn server_core(&self) -> ntcp::ConnectionId {
         self.server.connections[self.s.slot()].value.as_ref().unwrap().core
     }

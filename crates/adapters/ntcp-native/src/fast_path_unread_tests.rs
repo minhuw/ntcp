@@ -2880,6 +2880,141 @@ fn open_refused_when_reserve_does_not_fit_and_close_returns_reserve() {
     assert_eq!(h.server.buffer_reserve_bytes(), 0);
 }
 
+/// Says which seed it was if its run panics, wherever that is.
+struct Seed(u64);
+impl Drop for Seed {
+    fn drop(&mut self) {
+        if std::thread::panicking() { eprintln!("seed {}", self.0); }
+    }
+}
+
+/// One of the connections of `sixty_four_connections_share_three_segments`: what each end has written and read.
+struct Both { ends: [ConnId; 2], sent: [usize; 2], got: [usize; 2], shut: [bool; 2] }
+
+/// The server has the reserves of 64 connections and three segments for all of them together. They write, read, shut
+/// down, close and are replaced at random, and frames are lost. The charge never passes the limit, a connection that
+/// has nothing queued always takes a write, and all that was accepted arrives.
+#[test]
+fn sixty_four_connections_share_three_segments() {
+    const N: usize = 64;
+    let data = make_pattern(1 << 20, 13, 7);
+    // Device frames, or copies on the heap.
+    let build = |seed: u64, limit: Option<usize>| {
+        let b = FastPathHarness::builder().port(8_170).connect(false);
+        let b = if seed % 2 == 0 { b.server_rx_truesize(FRAME) } else { b };
+        b.build_with(|cfg| cfg.tcp.max_connections = N + 8, |cfg| {
+            (cfg.tcp.max_connections, cfg.tcp.connection.nagle) = (N + 8, false);
+            let Some(limit) = limit else { return };
+            cfg.tcp.max_buffer_bytes = limit;
+            if seed % 4 < 2 {
+                (cfg.tcp.buffer_low_bytes, cfg.tcp.buffer_pressure_bytes) = (Some(limit - 1), Some(limit));
+            }
+        })
+    };
+    let limits = [0, 1].map(|seed| {
+        let h = build(seed, None);
+        h.server.config.buffer_budget(N, &h.server.io).unwrap() + 3 * h.server.config.rx_frame_charge(&h.server.io)
+    });
+    for seed in 1..=200u64 {
+        let _seed = Seed(seed);
+        let limit = limits[seed as usize % 2];
+        let mut h = build(seed, Some(limit));
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        let step = |h: &mut FastPathHarness, random: &mut dyn FnMut(usize) -> usize, us, lossy: bool| {
+            let now = h.tick(us);
+            h.client.drive_step(now, BUDGET);
+            if lossy { h.to_server.borrow_mut().retain(|_| random(16) != 0); }
+            h.server.drive_step(now, BUDGET);
+            if lossy { h.to_client.borrow_mut().retain(|_| random(16) != 0); }
+            drain_all_events(&mut h.client);
+            drain_all_events(&mut h.server);
+        };
+        let read = |h: &mut FastPathHarness, b: &mut Both, end: usize, most: usize| {
+            let net = if end == 0 { &mut h.client } else { &mut h.server };
+            let mut out = vec![0; most];
+            let Ok(n) = net.try_read_len(b.ends[end], &mut out) else { return 0 };
+            assert!(out[..n] == data[b.got[end]..][..n], "wrong octets behind {}", b.got[end]);
+            b.got[end] += n;
+            n
+        };
+        // What the others hold may leave no room for its reserve. Then it's refused, and counted.
+        let open = |h: &mut FastPathHarness, random: &mut dyn FnMut(usize) -> usize| {
+            let c = h.client.connect(h.peer_addr).unwrap();
+            let refused = h.server.stack_counters().memory_refused_opens;
+            for _ in 0..5_000 {
+                step(h, random, 1_000, false);
+                if let Ok(s) = h.server.accept(h.listener) {
+                    return Some(Both { ends: [c, s], sent: [0; 2], got: [0; 2], shut: [false; 2] });
+                }
+                if h.server.stack_counters().memory_refused_opens != refused {
+                    h.client.abort(c).unwrap();
+                    return None;
+                }
+            }
+            panic!("neither opened nor refused");
+        };
+        let empty = h.server.endpoint.buffer_bytes();
+        let mut all: Vec<_> = (0..N).map(|_| open(&mut h, &mut random).expect("the limit is for all of them")).collect();
+        for _ in 0..200 {
+            for _ in 0..1 + random(24) {
+                let (k, end) = (random(all.len()), random(2));
+                let b = &mut all[k];
+                match random(8) {
+                    0..=3 if !b.shut[end] => {
+                        let most = [200, 1_448, 6_000][random(3)];
+                        let len = 1 + random(most);
+                        let idle = end == 1 && h.server.transport_info(b.ends[1]).unwrap().send_used == 0;
+                        let net = if end == 0 { &mut h.client } else { &mut h.server };
+                        let taken = net.try_write(b.ends[end], &data[b.sent[end]..][..len], WriteOptions::default());
+                        assert!(!idle || taken.is_ok(), "nothing queued, but {taken:?}");
+                        b.sent[end] += taken.map_or(0, |w| w.accepted);
+                    }
+                    4..=6 => { read(&mut h, b, end, 1 + random(4_000)); }
+                    7 if random(6) == 0 && !b.shut[end] => {
+                        let net = if end == 0 { &mut h.client } else { &mut h.server };
+                        net.shutdown_write(b.ends[end]).unwrap();
+                        b.shut[end] = true;
+                    }
+                    _ => {}
+                }
+                assert!(h.server.endpoint.buffer_bytes() <= limit);
+            }
+            h.server.assert_charge_balanced();
+            let us = [50, 1_000, 5_000][random(3)];
+            step(&mut h, &mut random, us, true);
+            while let Some(k) = all.iter().position(|b| b.shut == [true; 2] && b.got == [b.sent[1], b.sent[0]]) {
+                let b = all.swap_remove(k);
+                h.client.close(b.ends[0]).unwrap();
+                h.server.close(b.ends[1]).unwrap();
+            }
+            if all.len() < N && random(4) == 0 && let Some(new) = open(&mut h, &mut random) {
+                all.push(new);
+            }
+        }
+        // Nothing is lost any more, and all is read. Nobody stands still.
+        let start = h.now;
+        while all.iter().any(|b| b.got != [b.sent[1], b.sent[0]]) {
+            step(&mut h, &mut random, 10_000, false);
+            for b in &mut all { for end in 0..2 { while read(&mut h, b, end, 8_192) != 0 {} } }
+            assert!(h.now - start < us_to_ticks(&h.server, 120_000_000), "stands still: {:?}",
+                all.iter().filter(|b| b.got != [b.sent[1], b.sent[0]]).map(|b| (b.sent, b.got)).collect::<Vec<_>>());
+        }
+        // All that they held comes back with them.
+        for b in &all {
+            h.client.abort(b.ends[0]).unwrap();
+            h.server.abort(b.ends[1]).unwrap();
+        }
+        for _ in 0..200 { step(&mut h, &mut random, 1_000_000, false); }
+        assert_eq!((h.server.endpoint.buffer_bytes(), h.server.buffer_reserve_bytes()), (empty, 0));
+    }
+}
+
 /// Bursts that are read whole before the next drive leave nothing behind that a later read, in the middle of
 /// a full budget, could take for a part of its promise. A writer would get that room a second time.
 #[test]
@@ -2913,8 +3048,26 @@ fn bursts_read_whole_before_the_next_drive_leave_no_promise_behind() {
     }
 }
 
-/// 64 connections at the least limit for them and three segments. After random traffic all is read and acknowledged,
-/// and one closes. The next SYN gets its place, although none of the others has closed.
+/// The promise for a first segment looks at the limit itself. With all below it taken, reserves too, the segment is
+/// refused, and comes again once there is room.
+#[test]
+fn a_first_segment_is_not_promised_beyond_the_limit() {
+    let (mut h, pairs) = pair_with_a_full_budget(1, 8_403);
+    let rest = LIMIT - h.server.endpoint.buffer_bytes();
+    let taken = h.server.endpoint.take_first(rest).unwrap();
+    h.server.endpoint.settle_embedding(taken, h.server.icmp_charge + rest);
+    let data = make_pattern(300, 7, 5);
+    segments_at_once(&mut h, pairs[0].0, &data);
+    let now = h.tick(10);
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((unread_in(&h), h.server.endpoint.buffer_bytes()), ((0, 0), LIMIT));
+    h.server.endpoint.set_embedding_charge(0);
+    for _ in 0..2_000 { h.step(1_000); }
+    assert_eq!(h.read_server_str(), data);
+}
+
+/// 64 connections at the least limit for them, or with three segments more. After random traffic all is read and
+/// acknowledged, and one closes. The next SYN gets its place, although none of the others has closed.
 #[test]
 fn a_connection_that_closes_makes_room_for_another_after_random_traffic() {
     const N: usize = 64;
@@ -2923,7 +3076,7 @@ fn a_connection_that_closes_makes_room_for_another_after_random_traffic() {
         .build_with(|cfg| cfg.tcp.max_connections = N + 8, |cfg| {
             (cfg.tcp.max_connections, cfg.tcp.connection.nagle, cfg.tcp.max_buffer_bytes) = (N + 8, false, limit);
         });
-    let limit = { let h = build(8 << 20); h.server.config.buffer_budget(N, &h.server.io).unwrap() + 3 * EACH };
+    let least = { let h = build(8 << 20); h.server.config.buffer_budget(N, &h.server.io).unwrap() };
     let step = |h: &mut FastPathHarness, us| {
         h.step(us);
         drain_all_events(&mut h.client);
@@ -2935,10 +3088,11 @@ fn a_connection_that_closes_makes_room_for_another_after_random_traffic() {
             step(h, 10_000);
             if let Ok(s) = h.server.accept(h.listener) { return (c, s); }
         }
+        let limit = h.server.config.tcp.max_buffer_bytes;
         panic!("not open after 20 s: {} octets of {limit}, {} set aside", h.server.endpoint.buffer_bytes(), h.server.buffer_reserve_bytes());
     };
     for seed in 1..=4u64 {
-        let mut h = build(limit);
+        let mut h = build(least + if seed % 2 == 0 { 3 * EACH } else { 0 });
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut random = move |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 33) as usize % n };
         let pairs: Vec<_> = (0..N).map(|_| open(&mut h)).collect();

@@ -861,3 +861,16 @@ fn fast_open_empty_syn_authorization_quota_terminal_and_listener_close() {
         send_seg(&mut ep, 3, ip, wire::Header { source_port: 40002, ..hdr }, &opts, &[]); assert_ne!(ep.accept(repl).unwrap(), child);
     }
 }
+
+/// Data in the SYN is ordinary memory. A connection that opens with it leaves its own reserve whole.
+#[test]
+fn fast_open_data_leaves_the_reserve_alone() {
+    let ((mut a, _, _), (local, remote)) = (warm(false), addresses(false, 40001));
+    let open = crate::connection::Connection::open_bytes(usize::from(a.config.connection.mss)).unwrap();
+    let reserve = EndpointConfig::network_reserve() + a.config.connection_reserve(0);
+    // One octet too little for the chunk of the data.
+    a.config.max_buffer_bytes = a.buffer_bytes() + open + reserve + a.tx_pool.growth_bytes(1200) - 1;
+    let (_, accepted) = a.connect_fast_open(100, local, remote, &[7; 1200]).unwrap();
+    assert_eq!(a.reserve_bytes(), reserve);
+    assert!(a.buffer_bytes() + reserve <= a.config.max_buffer_bytes, "{accepted} octets out of the reserve");
+}

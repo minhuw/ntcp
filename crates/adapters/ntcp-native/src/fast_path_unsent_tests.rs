@@ -1058,9 +1058,13 @@ fn nobody_hears_of_room_while_a_handoff_is_blocked() {
 /// again before the next drive, every write is refused, so the fast path may not tell of room either.
 #[test]
 fn a_blocked_handoff_leaves_no_room_back_on_the_fast_path() {
+    for (alone, port) in [(false, 7_890), (true, 7_891)] { blocked_handoff_leaves_no_room(alone, port); }
+}
+
+fn blocked_handoff_leaves_no_room(alone: bool, port: u16) {
     const MEMORY: usize = 1 << 20;
     let data = make_pattern(110_000, 7, 3);
-    let (mut h, pairs) = pairs(1, 7_890, |_| {}, |cfg| {
+    let (mut h, pairs) = pairs(1, port, |_| {}, |cfg| {
         (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (MEMORY, Some(MEMORY));
         cfg.tcp.connection.send_capacity_max = 0;
     });
@@ -1068,24 +1072,28 @@ fn a_blocked_handoff_leaves_no_room_back_on_the_fast_path() {
     send(&mut h, s, &data[..100_000]);
     // The stack takes over what is in flight and a part of the rest, and all of that is acknowledged.
     let charged = h.server.endpoint.buffer_bytes();
-    h.server.endpoint.set_embedding_charge(MEMORY - charged - 80_000);
+    h.server.endpoint.set_embedding_charge(MEMORY - charged - if alone { 40_000 } else { 80_000 });
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
-    let mut other = h.fill_for_good();
+    // A server alone has room again for what its peer acknowledges. That's too little here for what is left to hand over.
+    let (mut other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
     let mut got = Vec::new();
     // Withhold TX on the last ACK too: the connection can return and send even under pressure.
     while h.server.transport_info(s).unwrap().send_used != unsent(&h, s) {
         let now = h.tick(100);
         h.client.drive_step(now, BUDGET);
         let transmit = if h.server.transport_info(s).unwrap().notsent_bytes == unsent(&h, s) { 0 } else { BUDGET.transmit };
-        refuse::during(|size| size == 1_448, || h.server.drive_step(now, WorkBudget { transmit, ..BUDGET }));
+        if alone { h.fill_again(&mut filled); }
+        let receive = if alone { 1 } else { BUDGET.receive };
+        refuse::during(|size| size == 1_448, || h.server.drive_step(now, WorkBudget { transmit, receive, ..BUDGET }));
         got.extend(h.read_client_str());
         assert!(h.now < us_to_ticks(&h.server, 10_000_000), "stands still at {}", got.len());
     }
-    other.set_embedding_charge(0);
+    if let Some(other) = &mut other { other.set_embedding_charge(0); }
     h.server.endpoint.set_embedding_charge(0);
     let charged = h.server.endpoint.buffer_bytes();
     h.server.endpoint.set_embedding_charge(MEMORY - charged);
-    assert!(fast_ok(&h, s) && h.server.is_fast_path_handoff_pending(slot) && unsent(&h, s) != 0);
+    assert!(fast_ok(&h, s) && h.server.is_fast_path_handoff_pending(slot) && unsent(&h, s) != 0,
+        "alone {alone}: fast {}, waits {}, {} unsent, {} arrived", fast_ok(&h, s), h.server.is_fast_path_handoff_pending(slot), unsent(&h, s), got.len());
 
     for _ in 0..3 {
         for _ in 0..2 {
@@ -2285,23 +2293,27 @@ fn a_sender_without_memory_can_be_shut_down_closed_or_aborted() {
 fn a_sender_without_memory_takes_no_write() {
     let data = make_pattern(60_000, 7, 3);
     for (i, write) in WAYS.into_iter().enumerate() {
-        for (j, (shut, memory)) in [(false, false), (true, false), (true, true)].into_iter().enumerate() {
-            let case = format!("way {i}, shut {shut}, memory {memory}");
+        let cases = [(false, false), (true, false), (true, true)].into_iter().flat_map(|c| [(c, false), (c, true)]);
+        for (j, ((shut, memory), alone)) in cases.enumerate() {
+            let case = format!("way {i}, shut {shut}, memory {memory}, alone {alone}");
             // Without aggregates, so that the last segments lie in the ring, as what a short write sends.
-            let (mut h, _) = senders_without_memory(1, &data, 8_050 + (3 * i + j) as u16, false, |_| {});
-            let mut other = h.fill_for_good();
+            let (mut h, _) = senders_without_memory(1, &data, 9_050 + (6 * i + j) as u16, false, |_| {});
+            let (mut other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
             let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
             assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
             if shut { h.server.shutdown_write(s).unwrap(); }
             let (mut got, mut tries) = (Vec::new(), [0; 2]);
             for _ in 0..100 {
+                if alone && tries == [0; 2] || alone && !memory { h.fill_again(&mut filled); }
                 step_padded(&mut h);
                 got.extend(read_all_len(&mut h.client, c));
                 if !h.server.endpoint.fast_path_stays_with_unsent(slot) { continue; }
                 tries[usize::from(unsent(&h, s) == 0)] += 1;
                 if memory {
-                    other.set_embedding_charge(0);
+                    if let Some(other) = &mut other { other.set_embedding_charge(0); }
                     h.server.endpoint.set_embedding_charge(0);
+                } else if alone {
+                    h.fill_again(&mut filled);
                 }
                 let answer = write(&mut h, s, &[b'x'; 200]);
                 let refused = match answer {
@@ -2311,8 +2323,9 @@ fn a_sender_without_memory_takes_no_write() {
                 };
                 assert!(refused, "{case}, tries {tries:?}: {answer:?}");
             }
-            // With memory the refused write has handed it over.
-            assert!(tries[0] != 0 && (memory || tries[1] != 0) && got == data, "{case}: tries {tries:?}, {} arrived", got.len());
+            // With memory the refused write has handed it over. A server alone has room again for what its peer
+            // acknowledges, and the hand-over goes through with that.
+            assert!(tries[0] != 0 && (memory || alone || tries[1] != 0) && got == data, "{case}: tries {tries:?}, {} arrived", got.len());
             let state = h.client.transport_info(c).unwrap().state;
             assert_eq!(state, if shut { ntcp::State::CloseWait } else { ntcp::State::Established }, "{case}");
         }
@@ -2673,11 +2686,16 @@ fn a_refused_hand_over_goes_through_as_the_send_buffer_empties() {
 /// them, none is made: neither for an ACK of its peer nor for a try after 10 ms.
 #[test]
 fn a_refused_hand_over_copies_nothing() {
+    for (alone, port) in [(false, 8_069), (true, 9_069)] { refused_hand_over_copies_nothing(alone, port); }
+}
+
+fn refused_hand_over_copies_nothing(alone: bool, port: u16) {
     let data = make_pattern(100_000, 7, 3);
-    let (mut h, pairs, _) = pairs_with_chunks(1, 8_069, 4_096, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = FULL);
+    let (mut h, pairs, _) = pairs_with_chunks(1, port, 4_096, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = FULL);
     let (c, s) = pairs[0];
     send(&mut h, s, &data);
-    let _other = h.fill_for_good();
+    let (_other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
+    if alone { h.fill_again(&mut filled); }
     assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
     let slot = core_slot(&h, s);
     let in_flight = |h: &FastPathHarness| h.server.endpoint.fast_path_slot_hot(slot).unwrap().flight_bytes();
@@ -2687,13 +2705,16 @@ fn a_refused_hand_over_copies_nothing() {
         let now = h.tick(1_000);
         h.client.drive_step(now, WorkBudget { receive: 1, ..BUDGET });
         read_all_len(&mut h.client, c);
+        if alone { h.fill_again(&mut filled); }
         h.server.drive_step(now, BUDGET);
         let left = in_flight(&h);
         acks += usize::from(left != 0 && left < flight);
         flight = left;
         // Where they would be copied to.
-        assert_eq!(h.server.fast_path.as_ref().unwrap().handoff_payload_scratch.capacity(), 0);
-        if left == 0 { break; }
+        // A server alone may try with what its peer has acknowledged.
+        let copied = h.server.fast_path.as_ref().unwrap().handoff_payload_scratch.capacity();
+        assert!(copied == 0 || alone && h.server.endpoint.buffer_room() != 0, "alone {alone}: {copied} octets copied without room");
+        if left == 0 || copied != 0 { break; }
     }
     assert!(acks > 1 && tries(&h) - before > acks as u64, "{acks} ACKs, {} tries", tries(&h) - before);
 }

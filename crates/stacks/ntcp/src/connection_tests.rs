@@ -16062,3 +16062,12 @@ fn duplicate_acks_beyond_a_gap_start_no_exchange_of_acks() {
         assert!(if full { (1..=40).contains(&later) } else { later == 0 }, "sack {sack}, full {full}: {later} packets in a minute");
     }
 }
+
+/// The reserve is for a segment of the configured MSS, also while a path takes larger ones.
+#[test]
+fn a_first_segment_is_priced_by_the_configured_mss() {
+    let mut c = rack_flight(1);
+    let own = usize::from(c.config.mss);
+    c.mss = 4 * own;
+    assert_eq!(c.one_segment(&TxPool::heap_default(), 10 * own, SendWriteKind::Copy).0, own);
+}

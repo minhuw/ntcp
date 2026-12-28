@@ -1739,4 +1739,29 @@ mod tests {
         });
         assert_eq!(hit, 0, "append_heap_span allocated heap chunk before asking the budget");
     }
+
+    /// The budget is asked before the heap. What it gave goes back if the heap has no block.
+    #[test]
+    fn a_block_that_the_heap_refuses_leaves_nothing_charged() {
+        struct Heap;
+        impl ntcp_buffer::TxChunkSource for Heap {
+            fn chunk_size(&self) -> usize { 65_536 }
+            fn allocate(&mut self) -> Option<TxChunk> { TxChunk::try_heap(65_536) }
+        }
+        let mut ep = ntcp::Endpoint::new(ntcp::EndpointConfig::default(), [9; 32], 0, |_| true).unwrap();
+        ep.enable_tx_chunk_source(Box::new(Heap)).unwrap();
+        let (mut q, payload) = (ChunkUnsentQueue::new(0, 1, 0), vec![0x5a; 4_097]);
+        // `buffer_bytes` leaves out what the pool has charged and doesn't use, but pressure counts it.
+        let before = ep.fast_path_tx_charged();
+        let hits = crate::test_support::refuse::during(|size| matches!(size, 4_097 | 65_536), || {
+            assert!(matches!(ChunkUnsentQueue::ensure(&mut ep, &mut || Ok(0)), Err(ChunkAllocError::Exhausted)));
+            assert_eq!(ep.fast_path_tx_charged(), before);
+            assert!(matches!(q.push_cold_spill_bytes(&mut ep, &payload), Err(ChunkAllocError::OutOfMemory)));
+            assert_eq!(ep.fast_path_tx_charged(), before);
+        });
+        // The device's chunk is asked for twice, before and after the reclaim.
+        assert_eq!(hits, 3);
+        ChunkUnsentQueue::ensure(&mut ep, &mut || Ok(0)).unwrap();
+        assert!(ep.fast_path_tx_charged() >= before + 65_536);
+    }
 }

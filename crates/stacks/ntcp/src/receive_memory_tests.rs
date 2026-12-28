@@ -258,7 +258,8 @@ fn a_few_octets_in_a_device_frame_open_no_window_beyond_the_buffer() {
 #[test]
 fn received_aggregate_of_64kib_at_full_limit_is_cut_to_one_segment() {
     const AGG: usize = 44 * 1460; // 64,240 bytes (~64 KiB aggregate)
-    for (device, gro_mss) in [(false, Some(1460)), (true, Some(1460)), (true, None)] {
+    // The last sender's segments are larger than the MSS that the reserve is for.
+    for (device, gro_mss) in [(false, Some(1460)), (true, Some(1460)), (true, None), (true, Some(4000))] {
         let (mut a, mut b, client, server) = pair(131_072, false);
         let peer = RawPeer::new(&mut a, client);
         let before = b.buffer_bytes();
@@ -512,13 +513,23 @@ fn a_collapse_allocates_nothing_beyond_the_limit() {
     }
 }
 
-/// At the least limit for eight connections each may send a segment and take one in, out of its reserve. What they hold
-/// once all of that is read and acknowledged leaves room for a ninth when one has closed. Its SYN was refused while
-/// they were busy, and comes again after its timeout.
+/// At the least limit for eight connections each may send a segment, take one in, or both, out of its reserve. Or one
+/// sends, and afterwards the others take in what fits into the room that it left. What they hold once all of that is
+/// read and acknowledged leaves room for a ninth when that one has closed. Its SYN was refused while they were busy,
+/// and comes again after its timeout.
 #[test]
 fn a_connection_that_closes_makes_room_for_another_after_traffic() {
     const N: usize = 8;
-    for small in [false, true] {
+    const CLOSES: usize = 3;
+    for (small, way) in [false, true].into_iter().flat_map(|small| (0..4).map(move |way| (small, way))) {
+        let case = std::format!("small {small}, way {way}");
+        // Whether connection `k` takes in and sends in a round.
+        let does = |k: usize, round: u8| match way {
+            0 => (true, true),
+            1 => (true, false),
+            2 => (false, true),
+            _ => (k != CLOSES && round >= 3, k == CLOSES && round < 3),
+        };
         let mut config = cfg(65_536, true);
         config.max_connections = 2 * N;
         let (mut a, mut b) = (crate::test_support::make_endpoint(config.clone(), 1, 0), crate::test_support::make_endpoint(config, 2, 0));
@@ -536,9 +547,10 @@ fn a_connection_that_closes_makes_room_for_another_after_traffic() {
         for round in 0..6u8 {
             now += 1_000;
             let len = if small { 1 + 7 * usize::from(round) } else { 1460 };
-            for &(c, s) in &pairs {
-                assert_eq!(a.write(c, &[round; 1460][..len]), Ok(len));
-                assert_eq!(b.write(s, &[!round; 1460][..len]), Ok(len));
+            for (k, &(c, s)) in pairs.iter().enumerate() {
+                let (takes_in, sends) = does(k, round);
+                if takes_in { assert_eq!(a.write(c, &[round; 1460][..len]), Ok(len), "{case}"); }
+                if sends { assert_eq!(b.write(s, &[!round; 1460][..len]), Ok(len), "{case}"); }
             }
             exchange(&mut a, &mut b, now);
             if round == 5 {
@@ -547,13 +559,14 @@ fn a_connection_that_closes_makes_room_for_another_after_traffic() {
                 assert_eq!(b.memory_counters().memory_refused_opens, 1);
             }
             now += 1_000;
-            for &(c, s) in &pairs {
-                assert_eq!((b.read(s, &mut out), out[..len] == [round; 1460][..len]), (Ok(len), true));
-                assert_eq!((a.read(c, &mut out), out[..len] == [!round; 1460][..len]), (Ok(len), true));
+            for (k, &(c, s)) in pairs.iter().enumerate() {
+                let (takes_in, sends) = does(k, round);
+                if takes_in { assert_eq!((b.read(s, &mut out), out[..len] == [round; 1460][..len]), (Ok(len), true), "{case}"); }
+                if sends { assert_eq!((a.read(c, &mut out), out[..len] == [!round; 1460][..len]), (Ok(len), true), "{case}"); }
             }
             exchange(&mut a, &mut b, now);
         }
-        let (c, s) = pairs.remove(3);
+        let (c, s) = pairs.remove(CLOSES);
         a.close(c).unwrap();
         exchange(&mut a, &mut b, now);
         b.close(s).unwrap();
@@ -561,11 +574,11 @@ fn a_connection_that_closes_makes_room_for_another_after_traffic() {
         b.release(s).unwrap();
         while a.state(waiting.unwrap()) != Ok(State::Established) {
             now = [a.next_deadline(), b.next_deadline()].into_iter().flatten().min().expect("a timer").max(now + 1);
-            assert!(now < 2_000_000, "small {small}: {} octets of {}, and {} set aside", b.buffer_bytes(), b.config.max_buffer_bytes, b.reserve_bytes());
+            assert!(now < 2_000_000, "{case}: {} octets of {}, and {} set aside", b.buffer_bytes(), b.config.max_buffer_bytes, b.reserve_bytes());
             a.on_timeout(now, 64).unwrap();
             b.on_timeout(now, 64).unwrap();
             exchange(&mut a, &mut b, now);
         }
-        assert!(b.accept(listener).is_ok() && b.memory_counters().memory_refused_opens == 1);
+        assert!(b.accept(listener).is_ok() && b.memory_counters().memory_refused_opens == 1, "{case}");
     }
 }
