@@ -513,6 +513,64 @@ fn a_collapse_allocates_nothing_beyond_the_limit() {
     }
 }
 
+/// The credit of a connection may cover a segment while there is less room than the segment is charged with. If it
+/// makes the queue collapse, that counts on no more room than there was. Random segments beside an aggregate.
+#[test]
+fn a_collapse_beside_a_segment_on_credit_stays_within_the_limit() {
+    let mut on_credit = 0;
+    for seed in 1..=100u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut random = move |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 11) as usize % n };
+        let (mut a, mut b, client, server) = pair(65_535, true);
+        let peer = RawPeer::new(&mut a, client);
+        let mut end = 0;
+        let mut arrive = |b: &mut Endpoint, len: usize, truesize: usize| {
+            let header = wire::Header { sequence: peer.header.sequence.wrapping_add(end as u32), ..peer.header };
+            let mut bytes = Vec::with_capacity(truesize.max(60 + len)); bytes.resize(60 + len, 0);
+            let n = wire::encode(peer.ip, header, &[], &std::vec![5; len], &mut bytes).unwrap(); bytes.truncate(n);
+            let meta = crate::RxPacketMetadata { tcp_segment_size: core::num::NonZeroU16::new(1460).filter(|_| len > 1460), ..Default::default() };
+            // The credit is counted, but nothing is allocated for it yet.
+            let held = b.buffer_bytes() - b.slot(server).unwrap().connection.receive_forward() + bytes.capacity();
+            let collapsed = counters(b).rcv_collapsed;
+            let frame = RxFrame::from_vec(bytes);
+            let peak = crate::allocation_tests::peak(|| { let _ = b.input_frame(0, peer.ip, 0, Default::default(), frame, meta); }).1;
+            let taken = b.readable_bytes(server).unwrap() >= end + len;
+            if taken { end += len; }
+            (held + peak, counters(b).rcv_collapsed != collapsed, taken)
+        };
+        arrive(&mut b, 18, 2304);
+        arrive(&mut b, [58_400, 30_000, 14_600, 1_448][random(4)], 0);
+        let mut roomy = false;
+        for _ in 0..700 {
+            let truesize = [78, 256, 512, 1_024, 2_304][random(5)];
+            let covered = !roomy && b.slot(server).unwrap().connection.receive_forward() >= truesize + RX_ENTRY_TRUESIZE;
+            let room = if covered { random(truesize + RX_ENTRY_TRUESIZE) } else { 6_000 };
+            b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes() + room;
+            let (most, collapsed, taken) = arrive(&mut b, 18, truesize);
+            assert!(!collapsed || most <= b.config.max_buffer_bytes, "seed {seed}, room {room}: {most} octets at a limit of {}", b.config.max_buffer_bytes);
+            on_credit += usize::from(collapsed && covered);
+            roomy = !taken;
+        }
+    }
+    assert!(on_credit > 100, "{on_credit} collapses beside a segment on credit");
+}
+
+/// The lists for many small segments go once all of them are acknowledged. What the connection was opened with stays
+/// charged, so that closing it makes room for another.
+#[test]
+fn an_idle_connection_keeps_what_it_was_opened_with() {
+    let (mut a, mut b, client, server) = pair(65_535, true);
+    let charge = |a: &Endpoint| a.slot(client).unwrap().connection.buffer_charge();
+    let open = Connection::open_bytes(1460).unwrap();
+    let sent = segments(&mut a, client, 400, 1);
+    let busy = charge(&a);
+    for (ip, bytes) in sent { b.input(1_000, ip, &bytes).unwrap(); }
+    assert_eq!(b.read(server, &mut [0; 500]), Ok(400));
+    crate::test_support::exchange_endpoints(&mut a, &mut b, 1_000);
+    assert_eq!((a.acknowledged(client), charge(&a)), (Ok(400), open), "{busy} while busy");
+    a.assert_charge_balanced(0, false);
+}
+
 /// At the least limit for eight connections each may send a segment, take one in, or both, out of its reserve. Or one
 /// sends, and afterwards the others take in what fits into the room that it left. What they hold once all of that is
 /// read and acknowledged leaves room for a ninth when that one has closed. Its SYN was refused while they were busy,

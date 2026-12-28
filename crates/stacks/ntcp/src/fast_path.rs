@@ -7521,6 +7521,28 @@ mod tests {
         }
     }
 
+    /// A connection on the fast path has a segment unread in its reserve. Reading it gives the reserve back at once:
+    /// if nothing more happens to the connection, nobody else does.
+    #[test]
+    fn reading_the_last_unread_data_gives_the_reserve_back() {
+        for as_frames in [false, true] {
+            let mut fx = Fx::armed(true, false);
+            fx.t += 100;
+            let before = fx.srv.buffer_bytes();
+            fx.srv.config.max_buffer_bytes = before + fx.srv.reserve_bytes();
+            assert!(matches!(fx.rx_data(b"second"), FastPathPipeRxOutcome::FastData { .. }));
+            // As the adapter has it charged.
+            let mut unread = frames(&[b"second"]);
+            let charge = unread[0].as_ref().unwrap().truesize() + crate::rx_queue::RX_ENTRY_TRUESIZE;
+            let taken = fx.srv.take_first(charge).unwrap();
+            fx.srv.settle(taken, 0, charge);
+            assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, charge, fx.t), Done);
+            assert!(fx.hot().fast_ok() && fx.conn().reserve_used && fx.srv.over_ordinary());
+            let read = if as_frames { fx.srv.fast_path_read_unread_frames(fx.slot, &mut [None, None]).1 } else { fx.srv.fast_path_read_unread(fx.slot, &mut [0; 64]) };
+            assert_eq!((read, fx.hot().fast_ok(), fx.conn().reserve_used, fx.srv.buffer_bytes()), (6, true, false, before), "as frames: {as_frames}");
+        }
+    }
+
     #[test]
     fn a_refused_append_changes_nothing_and_a_contradiction_ends_the_connection() {
         // No memory: the same append succeeds later.

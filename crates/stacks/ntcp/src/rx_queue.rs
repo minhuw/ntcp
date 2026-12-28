@@ -1443,7 +1443,7 @@ mod tests {
     }
 
     /// Whatever the frames and the room: the allocator never has more than `room` beside what was held, less is
-    /// held afterwards, not a byte is lost, and with one chunk's room every small frame gets packed.
+    /// held afterwards, not a byte and no push is lost, and with one chunk's room every small frame gets packed.
     #[test]
     fn a_collapse_keeps_to_its_room() {
         let mut s = 0x51ed_270b_u32;
@@ -1451,12 +1451,14 @@ mod tests {
         let (mut refused, mut split) = (0, 0);
         for round in 0..2_000 {
             let largest = [100, 1_448, 4_096, 9_000, 60_000][round % 5];
-            let (hole, mut q, mut bytes) = (next(2), RxQueue::new(Seq(0)), Vec::new());
+            let (hole, mut q, mut bytes, mut pushed) = (next(2), RxQueue::new(Seq(0)), Vec::new(), false);
             for _ in 0..1 + next(24) {
                 let size = if next(3) == 0 { largest } else { largest.min(1_448) };
                 let part: Vec<u8> = (0..1 + next(size)).map(|_| next(256) as u8).collect();
                 let at = Seq((hole + bytes.len()) as u32);
-                assert!(!ins(&mut q, at, RxPayload::Owned(heap_frame(&part, next(2_000))), false, Seq(1 << 30)).refused);
+                let push = next(24) == 0;
+                pushed |= push;
+                assert!(!ins(&mut q, at, RxPayload::Owned(heap_frame(&part, next(2_000))), push, Seq(1 << 30)).refused);
                 bytes.extend(part);
             }
             let mut out = alloc::vec![0; bytes.len() + 1];
@@ -1479,6 +1481,7 @@ mod tests {
             split += usize::from(q.entries > frames);
             q.debug_check();
             if hole != 0 { ins(&mut q, Seq(0), RxPayload::Borrowed(&[0]), false, Seq(1 << 30)); assert_eq!(q.read(&mut out[..1]), 1); }
+            assert_eq!(q.take_push(), pushed, "round {round}");
             assert_eq!(q.read(&mut out[read..]), bytes.len() - read);
             assert!(out[..bytes.len()] == bytes[..], "round {round}");
         }
