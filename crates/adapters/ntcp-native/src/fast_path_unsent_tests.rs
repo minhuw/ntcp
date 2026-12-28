@@ -4047,6 +4047,28 @@ fn an_ack_from_beyond_a_smaller_window_ends_the_wait_for_memory() {
         h.server.write_whole(s, &[7; 100], WriteOptions::default());
         h.server.push_step(s, begin);
         assert!(fast_ok(&h, s));
+
+        // Look between the two drives of the first step. Only the ACK of the answer can find
+        // the hand-over blocked here, before the client repeats any data.
+        let now = h.tick(500);
+        h.client.drive_step(now, BUDGET);
+        {
+            let frames = h.to_server.borrow();
+            assert_eq!(frames.len(), 1, "room {room}");
+            let (seq, flags, payload) = crate::test_support::parse_eth_ipv4_tcp(&frames[0]).unwrap();
+            assert!(flags & ntcp::wire::ACK != 0 && payload.is_empty());
+            let hot = h.server.endpoint.fast_path_slot_hot(core_slot(&h, s)).unwrap();
+            let ceiling = u32::from(hot.rcv_wnd_wire) << h.server.transport_info(s).unwrap().receive_window_scale;
+            let ahead = seq.wrapping_sub(hot.rcv_nxt);
+            assert!(ahead > ceiling && ahead < 1 << 31, "ACK {ahead} ahead, window at most {ceiling}, room {room}");
+        }
+        let reason = ntcp::DropReason::FastPathSyncPending;
+        let before = h.server.stack_counters().drops[reason];
+        let acked = acknowledged(&h, s);
+        h.server.drive_step(now, BUDGET);
+        assert!(h.server.stack_counters().drops[reason] > before, "no blocked hand-over with room for {room} octets");
+        assert_eq!(acknowledged(&h, s), acked + 100, "room {room}");
+        got.extend(read_all_len(&mut h.server, s));
         while got.len() < data.len() && h.now - begin < us_to_ticks(&h.server, 10 * RTO) {
             h.step(500);
             got.extend(read_all_len(&mut h.server, s));
