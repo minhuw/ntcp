@@ -228,8 +228,9 @@ fn a_collapse_in_vain_is_tried_again_after_a_burst() {
 }
 
 /// Eight connections send 100,000 octets each way through a card with 16 buffers, with room for three segments beside what
-/// they were opened with. The server's program reads seldom, and keeps the first 12 buffers it gets until the end. The four
-/// others are enough: nobody is left standing, and every octet arrives.
+/// they were opened with. The server's program has taken 12 of the buffers before that room was full, keeps them until the
+/// end, and reads seldom. So every frame that comes is one too many, but the four other buffers are enough: nobody is left
+/// standing, and every octet arrives.
 #[test]
 fn everybody_finishes_at_a_full_limit_with_few_buffers() {
     const EACH: usize = 100_000;
@@ -240,24 +241,28 @@ fn everybody_finishes_at_a_full_limit_with_few_buffers() {
         let pairs: Vec<_> = (0..8).map(|_| h.open()).collect();
         let data = pattern(EACH);
         let (mut sent, mut got, mut kept) = ([[0; 2]; 8], vec![[Vec::new(), Vec::new()]; 8], Vec::new());
+        while kept.len() < 12 {
+            sent[0][0] += write_all(&mut h.client, pairs[0].0, &data[sent[0][0]..][..1_400]);
+            for _ in 0..4 { h.step(); }
+            let mut frames = [None];
+            let _ = h.server.try_read_frames(pairs[0].1, &mut frames).unwrap();
+            let frame = frames[0].take().unwrap();
+            assert!(!frame.is_heap(), "{name}: a copy after {} buffers", kept.len());
+            got[0][1].extend_from_slice(&frame);
+            kept.push(frame);
+        }
         for step in 0..400_000 {
             for (n, &(c, s)) in pairs.iter().enumerate() {
                 sent[n][0] += write_all(&mut h.client, c, &data[sent[n][0]..]);
                 sent[n][1] += write_all(&mut h.server, s, &data[sent[n][1]..]);
                 got[n][0].extend(read_all(&mut h.client, c));
                 if step % 8 != n { continue; }
-                if kept.len() < 12 {
-                    let mut frames = [None];
-                    let _ = h.server.try_read_frames(s, &mut frames);
-                    if let Some(frame) = frames[0].take() { got[n][1].extend_from_slice(&frame); if !frame.is_heap() { kept.push(frame); } }
-                } else {
-                    let mut out = [0; 5_000];
-                    if let Ok(ReadOutcome::Data { len, .. }) = h.server.try_read(s, &mut out) { got[n][1].extend_from_slice(&out[..len]); }
-                }
+                let mut out = [0; 5_000];
+                if let Ok(ReadOutcome::Data { len, .. }) = h.server.try_read(s, &mut out) { got[n][1].extend_from_slice(&out[..len]); }
             }
             h.step();
             let c = h.server.stack_counters();
-            assert!(c.buffer_bytes <= limit && c.rx_frames_held <= 16, "{name}: {} of {limit}, {} buffers held", c.buffer_bytes, c.rx_frames_held);
+            assert!(c.buffer_bytes <= limit && c.rx_frames_held <= 12, "{name}: {} of {limit}, {} buffers held", c.buffer_bytes, c.rx_frames_held);
             if got.iter().flatten().all(|g| g.len() == EACH) { break; }
         }
         assert!(got.iter().flatten().all(|g| *g == data), "{name}: {:?}", got.iter().map(|g| [g[0].len(), g[1].len()]).collect::<Vec<_>>());
