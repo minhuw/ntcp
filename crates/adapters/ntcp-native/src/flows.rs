@@ -2601,8 +2601,8 @@ impl Member {
         drop(registry);
         if returned { self.wake_memory_waiters(); }
     }
-    pub(crate) fn share_buffer_memory(&self, endpoint: &mut ntcp::Endpoint) -> Result<()> {
-        endpoint.share_buffer_memory(&self.shared.memory, self.index)?;
+    pub(crate) fn begin_sharing_buffer_memory(&self, endpoint: &mut ntcp::Endpoint) -> Result<()> {
+        endpoint.begin_sharing_buffer_memory(&self.shared.memory, self.index)?;
         let initial_flags = match endpoint.syn_cookies() {
             ntcp::SynCookies::Off => 0,
             ntcp::SynCookies::Overflow => LISTENER_COOKIES_ENABLED,

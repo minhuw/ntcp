@@ -2083,8 +2083,7 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         self.free_buffers();
         debug_assert_eq!(self.tx_pool.live(), 0, "Endpoint dropped with live TxPool ChunkRefs");
-        self.budget.count_fixed(self.fixed_bytes, false);
-        self.budget.leave_group(self.now);
+        self.budget.leave_group_but(self.now, self.fixed_bytes, 0);
     }
 }
 
@@ -10342,7 +10341,7 @@ impl Endpoint {
         let Some(taken) = self.take_first(bytes) else { return false };
         self.settle(taken, 0, bytes);
         self.fixed_bytes += bytes;
-        self.budget.count_fixed(bytes, true);
+        self.budget.count_fixed(bytes);
         true
     }
 
@@ -10360,15 +10359,31 @@ impl Endpoint {
         shared: &crate::SharedBufferMemory,
         owner: usize,
     ) -> Result<(), EndpointError> {
+        self.begin_sharing_buffer_memory(shared, owner)?;
+        self.finish_sharing_buffer_memory();
+        Ok(())
+    }
+    /// Like [`Self::share_buffer_memory`], but keep advances disabled while building this member's
+    /// stores. Call [`Self::finish_sharing_buffer_memory`] once construction has succeeded. Dropping
+    /// the endpoint on error gives back its share without ever enabling advances.
+    pub fn begin_sharing_buffer_memory(
+        &mut self,
+        shared: &crate::SharedBufferMemory,
+        owner: usize,
+    ) -> Result<(), EndpointError> {
         // Nothing that is only taken in advance has to fit.
         self.settle_tx_pool_charge();
-        self.budget.share(shared, owner, self.now)?;
-        self.budget.count_fixed(self.fixed_bytes, true);
+        self.budget.begin_share(shared, owner, self.now)?;
+        self.budget.count_fixed(self.fixed_bytes);
         if !self.memory_waiters.is_empty() {
             self.budget.set_waiting(true);
         }
         self.wake_memory_waiters();
         Ok(())
+    }
+    /// Marks a member built with [`Self::begin_sharing_buffer_memory`] ready for advances.
+    pub fn finish_sharing_buffer_memory(&mut self) {
+        self.budget.finish_share();
     }
     /// Frees all data of the connections, and with it the connections. For the end of an endpoint, before
     /// [`Self::leave_buffer_memory`] lets other members of the group use that room.
@@ -10386,8 +10401,7 @@ impl Endpoint {
         self.tx_pool.shrink();
     }
     pub fn leave_buffer_memory(&mut self) -> bool {
-        self.budget.count_fixed(self.fixed_bytes, false);
-        if !self.budget.leave_group(self.now) {
+        if !self.budget.leave_group_but(self.now, self.fixed_bytes, 0) {
             return false;
         }
         self.wake_memory_waiters();

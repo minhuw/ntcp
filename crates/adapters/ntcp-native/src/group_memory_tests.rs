@@ -481,3 +481,58 @@ fn a_failed_member_keeps_its_room_until_the_last_datagram_is_freed() {
     assert_eq!(least, [high; 2]);
     drop(join(&flows, 0).unwrap());
 }
+
+// Run another member between taking the share and counting the stores, or just before the last allocations.
+thread_local! {
+    static DURING_JOIN: std::cell::Cell<Option<(bool, Box<dyn FnOnce()>)>> = const { std::cell::Cell::new(None) };
+}
+pub(super) fn while_joining(stores_counted: bool) {
+    if let Some((when, run)) = DURING_JOIN.take() {
+        if when == stores_counted { run(); } else { DURING_JOIN.set(Some((when, run))); }
+    }
+}
+
+#[test]
+fn the_last_member_counts_its_stores_before_anybody_takes_room_in_advance() {
+    advance_during_join(false);
+}
+
+#[test]
+fn a_failed_join_leaves_no_advance_that_the_next_member_might_need() {
+    advance_during_join(true);
+}
+
+fn advance_during_join(fail: bool) {
+    let (flows, join) = small(2, 128, |rest| rest.div_ceil(7));
+    let mut first = join(0).unwrap();
+    let back = std::rc::Rc::new(std::cell::Cell::new(None));
+    let returned = back.clone();
+    DURING_JOIN.set(Some((fail, Box::new(move || {
+        assert_eq!(open(&mut first, 1), 1);
+        returned.set(Some(first));
+    }))));
+    if fail {
+        // A much smaller member without a fast path fails after charging its stores. The next one
+        // needs all its room, and the first one has no drive in which to give anything back.
+        let mut io = port();
+        io.burst_supported = false;
+        let mut error = None;
+        let refused = refuse::during(|bytes| bytes == config::RECEIVE_BYTES, || {
+            error = Network::with_shared_flows(config(1), io, [1; 32], 0, None, &flows, 1).err();
+        });
+        assert!(matches!(error, Some(Error::Capacity)), "{error:?}");
+        assert_eq!(refused, 1);
+        assert!(DURING_JOIN.take().is_none());
+    }
+    let mut second = join(1).unwrap();
+    let mut first = back.take().unwrap();
+    let high = flows.buffer_memory().buffer_memory().high;
+    let stores = |n: &Network<TestIo>| n.config.fixed_stores(&n.io).unwrap();
+    let allowed = (high - INBOXES - stores(&first) - stores(&second)) / 8;
+    let ahead = |n: &Network<TestIo>| n.buffer_share() - n.endpoint.buffer_bytes() - n.buffer_reserve_bytes();
+    let held = ahead(&first);
+    let opened = open(&mut second, 128);
+    assert!(held <= allowed, "{held} held in advance, {allowed} allowed, second opened {opened} of 128");
+    assert_eq!(opened, 128);
+    assert_eq!(open(&mut first, 127), 127);
+}

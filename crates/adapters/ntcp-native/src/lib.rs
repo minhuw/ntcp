@@ -965,11 +965,13 @@ impl<P: PacketIo> Network<P> {
             Error::LimitTooSmall { limit, needed }
         };
         if let Some(member) = &flows {
-            // Before it counts as there: from then on the others take room in advance.
+            // Claim the share now. The other members may take advances only after we finish.
             let memory = group.unwrap().buffer_memory();
             let taken = memory.take_packet(own).ok_or_else(small)?;
-            member.share_buffer_memory(&mut endpoint).inspect_err(|_| memory.return_packet(taken))?;
+            member.begin_sharing_buffer_memory(&mut endpoint).inspect_err(|_| memory.return_packet(taken))?;
             endpoint.take_over_room(taken);
+            #[cfg(test)]
+            group_memory_tests::while_joining(false);
         }
         if !endpoint.charge_fixed(fixed_stores) { return Err(small()); }
         let mut host = Host::new(
@@ -1154,8 +1156,11 @@ impl<P: PacketIo> Network<P> {
             .is_some_and(|(member, key)| member.rss_key_matches(key));
         // Finish every fallible allocation before moving the endpoint. On error it must give the
         // group its room back only after the receive buffers and fast path have been freed.
+        #[cfg(test)]
+        group_memory_tests::while_joining(true);
         let rx = bytes(config::RECEIVE_BYTES)?;
         let completed = bytes(datagram_capacity)?;
+        if flows.is_some() { endpoint.finish_sharing_buffer_memory(); }
         Ok(Self {
             config,
             instance,
