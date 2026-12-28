@@ -34,6 +34,20 @@ pub(super) struct RxSlot {
     stamps: ntcp::RxPacketTimestamps,
     segment_size: Option<core::num::NonZeroU16>,
 }
+/// TCP may use shared payloads. Stateless segment-routed replies always use ordinary output.
+#[derive(Clone, Copy)]
+pub(super) struct SlotSizes {
+    pub(super) tx: usize,
+    pub(super) rx: usize,
+    tcp: usize,
+    srh: usize,
+}
+impl SlotSizes {
+    pub(super) fn new(tcp: usize, completed: usize, srh: Option<usize>) -> Self {
+        let srh = srh.unwrap_or(tcp);
+        Self { tx: tcp.max(srh), rx: tcp.max(completed), tcp, srh }
+    }
+}
 pub(super) struct Egress {
     scheduler: Scheduler<usize>,
     tx: Vec<TxSlot>,
@@ -42,8 +56,7 @@ pub(super) struct Egress {
     deferred: Vec<usize>,
     blocked_owners: std::collections::HashSet<ConnectionId>,
     candidates: Vec<ConnectionId>,
-    packet_capacity: usize,
-    rx_capacity: usize,
+    sizes: SlotSizes,
     cursor: usize,
     shared_segments: usize,
 }
@@ -81,8 +94,8 @@ impl Egress {
     pub(super) fn shared_enabled(&self) -> bool {
         self.shared_segments != 0
     }
-    fn new(capacity: usize, packet_capacity: usize, rx_capacity: usize, connections: usize) -> Result<Self> {
-        let retained = capacity.checked_mul(packet_capacity).ok_or(EINVAL)?;
+    fn new(capacity: usize, sizes: SlotSizes, connections: usize) -> Result<Self> {
+        let retained = capacity.checked_mul(sizes.tx).ok_or(EINVAL)?;
         let scheduler = Scheduler::new(
             1,
             ntcp_egress::Config { max_flows: capacity, max_packets: capacity, max_retained_bytes: retained, quantum: 1514 },
@@ -105,9 +118,9 @@ impl Egress {
             .map_err(|_| ENOMEM)?;
         candidates.try_reserve_exact(connections).map_err(|_| ENOMEM)?;
         for _ in 0..capacity {
-            tx.push(TxSlot { bytes: buffer(packet_capacity)?, entry: None, shared: Default::default() });
+            tx.push(TxSlot { bytes: buffer(sizes.tx)?, entry: None, shared: Default::default() });
             rx.push(RxSlot {
-                bytes: buffer(rx_capacity)?, envelope: None, owner: None, icmp: None,
+                bytes: buffer(sizes.rx)?, envelope: None, owner: None, icmp: None,
                 stamps: Default::default(), segment_size: None,
             });
         }
@@ -119,8 +132,7 @@ impl Egress {
             deferred,
             blocked_owners,
             candidates,
-            packet_capacity,
-            rx_capacity,
+            sizes,
             cursor: 0,
             shared_segments: 0,
         })
@@ -260,13 +272,14 @@ impl Owner {
     }
     #[cfg(test)]
     pub(super) fn enable_egress(&mut self, capacity: usize, gso: Option<ntcp::GsoLimits>) -> Result<()> {
-        self.enable_egress_with(capacity, gso, self.packet_capacity(), self.zero_copy())
+        let sizes = SlotSizes::new(self.packet_capacity(), self.completed.len(), None);
+        self.enable_egress_with(capacity, gso, sizes, self.zero_copy())
     }
     pub(super) fn enable_egress_with(
         &mut self,
         capacity: usize,
         gso: Option<ntcp::GsoLimits>,
-        packet_capacity: usize,
+        sizes: SlotSizes,
         zero_copy: Option<ntcp_io::ZeroCopyCapabilities>,
     ) -> Result<()> {
         match gso {
@@ -275,8 +288,7 @@ impl Owner {
         }
         .map_err(engine)?;
         self.endpoint.set_local_transmit_refusals(true);
-        let rx_capacity = packet_capacity.max(self.completed.len());
-        let mut egress = Egress::new(capacity, packet_capacity, rx_capacity, self.defaults.max_connections)?;
+        let mut egress = Egress::new(capacity, sizes, self.defaults.max_connections)?;
         if let Some(caps) = zero_copy {
             let segments = caps.max_payload_segments;
             if segments == 0 || caps.max_packet_len < 60 { return Err(EINVAL); }
@@ -414,6 +426,21 @@ impl Owner {
     ) -> std::result::Result<(), ntcp_host::IdentifierBackpressure> {
         self.host.as_mut().expect("host attached").lease_df_clear(now, ip).map(|_| ())
     }
+    fn discard_stateless(
+        &mut self, egress: &mut Egress, index: usize, now: u64, attempt: ntcp::TransmitAttempt,
+        reason: ntcp::DropReason, token: Option<ntcp_egress::TryToken>,
+    ) -> Result<()> {
+        if !self.endpoint.discard_unsubmitted(now, attempt, None, reason).map_err(engine)? {
+            return Err(EIO);
+        }
+        if let Some(token) = token {
+            egress.scheduler.resolve(token, Outcome::Dropped).map_err(|_| EIO)?;
+            egress.tx[index].entry.as_mut().ok_or(EIO)?.packet = None;
+        }
+        let host = self.host.as_mut().expect("host attached");
+        if egress.tx[index].entry.is_some() { egress.clear(index, host)?; }
+        host.collect(&self.endpoint).map_err(host_error)
+    }
     fn select_egress(&mut self, egress: &mut Egress, owner: Option<ConnectionId>) -> Result<()> {
         let existing = egress.tx.iter().position(|s| s.entry.as_ref().is_some_and(|e| e.owner == owner));
         let index = match existing {
@@ -454,7 +481,7 @@ impl Owner {
         let (ethernet, offset) = (self.ethernet_ports(), self.link_offset());
         let bound = owner.and_then(|id| Some(self.host().binding(id).ok()?.snapshot));
         let header = bound.map_or(crate::ip::header_len(self.local), |s| s.ip_header_len() as usize);
-        let length = self.output_packet_len().min(egress.packet_capacity.saturating_sub(offset));
+        let length = self.output_packet_len().min(egress.sizes.tcp.saturating_sub(offset));
         if length < header + 20 { return Err(EINVAL); }
         let slot = &mut egress.tx[index];
         let bytes = &mut slot.bytes;
@@ -487,14 +514,7 @@ impl Owner {
                 if owner.is_none()
                     && let Some(reason) = stateless_unroutable_drop_reason(&error) =>
             {
-                if !self.endpoint.discard_unsubmitted(now, attempt, None, reason).map_err(engine)? {
-                    return Err(EIO);
-                }
-                let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
-                if existing.is_some() {
-                    egress.clear(index, self.host.as_mut().expect("host attached"))?;
-                }
-                return Ok(());
+                return self.discard_stateless(egress, index, now, attempt, reason, None);
             }
             Err(error) => (None, Some(error)),
         };
@@ -513,7 +533,14 @@ impl Owner {
             let plan = key.and_then(|k| self.host().header_plan(k).ok());
             let (segments, placed) = plan.map_or((&[][..], header), |p| (p.segments, p.len));
             if tx.ip.source.is_ipv6() && placed != header {
-                bytes.resize(bytes.len().max(offset + placed + present), 0);
+                // Bound connections already used the path's full header above. A stateless
+                // reply learns its SRH here, and the port may hold less than the link MTU.
+                let needed = offset + placed + present;
+                if needed > egress.sizes.srh {
+                    debug_assert!(owner.is_none());
+                    return self.discard_stateless(egress, index, now, attempt, ntcp::DropReason::PktTooBig, None);
+                }
+                bytes.resize(bytes.len().max(needed), 0);
                 bytes.copy_within(offset + header..offset + header + present, offset + placed);
             }
             let ip_len = crate::ip::encode(&mut bytes[offset..], tx, segments, timestamp, present).map_err(|_| EIO)?;
@@ -578,7 +605,7 @@ impl Owner {
                 .scheduler
                 .enqueue(
                     entry.flow,
-                    Metadata { wire_bytes: wire_bytes as u64, retained_bytes: egress.packet_capacity, not_before: now },
+                    Metadata { wire_bytes: wire_bytes as u64, retained_bytes: egress.sizes.tx, not_before: now },
                     index,
                 )
                 .map_err(|_| EIO)?,
@@ -639,8 +666,11 @@ impl Owner {
                     let plan = key.and_then(|k| self.host().header_plan(k).ok());
                     let (segments, placed) = plan.map_or((&[][..], entry.tcp_offset), |p| (p.segments, p.len));
                     let needed = offset + placed + entry.present_len;
-                    if needed > egress.packet_capacity {
-                        return Err(EIO);
+                    if needed > egress.sizes.srh {
+                        debug_assert!(entry.owner.is_none());
+                        let attempt = entry.attempt;
+                        self.discard_stateless(&mut egress, index, now, attempt, ntcp::DropReason::PktTooBig, Some(token))?;
+                        continue;
                     }
                     if slot.bytes.len() < needed {
                         slot.bytes.resize(needed, 0);
@@ -812,13 +842,8 @@ impl Owner {
                         if entry.owner.is_none()
                             && let Some(reason) = stateless_unroutable_drop_reason(&error) =>
                     {
-                        if !self.endpoint.discard_unsubmitted(now, entry.attempt, None, reason).map_err(engine)? {
-                            return Err(EIO);
-                        }
-                        egress.scheduler.resolve(token, Outcome::Dropped).map_err(|_| EIO)?;
-                        (entry.packet, entry.context) = (None, None);
-                        egress.clear(index, self.host.as_mut().expect("host attached"))?;
-                        let _ = self.host.as_mut().expect("host attached").collect(&self.endpoint);
+                        let attempt = entry.attempt;
+                        self.discard_stateless(&mut egress, index, now, attempt, reason, Some(token))?;
                         continue;
                     }
                     Err(error) => {
@@ -947,7 +972,7 @@ impl Owner {
             };
             if let Some((owner, deferred)) = retained {
                 let slot = &mut egress.rx[index];
-                if datagram.bytes().len() > egress.rx_capacity {
+                if datagram.bytes().len() > egress.sizes.rx {
                     return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
                 }
                 if deferred.is_none() {
@@ -1257,7 +1282,7 @@ mod tests {
         let packet_len = owner.output_packet_len();
         owner.enable_egress(1, gso).unwrap();
         let e = owner.egress.as_ref().unwrap();
-        assert_eq!((owner.output_packet_len(), e.packet_capacity, e.tx[0].bytes.capacity(), e.rx[0].bytes.capacity()),
+        assert_eq!((owner.output_packet_len(), e.sizes.tcp, e.tx[0].bytes.capacity(), e.rx[0].bytes.capacity()),
             (packet_len, 65535, 65535, 65535));
     }
 
@@ -1736,6 +1761,94 @@ mod tests {
         let pos_c0_b = order.iter().position(|&s| s == c0_second_slot).unwrap();
         assert!(pos_c0_a < pos_c0_b, "per-connection FIFO must hold across N distinct blocked owners");
         owner.egress = Some(egress);
+    }
+
+    fn stateless_srh_reply(ordinary: usize, shared: Option<usize>, deferred: bool) {
+        let local = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+        let mut cfg = SocketConfig::new("external", local, 128 << 20);
+        cfg.io.prefix = Some(64);
+        cfg.io.egress_capacity = 1;
+        cfg.tcp.syn_cookies = ntcp::SynCookies::Always;
+        cfg.tcp.connection.timestamps = false;
+        for (prefix, hops) in [("2001:db8::2/128", 80), ("2001:db8::3/128", 74)] {
+            cfg.segment_routes.push(crate::SegmentRoute {
+                destination: prefix.parse().unwrap(),
+                segments: vec!["2001:db8:5::1".parse().unwrap(); hops],
+            });
+        }
+        let (io, wire) = crate::test_support::MockIo::new(ntcp_io::PacketLayer::Ethernet, 1500);
+        {
+            let mut backend = wire.lock().unwrap();
+            backend.max_packet_len = Some(ordinary);
+            backend.zero_copy = shared.map(|max_packet_len| ntcp_io::ZeroCopyCapabilities {
+                max_payload_segments: 4, max_packet_len,
+            });
+        }
+        let mut srv = Owner::external_backend(&cfg, crate::EthernetPacketIo {
+            io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]),
+        }).unwrap();
+        srv.test_now = Some(1000);
+        let listener = srv.execute(0, Op::New(SOCK_NONBLOCK)).unwrap().value as u64;
+        srv.execute(listener, Op::Bind("[::]:8080".parse().unwrap())).unwrap();
+        srv.execute(listener, Op::Listen(4)).unwrap();
+        let syn = |srv: &mut Owner, peer: &str, source_port| {
+            let ip = crate::test_support::ipv6_tcp(peer.parse().unwrap(), local, ntcp::wire::Header {
+                source_port, destination_port: 8080, sequence: 1, acknowledgment: 0,
+                flags: ntcp::wire::SYN, ae: false, window: 65535, urgent_pointer: 0,
+            }, &[2, 4, 0x05, 0xa0], &[]);
+            srv.input_ip_metadata(&ip, Default::default(), None);
+        };
+
+        let paid = srv.egress.as_ref().unwrap().tx[0].bytes.capacity();
+        assert_eq!(srv.output_packet_len(), 1280);
+        // Ethernet + IPv6 + SRH + 24-byte cookie SYN-ACK needs 1382 or 1286 bytes.
+        if deferred { syn(&mut srv, "2001:db8::3", 40001); }
+        syn(&mut srv, "2001:db8::2", 40000);
+        if deferred {
+            // Occupy the stateless lease until the second reply is queued.
+            let mut egress = srv.egress.take().unwrap();
+            srv.select_egress(&mut egress, None).unwrap();
+            let attempt = egress.tx[0].entry.as_ref().unwrap().attempt;
+            assert!(srv.endpoint.accept_transmit(1000, attempt).unwrap());
+            egress.clear(0, srv.host.as_mut().unwrap()).unwrap();
+            srv.select_egress(&mut egress, None).unwrap();
+            assert!(!egress.tx[0].entry.as_ref().unwrap().header_plan_applied);
+            srv.host.as_mut().unwrap().collect(&srv.endpoint).unwrap();
+            srv.egress = Some(egress);
+        }
+        srv.service_egress().unwrap();
+        let egress = srv.egress.as_ref().unwrap();
+        let sent = wire.lock().unwrap().sent.pop_front();
+        assert_eq!(sent.as_ref().map(|f| (f.len(), f[14 + 43])), (ordinary >= 1382).then_some((1382, 80)));
+        assert_eq!((paid, egress.sizes.tcp), (ordinary, 1294));
+        assert_eq!(egress.tx[0].bytes.capacity(), paid);
+        assert!(!egress.has_held());
+        assert_eq!(srv.host().paths().usage().clients, 0);
+        assert_eq!(srv.endpoint.drop_counts()[ntcp::DropReason::PktTooBig], u64::from(ordinary < 1382));
+        syn(&mut srv, "2001:db8::3", 40002);
+        srv.service_egress().unwrap();
+        let wire = wire.lock().unwrap();
+        assert!(wire.shared_offered.is_empty());
+        assert_eq!(wire.sent.len(), 1);
+        assert_eq!((wire.sent[0].len(), wire.sent[0][14 + 43]), (1286, 74));
+    }
+
+    #[test]
+    fn stateless_srh_reply_uses_ordinary_transmit_capacity() {
+        stateless_srh_reply(1514, Some(1294), false);
+    }
+
+    #[test]
+    fn deferred_stateless_srh_reply_uses_ordinary_transmit_capacity() {
+        stateless_srh_reply(1514, Some(1294), true);
+    }
+
+    #[test]
+    fn stateless_srh_reply_cannot_grow_the_transmit_slot() {
+        for deferred in [false, true] {
+            stateless_srh_reply(1294, None, deferred);
+            stateless_srh_reply(1294, Some(1514), deferred);
+        }
     }
 
     #[test]

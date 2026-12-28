@@ -319,7 +319,7 @@ struct BackendBuffers {
     icmp: ntcp_host::IcmpOutputLimits,
     icmp_packet: usize,
     icmp_wire: usize,
-    packet: usize,
+    slots: egress::SlotSizes,
     zero_copy: Option<ntcp_io::ZeroCopyCapabilities>,
 }
 
@@ -348,7 +348,7 @@ impl Owner {
         owner.test_now = Some(1000);
         Ok(owner)
     }
-    fn backend_buffers(&self) -> Result<BackendBuffers> {
+    fn backend_buffers(&self, has_srh: bool) -> Result<BackendBuffers> {
         let mut links = Vec::new();
         links.try_reserve_exact(self.ports.len()).map_err(|_| ENOMEM)?;
         for i in 0..self.ports.len() {
@@ -384,17 +384,20 @@ impl Owner {
             message_bytes: largest.max(ntcp_icmp::ICMPV6_ERROR_LIMIT),
             hop_limit: self.defaults.hop_limit,
         };
+        let completed = reassembly.datagram_capacity(self.local.is_ipv6()).unwrap_or(0).max(max_ip_packet);
+        // Only port zero installs segment routes. Its ordinary frame may exceed its zero-copy limit.
+        let srh = has_srh.then(|| links[0].1 + links[0].2);
+        let slots = egress::SlotSizes::new(self.packet_capacity(), completed, srh);
         Ok(BackendBuffers {
-            links, reassembly, largest, icmp,
-            completed: reassembly.datagram_capacity(self.local.is_ipv6()).unwrap_or(0).max(max_ip_packet),
+            links, reassembly, largest, icmp, completed, slots,
             icmp_packet: icmp.message_bytes + crate::ip::header_len(self.local) + mtu as usize,
             icmp_wire: overhead + max_ip_packet.max(60),
-            packet: self.packet_capacity(), zero_copy: self.zero_copy(),
+            zero_copy: self.zero_copy(),
         })
     }
     #[cfg(test)]
     pub(super) fn attach_backend_host(&mut self, interface: u64) -> Result<()> {
-        self.attach_backend_host_with(interface, None, &self.backend_buffers()?)
+        self.attach_backend_host_with(interface, None, &self.backend_buffers(!self.segment_routes.is_empty())?)
     }
     fn attach_backend_host_with(
         &mut self,
@@ -547,11 +550,11 @@ impl Owner {
     /// can keep for reuse. The three datagram buffers are allocated at startup. Fragments take storage as they
     /// arrive and the source keeps chunks only after use.
     fn fixed_stores(&self, capacity: usize, buffers: &BackendBuffers) -> Result<usize> {
-        let BackendBuffers { reassembly, packet, completed, icmp_packet, icmp_wire, .. } = *buffers;
+        let BackendBuffers { reassembly, slots, completed, icmp_packet, icmp_wire, .. } = *buffers;
         // Host assembles a datagram in one buffer and hands it over in another. Both fit either family.
         let whole = reassembly.datagram_capacity(false).max(reassembly.datagram_capacity(true)).unwrap_or(0);
         let kept = self.endpoint.tx_store().kept_bytes();
-        packet.checked_add(packet.max(completed))
+        slots.tx.checked_add(slots.rx)
             .and_then(|pair| capacity.checked_mul(pair))
             .and_then(|slots| slots.checked_add(kept))
             .and_then(|bytes| bytes.checked_add(reassembly.buffered_bytes + 2 * whole + completed))
@@ -588,7 +591,7 @@ impl Owner {
         kernel_mtu: bool,
     ) -> Result<Self> {
         let mut owner = Self::from_ports(ports, random_secret()?, tcp)?;
-        let buffers = owner.backend_buffers()?;
+        let buffers = owner.backend_buffers(!config.segment_routes.is_empty())?;
         let capacity = config.io.egress_capacity;
         let stores = owner.fixed_stores(capacity, &buffers)?;
         // Before the Fast Open key is made: without room it fails with a message that doesn't help.
@@ -597,7 +600,7 @@ impl Owner {
         owner.initialize_socket_config(config)?;
         owner.allocate_copy()?;
         owner.attach_backend_host_with(interface, None, &buffers)?;
-        owner.enable_egress_with(capacity, config.io.gso, buffers.packet, buffers.zero_copy)?;
+        owner.enable_egress_with(capacity, config.io.gso, buffers.slots, buffers.zero_copy)?;
         if kernel_mtu { owner.enable_mtu_refresh()?; }
         owner.reservation_timeout_us = u64::from(config.io.output_reservation_timeout_ms) * 1000;
         Ok(owner)

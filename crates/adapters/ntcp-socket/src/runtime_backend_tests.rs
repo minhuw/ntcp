@@ -439,7 +439,7 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     let slots = owner.egress.as_ref().unwrap().slot_bytes();
     let whole = [&owner.completed, &owner.icmp_packet, &owner.icmp_wire].map(Vec::capacity).iter().sum::<usize>();
     let max_ip_packet = io_geometry(owner.port_io(0).unwrap(), owner.local, false).unwrap().2;
-    let stores = owner.fixed_stores(4, &owner.backend_buffers().unwrap()).unwrap();
+    let stores = owner.fixed_stores(4, &owner.backend_buffers(false).unwrap()).unwrap();
     // The port has no chunks of its own, so 64 of 16 KiB from the heap are kept.
     let copies = owner.copy.len() + file_transfer::STAGING_BYTES;
     // Host keeps two datagrams in addition to the owner's, one to assemble and one to hand over.
@@ -512,6 +512,33 @@ fn echo_replies_use_only_the_room_left_and_return_it_on_send_or_drop() {
     }
 }
 
+#[test]
+fn stateless_srh_slots_charge_only_the_extra_transmit_space() {
+    let make = |srh, limit| {
+        let mut config = SocketConfig::new("external", "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap(), limit);
+        (config.io.prefix, config.io.egress_capacity) = (Some(64), 4);
+        if srh {
+            config.segment_routes.push(crate::SegmentRoute {
+                destination: "2001:db8::2/128".parse().unwrap(),
+                segments: vec!["2001:db8:5::1".parse().unwrap(); 80],
+            });
+        }
+        let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 1500);
+        wire.lock().unwrap().zero_copy = Some(ntcp_io::ZeroCopyCapabilities { max_payload_segments: 4, max_packet_len: 1294 });
+        Owner::external_backend(&config, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) })
+    };
+    let plain = make(false, 1 << 30).unwrap();
+    assert_eq!(plain.egress.as_ref().unwrap().slot_bytes(), 4 * (1294 + 1500));
+    let charged = plain.endpoint.buffer_bytes() + 4 * (1514 - 1294);
+    let tcp = &plain.defaults;
+    let needed = charged + tcp.connection_charge(0, 0).unwrap() + tcp.connection_reserve(0) + EndpointConfig::network_reserve();
+    assert_eq!(make(true, needed - 1).err(), Some(EINVAL));
+    let routed = make(true, needed).unwrap();
+    assert_eq!(routed.endpoint.buffer_bytes(), charged);
+    assert_eq!(routed.egress.as_ref().unwrap().slot_bytes(), 4 * (1514 + 1500));
+    assert_eq!((plain.output_packet_len(), routed.output_packet_len()), (1280, 1280));
+}
+
 /// The link MTU can change during startup. The allocation and its charge must use the same value.
 #[test]
 fn startup_allocates_only_the_sizes_it_charged() {
@@ -546,7 +573,7 @@ fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
             let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, mtu);
             wire.lock().unwrap().max_packet_len = Some(frame);
             let owner = Owner::external_backend(&config, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap();
-            let stores = owner.fixed_stores(config.io.egress_capacity, &owner.backend_buffers().unwrap()).unwrap();
+            let stores = owner.fixed_stores(config.io.egress_capacity, &owner.backend_buffers(false).unwrap()).unwrap();
             assert!(owner.endpoint.buffer_bytes() > stores);
             if frame == 1294 {
                 // On IPv4 only the owner's buffer shrinks. Host can assemble either family.
