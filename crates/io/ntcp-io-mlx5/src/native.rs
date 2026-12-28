@@ -511,17 +511,21 @@ impl Mlx5 {
 
     fn try_build_zero_copy_sges(&self, parts: &[TxPart<'_>], max_sges: usize, out_sges: &mut [(u64, u32, u32); MAX_STACK_SGES]) -> Option<(usize, TxRetentions)> {
         let (cap, mut count, mut retentions) = (max_sges.min(MAX_STACK_SGES), 0usize, TxRetentions::new());
+        let mut held = None;
         for part in parts {
             if part.is_empty() { continue; }
             let TxPart::Chunk(slice) = part else { return None; };
             let (addr, lkey, dma_ref) = self.tx_chunks.retain_chunk_slice(slice.chunk(), slice.offset(), slice.len())?;
             let byte_len = u32::try_from(slice.len()).ok()?;
+            let other_chunk = held.replace(slice.chunk().token()) != Some(slice.chunk().token());
             if count > 0 {
                 let prev = &mut out_sges[count - 1];
                 if prev.1 == lkey && prev.0.checked_add(u64::from(prev.2)) == Some(addr)
                     && let Some(merged) = prev.2.checked_add(byte_len)
                 {
                     prev.2 = merged;
+                    // The slab's next slot follows without a gap, but it's a chunk of its own.
+                    if other_chunk { retentions.push(TxRetention::Chunk(dma_ref)); }
                     continue;
                 }
             }

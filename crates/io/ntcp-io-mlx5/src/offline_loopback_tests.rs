@@ -621,3 +621,39 @@ fn network_over_mlx5_reports_unsupported_device_counters() {
     assert_eq!(net.device_counters().unwrap_err().kind(), std::io::ErrorKind::Unsupported);
     assert_eq!(net.counters().unwrap_err().kind(), std::io::ErrorKind::Unsupported);
 }
+
+/// The slab's slots lie next to each other, so a packet that goes on from the end of one chunk to the start of the next
+/// slot's takes one data segment for both. The device reads from both, so both stay until it has completed the packet.
+#[test]
+fn a_packet_that_goes_on_in_the_next_slot_holds_both_chunks() {
+    let cfg = Mlx5Config { tcp_segmentation: true, max_lso_bytes: 65_535, ..Default::default() };
+    let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_448 }), ..Default::default() };
+    for (half, request) in [(724, TransmitRequest::default()), (2_896, tso)] {
+        let (mut io, mut mem) = SimEndpointMem::create(256, 32, false, cfg.clone(), false, 256);
+        let mut source = io.tx_chunk_source();
+        let (size, mut chunks) = (source.chunk_size(), [(); 2].map(|()| source.allocate().unwrap()));
+        chunks.sort_by_key(TxChunk::token);
+        let ids = [0, 1].map(|k: usize| chunks[k].token() as u32);
+        assert_eq!(ids[0] + 1, ids[1]);
+        assert_eq!((chunks[0].append(&vec![1; size]), chunks[1].append(&vec![2; half])), (size, half));
+        {
+            // Two pieces of each chunk, which need no more than one reference.
+            let part = |k: usize, from, to| TxPart::Chunk(ChunkSlice::new(&chunks[k], from..to).unwrap());
+            let payload = [part(0, size - half, size - 100), part(0, size - 100, size), part(1, 0, 100), part(1, 100, half)];
+            let packet = TxPacket { header: &tcp_header(2 * half as u16), payload: &payload };
+            assert_eq!(io.transmit_packet(&packet, request).unwrap(), TxOutcome::Submitted);
+        }
+        assert_eq!(ids.map(|id| mem.tx_chunks.chunk_refcnt(id)), [2, 2]);
+        // The connection is gone, and the next writer fills whatever is free before the device reads.
+        drop(chunks);
+        let mut next: Vec<_> = std::iter::from_fn(|| source.allocate()).collect();
+        assert_eq!(next.len(), 14);
+        for chunk in &mut next { chunk.append(&vec![9; size]); }
+        io.flush_transmit().unwrap();
+        let payload = mem.drain_tx_wqes(&io).iter().flat_map(|frame| frame[54..].to_vec()).collect::<Vec<_>>();
+        assert!(payload.len() == 2 * half && payload[..half].iter().all(|&b| b == 1) && payload[half..].iter().all(|&b| b == 2));
+        // The device is done, so both are free again.
+        io.reclaim_transmit(usize::MAX).unwrap();
+        assert_eq!((mem.tx_chunks.free_count(), ids.map(|id| mem.tx_chunks.chunk_refcnt(id))), (2, [0, 0]));
+    }
+}
