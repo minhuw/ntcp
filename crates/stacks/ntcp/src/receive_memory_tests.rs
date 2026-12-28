@@ -28,6 +28,27 @@ fn counters(b: &Endpoint) -> MemoryCounters {
 }
 
 #[test]
+fn gro_takes_the_whole_frame_charge_or_nothing() {
+    let config = EndpointConfig { max_connections: 1, max_buffer_bytes: usize::MAX, ..Default::default() };
+    let mut ep = Endpoint::new(config, [1; 32], 0, |_| true).unwrap();
+    let low = ep.buffer_memory().low as u64;
+    // Only the accounting sees these sizes. On 32-bit targets the last two would narrow to 0 and 1.
+    for charge in [1, low, low + 1, 1 << 32, (1 << 32) + 1] {
+        let taken = ep.take_gro_run(charge);
+        if charge > low {
+            assert!(taken.is_none(), "took {taken:?} for {charge} octets");
+        } else {
+            let bytes = ep.buffer_bytes();
+            assert_eq!(bytes as u64, charge);
+            ep.settle_taken::<false>(taken.unwrap(), 0, bytes);
+            assert_eq!(ep.buffer_bytes(), bytes);
+            ep.recharge(bytes, 0);
+        }
+        assert_eq!(ep.buffer_bytes(), 0);
+    }
+}
+
+#[test]
 fn collapse_copies_bloated_frames_within_limit_and_limit_follows_measured_ratio() {
     let (mut a, mut b, client, server) = pair(8192, true);
     for (ip, bytes) in segments(&mut a, client, 8, 18) {

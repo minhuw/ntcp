@@ -6916,6 +6916,13 @@ impl Endpoint {
         Ok(summary)
     }
 
+    #[inline]
+    fn take_gro_run(&mut self, total_frame_charge: u64) -> Option<Taken> {
+        let bytes = usize::try_from(total_frame_charge).ok()?;
+        let table = self.arena_table_reserve();
+        Self::take_low_in(&mut self.budget, &self.config, table, bytes).then_some(Taken(bytes))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn input_gro_run(
         &mut self,
@@ -6941,7 +6948,9 @@ impl Endpoint {
         }
         self.with_owner_turn_cold(self.id(index), |endpoint, finish| {
             endpoint.clock(now)?;
-            let pressure = endpoint.budget.under_pressure();
+            if endpoint.budget.under_pressure() {
+                return Ok(false);
+            }
             let insert_overhead = endpoint.slots[index]
                 .as_ref()
                 .unwrap()
@@ -6957,13 +6966,9 @@ impl Endpoint {
                 (total_bytes as u64) + (crate::rx_queue::RX_ENTRY_TRUESIZE as u64)
             }
             .saturating_add(insert_overhead);
-            let table = endpoint.arena_table_reserve();
-            if pressure
-                || !Self::take_low_in(&mut endpoint.budget, &endpoint.config, table, total_frame_charge as usize)
-            {
+            let Some(taken) = endpoint.take_gro_run(total_frame_charge) else {
                 return Ok(false);
-            }
-            let taken = Taken(total_frame_charge as usize);
+            };
             let slot = endpoint.slots[index].as_mut().unwrap();
             slot.connection.receive_room = usize::MAX;
             slot.connection.receive_memory_low = true;
