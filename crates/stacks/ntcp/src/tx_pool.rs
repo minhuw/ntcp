@@ -608,6 +608,89 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_chunk_returns_only_its_own_claim_for_the_next_table() {
+        extern crate std;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let (mut ep, group) = member(2, 65_536);
+        let mut peer = crate::Endpoint::new(Default::default(), [2; 32], 0, |_| true).unwrap();
+        peer.share_buffer_memory(&group, 1).unwrap();
+        ep.enable_tx_chunk_source(Box::new(LimitedSource(4096, 0))).unwrap();
+        let mut held = Vec::new();
+        while ep.tx_store().arena().next_table_doubling_reserve_delta() == 0 {
+            held.push(ep.fast_path_copy_tx_chunk(b"x").unwrap());
+        }
+        // Leave exactly the next chunk and page paid in advance. Only the extra reserve for
+        // doubling the table needs a claim on the group.
+        let arena = ep.tx_store().arena();
+        let peak = ep.tx_store().chunk_size() + arena.growth_bytes();
+        let reserve = arena.next_table_doubling_reserve_delta();
+        ep.tx_store_mut().release_drop(held.pop().unwrap());
+        let large = ep.fast_path_copy_tx_chunk(&alloc::vec![0; peak + 1]).unwrap();
+        ep.tx_store_mut().release_drop(large);
+        ep.fast_path_tx_released();
+        held.push(ep.fast_path_copy_tx_chunk(b"x").unwrap());
+        let (live, paid) = (ep.buffer_bytes(), ep.fast_path_tx_charged());
+        assert_eq!(paid, live + peak);
+
+        peer.budget.set_waiting(true);
+        // A burst promise and a claim for bringing flights back must survive a dry source.
+        assert!(ep.fast_path_promise(1));
+        let checks = [0, reserve / 2, 2 * reserve].map(|prior| {
+            ep.want(peak + prior);
+            let refused = ep.fast_path_open_tx_tail::<()>(|| Ok(0));
+            let after = group.buffer_bytes();
+            let unwound = catch_unwind(AssertUnwindSafe(|| ep.fast_path_open_tx_tail::<()>(|| panic!("reclaim"))));
+            let failed = matches!(refused, Err(crate::TxChunkError::Exhausted)) && unwound.is_err();
+            (prior, failed, after, group.buffer_bytes(), peer.poll_shared_memory())
+        });
+        for chunk in held { ep.tx_store_mut().release_drop(chunk); }
+        for (prior, failed, after, back, woke) in checks {
+            assert!(failed && !woke);
+            assert_eq!((after, back), (paid + 1 + prior, paid + 1 + prior));
+        }
+        assert_eq!((ep.fast_path_tx_charged(), ep.fast_path_promised()), (paid, 1));
+        ep.fast_path_end_burst(0, 0);
+        assert!(ep.take_memory_returned() && peer.poll_shared_memory() && !peer.poll_shared_memory());
+    }
+
+    #[test]
+    fn dry_chunk_retries_neither_wake_a_waiter_nor_hide_a_release() {
+        let config = crate::EndpointConfig { max_buffer_bytes: 65_536, ..Default::default() };
+        let batch = 1024;
+        let group = crate::SharedBufferMemory::new(2, config.buffer_memory(), batch).unwrap();
+        let mut ep = crate::Endpoint::new(config, [1; 32], 0, |_| true).unwrap();
+        let mut peer = crate::Endpoint::new(Default::default(), [2; 32], 0, |_| true).unwrap();
+        ep.share_buffer_memory(&group, 0).unwrap();
+        peer.share_buffer_memory(&group, 1).unwrap();
+        ep.enable_tx_chunk_source(Box::new(LimitedSource(4096, 0))).unwrap();
+        let dry = |ep: &mut crate::Endpoint| {
+            assert!(matches!(ep.fast_path_open_tx_tail::<()>(|| Ok(0)), Err(crate::TxChunkError::Exhausted)));
+        };
+        // Without waiters the ordinary advance applies. A waiter gets it back without a wake.
+        dry(&mut ep);
+        assert_eq!(group.buffer_bytes(), batch / 2);
+        peer.budget.set_waiting(true);
+        assert!(!ep.take_memory_returned() && !peer.poll_shared_memory());
+        assert_eq!(group.buffer_bytes(), 0);
+        for freed in [false, true, false] {
+            peer.budget.set_waiting(true);
+            if freed {
+                ep.set_embedding_charge(1);
+                ep.set_embedding_charge(0);
+            }
+            let before = group.buffer_bytes();
+            dry(&mut ep);
+            assert_eq!(group.buffer_bytes(), before);
+            assert!(!peer.poll_shared_memory());
+            assert_eq!(ep.take_memory_returned(), freed);
+            assert_eq!(peer.poll_shared_memory(), freed);
+            assert!(!peer.poll_shared_memory());
+            assert_eq!(group.buffer_bytes(), 0);
+        }
+    }
+
+    #[test]
     fn installed_store_drops_a_refused_chunk_and_retries_a_dry_source_once() {
         use crate::allocation_tests::{counting, fail_after};
         let (mut ep, group) = member(2, 65536);

@@ -322,6 +322,7 @@ pub enum TxChunkError<E> {
 struct TxChunkCharge<'a> {
     endpoint: &'a mut Endpoint,
     previous: usize,
+    claimed: usize,
 }
 
 impl TxChunkCharge<'_> {
@@ -334,11 +335,12 @@ impl Drop for TxChunkCharge<'_> {
         let ep = &mut *self.endpoint;
         // A source can unwind even when releasing the old tail after the new one went in.
         let keep = self.previous.max(ep.tx_pool.storage_bytes());
-        if ep.tx_pool_charged > keep {
-            let delta = ep.tx_pool_charged - keep;
-            ep.tx_pool_charged = keep;
+        let delta = ep.tx_pool_charged - keep;
+        ep.tx_pool_charged = keep;
+        if ep.budget.owns_share() {
+            ep.budget.cancel_tx_chunk(delta, self.claimed, ep.ordinary_high(), ep.now);
+        } else if delta != 0 {
             ep.budget.reduce(delta, ep.now, ep.ordinary_memory().low);
-            ep.return_unused_room();
         }
     }
 }
@@ -4068,8 +4070,12 @@ impl Endpoint {
         let reserve_delta = self.tx_pool.arena().next_table_doubling_reserve_delta();
         let needed = self.tx_pool.storage_bytes().checked_add(growth)?;
         let check_needed = needed.checked_add(reserve_delta)?;
+        let mut claimed = 0;
         if check_needed > self.tx_pool_charged {
+            // The share can grow just for the next table, even if the chunk itself is paid for.
+            let before = self.budget.share_bytes();
             self.want(check_needed - self.tx_pool.storage_bytes());
+            claimed = self.budget.share_bytes() - before;
             let memory = self.ordinary_memory();
             let allocated = self.budget.allocated();
             let check_extra = check_needed - self.tx_pool_charged;
@@ -4091,7 +4097,7 @@ impl Endpoint {
                 self.tx_pool_charged += bytes;
             }
         }
-        Some(TxChunkCharge { endpoint: self, previous })
+        Some(TxChunkCharge { endpoint: self, previous, claimed })
     }
 
     /// Open a fresh tail from the installed source. If it is empty, call `reclaim` and try once

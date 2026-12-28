@@ -585,6 +585,22 @@ impl Budget {
     /// memory is short or somebody waits for it, all of that. This is the only place where a share shrinks, so what an owner has taken
     /// stays there until its endpoint calls this. What is given back has been freed before, or was never used.
     pub(crate) fn return_unused(&mut self, high: usize, now: Instant) {
+        self.return_unused_up_to(high, now, usize::MAX);
+    }
+
+    /// A failed allocation can give back only its own claim. The adapter may still need the
+    /// earlier room to put flights back. A temporary claim neither wakes writers nor consumes
+    /// the notification for memory that was actually freed.
+    pub(crate) fn cancel_tx_chunk(&mut self, bytes: usize, claimed: usize, high: usize, now: Instant) {
+        debug_assert!(self.owns_share);
+        self.charged -= bytes;
+        let freed = core::mem::take(&mut self.freed);
+        self.return_unused_up_to(high, now, claimed);
+        self.freed = freed;
+    }
+
+    #[inline]
+    fn return_unused_up_to(&mut self, high: usize, now: Instant, limit: usize) {
         if !self.owns_share {
             return;
         }
@@ -594,9 +610,10 @@ impl Budget {
         let s = self.share.as_mut().unwrap();
         let advance = s.group.advance.load(Ordering::Relaxed);
         let keep = if all { 0 } else if unused > advance { advance / 2 } else { unused };
-        if unused > keep {
-            s.reserve -= unused - keep;
-            s.group.allocated.fetch_sub(unused - keep, Ordering::Release);
+        let back = (unused - keep).min(limit);
+        if back != 0 {
+            s.reserve -= back;
+            s.group.allocated.fetch_sub(back, Ordering::Release);
             if self.freed {
                 s.group.returned();
                 s.returned = true;
