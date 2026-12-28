@@ -338,7 +338,7 @@ enum WriteGrowth {
 impl WriteSlot<'_> {
     fn recharge(&mut self, old: usize, new: usize) -> bool {
         let (held, taken) = (self.pool.storage_bytes(), Taken::default());
-        if !Endpoint::settle_in(self.budget, self.config, self.now, held, self.pool_charged, taken, (old, new)) {
+        if !Endpoint::settle_in::<false>(self.budget, self.config, self.now, held, self.pool_charged, taken, (old, new)) {
             return false;
         }
         if self.waiters.is_empty() {
@@ -434,7 +434,7 @@ impl WriteSlot<'_> {
                 .map(|wanted| before.saturating_add(wanted)),
         };
         let charges = (old_charge, new_charge);
-        (grant, Endpoint::settle_in(self.budget, self.config, self.now, held, self.pool_charged, taken, charges))
+        (grant, Endpoint::settle_in::<false>(self.budget, self.config, self.now, held, self.pool_charged, taken, charges))
     }
 
     fn shrink_for_growth(&mut self, accepted: usize, kind: SendWriteKind, room: usize) -> bool {
@@ -3941,8 +3941,14 @@ impl Endpoint {
     /// rest of what was taken goes back.
     #[inline]
     pub fn settle(&mut self, taken: Taken, old: usize, new: usize) {
+        self.settle_taken::<true>(taken, old, new);
+    }
+
+    /// Only a public take can span entry into a group. Packet processing settles its takes locally.
+    #[inline]
+    fn settle_taken<const MAY_HAVE_JOINED: bool>(&mut self, taken: Taken, old: usize, new: usize) {
         let held = self.tx_pool.storage_bytes();
-        if Self::settle_in(
+        if Self::settle_in::<MAY_HAVE_JOINED>(
             &mut self.budget, &self.config, self.now, held, &mut self.tx_pool_charged, taken, (old, new),
         ) {
             self.wake_memory_waiters();
@@ -3951,7 +3957,7 @@ impl Endpoint {
 
     /// `held` is what the pool holds, or is about to. What it has left over pays for `new` first.
     #[inline]
-    fn settle_in(
+    fn settle_in<const MAY_HAVE_JOINED: bool>(
         budget: &mut crate::memory::Budget,
         config: &EndpointConfig,
         now: Instant,
@@ -3964,7 +3970,8 @@ impl Endpoint {
         *pool_charged += short;
         let paid = new.saturating_sub(old).min(*pool_charged - held);
         *pool_charged -= paid;
-        budget.settle(taken.0, (old, new + short - paid), now, |budget| {
+        let counted = if MAY_HAVE_JOINED { budget.counted_take(taken.0) } else { 0 };
+        budget.settle(taken.0 - counted, (old + counted, new + short - paid), now, |budget| {
             budget.ordinary_memory(config.buffer_memory())
         })
     }
@@ -3979,7 +3986,7 @@ impl Endpoint {
         let taken = self.take_rest(false);
         let done = work(self, room);
         let (old, new) = done.as_ref().map_or((0, 0), |&(_, old, new)| (old, new));
-        self.settle(taken, old, new);
+        self.settle_taken::<false>(taken, old, new);
         done.map(|(value, ..)| value)
     }
 
@@ -4116,7 +4123,7 @@ impl Endpoint {
     #[inline]
     pub(crate) fn end_promise(&mut self, bytes: usize, old: usize, new: usize) {
         let taken = Taken(self.budget.take_promised(bytes));
-        self.settle(taken, old, new);
+        self.settle_taken::<false>(taken, old, new);
         if new > old { Self::debug_check_limit(&self.budget, &self.config); }
     }
 
@@ -4205,7 +4212,7 @@ impl Endpoint {
     #[inline]
     pub(crate) fn recharge(&mut self, old: usize, new: usize) {
         if new != old {
-            self.settle(Taken::default(), old, new);
+            self.settle_taken::<false>(Taken::default(), old, new);
         }
     }
 
@@ -5963,7 +5970,7 @@ impl Endpoint {
             let taken = self.take(new.saturating_sub(old));
             let connection = &mut self.slots[index].as_mut().unwrap().connection;
             let new = connection.settle_send_ptb_charge(taken.map(|_| new));
-            self.settle(taken.unwrap_or_default(), old, new);
+            self.settle_taken::<false>(taken.unwrap_or_default(), old, new);
         }
         self.maybe_shrink_and_settle_tx_pool();
         if let Some(slot) = self.slots[index].as_mut()
@@ -6465,7 +6472,7 @@ impl Endpoint {
             let slot = self.slots[index].as_mut().unwrap();
             freed += slot.connection.collapse_device_frames(room) as usize;
             let (old, new) = slot.connection.settle_receive_charge().unwrap_or_default();
-            self.settle(taken, old, new);
+            self.settle_taken::<false>(taken, old, new);
         }
         freed
     }
@@ -6971,7 +6978,7 @@ impl Endpoint {
                 ts_first_last, last_push, backed,
             );
             if !matches!(committed, Ok(true)) {
-                endpoint.settle(taken, 0, 0);
+                endpoint.settle_taken::<false>(taken, 0, 0);
             }
             if !committed? {
                 if all_backed {
@@ -6992,7 +6999,7 @@ impl Endpoint {
                 }
             }
             let (old, new) = slot.connection.settle_receive_charge().unwrap_or_default();
-            endpoint.settle(taken, old, new);
+            endpoint.settle_taken::<false>(taken, old, new);
             endpoint.maybe_shrink_and_settle_tx_pool();
             endpoint.refresh_in_turn(index, finish);
             Ok(true)
@@ -7264,7 +7271,7 @@ impl Endpoint {
                     slot.connection.has_receive_events = false;
                     let _ = core::mem::take(&mut slot.connection.cold.receive_events);
                 }
-                self.settle(taken, 0, 0);
+                self.settle_taken::<false>(taken, 0, 0);
                 return Err(error.into());
             }
         };
@@ -7319,7 +7326,7 @@ impl Endpoint {
             );
         }
         let (old, new) = charge.unwrap_or_default();
-        self.settle(taken, old, new);
+        self.settle_taken::<false>(taken, old, new);
         self.maybe_shrink_and_settle_tx_pool();
         self.refresh_in_turn(index, finish);
         Ok(if held { InputDisposition::Dropped } else { InputDisposition::Processed })

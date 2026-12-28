@@ -319,8 +319,8 @@ struct Share {
     reserve: usize,
     /// What the group had free when this owner last looked, and the reserves of the others: by so much
     /// its thresholds lie higher for one who counts all but its own share as used up.
-    /// A sole owner needs no such adjustment. It keeps its settled charge here instead: the difference
-    /// from `reserve` can be a whole `usize` in either direction.
+    /// A sole owner keeps its settled charge here, including any takes already counted on entry
+    /// until settlement. The difference from `reserve` can be a whole `usize` in either direction.
     slack: usize,
     limits: BufferMemory,
     seen: u64,
@@ -684,6 +684,17 @@ impl Budget {
             self.charged += bytes;
         }
         fits
+    }
+
+    /// Entry counts outstanding takes along with settled charges. Settle any room taken
+    /// since then first. The rest was counted on entry and belongs in the old charge.
+    #[inline]
+    pub(crate) fn counted_take(&self, taken: usize) -> usize {
+        if taken != 0 && let Some(s) = &self.share && !self.owns_share {
+            taken.saturating_sub(self.charged - s.slack)
+        } else {
+            0
+        }
     }
 
     /// Ends a [`Self::take`] of `taken`: what was `old` is `new` by now. True if that gave memory back.
@@ -1448,6 +1459,60 @@ mod tests {
         b.share(&group, 0, 4).unwrap();
         assert_eq!((b.share_bytes(), group.buffer_bytes()), (high, high));
         assert!(b.leave_group(5));
+        assert_eq!(group.buffer_bytes(), 0);
+    }
+
+    #[test]
+    fn a_sole_owner_settles_what_it_took_before_joining_once() {
+        for used in [20, 5, 0] {
+            let mut member = crate::test_support::make_endpoint(Default::default(), 3, 0);
+            member.set_embedding_charge(10);
+            let taken = member.take(20).unwrap();
+            let small = SharedBufferMemory::new(1, BufferMemory::resolve(29, None, None), 0).unwrap();
+            assert_eq!(member.share_buffer_memory(&small, 0), Err(crate::Error::NoMemory.into()));
+            assert_eq!(small.buffer_bytes(), 0);
+            let group = SharedBufferMemory::new(1, BufferMemory::resolve(30, None, None), 0).unwrap();
+            member.share_buffer_memory(&group, 0).unwrap();
+            assert_eq!((group.buffer_bytes(), member.buffer_room()), (30, 0));
+            member.settle(taken, 0, used);
+            assert_eq!((group.buffer_bytes(), member.buffer_room()), (10 + used, 20 - used));
+            member.assert_charge_balanced(used, false);
+            member.settle(crate::Taken::default(), used, 0);
+            member.set_embedding_charge(0);
+            assert_eq!((group.buffer_bytes(), member.buffer_room()), (0, 30));
+        }
+    }
+
+    #[test]
+    fn a_sole_owner_can_join_with_the_whole_limit_taken() {
+        let high = usize::MAX;
+        let config = crate::EndpointConfig { max_buffer_bytes: high, ..Default::default() };
+        let mut member = crate::test_support::make_endpoint(config, 3, 0);
+        let taken = member.take(high).unwrap();
+        let group = SharedBufferMemory::new(1, BufferMemory::resolve(high, None, None), 0).unwrap();
+        member.share_buffer_memory(&group, 0).unwrap();
+        member.settle_embedding(taken, high);
+        assert_eq!((member.buffer_bytes(), group.buffer_bytes()), (high, high));
+        member.set_embedding_charge(0);
+        assert_eq!((member.buffer_bytes(), group.buffer_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn a_sole_owner_batches_unused_room_without_publishing_later_takes() {
+        let mut member = crate::test_support::make_endpoint(Default::default(), 3, 0);
+        let taken = member.take(10).unwrap();
+        let group = SharedBufferMemory::new(1, BufferMemory::resolve(100, None, None), 4).unwrap();
+        member.share_buffer_memory(&group, 0).unwrap();
+        member.settle_embedding(taken, 7);
+        assert_eq!((member.buffer_bytes(), group.buffer_bytes()), (7, 10));
+        let pending = member.take(50).unwrap();
+        member.set_embedding_charge(6);
+        assert_eq!(group.buffer_bytes(), 6);
+        member.set_embedding_charge(10);
+        assert_eq!(group.buffer_bytes(), 10);
+        member.settle(pending, 0, 0);
+        assert_eq!((member.buffer_bytes(), group.buffer_bytes()), (10, 10));
+        assert!(member.leave_buffer_memory());
         assert_eq!(group.buffer_bytes(), 0);
     }
 
