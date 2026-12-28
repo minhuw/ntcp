@@ -368,6 +368,30 @@ fn ten_rounds_of_read_and_out_of_order_frame_at_full_limit() {
     );
 }
 
+/// An application that reads at once, without ordinary room at its end: each read makes room for the segment
+/// that the connection has a reserve for, and the window offers that instead of an octet per probe.
+#[test]
+fn a_reader_at_a_full_limit_is_offered_whole_segments() {
+    const SIZE: usize = 14_600;
+    let (mut a, mut b, client, server) = pair(65_536, true);
+    b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes();
+    let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+    let (mut now, mut got, mut frames, mut out) = (0u64, Vec::new(), 0, [0u8; 4096]);
+    assert_eq!(a.write(client, &data), Ok(SIZE));
+    while got.len() < SIZE {
+        let mut moved = false;
+        for (tx, bytes) in drain_endpoint(&mut a, now) { (frames, moved) = (frames + 1, true); b.input(now, tx.ip, &bytes).unwrap(); }
+        while let Ok(n @ 1..) = b.read(server, &mut out) { got.extend_from_slice(&out[..n]); moved = true; }
+        for (tx, bytes) in drain_endpoint(&mut b, now) { moved = true; a.input(now, tx.ip, &bytes).unwrap(); }
+        b.assert_charge_balanced(0, false);
+        if moved { now += 100; continue; }
+        now = [a.next_deadline(), b.next_deadline()].into_iter().flatten().min().expect("a timer").max(now + 1);
+        let _ = (a.on_timeout(now, 64), b.on_timeout(now, 64));
+        assert!(now < 60_000_000, "{} octets after a minute, in {frames} frames", got.len());
+    }
+    assert!(got == data && frames < 40, "{frames} frames");
+}
+
 /// The first segment comes out of the reserve, not from beyond the limit: without even that room it is refused.
 #[test]
 fn a_first_segment_without_room_below_the_limit_is_refused() {

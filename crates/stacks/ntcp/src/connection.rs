@@ -10016,7 +10016,11 @@ impl Connection {
         if !self.ack_nomem {
             return false;
         }
-        if self.receive_queue_within_limit() && Self::receive_frame_fits(room, 1) {
+        // With nothing unread the next segment has its reserve (`handle_rmem_reject_slow`), so the window
+        // opens again. Otherwise the peer would send one octet per probe.
+        if self.receive.readable() == 0
+            || self.receive_queue_within_limit() && Self::receive_frame_fits(room, 1)
+        {
             self.ack_nomem = false;
             self.read_window_update();
             true
