@@ -3922,7 +3922,12 @@ impl Endpoint {
     ) {
         if budget.owns_share() {
             let used = budget.allocated() - pool_charged + pool.storage_bytes();
-            budget.reach(used.saturating_add(bytes), Self::high_in(budget, config, pool, false), rest);
+            // `used` already includes all the group's free room. Lower the limit instead of
+            // adding to that count. For an oversized partial request, zero asks for all of it.
+            let high = Self::high_in(budget, config, pool, false);
+            if rest || bytes <= high {
+                budget.reach(used, high.saturating_sub(bytes), rest);
+            }
         }
     }
 
@@ -15207,6 +15212,47 @@ mod memory_wait_tests {
         ep.collect_returned_chunks();
         assert_eq!((ep.buffer_bytes(), ep.buffer_room()), (0, 2 * SIZE));
         ep.assert_charge_balanced(0, false);
+    }
+
+    #[test]
+    fn shared_embedding_charge_takes_one_octet_then_what_is_left() {
+        for high in [65536, usize::MAX] {
+            let limits = crate::BufferMemory::resolve(high, None, None);
+            let group = crate::SharedBufferMemory::new(2, limits, 0).unwrap();
+            let (mut a, mut b, _) = endpoints();
+            a.share_buffer_memory(&group, 0).unwrap();
+            b.share_buffer_memory(&group, 1).unwrap();
+            a.set_embedding_charge(1);
+            assert_eq!((a.buffer_bytes(), a.buffer_share(), group.buffer_bytes()), (1, 1, 1));
+            b.set_embedding_charge(high - 3);
+            assert_eq!(a.buffer_room(), 2);
+            a.set_embedding_charge(usize::MAX);
+            assert_eq!((a.buffer_bytes(), a.buffer_share(), group.buffer_bytes()), (3, 3, high));
+            a.assert_charge_balanced(0, false);
+        }
+    }
+
+    #[test]
+    fn shared_open_claims_its_charge_and_reserve_together() {
+        let charge = config().connection_charge(0, 0).unwrap();
+        let reserve = EndpointConfig::network_reserve() + config().connection_reserve(0);
+        let needed = charge + reserve;
+        for high in [needed, usize::MAX - 1, usize::MAX] {
+            let limits = crate::BufferMemory::resolve(high, None, None);
+            let group = crate::SharedBufferMemory::new(2, limits, 0).unwrap();
+            let (mut a, _, _) = endpoints();
+            a.share_buffer_memory(&group, 0).unwrap();
+            let packet = group.take_packet(high - needed).unwrap();
+            let last = group.take_packet(1).unwrap();
+            assert_eq!(a.connect(0, local(40000), REMOTE), Err(Error::NoMemory.into()));
+            assert_eq!(a.buffer_share(), 0);
+            group.return_packet(last);
+            a.connect(0, local(40000), REMOTE).unwrap();
+            assert_eq!((a.buffer_bytes(), a.reserve_bytes(), a.buffer_share()), (charge, reserve, needed));
+            assert_eq!(group.buffer_bytes(), high);
+            a.assert_charge_balanced(0, false);
+            group.return_packet(packet);
+        }
     }
 
     #[test]
