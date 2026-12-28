@@ -5160,6 +5160,7 @@ impl<P: PacketIo> Network<P> {
                 #[allow(unsafe_code)]
                 // SAFETY: `slot.payload_ptr` is valid inside the active burst
                 // because `promote_rx_slot` did not take ownership of the slot.
+                // What was promised for the segment pays for the copy.
                 let bytes = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
                 Ok(RxFrame::copy_from_slice(bytes))
             }
@@ -5280,9 +5281,12 @@ impl<P: PacketIo> Network<P> {
             }
             let small = fast_path.small_rx[conn_slot];
             if small.is_active() {
+                // The program's from here on. As the connection's oldest unread segment it has a reserve for the copy.
+                let Some(taken) = self.endpoint.take_first(small.len()) else { return Ok(None) };
                 let frame = RxFrame::copy_from_slice(
                     fast_path.small_rx_pool.slice(small.pool_slot, small.off, small.end),
                 );
+                self.endpoint.settle(taken, 0, 0);
                 fast_path.small_rx[conn_slot] = SmallRxEntry::default();
                 fast_path.small_rx_pool.push(small.pool_slot);
                 let queue = &fast_path.pending_fast_rx[conn_slot];
@@ -6071,7 +6075,7 @@ impl<P: PacketIo> Network<P> {
         }
         #[cfg(feature = "arrival-log")]
         self.arrival.set_stamp(self.io.rx_slot_stamp(slot.slot_token));
-        let (mut promoted, mut packet) =
+        let (promoted, mut packet) =
             match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => return Ok(()),
@@ -6086,8 +6090,6 @@ impl<P: PacketIo> Network<P> {
                 }
                 Err(e) => return Err(self.stop_with_error(e)),
             };
-        self.enforce_frame_budget(&mut promoted);
-
         // If this slow packet targets a hot connection or one with live TX
         // flights or queued fast-RX frames (e.g., OOO/FIN/RST/options/bad-csum),
         // flush its fast state into cold Endpoint before slow TCP runs.
@@ -6126,8 +6128,7 @@ impl<P: PacketIo> Network<P> {
         // ended what kept it off; data-bearing bulk RX and LRO packets must never
         // trigger `maybe_graduate_fast_path`.
         let is_pure_ack = packet.tcp_segment_size.is_none() && promoted_tcp_is_pure_ack(&promoted);
-        let mut arrival = Some(promoted);
-        self.deliver_promoted_frame(now, &packet, &mut arrival, slot.rss_hash)?;
+        self.deliver_promoted_frame(now, &packet, promoted, slot.rss_hash)?;
 
         if is_pure_ack {
             self.maybe_graduate_pure_ack_flow(target_core_slot, raw_key);
@@ -6501,7 +6502,7 @@ impl<P: PacketIo> Network<P> {
         }
         #[allow(unsafe_code)]
         // SAFETY: `slot.payload_ptr` is valid inside the active burst and was
-        // not freed above.
+        // not freed above. What was promised for the segment pays for the copy.
         let src = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
         let mut tail = RxFrame::copy_from_slice(src);
         tail.advance(consumed);

@@ -2727,24 +2727,28 @@ impl<P: PacketIo> Network<P> {
         let Some(frame) = arrival else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "backend returned no frame"));
         };
-        self.enforce_frame_budget_with_threshold(frame, threshold);
+        if !self.enforce_frame_budget_with_threshold(frame, threshold) {
+            // `rx` is there for frames of any length, and what is needed of it is copied from there.
+            rx[..frame.len()].copy_from_slice(frame);
+            metadata.len = frame.len();
+            *arrival = None;
+        }
         Ok(true)
     }
 
+    /// Whether an arriving frame may be kept. If not, because too many of the device's buffers are held or nobody
+    /// knows how many, only its octets are passed on. Whoever keeps them asks for room and copies them, and the
+    /// device has the buffer back as soon as they are delivered.
     #[inline]
-    pub(crate) fn enforce_frame_budget(&mut self, frame: &mut RxFrame) {
+    pub(crate) fn enforce_frame_budget(&mut self, frame: &RxFrame) -> bool {
         match self.frame_threshold {
-            None => {
-                if !frame.is_heap() {
-                    *frame = RxFrame::copy_from_slice(frame);
-                }
-            }
+            None => frame.is_heap(),
             Some(threshold) => self.enforce_frame_budget_with_threshold(frame, threshold),
         }
     }
 
     #[inline]
-    fn enforce_frame_budget_with_threshold(&mut self, frame: &mut RxFrame, threshold: usize) {
+    fn enforce_frame_budget_with_threshold(&mut self, frame: &RxFrame, threshold: usize) -> bool {
         if frame.is_heap() {
             self.counters.rx_frames_copied += 1;
         } else if self.frame_slack != 0 {
@@ -2753,13 +2757,14 @@ impl<P: PacketIo> Network<P> {
             if out > threshold {
                 self.collapse_held_frames(out - self.frame_target);
                 out = self.io.rx_frames_outstanding().unwrap_or(0);
-                if out > threshold {
-                    *frame = RxFrame::copy_from_slice(frame);
-                    self.counters.rx_frames_copied += 1;
-                }
             }
             self.frame_slack = threshold.saturating_sub(out);
+            if out > threshold {
+                self.counters.rx_frames_copied += 1;
+                return false;
+            }
         }
+        true
     }
 
     // Copies held device frames to the heap until `goal` are released: the
@@ -3031,7 +3036,7 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         slot: RxBurstSlot,
     ) -> Result<Option<(RxFrame, ReceivedPacket)>> {
-        let (mut frame, mut packet) = match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
+        let (frame, mut packet) = match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
             Ok(Some(pair)) => pair,
             Ok(None) => return Ok(None),
             Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::Unsupported) => {
@@ -3040,7 +3045,6 @@ impl<P: PacketIo> Network<P> {
             }
             Err(e) => return Err(Error::Backend(e)),
         };
-        self.enforce_frame_budget(&mut frame);
         if packet.l4_checksum == RxChecksum::Unknown && slot.l4_good {
             packet.l4_checksum = RxChecksum::Good;
         }
@@ -3111,8 +3115,7 @@ impl<P: PacketIo> Network<P> {
                     }
                 }
                 if let Some((frame, packet)) = self.promote_rx_slot_checked(slot)? {
-                    let mut arrival = Some(frame);
-                    self.deliver_promoted_frame(now, &packet, &mut arrival, slot.rss_hash)?;
+                    self.deliver_promoted_frame(now, &packet, frame, slot.rss_hash)?;
                 }
             }
             Ok(())
@@ -3167,13 +3170,13 @@ impl<P: PacketIo> Network<P> {
                 DevHdr,
                 Input(Error, &'a [u8]),
             }
-            let Some((frame, packet)) = (match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
-                Ok(Some((mut frame, mut packet))) => {
-                    self.enforce_frame_budget(&mut frame);
+            let Some((frame, packet, keep)) = (match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
+                Ok(Some((frame, mut packet))) => {
+                    let keep = self.enforce_frame_budget(&frame);
                     if packet.l4_checksum == RxChecksum::Unknown && slot.l4_good {
                         packet.l4_checksum = RxChecksum::Good;
                     }
-                    Some((frame, packet))
+                    Some((frame, packet, keep))
                 }
                 Ok(None) => None,
                 Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::Unsupported) => {
@@ -3189,8 +3192,8 @@ impl<P: PacketIo> Network<P> {
                 return Ok(admitted + 1);
             };
             #[allow(unsafe_code)]
-            // SAFETY: `frame` moves into `batch` (`backing: Some(frame)`) below;
-            // its underlying buffer never moves or frees while `batch` is live.
+            // SAFETY: `frame` moves into `batch` (`backing: Some(frame)`) below, or stays here until its
+            // segment is taken in; its underlying buffer never moves or frees while `batch` is live.
             let fbytes = unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
             let metadata = self.receive_metadata(&packet);
             let step: core::result::Result<(ntcp::IpMetadata, u8, &[u8]), SlotAbort<'_>> =
@@ -3214,6 +3217,15 @@ impl<P: PacketIo> Network<P> {
                     None => Err(SlotAbort::DevHdr),
                 };
             match step {
+                // It ends the run, and the device has its buffer back before the next one.
+                Ok((ip, traffic_class, tcp)) if !keep => {
+                    core::hint::cold_path();
+                    let admitted = batch.len();
+                    self.flush_input_batch(now, batch.as_mut_slice());
+                    let (backing, rss_hash) = (None, slot.rss_hash);
+                    self.flush_input_batch(now, &mut [ntcp::BatchSegment { ip, traffic_class, tcp, metadata, backing, rss_hash }]);
+                    return Ok(admitted + 1);
+                }
                 Ok((ip, traffic_class, tcp)) => batch.push(ntcp::BatchSegment {
                     ip,
                     traffic_class,
@@ -4749,23 +4761,23 @@ impl<P: PacketIo> Network<P> {
         }
     }
 
-    /// Deliver one promoted Ethernet `RxFrame` from fast-path slow fallback.
+    /// Deliver one promoted Ethernet `RxFrame`.
     #[cold]
     #[inline(never)]
     pub(crate) fn deliver_promoted_frame(
         &mut self,
         now: Instant,
         packet: &ReceivedPacket,
-        arrival: &mut Option<RxFrame>,
+        frame: RxFrame,
         rss_hash: u32,
     ) -> Result<()> {
         #[allow(unsafe_code)]
-        // SAFETY: `arrival` owns a live `RxFrame` whose bytes stay valid until
-        // dropped or moved into `Host`/`retain`; no reference escapes.
-        let bytes: &[u8] = match arrival.as_ref() {
-            Some(frame) => unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) },
-            None => return Ok(()),
-        };
+        // SAFETY: `kept` or `lent` owns the live `RxFrame`, whose bytes stay valid
+        // until it is dropped or moved into `Host`/`retain`; no reference escapes.
+        let bytes: &[u8] = unsafe { core::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
+        let keep = self.enforce_frame_budget(&frame);
+        let (mut kept, _lent) = if keep { (Some(frame), None) } else { (None, Some(frame)) };
+        let arrival = &mut kept;
         let Link::Ethernet { local_mac, .. } = self.config.link else {
             return Ok(());
         };

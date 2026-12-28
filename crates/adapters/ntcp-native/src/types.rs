@@ -411,7 +411,7 @@ pub struct Counters {
     pub rx_nombuf: u64,
     pub rx_missed: ntcp_io::Measurement,
     pub tx_nombuf: u64,
-    /// Zero-copy RX frame pool accounting (held now, copied on arrival, collapsed on pressure).
+    /// Zero-copy RX frame pool accounting (held now, not kept on arrival, collapsed on pressure).
     pub rx_frames_held: usize,
     pub rx_frames_copied: u64,
     pub rx_frames_collapsed: u64,
