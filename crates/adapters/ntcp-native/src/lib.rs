@@ -1393,7 +1393,7 @@ impl<P: PacketIo> Network<P> {
             None => (0, false),
         };
         let fixed_stores = self.config.fixed_stores(&self.io).unwrap();
-        self.endpoint.assert_charge_balanced(fixed_stores + adapter_charged, burst_active);
+        self.endpoint.assert_charge_balanced(fixed_stores + self.retained.frame_bytes() + adapter_charged, burst_active);
     }
     /// Stack counters plus backend device counters (use `stack_counters` on
     /// data threads). Propagates any backend error (including

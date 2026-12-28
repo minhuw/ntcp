@@ -549,6 +549,11 @@ impl RetainedQueue {
         self.chains.contains_key(&owner)
     }
 
+    /// What is charged for the frames in it.
+    pub(crate) fn frame_bytes(&self) -> usize {
+        self.nodes.iter().flatten().filter_map(|node| node.item.frame.as_ref()).map(|(frame, _)| frame.truesize()).sum()
+    }
+
     #[cfg(debug_assertions)]
     pub(crate) fn clear(&mut self) {
         self.order.clear();
@@ -826,10 +831,11 @@ pub(super) struct RetainedInput {
     // A receive buffer, holding the datagram's copy unless `frame` holds it.
     bytes: Vec<u8>,
     len: usize,
-    // The frame the datagram arrived in, kept in place of a copy, and where
-    // the datagram's `len` bytes start in its memory: the frame is trimmed
-    // to the TCP segment (`Host::input_datagram_frame`), and trimming
-    // releases nothing, so they stay valid while it lives.
+    // For a datagram longer than `bytes`: the frame it arrived in, charged
+    // with its truesize, and where the datagram's `len` bytes start in its
+    // memory: the frame is trimmed to the TCP segment
+    // (`Host::input_datagram_frame`), and trimming releases nothing, so they
+    // stay valid while it lives.
     frame: Option<(RxFrame, *const u8)>,
     owner: ntcp::ConnectionId,
     envelope: Option<ProcessedEnvelope>,
@@ -1905,7 +1911,11 @@ impl<P: PacketIo> Network<P> {
                 }
             } else {
                 let (mut held, datagram) = match item.frame.take() {
-                    Some((frame, datagram)) => (Some(frame), Some(datagram)),
+                    Some((frame, datagram)) => {
+                        // As for a frame that arrives: whoever keeps it takes room.
+                        self.endpoint.settle(ntcp::Taken::default(), frame.truesize(), 0);
+                        (Some(frame), Some(datagram))
+                    }
                     None => (None, None),
                 };
                 #[allow(unsafe_code)]
@@ -2056,6 +2066,11 @@ impl<P: PacketIo> Network<P> {
 
     fn drop_retained(&mut self, item: RetainedInput) {
         self.drop_ip(DropReason::SocketBacklog, item.datagram());
+        if let Some((frame, _)) = item.frame {
+            let size = frame.truesize();
+            drop(frame);
+            self.endpoint.settle(ntcp::Taken::default(), size, 0);
+        }
         self.receive_free.push(item.bytes);
     }
 
@@ -5005,9 +5020,10 @@ impl<P: PacketIo> Network<P> {
     }
 
     // Keeps a datagram whose connection's output is reserved, or a deferred
-    // ICMP message, for a retry. The datagram stays in `held`, the frame it
-    // arrived in, when it lies there; otherwise it is copied into a receive
-    // buffer, which bounds what is retained either way.
+    // ICMP message, for a retry. The datagram is copied into a receive
+    // buffer, which is paid for and bounds what is retained. Only one that
+    // is longer, an aggregate, stays in `held`, the frame it arrived in, if
+    // there is room for all of that.
     fn retain(
         &mut self,
         owner: ntcp::ConnectionId,
@@ -5025,20 +5041,22 @@ impl<P: PacketIo> Network<P> {
         if let Some(processed) = processed {
             let datagram = processed.bytes();
             len = datagram.len();
-            // The frame Host gave back is the datagram's TCP segment or a
-            // part of it: the datagram lies in that frame's memory.
-            let start = datagram.as_ptr() as usize;
-            if let Some(held) = held.take_if(|held| {
-                let at = held.as_ptr() as usize;
-                start <= at && at + held.len() <= start + len
-            }) {
-                frame = Some((held, datagram.as_ptr()));
+            if let Some(place) = bytes.get_mut(..len) {
+                place.copy_from_slice(datagram);
             } else {
-                if len > bytes.len() {
+                // The frame Host gave back is the datagram's TCP segment or a
+                // part of it: the datagram lies in that frame's memory.
+                let start = datagram.as_ptr() as usize;
+                let size = held.as_ref().and_then(|held| {
+                    let at = held.as_ptr() as usize;
+                    (start <= at && at + held.len() <= start + len).then(|| held.truesize())
+                });
+                let Some((size, taken)) = size.and_then(|size| Some((size, self.endpoint.take(size)?))) else {
                     self.receive_free.push(bytes);
                     return Err(Error::Capacity);
-                }
-                bytes[..len].copy_from_slice(datagram);
+                };
+                self.endpoint.settle(taken, 0, size);
+                frame = held.take().map(|held| (held, datagram.as_ptr()));
             }
         }
         let item = RetainedInput {
@@ -6050,5 +6068,25 @@ mod tests {
         queue.end_replay();
         let left: Vec<_> = std::iter::from_fn(|| queue.pop_front_owner()).collect();
         assert_eq!((left, queue.len()), (vec![d, a, b], 4));
+    }
+
+    /// Room for an aggregate that waits goes back when it is dropped.
+    #[test]
+    fn a_dropped_aggregate_gives_its_room_back() {
+        let mut h = FastPathHarness::builder().port(9127).build();
+        let (owner, before) = (h.server_core(), h.server.endpoint.buffer_bytes());
+        let frame = RxFrame::from_vec(vec![0; 4_000]);
+        let taken = h.server.endpoint.take(frame.truesize()).unwrap();
+        h.server.endpoint.settle(taken, 0, frame.truesize());
+        push(&mut h.server.retained, owner);
+        let item = h.server.retained.remove_front(owner).unwrap();
+        let (len, datagram, bytes) = (frame.len(), frame.as_ptr(), h.server.receive_free.pop().unwrap());
+        let item = RetainedInput { bytes, len, frame: Some((frame, datagram)), ..item };
+        assert!(h.server.retained.push(owner, item).is_none());
+        h.server.assert_charge_balanced();
+        let item = h.server.retained.remove_front(owner).unwrap();
+        h.server.drop_retained(item);
+        h.server.assert_charge_balanced();
+        assert_eq!(h.server.endpoint.buffer_bytes(), before);
     }
 }

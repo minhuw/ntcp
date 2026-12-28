@@ -357,7 +357,7 @@ impl PacketIo for BurstWire {
 }
 
 // TSO presets, checksums, packet builders, and packet inspectors.
-fn set_be16(b: &mut [u8], at: usize, v: u16) { b[at..at + 2].copy_from_slice(&v.to_be_bytes()); }
+pub fn set_be16(b: &mut [u8], at: usize, v: u16) { b[at..at + 2].copy_from_slice(&v.to_be_bytes()); }
 pub fn tso_dpdk() -> TcpSegmentationCapabilities {
     TcpSegmentationCapabilities { max_aggregate_len: 65535, max_segments: 64, max_wire_bytes: 65535 + 63 * 114, local_ip_mtu: 1500, allow_psh: false, allow_cwr: false }
 }
@@ -400,7 +400,7 @@ fn pseudo_checksum(src: IpAddr, dst: IpAddr, proto: u8, payload: &[u8]) -> u16 {
     })
 }
 pub fn checksum6(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, payload: &[u8]) -> u16 { pseudo_checksum(src.into(), dst.into(), proto, payload) }
-fn complete_tcp_checksum(packet: &mut [u8]) {
+pub fn complete_tcp_checksum(packet: &mut [u8]) {
     assert_eq!((packet[0] >> 4, packet[9]), (4, 6));
     let h = usize::from(packet[0] & 15) * 4;
     let pseudo = [&packet[12..20], &[0, 6], &((packet.len() - h) as u16).to_be_bytes()].concat();

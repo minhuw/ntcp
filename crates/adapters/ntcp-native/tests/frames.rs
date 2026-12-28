@@ -52,7 +52,7 @@ fn frames_by_reference_match_copying_wire_and_retain_frames_across_backpressure(
     write_ok(&mut pair.server, server, b"reply"); pair.step();
     write_ok(&mut pair.client, client, b"request"); pair.step();
     let c = pair.server.stack_counters();
-    assert_eq!((c.retained_input, c.rx_frames_held, c.rx_frames_copied), (1, 1, 0));
+    assert_eq!((c.retained_input, c.rx_frames_held, c.rx_frames_copied), (1, 0, 0));
     pair.server_ctrl.set_blocked(false); pair.steps(2);
     assert_eq!((read_all(&mut pair.server, server), pair.server.stack_counters().retained_input, pair.server.stack_counters().rx_frames_held), (b"request".to_vec(), 0, 0));
 

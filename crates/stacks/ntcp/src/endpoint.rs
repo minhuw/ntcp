@@ -846,7 +846,9 @@ pub struct EndpointConfig {
     ///   connection come 7,840 octets once.
     /// - ICMP messages that wait, and 1,536 octets for each of `max_connections`, for a packet that waits.
     /// - What ntcp-native allocates for itself when a network is made: 12.6 MB for resends and small packets on the fast
-    ///   path, reassembly, and by default one MTU for each of `max_connections`. With 256 of them that is 13.1 MB.
+    ///   path, reassembly, and by default one MTU for each of `max_connections`. With 256 of them that is 13.1 MB. The
+    ///   last are places for packets that arrive while their connection's own last one waits for the device. An aggregate
+    ///   from LRO is longer than its place: it counts with its whole buffer, or is dropped if there is no room.
     ///
     /// What doesn't count, and who controls it:
     /// - The driver's packet buffers, also those for its own copies of what is sent: the port's options,

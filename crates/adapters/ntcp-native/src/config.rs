@@ -45,6 +45,8 @@ pub struct NetworkConfig {
     /// taken, packets that wait for an address give theirs up. While all are taken by packets that
     /// wait for the backend, the network receives nothing. Once the backend has stood still for 4 ms
     /// it goes on, and drops what finds no place. Both count as `DropReason::SocketBacklog`.
+    /// A packet is copied into its place. An aggregate (LRO) is longer: it keeps the frame it came in if
+    /// the limit for buffer memory has room for that, and else is dropped and counted in the same way.
     /// While no frame waits, the number of places limits nothing: how many packets a drive takes in is
     /// up to `WorkBudget::receive`.
     pub retained_receive_packets: Option<usize>,
