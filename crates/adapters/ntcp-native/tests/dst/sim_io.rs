@@ -352,6 +352,10 @@ impl PacketIo for SimIo {
         self.pool.as_ref().map(FramePoolHandle::outstanding)
     }
 
+    fn rx_frame_truesize(&self) -> Option<u32> {
+        self.pool.as_ref().map(|_| POOL_SLOT_BYTES as u32)
+    }
+
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
         let mut s = self.handle.0.lock().unwrap();
         if s.tx_blocked {

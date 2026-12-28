@@ -176,3 +176,55 @@ fn icmp_budget_queue_backpressure_and_disable() {
     cfg.icmp_output_messages = 0;
     assert!(cfg.buffer_budget(0, &wire).unwrap() < with);
 }
+
+#[test]
+fn icmp_message_at_full_limit_never_exceeds_limit() {
+    // 1) Cold RateLimiter + queued Echo / Unreachable at a full limit must not exceed max_buffer_bytes.
+    let probe = make_station(PacketLayer::Ip, IpAddr::V4(LOCAL), |_| {});
+    let base_limit = probe.network.stack_counters().buffer_bytes;
+    let mut s = make_station(PacketLayer::Ip, IpAddr::V4(LOCAL), |c| {
+        c.tcp.max_buffer_bytes = base_limit;
+    });
+    assert_eq!(s.network.stack_counters().buffer_bytes, base_limit);
+    s.ctrl.set_blocked(true);
+    let echo = ipv4(REMOTE, LOCAL, 1, &icmp4_echo(1, 1, &[7; 200]));
+    let unreach = ipv4(REMOTE, LOCAL, 253, &[0; 40]);
+    let _ = exchange(&mut s, vec![echo.clone(), unreach.clone()]);
+    let charged = s.network.stack_counters().buffer_bytes;
+    assert!(
+        charged <= base_limit,
+        "cold ICMP at full limit exceeded max_buffer_bytes: charged={charged} > limit={base_limit}"
+    );
+    assert_eq!(s.network.icmp_counters().echo_replies, 0);
+
+    // 2) Warm RateLimiter (peers table already allocated) with room for one more message: the first echo
+    //    takes it, the others are refused.
+    const MESSAGE: usize = 1500 - 20;
+    let mut warm_probe = make_station(PacketLayer::Ip, IpAddr::V4(LOCAL), |c| c.reassembly_datagrams = 0);
+    assert_eq!(exchange(&mut warm_probe, vec![unreach.clone()]).len(), 1);
+    let warm = warm_probe.network.stack_counters().buffer_bytes;
+    assert!(warm > base_limit, "warm RateLimiter should charge peer table");
+    let warm_limit = warm + MESSAGE;
+    let mut s = make_station(PacketLayer::Ip, IpAddr::V4(LOCAL), |c| {
+        c.tcp.max_buffer_bytes = warm_limit;
+        c.reassembly_datagrams = 0;
+    });
+    assert_eq!(exchange(&mut s, vec![unreach]).len(), 1);
+    assert_eq!(s.network.stack_counters().buffer_bytes, warm);
+    s.ctrl.set_blocked(true);
+    let _ = exchange(&mut s, vec![echo; 3]);
+    let charged = s.network.stack_counters().buffer_bytes;
+    assert!(
+        charged <= warm_limit,
+        "warm ICMP echo at full limit exceeded max_buffer_bytes: charged={charged} > limit={warm_limit}"
+    );
+    assert!(charged > warm, "one echo reply has room");
+    assert_eq!(s.network.icmp_counters().dropped, 2);
+
+    // 3) Network::new must refuse when max_buffer_bytes cannot even cover initial ICMP queue slots.
+    let mut cfg = base_config(IpAddr::V4(LOCAL));
+    (cfg.tcp.max_connections, cfg.tcp.max_listeners) = (4, 1);
+    cfg.tcp.max_buffer_bytes = 1;
+    let wire = Wire::new(PacketLayer::Ip, Queue::default(), Queue::default());
+    assert!(matches!(Network::new(cfg, wire, [5; 32], 0), Err(Error::NoMemory)));
+}

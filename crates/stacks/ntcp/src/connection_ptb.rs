@@ -401,6 +401,15 @@ impl Connection {
         right: Seq,
         op: impl FnMut(&mut SendBuffer, usize, usize) -> isize,
     ) -> isize {
+        let (offset, count) = (left.distance_from(self.send_base) as usize, right.distance_from(left) as usize);
+        let end = self.send_base.wrapping_add(self.send.ptb_removal_end(offset, count) as u32);
+        // Without room for another run the rest of this one goes, too. Loss detection finds what is lost of it.
+        let right = if end.after(right) {
+            self.cold.ptb.lost_edge = None;
+            end
+        } else {
+            right
+        };
         change_marks(&mut self.rack, &mut self.send, self.send_base, &mut self.cold.ptb.lost_edge, (left, right), op)
     }
 
@@ -664,7 +673,7 @@ impl Connection {
     /// Only the whole refresh settles what is charged for the marks, and it doesn't come by itself. Called where they
     /// change, and for an ACK before it drops some.
     fn ptb_charge_changes(&mut self) {
-        self.refresh_work |= self.cold.send_ptb_charged != 0 || self.send.ptb_storage_bytes() != 0;
+        self.refresh_work |= self.cold.send_ptb_charged != 0 || self.send.ptb_wanted_bytes() != 0;
     }
 
     fn ptb_settle(&mut self) {

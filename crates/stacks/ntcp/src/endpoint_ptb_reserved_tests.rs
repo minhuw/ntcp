@@ -378,6 +378,42 @@ fn stateless_tcp_budget_and_represents_budget_honor_managed_and_disabled_pmtud()
     }
 }
 
+#[test]
+fn ptb_marks_at_full_limit_never_exceed_limit() {
+    let ((mut a, _b, id, _peer, tuple), (header, mss)) = (pair(true), hdr_mss(true));
+    let data: Vec<u8> = (0..10 * mss).map(|i| (i % 251) as u8).collect();
+    assert_eq!(a.write(id, &data), Ok(data.len()));
+    let mut origs = Vec::new();
+    let now = 10;
+    for _ in 0..10 {
+        let (p, bytes, tok) = reserve(&mut a, now, id, false).unwrap();
+        assert!(a.accept_transmit(now, tok).unwrap());
+        origs.push(seg_info(&p, &bytes));
+    }
+    // Runs 0, 2, 4 and 6 fit inline. The last of them comes at a full limit, so no room is taken for a fifth.
+    for (idx, k) in [0usize, 2, 4].into_iter().enumerate() {
+        assert!(a.pmtu_feedback(now + 1 + idx as u64, tuple, origs[k].0.0, 1500, header, 1400).unwrap());
+    }
+    let before = a.buffer_bytes();
+    let limit = before + a.reserve_bytes();
+    a.config.max_buffer_bytes = limit;
+    assert_eq!(a.buffer_room(), 0);
+    assert!(a.pmtu_feedback(now + 4, tuple, origs[6].0.0, 1500, header, 1400).unwrap());
+    let _ = a.pmtu_feedback(now + 11, tuple, origs[8].0.0, 1500, header, 1400).unwrap();
+    a.assert_charge_balanced(0, false);
+    assert_eq!(
+        a.buffer_bytes(),
+        before,
+        "the fifth run was charged at a full limit of {limit}"
+    );
+    // With room again the next report takes it for the full list, and the one after it marks the fifth run.
+    a.config.max_buffer_bytes = usize::MAX;
+    let _ = a.pmtu_feedback(now + 12, tuple, origs[8].0.0, 1500, header, 1400).unwrap();
+    assert!(a.pmtu_feedback(now + 13, tuple, origs[8].0.0, 1500, header, 1400).unwrap());
+    a.assert_charge_balanced(0, false);
+    assert!(a.buffer_bytes() > before);
+}
+
 /// Reports of a smaller path MTU mark five runs, which is more than lie inline. The ACK of the data frees their list,
 /// and what is charged for it has to go along, whether something stays in flight or not.
 #[test]
@@ -395,16 +431,14 @@ fn the_marks_of_acknowledged_data_leave_no_charge() {
         for k in [0, 2, 4, 6, 8] {
             let (p, bytes) = &sent[k];
             assert!(a.pmtu_feedback(11 + k as u64, tuple, seg_info(p, bytes).0.0, 1500, header, 1400).unwrap());
-            #[cfg(debug_assertions)]
-            a.debug_assert_charge_balanced(0, false);
+            a.assert_charge_balanced(0, false);
         }
         // Room for eight runs of 8 octets.
         assert_eq!(a.buffer_bytes(), before + 64);
         for (p, bytes) in &sent[..arrive] {
             b.input(30, p.ip, bytes).unwrap();
             for (tx, ack) in drain_endpoint(&mut b, 30) { a.input(30, tx.ip, &ack).unwrap(); }
-            #[cfg(debug_assertions)]
-            a.debug_assert_charge_balanced(0, false);
+            a.assert_charge_balanced(0, false);
         }
         // The ACK of the ninth segment is a delayed one.
         while a.send_progress(id).unwrap().acknowledged != (arrive * mss) as u64 {
@@ -412,7 +446,6 @@ fn the_marks_of_acknowledged_data_leave_no_charge() {
             b.on_timeout(due, 64).unwrap();
             for (tx, ack) in drain_endpoint(&mut b, due) { a.input(due, tx.ip, &ack).unwrap(); }
         }
-        #[cfg(debug_assertions)]
-        a.debug_assert_charge_balanced(0, false);
+        a.assert_charge_balanced(0, false);
     }
 }

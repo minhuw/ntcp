@@ -2901,27 +2901,31 @@ impl Endpoint {
         }
 
         let room = self.buffer_room();
+        let taken = self.take_rest(false);
         self.tx_pool.set_takes_over(true);
         let staged = self.slots[idx].as_mut().unwrap().connection
             .fast_path_stage_flights(&mut self.tx_pool, room, flights, !sync_needed);
         self.tx_pool.set_takes_over(false);
         let (old_charge, new_charge) = match staged {
-            Ok(c) => c,
-            Err(FastPathStageError::NoMemory { old_charge, new_charge }) => {
-                if old_charge != new_charge { self.recharge(old_charge, new_charge); }
+            Ok((old, new)) | Err(FastPathStageError::NoMemory { old_charge: old, new_charge: new }) => (old, new),
+            Err(FastPathStageError::Contradiction) => (0, 0),
+        };
+        self.settle(taken, old_charge, new_charge);
+        match staged {
+            Ok(_) => {}
+            Err(FastPathStageError::NoMemory { .. }) => {
                 self.settle_tx_pool_charge();
                 self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure);
                 return FastPathInjectOutcome::NoMemory;
             }
             Err(FastPathStageError::Contradiction) => return self.fast_path_abort_flight_mismatch(idx),
-        };
+        }
 
         let cc_already_recorded = !self.fast_path_cold_meta[idx].pipe_flights.is_empty();
         let backoff = self.fast_path_cold_meta[idx].backoff_left();
         let parked = core::mem::take(&mut self.fast_path_cold_meta[idx].parked);
         let last_ack_progress = self.fast_path_cold_meta[idx].last_ack_progress_instant.max(parked.sent_at.unwrap_or(0));
         if sync_needed && matches!(self.fast_path_sync_to_cold_slot_inner(idx, FastPathExitReason::ApiControl), FastPathSyncResult::Aborted) {
-            self.recharge(old_charge, new_charge);
             self.settle_tx_pool_charge();
             self.refresh(idx);
             return FastPathInjectOutcome::Contradiction;
@@ -2933,7 +2937,6 @@ impl Endpoint {
         self.hot_fast_path[idx].tx_slot = FAST_PATH_NONE_U16;
         self.fast_path_cold_meta[idx].clear_pipe_flights();
         self.fast_path_set_sync_pending(idx, false);
-        self.recharge(old_charge, new_charge);
         self.settle_tx_pool_charge();
         self.refresh(idx);
         self.fast_path_share_room_left();
@@ -3313,16 +3316,9 @@ impl Endpoint {
 
     /// What the adapter holds unread of a connection counts against the budget, as in the stack's own
     /// queue: `new` octets by now, `old` of them already. It is never refused, because it is
-    /// acknowledged: room was asked for with [`Self::fast_path_promise`] before that.
-    pub fn fast_path_charge_unread(&mut self, old: usize, new: usize) { self.recharge(old, new); }
-
-    /// Same as [`Self::fast_path_charge_unread`], shrinking the active burst promise by `promised`
-    /// first so settling a burst segment mid-burst never double-counts it.
-    pub fn fast_path_charge_unread_from_promise(&mut self, old: usize, new: usize, promised: usize) {
-        if promised != 0 {
-            self.fast_path_shrink_promise(promised);
-        }
-        self.recharge(old, new);
+    /// acknowledged: what it grew by comes out of the burst's [`Self::fast_path_promise`].
+    pub fn fast_path_charge_unread(&mut self, old: usize, new: usize) {
+        self.end_promise(new.saturating_sub(old), old, new);
     }
 
     /// Appends `frames`, which the adapter holds unread and has charged `charged` octets for, to the
@@ -3355,24 +3351,31 @@ impl Endpoint {
                 last_rx: meta.instant_from_us32(meta.resolve_last_rx_us(&hot), self.config.connection.timebase),
             }
         });
-        let room = self.buffer_room().saturating_add(charged);
-        let connection = &mut self.slots[idx].as_mut().unwrap().connection;
-        if connection.read_closed() {
+        if self.slots[idx].as_ref().unwrap().connection.read_closed() {
             // As on the general path (RFC 9293, SHLD-3).
             self.fast_path_abort_unread(idx, crate::DropReason::TcpAbortOnData);
             self.recharge(charged, 0);
             return FastPathInjectOutcome::Done;
         }
-        match connection.fast_path_inject_unread_rx_batch(frames, live, room) {
+        let room = self.buffer_room().saturating_add(charged);
+        let taken = self.take_rest(false);
+        let connection = &mut self.slots[idx].as_mut().unwrap().connection;
+        let injected = connection.fast_path_inject_unread_rx_batch(frames, live, room);
+        match injected {
             Ok(charge) => {
+                let (old, new) = charge.unwrap_or_default();
+                self.settle(taken, old + charged, new);
+            }
+            Err(_) => self.settle(taken, 0, 0),
+        }
+        match injected {
+            Ok(_) => {
                 if live.is_some() {
                     self.fast_path_renew_receive_view(idx);
                     let meta = &mut self.fast_path_cold_meta[idx];
                     (meta.enter_rcv_nxt, meta.rx_wrap_hi) = (hot.rcv_nxt, 0);
                     self.events.push(idx);
                 }
-                let (old, new) = charge.unwrap_or((0, 0));
-                self.recharge(old + charged, new);
                 if live.is_none() { self.refresh(idx); }
                 FastPathInjectOutcome::Done
             }
@@ -5565,6 +5568,7 @@ mod tests {
 
         // Memory pressure leaves it there, even after it has sent something.
         let mut fx = back();
+        fx.srv.config.max_buffer_bytes = 1 << 30;
         fx.srv.set_embedding_charge(1 << 30);
         assert_eq!((fx.srv.memory_pressure(), on(&fx)), (true, (true, false, true)));
         fx.tx(64);

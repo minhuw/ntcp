@@ -726,6 +726,10 @@ fn unread_data_nobody_received_ends_the_connection() {
     let (slot, core) = (h.server_core_slot(), h.server_core());
     let fast_path = h.server.fast_path.as_deref_mut().unwrap();
     fast_path.push_pending_fast_rx_frame(h.s.slot(), ntcp_io::RxFrame::from_vec(vec![0; 1 << 20]));
+    let queue = &mut fast_path.pending_fast_rx[h.s.slot()];
+    queue.charged = queue.memory();
+    let taken = h.server.endpoint.take(queue.charged).unwrap();
+    h.server.endpoint.settle(taken, 0, queue.charged);
     let synced = h.server.sync_fast_path_conn_to_cold(core);
     assert!(synced && !h.server.is_fast_path_handoff_pending(slot), "a handoff that cannot succeed is retried");
     assert!(h.server.endpoint.fast_path_slot_is_closed(slot));
@@ -2874,4 +2878,37 @@ fn open_refused_when_reserve_does_not_fit_and_close_returns_reserve() {
         drain_all_events(&mut h.server);
     }
     assert_eq!(h.server.buffer_reserve_bytes(), 0);
+}
+
+/// Bursts that are read whole before the next drive leave nothing behind that a later read, in the middle of
+/// a full budget, could take for a part of its promise. A writer would get that room a second time.
+#[test]
+fn bursts_read_whole_before_the_next_drive_leave_no_promise_behind() {
+    for (port, bursts) in [(8_400, 0), (8_401, 1), (8_402, 40)] {
+        let (mut h, pairs) = pair_with_a_full_budget(4, port);
+        let (a, sa) = pairs[0];
+        for _ in 0..bursts {
+            h.tick(1_000);
+            let data = make_pattern(600, 7, 5);
+            segments_at_once(&mut h, a, &data);
+            let now = h.now;
+            h.server.drive_step(now, BUDGET);
+            assert_eq!(read_all_len(&mut h.server, sa), data);
+            for _ in 0..3 { h.step(20_000); }
+        }
+        leave_room(&mut h, 33 * EACH);
+        h.tick(1_000);
+        segments_at_once(&mut h, a, &make_pattern(900, 7, 5));
+        for &(c, _) in &pairs[1..] { segments_at_once(&mut h, c, &make_pattern(3_000, 7, 5)); }
+        let now = h.now;
+        h.server.drive_step(now, BUDGET);
+        let promised = h.server.endpoint.fast_path_promised();
+        assert_eq!(promised, 33 * EACH);
+        assert_eq!(h.server.try_read_len(sa, &mut [0; 350]).unwrap(), 350);
+        assert_eq!(h.server.endpoint.fast_path_promised(), promised - EACH, "after {bursts} bursts");
+        let _ = h.server.try_write(pairs[1].1, &make_pattern(200_000, 3, 7), crate::WriteOptions::default());
+        let now = h.tick(10);
+        h.server.drive_step(now, BUDGET);
+        assert!(h.server.endpoint.buffer_bytes() <= h.server.config.tcp.max_buffer_bytes);
+    }
 }

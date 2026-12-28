@@ -1070,7 +1070,7 @@ fn a_blocked_handoff_leaves_no_room_back_on_the_fast_path() {
     let charged = h.server.endpoint.buffer_bytes();
     h.server.endpoint.set_embedding_charge(MEMORY - charged - 80_000);
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
-    h.server.endpoint.set_embedding_charge(2 * MEMORY);
+    let mut other = h.fill_for_good();
     let mut got = Vec::new();
     // Withhold TX on the last ACK too: the connection can return and send even under pressure.
     while h.server.transport_info(s).unwrap().send_used != unsent(&h, s) {
@@ -1081,6 +1081,7 @@ fn a_blocked_handoff_leaves_no_room_back_on_the_fast_path() {
         got.extend(h.read_client_str());
         assert!(h.now < us_to_ticks(&h.server, 10_000_000), "stands still at {}", got.len());
     }
+    other.set_embedding_charge(0);
     h.server.endpoint.set_embedding_charge(0);
     let charged = h.server.endpoint.buffer_bytes();
     h.server.endpoint.set_embedding_charge(MEMORY - charged);
@@ -2288,6 +2289,7 @@ fn a_sender_without_memory_takes_no_write() {
             let case = format!("way {i}, shut {shut}, memory {memory}");
             // Without aggregates, so that the last segments lie in the ring, as what a short write sends.
             let (mut h, _) = senders_without_memory(1, &data, 8_050 + (3 * i + j) as u16, false, |_| {});
+            let mut other = h.fill_for_good();
             let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
             assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
             if shut { h.server.shutdown_write(s).unwrap(); }
@@ -2297,7 +2299,10 @@ fn a_sender_without_memory_takes_no_write() {
                 got.extend(read_all_len(&mut h.client, c));
                 if !h.server.endpoint.fast_path_stays_with_unsent(slot) { continue; }
                 tries[usize::from(unsent(&h, s) == 0)] += 1;
-                if memory { h.server.endpoint.set_embedding_charge(0); }
+                if memory {
+                    other.set_embedding_charge(0);
+                    h.server.endpoint.set_embedding_charge(0);
+                }
                 let answer = write(&mut h, s, &[b'x'; 200]);
                 let refused = match answer {
                     Err(Error::WouldBlock(BlockReason::SendBuffer)) => !shut,
@@ -2490,7 +2495,7 @@ fn a_refused_hand_over_goes_through_with_the_last_ack() {
             let case = format!("{len}, pressure {pressure}");
             let data = make_pattern(len, 7, 3);
             let (mut h, pairs) = senders_without_memory(1, &data, 8_070 + 2 * i as u16 + u16::from(pressure), false, |cfg| {
-                if !pressure { cfg.tcp.buffer_pressure_bytes = Some(FULL); }
+                if pressure { cfg.tcp.buffer_low_bytes = Some(1); } else { cfg.tcp.buffer_pressure_bytes = Some(FULL); }
             });
             fill_tail(&mut h);
             if pressure {
@@ -2672,7 +2677,7 @@ fn a_refused_hand_over_copies_nothing() {
     let (mut h, pairs, _) = pairs_with_chunks(1, 8_069, 4_096, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = FULL);
     let (c, s) = pairs[0];
     send(&mut h, s, &data);
-    h.server.endpoint.set_embedding_charge(FULL);
+    let _other = h.fill_for_good();
     assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
     let slot = core_slot(&h, s);
     let in_flight = |h: &FastPathHarness| h.server.endpoint.fast_path_slot_hot(slot).unwrap().flight_bytes();

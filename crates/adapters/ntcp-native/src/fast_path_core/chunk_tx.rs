@@ -1697,7 +1697,7 @@ mod tests {
     fn a_resend_takes_the_oldest_flight_whichever_store_holds_it() {
         let (mut h, data) = a_young_flight_in_the_ring(7593);
         let (pool, core) = (h.server_pool.clone().unwrap(), h.server_core());
-        h.server.endpoint.set_embedding_charge(h.server.config.tcp.max_buffer_bytes);
+        let _other = h.fill_for_good();
         assert!(!h.server.sync_fast_path_conn_to_cold(core), "there was memory");
         h.pump_server_to_client(&data, 400, 1_000);
         drop(h);

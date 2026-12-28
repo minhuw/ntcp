@@ -116,6 +116,20 @@ impl SendBuffer {
         self.ptb.storage_bytes()
     }
 
+    /// What to charge for the marks. See [`PtbMarks::wanted_bytes`].
+    #[inline]
+    pub(crate) fn ptb_wanted_bytes(&self) -> usize {
+        if self.has_ptb { self.ptb.wanted_bytes() } else { 0 }
+    }
+
+    pub(crate) fn set_ptb_room(&mut self, charged: usize) { self.ptb.set_room(charged); }
+
+    pub(crate) fn ptb_charge(&self) -> usize { self.ptb.storage_bytes() + self.ptb.room() }
+
+    pub(crate) fn ptb_removal_end(&self, offset: usize, count: usize) -> usize {
+        self.ptb.removal_end(offset, count, self.len)
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) fn storage_bytes(&self) -> usize { self.entries_storage_bytes() + self.ptb_storage_bytes() }

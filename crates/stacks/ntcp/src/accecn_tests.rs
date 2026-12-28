@@ -6118,7 +6118,7 @@ fn rfc9768_zero_window_reserved_ack_retry_clears_ack_nomem_after_pressure_clears
     srv.enable_output_reservations().unwrap();
 
     // Induce rmem pressure on server (`max_buffer_bytes == current buffer_bytes`).
-    srv.config.max_buffer_bytes = srv.buffer_bytes();
+    srv.config.max_buffer_bytes = srv.buffer_bytes() + srv.reserve_bytes();
 
     // Client sends 900B -> server admits into empty receive queue while latching `ack_nomem = true`.
     cli.write(cid, &[0x42; 900]).unwrap();
@@ -6895,7 +6895,7 @@ fn rfc9768_r6_18_permanently_discarded_zero_window_ack_clears_ack_nomem_on_read(
     srv.enable_output_reservations().unwrap();
 
     // Induce rmem pressure on server.
-    srv.config.max_buffer_bytes = srv.buffer_bytes();
+    srv.config.max_buffer_bytes = srv.buffer_bytes() + srv.reserve_bytes();
 
     // Client sends 900B -> server admits into empty queue while latching `ack_nomem = true`.
     cli.write(cid, &[0x42; 900]).unwrap();

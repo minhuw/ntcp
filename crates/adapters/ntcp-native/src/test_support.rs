@@ -41,14 +41,12 @@ impl<P: PacketIo> Stepped for Network<P> {
     #[track_caller]
     fn drive_step(&mut self, now: u64, budget: WorkBudget) {
         let _report = self.drive(now, budget).unwrap();
-        #[cfg(debug_assertions)]
-        self.debug_assert_charge_balanced();
+        self.assert_charge_balanced();
     }
     #[track_caller]
     fn push_step(&mut self, id: ConnId, now: u64) {
         let _report = self.push(id, now).unwrap();
-        #[cfg(debug_assertions)]
-        self.debug_assert_charge_balanced();
+        self.assert_charge_balanced();
     }
     #[track_caller]
     fn write_whole(&mut self, id: ConnId, data: &[u8], options: WriteOptions) {
@@ -1390,6 +1388,17 @@ impl FastPathHarness {
         let now = self.tick(us);
         self.client.drive_step(now, BUDGET);
         self.server.drive_step(now, BUDGET);
+    }
+    /// Fills the server's budget for as long as the result holds its charge: another member of a group has all of the
+    /// limit and more, so that what the server gives back makes no room.
+    pub(crate) fn fill_for_good(&mut self) -> ntcp::Endpoint {
+        let memory = self.server.config.tcp.buffer_memory();
+        let group = ntcp::SharedBufferMemory::new(2, Some(memory), 1).unwrap();
+        self.server.endpoint.share_buffer_memory(&group, 0).unwrap();
+        let mut other = ntcp::Endpoint::new(Default::default(), [6; 32], 0, |_| true).unwrap();
+        other.share_buffer_memory(&group, 1).unwrap();
+        other.set_embedding_charge(2 * memory.high);
+        other
     }
     pub(crate) fn server_core(&self) -> ntcp::ConnectionId {
         self.server.connections[self.s.slot()].value.as_ref().unwrap().core

@@ -98,13 +98,55 @@ fn tx_outcome_to_backend(
     }
 }
 
+/// Takes room for up to `messages` ICMP messages and lets the host queue as many as there is room for.
 #[cold]
-#[inline(never)]
-fn service_push_changes(host: &mut Host, endpoint: &mut Endpoint, now: Instant) -> Result<()> {
+fn take_icmp_room(host: &mut Host, endpoint: &mut Endpoint, messages: usize) -> ntcp::Taken {
+    let (each, once) = host.icmp_growth();
+    let messages = messages.min(endpoint.buffer_room().saturating_sub(once) / each.max(1));
+    let taken = endpoint.take(messages * each + once);
+    host.allow_icmp(if taken.is_some() { messages } else { 0 });
+    taken.unwrap_or_default()
+}
+
+#[cold]
+fn settle_icmp_room(host: &mut Host, endpoint: &mut Endpoint, charge: &mut usize, taken: ntcp::Taken) {
+    host.allow_icmp(0);
+    let new = host.icmp_memory();
+    if new == *charge {
+        return endpoint.settle(taken, 0, 0);
+    }
+    *charge = new;
+    endpoint.settle_embedding(taken, new);
+}
+
+#[inline(always)]
+fn service_changes(host: &mut Host, endpoint: &mut Endpoint, icmp_charge: &mut usize, now: Instant) -> Result<()> {
+    if host.reassembly_holds() {
+        return service_held_fragments(host, endpoint, icmp_charge, now);
+    }
     if let Some(error) = host.service_changes(endpoint, now)?.first_error {
         return Err(error.into());
     }
     Ok(())
+}
+
+/// Fragments that expire are answered with ICMP messages.
+#[cold]
+#[inline(never)]
+fn service_held_fragments(host: &mut Host, endpoint: &mut Endpoint, icmp_charge: &mut usize, now: Instant) -> Result<()> {
+    let taken = take_icmp_room(host, endpoint, host.icmp_output_limit());
+    let report = host.service_changes(endpoint, now);
+    settle_icmp_room(host, endpoint, icmp_charge, taken);
+    if let Some(error) = report?.first_error {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn service_push_changes(host: &mut Host, endpoint: &mut Endpoint, icmp_charge: &mut usize, now: Instant) -> Result<()> {
+    service_changes(host, endpoint, icmp_charge, now)
 }
 
 #[inline]
@@ -868,13 +910,16 @@ impl<P: PacketIo> Network<P> {
     /// good, with [`Event::NetworkStopped`], a `Closed` for each connection, and the cause in
     /// `failure`. Output the backend cannot take for now is no error.
     pub fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
-        if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_INACTIVE {
+        let report = if self.fast_path_drive_mode != crate::FAST_PATH_DRIVE_INACTIVE {
             self.drive_fast_enabled(now, budget)
         } else if self.io.layer() == PacketLayer::Ethernet {
             self.drive_ethernet_ordinary(now, budget)
         } else {
             self.drive_impl::<false, false>(now, budget)
-        }
+        };
+        #[cfg(debug_assertions)]
+        if report.is_ok() { self.assert_charge_balanced(); }
+        report
     }
 
     #[inline(never)]
@@ -1052,7 +1097,10 @@ impl<P: PacketIo> Network<P> {
         begin_member(&mut self.host, &mut self.member_probe);
         let mut report = DriveReport::default();
         let result = 'push: {
-            if changes && let Err(error) = service_push_changes(&mut self.host, &mut self.endpoint, now) {
+            if changes
+                && let Err(error) =
+                    service_push_changes(&mut self.host, &mut self.endpoint, &mut self.icmp_charge, now)
+            {
                 break 'push Err(error);
             }
             if self.tx_pending != 0 {
@@ -1606,9 +1654,7 @@ impl<P: PacketIo> Network<P> {
             *fast_tx_subs += subs;
         }
         report.more_work |= self.endpoint.on_timeout(now, budget.timers)?;
-        if let Some(error) = self.host.service_changes(&mut self.endpoint, now)?.first_error {
-            return Err(error.into());
-        }
+        service_changes(&mut self.host, &mut self.endpoint, &mut self.icmp_charge, now)?;
         if (budget.receive != 0 && !self.receive_free.is_empty())
             || !self.retained.is_empty()
             || self.inlet.as_ref().is_some_and(|i| i.pending())
@@ -3558,6 +3604,8 @@ impl<P: PacketIo> Network<P> {
         held: &mut Option<RxFrame>,
     ) -> Result<()> {
         let mut completed = std::mem::take(&mut self.completed);
+        // Room for the ICMP message that answers it.
+        let taken = take_icmp_room(&mut self.host, &mut self.endpoint, 1);
         let result = self.input_non_tcp_or_fragment_with_buf(
             frame,
             packet,
@@ -3566,6 +3614,7 @@ impl<P: PacketIo> Network<P> {
             &mut completed,
             held,
         );
+        settle_icmp_room(&mut self.host, &mut self.endpoint, &mut self.icmp_charge, taken);
         self.completed = completed;
         result
     }
@@ -4160,7 +4209,10 @@ impl<P: PacketIo> Network<P> {
             .datagram(bytes)
             .ok_or(Error::Unsupported("a handed-over datagram of another length"))?;
         let datagram = self.host.adopt_datagram(self.ingress, datagram)?;
-        self.dispatch(datagram, metadata, held)
+        let taken = take_icmp_room(&mut self.host, &mut self.endpoint, 1);
+        let result = self.dispatch(datagram, metadata, held);
+        settle_icmp_room(&mut self.host, &mut self.endpoint, &mut self.icmp_charge, taken);
+        result
     }
     #[cold]
     #[inline(never)]

@@ -293,6 +293,11 @@ impl StreamIo<'_> {
     }
 }
 
+/// Octets taken from the limit for what is about to be allocated. [`Endpoint::settle`] ends that.
+#[must_use]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Taken(usize);
+
 struct WriteSlot<'a> {
     slot: &'a mut Slot,
     pool: &'a mut TxPool,
@@ -323,7 +328,8 @@ enum WriteGrowth {
 
 impl WriteSlot<'_> {
     fn recharge(&mut self, old: usize, new: usize) -> bool {
-        if !Endpoint::adjust_charge(self.budget, self.config, self.now, old, new, self.pool, self.pool_charged) {
+        let (held, taken) = (self.pool.storage_bytes(), Taken::default());
+        if !Endpoint::settle_in(self.budget, self.config, self.now, held, self.pool_charged, taken, (old, new)) {
             return false;
         }
         if self.waiters.is_empty() {
@@ -331,6 +337,15 @@ impl WriteSlot<'_> {
             return false;
         }
         true
+    }
+
+    /// Gives back what was taken for a chunk that never came. Nobody is woken: there is no more room than before.
+    #[cold]
+    fn return_refused_chunk(&mut self) {
+        let unused = self.pool_charged.saturating_sub(self.pool.storage_bytes());
+        *self.pool_charged -= unused;
+        let low = self.budget.ordinary_memory(self.config.buffer_memory()).low;
+        self.budget.reduce(unused, self.now, low);
     }
 
     #[inline(always)]
@@ -347,28 +362,16 @@ impl WriteSlot<'_> {
         Endpoint::clear_memory_wait(Some(self.slot), self.waiters, self.budget, index);
     }
 
-    fn growth_room(&self, own_charge: usize) -> usize {
-        let c = &self.slot.connection;
-        let used = self.budget.allocated() - *self.pool_charged + self.pool.storage_bytes();
-        let extra = if self.budget.is_shared_counts() {
-            0
-        } else {
-            self.pool.arena().table_doubling_reserve()
-        };
-        let room = self
-            .budget
-            .ordinary_high(self.config.max_buffer_bytes)
-            .saturating_sub(extra)
-            .saturating_sub(used);
-        Endpoint::send_growth_budget(self.config, self.budget, c, own_charge.saturating_add(c.send_chunk_bytes()), room, 0)
+    fn room(&self, first: bool) -> usize {
+        let spare = *self.pool_charged - self.pool.storage_bytes();
+        Endpoint::high_in(self.budget, self.config, self.pool, first).saturating_sub(self.budget.allocated() - spare)
     }
 
-    fn reserve_room(&self) -> usize {
-        if self.budget.is_shared_counts() {
-            return usize::MAX;
-        }
-        let used = self.budget.allocated() - *self.pool_charged + self.pool.storage_bytes();
-        self.budget.high(self.config.max_buffer_bytes).saturating_sub(used)
+    fn growth_room(&self, own_charge: usize) -> usize {
+        let c = &self.slot.connection;
+        Endpoint::send_growth_budget(
+            self.config, self.budget, c, own_charge.saturating_add(c.send_chunk_bytes()), self.room(false), 0,
+        )
     }
 
     #[inline(never)]
@@ -392,19 +395,29 @@ impl WriteSlot<'_> {
         available: usize,
     ) -> WriteGrant {
         let before = self.budget.allocated();
-        let reserve_room = self.reserve_room();
+        // All there is, so that nothing here is allocated before it is taken. What isn't used goes back.
+        let reserve_room = self.room(true);
+        let taken = Endpoint::take_in(self.budget, self.config, self.now, self.pool, self.pool_charged, reserve_room, true)
+            .expect("the room there is");
         let c = &mut self.slot.connection;
         let (mut approved, refused) = c.grow_send_prefix_in(self.pool, accepted, kind, available);
         if approved == 0 {
             approved = c.grow_one_segment(self.pool, accepted, kind, available, reserve_room);
         }
         if approved < accepted { c.throttle_send(kind, accepted - approved); }
+        // The chunks for what is approved come with the copy. A group is charged for them afterwards.
+        let copies = kind == SendWriteKind::Copy && self.pool.prepare != crate::tx_pool::PrepareState::Promised;
+        let chunks = if copies && !self.budget.is_shared_counts() { self.pool.growth_bytes(approved) } else { 0 };
+        let new_charge = self.slot.connection.buffer_charge();
+        let held = self.pool.storage_bytes() + chunks;
         WriteGrant {
             approved,
             refused_total: refused
                 .filter(|_| approved < accepted)
                 .map(|wanted| before.saturating_add(wanted)),
-            wake: self.recharge(old_charge, self.slot.connection.buffer_charge()),
+            wake: Endpoint::settle_in(
+                self.budget, self.config, self.now, held, self.pool_charged, taken, (old_charge, new_charge),
+            ),
         }
     }
 
@@ -1979,7 +1992,7 @@ pub struct Endpoint {
     control_epoch: Instant,
     control_count: usize,
     control_turn: bool,
-    budget: crate::memory::Budget,
+    pub(crate) budget: crate::memory::Budget,
     embedding_charge: usize,
     setup_loss_cache: VecDeque<(IpAddr, IpAddr, Option<ntcp_path::LinkId>)>,
     receive_memory: crate::memory::ReceiveMemoryEvents,
@@ -3687,6 +3700,23 @@ impl Endpoint {
         self.budget.reserved()
     }
 
+    /// The quick look for received data: whether the count stays low with `bytes` more. A group of one gives its own
+    /// limits, which `table` doesn't lower, so there the slow look decides.
+    #[inline]
+    fn take_low_in(budget: &mut crate::memory::Budget, config: &EndpointConfig, table: usize, bytes: usize) -> bool {
+        let took = (table == 0 || !budget.in_group())
+            && budget.take_low(bytes, || Self::memory_below_table(config, table));
+        if took { Self::debug_check_limit(budget, config); }
+        took
+    }
+
+    #[inline]
+    fn memory_below_table(config: &EndpointConfig, table: usize) -> crate::BufferMemory {
+        let mut memory = config.buffer_memory();
+        memory.high = memory.high.saturating_sub(table);
+        memory
+    }
+
     #[inline]
     fn arena_table_reserve(&self) -> usize {
         if self.budget.is_shared_counts() {
@@ -3701,6 +3731,140 @@ impl Endpoint {
         self.budget
             .ordinary_high(self.config.max_buffer_bytes)
             .saturating_sub(self.arena_table_reserve())
+    }
+
+    /// Up to where a charge may go: below the reserves, or for a connection's `first` segment, and for one
+    /// chunk to collapse into, up to the limit. A group doesn't bound first segments yet.
+    #[inline]
+    fn high_in(budget: &crate::memory::Budget, config: &EndpointConfig, pool: &TxPool, first: bool) -> usize {
+        match (first, budget.is_shared_counts()) {
+            (true, true) => usize::MAX,
+            (true, false) => budget.high(config.max_buffer_bytes),
+            (false, true) => budget.ordinary_high(config.max_buffer_bytes),
+            (false, false) => budget
+                .ordinary_high(config.max_buffer_bytes)
+                .saturating_sub(pool.arena().table_doubling_reserve()),
+        }
+    }
+
+    /// Asked wherever the count or the promise has risen: it may not pass the limit itself, whatever bound
+    /// the caller looked at. A group doesn't promise that yet.
+    #[inline]
+    fn debug_check_limit(budget: &crate::memory::Budget, config: &EndpointConfig) {
+        debug_assert!(
+            budget.is_shared_counts() || budget.allocated() <= budget.high(config.max_buffer_bytes),
+            "{} octets taken at a limit of {}",
+            budget.allocated(),
+            budget.high(config.max_buffer_bytes)
+        );
+    }
+
+    fn take_in(
+        budget: &mut crate::memory::Budget,
+        config: &EndpointConfig,
+        now: Instant,
+        pool: &TxPool,
+        pool_charged: &mut usize,
+        bytes: usize,
+        first: bool,
+    ) -> Option<Taken> {
+        let high = Self::high_in(budget, config, pool, first);
+        // What the pool has left over is room for everybody.
+        let unused = *pool_charged - pool.storage_bytes();
+        if budget.is_shared_counts() {
+            return (bytes <= high.saturating_sub(budget.allocated() - unused)).then_some(Taken(0));
+        }
+        if unused != 0 && bytes > high.saturating_sub(budget.allocated()) {
+            *pool_charged -= unused;
+            budget.settle(0, (unused, 0), now, |budget| budget.ordinary_memory(config.buffer_memory()));
+        }
+        if budget.take(bytes, high) {
+            if bytes != 0 { Self::debug_check_limit(budget, config); }
+            return Some(Taken(bytes));
+        }
+        if !first {
+            // `memory_refused`, for a write that has the endpoint in parts.
+            let memory = budget.ordinary_memory(config.buffer_memory());
+            budget.attempted(budget.allocated().saturating_add(bytes), now, memory);
+        }
+        None
+    }
+
+    /// Takes `bytes` from the limit before they are allocated, or nothing if there isn't that much room
+    /// beside the reserves.
+    #[inline]
+    pub fn take(&mut self, bytes: usize) -> Option<Taken> {
+        self.take_up_to(bytes, false)
+    }
+
+    /// [`Self::take`] that may use the reserves: for the first segment that a connection has queued or
+    /// unread, and for one copy that is made before its source goes.
+    #[inline]
+    pub fn take_first(&mut self, bytes: usize) -> Option<Taken> {
+        self.take_up_to(bytes, true)
+    }
+
+    #[inline]
+    fn take_up_to(&mut self, bytes: usize, first: bool) -> Option<Taken> {
+        Self::take_in(
+            &mut self.budget, &self.config, self.now, &self.tx_pool, &mut self.tx_pool_charged, bytes, first,
+        )
+    }
+
+    /// Takes all the room there is, for work that finds out itself how much of it to use.
+    pub(crate) fn take_rest(&mut self, first: bool) -> Taken {
+        self.take_up_to(self.room(first), first).expect("the room there is")
+    }
+
+    fn room(&self, first: bool) -> usize {
+        let used = self.budget.allocated() - self.tx_pool_charged + self.tx_pool.storage_bytes();
+        Self::high_in(&self.budget, &self.config, &self.tx_pool, first).saturating_sub(used)
+    }
+
+    /// Ends a [`Self::take`]: what was `old` octets is `new` by now, and the pool holds what it holds. The
+    /// rest of what was taken goes back.
+    #[inline]
+    pub fn settle(&mut self, taken: Taken, old: usize, new: usize) {
+        let held = self.tx_pool.storage_bytes();
+        if Self::settle_in(
+            &mut self.budget, &self.config, self.now, held, &mut self.tx_pool_charged, taken, (old, new),
+        ) {
+            self.wake_memory_waiters();
+        }
+    }
+
+    /// `held` is what the pool holds, or is about to. What it has left over pays for `new` first.
+    #[inline]
+    fn settle_in(
+        budget: &mut crate::memory::Budget,
+        config: &EndpointConfig,
+        now: Instant,
+        held: usize,
+        pool_charged: &mut usize,
+        taken: Taken,
+        (old, new): (usize, usize),
+    ) -> bool {
+        let short = held.saturating_sub(*pool_charged);
+        *pool_charged += short;
+        let paid = new.saturating_sub(old).min(*pool_charged - held);
+        *pool_charged -= paid;
+        budget.settle(taken.0, (old, new + short - paid), now, |budget| {
+            budget.ordinary_memory(config.buffer_memory())
+        })
+    }
+
+    /// Takes all ordinary room for `work`, which gets told how much that is, and says what it holds
+    /// afterwards in place of what before. If it fails it holds what it held.
+    fn with_room<T, E>(
+        &mut self,
+        work: impl FnOnce(&mut Self, usize) -> Result<(T, usize, usize), E>,
+    ) -> Result<T, E> {
+        let room = self.buffer_room();
+        let taken = self.take_rest(false);
+        let done = work(self, room);
+        let (old, new) = done.as_ref().map_or((0, 0), |&(_, old, new)| (old, new));
+        self.settle(taken, old, new);
+        done.map(|(value, ..)| value)
     }
 
     #[inline]
@@ -3720,8 +3884,7 @@ impl Endpoint {
 
     /// How much more may be charged before the ordinary budget (below reserves) is full.
     pub fn buffer_room(&self) -> usize {
-        let used = self.budget.allocated() - self.tx_pool_charged + self.tx_pool.storage_bytes();
-        self.ordinary_high().saturating_sub(used)
+        self.room(false)
     }
 
     /// The difference between the pool charge and live storage is the network's unused remainder.
@@ -3748,8 +3911,12 @@ impl Endpoint {
                 let step = crate::SharedBufferMemory::DEFAULT_BATCH
                     .min(memory.pressure.saturating_sub(allocated))
                     .min(memory.high.saturating_sub(allocated).saturating_sub(reserve_delta));
-                self.budget.raise(extra.max(step), self.now, memory);
-                self.tx_pool_charged += extra.max(step);
+                let bytes = extra.max(step);
+                let taken = self.budget.take(bytes, memory.high);
+                debug_assert!(taken, "at most what check_extra left");
+                Self::debug_check_limit(&self.budget, &self.config);
+                self.budget.settle(bytes, (0, bytes), self.now, |_| memory);
+                self.tx_pool_charged += bytes;
             }
         }
         Some(&mut self.tx_pool)
@@ -3789,31 +3956,29 @@ impl Endpoint {
     /// ordinary room (leaving the previous promise unchanged).
     #[inline]
     pub fn fast_path_promise(&mut self, bytes: usize) -> bool {
-        if self.budget.charged_plus(bytes) > self.ordinary_high() {
-            return false;
-        }
-        self.budget.promise(bytes);
-        true
+        let high = self.ordinary_high();
+        self.promise_below(bytes, high)
+    }
+
+    #[inline]
+    fn promise_below(&mut self, bytes: usize, high: usize) -> bool {
+        let fits = self.budget.promise(bytes, high);
+        if fits { Self::debug_check_limit(&self.budget, &self.config); }
+        fits
     }
 
     /// Sets the burst promise to `bytes` against the total limit (including reserves), for a
     /// connection with nothing unread taking its reserved first segment.
     #[inline]
     pub fn fast_path_promise_first(&mut self, bytes: usize) -> bool {
-        if !self.budget.is_shared_counts()
-            && self.budget.charged_plus(bytes) > self.budget.high(self.config.max_buffer_bytes)
-        {
-            return false;
-        }
-        self.budget.promise(bytes);
-        true
+        let high = Self::high_in(&self.budget, &self.config, &self.tx_pool, true);
+        self.promise_below(bytes, high)
     }
 
     /// Shrinks the active burst promise to `bytes` (what was actually taken).
     #[inline]
     pub fn fast_path_set_promise(&mut self, bytes: usize) {
-        debug_assert!(bytes <= self.budget.promised_bytes());
-        self.budget.promise(bytes);
+        self.budget.shrink_promise_to(bytes);
     }
 
     /// Current burst promise in bytes.
@@ -3822,9 +3987,12 @@ impl Endpoint {
         self.budget.promised_bytes()
     }
 
+    /// [`Self::settle`] for what up to `bytes` of the promise are for.
     #[inline]
-    pub(crate) fn fast_path_shrink_promise(&mut self, bytes: usize) {
-        self.budget.shrink_promise(bytes);
+    pub(crate) fn end_promise(&mut self, bytes: usize, old: usize, new: usize) {
+        let taken = Taken(self.budget.take_promised(bytes));
+        self.settle(taken, old, new);
+        if new > old { Self::debug_check_limit(&self.budget, &self.config); }
     }
 
     /// Charge `new` unread octets in place of `old` and release this owner's promise. Other owners
@@ -3833,8 +4001,7 @@ impl Endpoint {
     #[inline]
     pub fn fast_path_end_burst(&mut self, old: usize, new: usize) {
         let kept_waiting = !self.memory_waiters.is_empty() && self.first_waiter_lacks_room();
-        self.budget.promise(0);
-        if old != new { self.recharge(old, new); }
+        if old == new { self.budget.shrink_promise_to(0); } else { self.end_promise(usize::MAX, old, new); }
         if kept_waiting { self.wake_memory_waiters(); }
     }
 
@@ -3881,8 +4048,10 @@ impl Endpoint {
         growth <= Self::send_growth_budget(&self.config, &self.budget, c, charge, self.buffer_room(), queued)
     }
 
+    #[cfg(test)]
     fn charge(&mut self, bytes: usize) {
-        self.recharge(0, bytes);
+        let taken = self.take_first(bytes).unwrap();
+        self.settle(taken, 0, bytes);
     }
 
     fn uncharge(&mut self, bytes: usize) {
@@ -3890,32 +4059,12 @@ impl Endpoint {
         self.wake_memory_waiters();
     }
 
+    /// What was `old` octets is `new` by now, which nothing was taken for, so that it can't be more.
+    #[inline]
     pub(crate) fn recharge(&mut self, old: usize, new: usize) {
-        if Self::adjust_charge(&mut self.budget, &self.config, self.now, old, new, &self.tx_pool, &mut self.tx_pool_charged) {
-            self.wake_memory_waiters();
+        if new != old {
+            self.settle(Taken::default(), old, new);
         }
-    }
-
-    fn adjust_charge(
-        budget: &mut crate::memory::Budget,
-        config: &EndpointConfig,
-        now: Instant,
-        old: usize,
-        new: usize,
-        pool: &TxPool,
-        pool_charged: &mut usize,
-    ) -> bool {
-        if new > old {
-            let paid = (new - old).min(pool_charged.saturating_sub(pool.storage_bytes()));
-            *pool_charged -= paid;
-            let memory = budget.ordinary_memory(config.buffer_memory());
-            budget.raise(new - old - paid, now, memory);
-        } else if new < old {
-            let low = budget.ordinary_memory(config.buffer_memory()).low;
-            budget.reduce(old - new, now, low);
-            return true;
-        }
-        false
     }
 
     //= https://www.rfc-editor.org/rfc/rfc7323#section-7.1
@@ -4021,6 +4170,7 @@ impl Endpoint {
         rx_ranges: usize,
         timestamps: RxPacketTimestamps,
         receive_authority: Option<ListenerId>,
+        available: usize,
     ) -> Result<Box<Connection>, Error> {
         let (syn, syn_tc) = match syn_with_tc {
             Some((s, tc)) => (Some(s), tc),
@@ -4065,7 +4215,6 @@ impl Endpoint {
         let capacities = (options.send_capacity, options.receive_capacity);
         let charge = Connection::open_bytes(usize::from(self.config.connection.mss)).ok_or(Error::NoMemory)?;
         let reserve = self.budget.open_reserve_delta();
-        let available = self.buffer_room();
         if charge
             .checked_add(RxTimestamps::allocation_bytes(rx_ranges).ok_or(Error::NoMemory)?)
             .and_then(|total| total.checked_add(reserve))
@@ -4150,14 +4299,13 @@ impl Endpoint {
         if connection
             .buffer_charge()
             .checked_add(reserve)
-            .is_none_or(|total| total > self.buffer_room())
+            .is_none_or(|total| total > available)
         {
             return Err(Error::NoMemory);
         }
         connection.set_zone(scoped.zone);
         connection.passive_fast_open(fast_open_response, early);
         connection.set_timestamp_offset(self.timestamp_offset(scoped));
-        self.charge(connection.buffer_charge());
         Ok(connection)
     }
 
@@ -4191,9 +4339,13 @@ impl Endpoint {
         timestamps: RxPacketTimestamps,
         receive_authority: Option<ListenerId>,
     ) -> Result<Box<Connection>, Error> {
-        let result = self.construct_connection(
-            tuple, iss, syn, options, locks, rx_ranges, timestamps, receive_authority,
-        );
+        let result = self.with_room(|endpoint, room| {
+            let connection = endpoint.construct_connection(
+                tuple, iss, syn, options, locks, rx_ranges, timestamps, receive_authority, room,
+            )?;
+            let charge = connection.buffer_charge();
+            Ok((connection, 0, charge))
+        });
         if result.as_ref().err() == Some(&Error::NoMemory) { self.open_refused(); }
         result
     }
@@ -4279,13 +4431,7 @@ impl Endpoint {
         self.shrink_tx_pool_if_needed();
         let storage = self.tx_pool.storage_bytes();
         let old_tx = core::mem::replace(&mut self.tx_pool_charged, storage);
-        let conn_charge = connection.buffer_charge();
-        if old_tx >= storage {
-            self.uncharge(conn_charge.saturating_add(old_tx - storage));
-        } else {
-            self.uncharge(conn_charge);
-            self.charge(storage - old_tx);
-        }
+        self.uncharge(connection.buffer_charge() + (old_tx - storage));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4298,7 +4444,7 @@ impl Endpoint {
         capacities: (usize, usize),
         locks: (bool, bool),
         rx_ranges: usize,
-        reclaimable_bytes: usize,
+        available: usize,
         replacing: bool,
     ) -> Result<Box<Connection>, Error> {
         let VerifiedSynCookie {
@@ -4347,7 +4493,6 @@ impl Endpoint {
         let charge =
             Connection::open_bytes(usize::from(self.config.connection.mss)).ok_or(Error::NoMemory)?;
         let reserve = if replacing { 0 } else { self.budget.open_reserve_delta() };
-        let available = self.buffer_room().saturating_add(reclaimable_bytes);
         if charge
             .checked_add(RxTimestamps::allocation_bytes(rx_ranges).ok_or(Error::NoMemory)?)
             .and_then(|total| total.checked_add(reserve))
@@ -4454,6 +4599,7 @@ impl Endpoint {
         stateless_flow_label: bool,
     ) -> Result<ConnectionId, EndpointError> {
         connection.local_refusals = self.local_refusals;
+        connection.settle_send_ptb_charge(None);
         let tuple = connection.scoped_tuple();
         let admission = (|| {
             let id = *self.free.last().ok_or(EndpointError::LimitReached)?;
@@ -4640,13 +4786,13 @@ impl Endpoint {
         now: Instant,
         lease: Option<crate::FastOpenKeyLease>,
     ) -> Result<usize, EndpointError> {
-        let before = self.fast_open_credentials.allocation_bytes();
-        let room = self.buffer_room();
-        let id = self.fast_open_credentials.register(
-            key, lifetime, now, self.config.connection.timebase, lease, room,
-        )?;
-        self.charge(self.fast_open_credentials.allocation_bytes() - before);
-        Ok(id)
+        self.with_room(|endpoint, room| {
+            let timebase = endpoint.config.connection.timebase;
+            let credentials = &mut endpoint.fast_open_credentials;
+            let before = credentials.allocation_bytes();
+            let id = credentials.register(key, lifetime, now, timebase, lease, room)?;
+            Ok((id, before, credentials.allocation_bytes()))
+        })
     }
 
     pub fn register_fast_open_key(
@@ -4822,11 +4968,13 @@ impl Endpoint {
     pub fn enable_fast_open(&mut self) -> Result<(), EndpointError> {
         if self.fast_open.is_none() {
             let charge = crate::fast_open::FastOpen::allocation_bytes();
-            if charge > self.buffer_room() {
-                return Err(Error::NoMemory.into());
-            }
-            self.fast_open = Some(crate::fast_open::FastOpen::new()?);
-            self.charge(charge);
+            self.with_room(|endpoint, room| {
+                if charge > room {
+                    return Err(Error::NoMemory);
+                }
+                endpoint.fast_open = Some(crate::fast_open::FastOpen::new()?);
+                Ok(((), 0, charge))
+            })?;
         }
         Ok(())
     }
@@ -4998,6 +5146,7 @@ impl Endpoint {
         )?;
         let old_charge = connection.buffer_charge();
         let budget = self.buffer_room().saturating_sub(self.budget.open_reserve_delta());
+        let taken = self.take_rest(false);
         let prep = if let Some(cookie) = cookie {
             connection.prepare_fast_open_with_server_cookie_in(&mut self.tx_pool, cookie, peer_mss, initial, budget)
         } else if policy == crate::FastOpenClientPolicy::ApplicationProtected {
@@ -5005,7 +5154,7 @@ impl Endpoint {
         } else {
             connection.prepare_fast_open_with_budget_in(&mut self.tx_pool, cached, initial, budget)
         };
-        self.recharge(old_charge, connection.buffer_charge());
+        self.settle(taken, old_charge, connection.buffer_charge());
         self.settle_tx_pool_charge();
         let accepted = match prep {
             Ok(count) => count,
@@ -5651,10 +5800,12 @@ impl Endpoint {
         {
             slot.connection.reclaim_receive_spare();
         }
-        if let Some(slot) = self.slots[index].as_mut()
-            && let Some((old, new)) = slot.connection.settle_send_ptb_charge()
-        {
-            self.recharge(old, new);
+        if let Some((old, new)) = self.slots[index].as_ref().and_then(|s| s.connection.send_ptb_charge_due()) {
+            // Here a full list gets the room for its next step. Without it marks are refused, never data.
+            let taken = self.take(new.saturating_sub(old));
+            let connection = &mut self.slots[index].as_mut().unwrap().connection;
+            let new = connection.settle_send_ptb_charge(taken.map(|_| new));
+            self.settle(taken.unwrap_or_default(), old, new);
         }
         self.maybe_shrink_and_settle_tx_pool();
         if let Some(slot) = self.slots[index].as_mut()
@@ -6148,15 +6299,17 @@ impl Endpoint {
             && let Some(index) = next
         {
             next = self.occupied.next_of(index);
-            let Some(slot) = self.slots[index].as_mut() else { continue };
+            if self.slots[index].is_none() { continue; }
+            // A copy is made before what it's made of goes. The reserve has one chunk for that.
+            let taken = self.take_rest(true);
+            let slot = self.slots[index].as_mut().unwrap();
             let released = slot.connection.collapse_device_frames();
-            if released == 0 {
-                continue;
-            }
+            let (old, new) = match released {
+                0 => (0, 0),
+                _ => slot.connection.settle_receive_charge().unwrap_or_default(),
+            };
             freed += released as usize;
-            if let Some((old, new)) = slot.connection.settle_receive_charge() {
-                self.recharge(old, new);
-            }
+            self.settle(taken, old, new);
         }
         freed
     }
@@ -6626,14 +6779,13 @@ impl Endpoint {
                 (total_bytes as u64) + (crate::rx_queue::RX_ENTRY_TRUESIZE as u64)
             }
             .saturating_add(insert_overhead);
-            let own_mem = || {
-                let mut m = endpoint.config.buffer_memory();
-                m.high = m.high.saturating_sub(endpoint.arena_table_reserve());
-                m
-            };
-            if pressure || total_frame_charge > endpoint.budget.local_low_room(own_mem) as u64 {
+            let table = endpoint.arena_table_reserve();
+            if pressure
+                || !Self::take_low_in(&mut endpoint.budget, &endpoint.config, table, total_frame_charge as usize)
+            {
                 return Ok(false);
             }
+            let taken = Taken(total_frame_charge as usize);
             let slot = endpoint.slots[index].as_mut().unwrap();
             slot.connection.receive_room = usize::MAX;
             slot.connection.receive_memory_low = true;
@@ -6661,8 +6813,11 @@ impl Endpoint {
             let committed = slot.connection.input_gro_run_in(
                 &mut endpoint.tx_pool, now, first_segment, seg_size, payloads, total_bytes,
                 ts_first_last, last_push, backed,
-            )?;
-            if !committed {
+            );
+            if !matches!(committed, Ok(true)) {
+                endpoint.settle(taken, 0, 0);
+            }
+            if !committed? {
                 if all_backed {
                     for (dst, src) in run_segments.iter_mut().zip(scratch[..run_segs].iter_mut()) {
                         dst.backing = src.take();
@@ -6670,6 +6825,7 @@ impl Endpoint {
                 }
                 return Ok(false);
             }
+            let slot = endpoint.slots[index].as_mut().unwrap();
             if slot.connection.accepted_metadata {
                 slot.received_traffic_class = Some(traffic_class);
                 if let Some(link) = arrival_link {
@@ -6679,9 +6835,8 @@ impl Endpoint {
                     Self::save_ipv4_options(slot, Ipv4Options::default(), None);
                 }
             }
-            if let Some((old, new)) = slot.connection.settle_receive_charge() {
-                endpoint.recharge(old, new);
-            }
+            let (old, new) = slot.connection.settle_receive_charge().unwrap_or_default();
+            endpoint.settle(taken, old, new);
             endpoint.maybe_shrink_and_settle_tx_pool();
             endpoint.refresh_in_turn(index, finish);
             Ok(true)
@@ -6876,35 +7031,42 @@ impl Endpoint {
             .is_some_and(|parent| self.listener(parent).is_ok_and(Listener::accept_queue_full));
         let tuple = slot.connection.scoped_tuple();
         let authorization = authority.map(|id| self.crossing_syn_authorization(id, tuple, segment));
-        let arena_reserve = self.arena_table_reserve();
-        let slot = self.slots[index].as_mut().unwrap();
         let pressure = self.budget.under_pressure();
-        let backing = backing.unwrap_or(&mut self.ingress);
+        let mut taken = Taken::default();
         if !segment.payload.is_empty() {
-            let frame_size = backing.as_ref().map_or(segment.payload.len(), RxFrame::truesize);
+            let table = self.arena_table_reserve();
+            let slot = self.slots[index].as_ref().unwrap();
+            let frame = match &backing {
+                Some(frame) => frame.as_ref(),
+                None => self.ingress.as_ref(),
+            };
+            let frame_size = frame.map_or(segment.payload.len(), RxFrame::truesize);
             let frame_charge = frame_size as u64
                 + crate::rx_queue::RX_ENTRY_TRUESIZE as u64
                 + slot.connection.receive_charged_overhead_bound() as u64;
-            let own_mem = || {
-                let mut m = self.config.buffer_memory();
-                m.high = m.high.saturating_sub(arena_reserve);
-                m
-            };
-            let (room, low) = if !pressure && frame_charge <= self.budget.local_low_room(own_mem) as u64 {
+            let (room, low) = if !pressure
+                && Self::take_low_in(&mut self.budget, &self.config, table, frame_charge as usize)
+            {
+                taken = Taken(frame_charge as usize);
                 (usize::MAX, true)
             } else {
-                Self::receive_budget_slow(
-                    &self.budget,
-                    &self.config,
-                    &slot.connection,
-                    pressure,
-                    frame_size,
-                    arena_reserve,
-                )
+                let (room, low) = Self::receive_budget_slow(
+                    &self.budget, &self.config, &slot.connection, pressure, frame_size, table,
+                );
+                let refused = !Connection::receive_frame_fits(room, frame_size);
+                // The connection keeps to `room`, but for the first segment, which has its reserve.
+                let limit = self.room(true);
+                taken = self.take_rest(true);
+                let connection = &mut self.slots[index].as_mut().unwrap().connection;
+                connection.receive_first_fits = !refused || connection.first_segment_fits(limit, segment.payload.len());
+                (room, low)
             };
-            slot.connection.receive_room = room;
-            slot.connection.receive_memory_low = low;
+            let connection = &mut self.slots[index].as_mut().unwrap().connection;
+            connection.receive_room = room;
+            connection.receive_memory_low = low;
         }
+        let slot = self.slots[index].as_mut().unwrap();
+        let backing = backing.unwrap_or(&mut self.ingress);
         slot.connection.hold_establishment = hold;
         slot.connection.memory_pressure = pressure;
         let backing = (!segment.payload.is_empty() && backing.is_some()).then_some(backing);
@@ -6939,6 +7101,7 @@ impl Endpoint {
                     slot.connection.has_receive_events = false;
                     let _ = core::mem::take(&mut slot.connection.cold.receive_events);
                 }
+                self.settle(taken, 0, 0);
                 return Err(error.into());
             }
         };
@@ -6992,9 +7155,8 @@ impl Endpoint {
                 Default::default()
             );
         }
-        if let Some((old, new)) = charge {
-            self.recharge(old, new);
-        }
+        let (old, new) = charge.unwrap_or_default();
+        self.settle(taken, old, new);
         self.maybe_shrink_and_settle_tx_pool();
         self.refresh_in_turn(index, finish);
         Ok(if held { InputDisposition::Dropped } else { InputDisposition::Processed })
@@ -7403,7 +7565,11 @@ impl Endpoint {
             r.mark,
             r.cookie_epoch,
         );
-        let mut connection = match self.construct_cookie_connection(
+        // One that takes the place of another is made before the other goes. That one never used its reserve.
+        let replacing = replaces_syn_rcvd.is_some();
+        let available = self.buffer_room().saturating_add(reclaimable_bytes).min(self.room(replacing));
+        let taken = self.take_rest(replacing);
+        let built = self.construct_cookie_connection(
             listener,
             scoped,
             verified,
@@ -7411,9 +7577,11 @@ impl Endpoint {
             caps,
             locks,
             rx_ranges,
-            reclaimable_bytes,
-            replaces_syn_rcvd.is_some(),
-        ) {
+            available,
+            replacing,
+        );
+        self.settle(taken, 0, built.as_ref().map_or(0, |c| c.buffer_charge()));
+        let mut connection = match built {
             Ok(c) => c,
             Err(Error::NoMemory) => {
                 self.open_refused();
@@ -7425,13 +7593,13 @@ impl Endpoint {
         };
         connection.set_handshake_retransmission_limit(hs_limit);
         if let Err(e) = connection.set_application_timeout(app_timeout) {
+            self.recycle_connection(connection);
             return Err(e.into());
         }
         let superseded = replaces_syn_rcvd.map(|old_index| self.id(old_index));
         if let Some(old_index) = replaces_syn_rcvd {
             self.reclaim(old_index);
         }
-        self.charge(connection.buffer_charge());
         match self.insert_inner(connection, Some(listener), None, true) {
             Ok(id) => {
                 self.cookie_opens += 1;
@@ -8051,16 +8219,11 @@ impl Endpoint {
         frame_size: usize,
         arena_reserve: usize,
     ) -> (usize, bool) {
-        if !pressure {
+        if !pressure && (arena_reserve == 0 || !budget.in_group()) {
             let exact_charge = frame_size as u64
                 + crate::rx_queue::RX_ENTRY_TRUESIZE as u64
                 + connection.receive_max_insert_overhead() as u64;
-            let own_mem = || {
-                let mut m = config.buffer_memory();
-                m.high = m.high.saturating_sub(arena_reserve);
-                m
-            };
-            if exact_charge <= budget.local_low_room(own_mem) as u64 {
+            if exact_charge <= budget.local_low_room(|| Self::memory_below_table(config, arena_reserve)) as u64 {
                 return (usize::MAX, true);
             }
         }
@@ -8358,14 +8521,14 @@ impl Endpoint {
         id: ConnectionId,
         ranges: usize,
     ) -> Result<(), EndpointError> {
-        let old = self.slot(id)?.connection.cold.rx_timestamps.storage_bytes();
-        let spare = self.buffer_room();
-        let conn = &mut self.slot_mut(id)?.connection;
-        conn.cold.rx_timestamps.resize(ranges, spare)?;
-        conn.has_rx_timestamps = conn.cold.rx_timestamps.enabled();
-        let new = conn.cold.rx_timestamps.storage_bytes();
-        self.recharge(old, new);
-        Ok(())
+        self.slot_mut(id)?;
+        self.with_room(|endpoint, spare| {
+            let conn = &mut endpoint.slot_mut(id)?.connection;
+            let old = conn.cold.rx_timestamps.storage_bytes();
+            conn.cold.rx_timestamps.resize(ranges, spare)?;
+            conn.has_rx_timestamps = conn.cold.rx_timestamps.enabled();
+            Ok(((), old, conn.cold.rx_timestamps.storage_bytes()))
+        })
     }
 
     pub fn rx_timestamp_status(
@@ -8388,16 +8551,16 @@ impl Endpoint {
         id: ConnectionId,
         phases: usize,
     ) -> Result<(), EndpointError> {
-        let old = self.slot(id)?.connection.cold.tx_timestamps.storage_bytes();
-        let spare = self.buffer_room();
-        let conn = &mut self.slot_mut(id)?.connection;
-        conn.cold.tx_timestamps.resize(phases, spare)?;
-        conn.has_tx_timestamps = phases != 0
-            || !conn.cold.tx_timestamps.is_empty()
-            || conn.cold.tx_timestamps.signalled();
-        let new = conn.cold.tx_timestamps.storage_bytes();
-        self.recharge(old, new);
-        Ok(())
+        self.slot_mut(id)?;
+        self.with_room(|endpoint, spare| {
+            let conn = &mut endpoint.slot_mut(id)?.connection;
+            let old = conn.cold.tx_timestamps.storage_bytes();
+            conn.cold.tx_timestamps.resize(phases, spare)?;
+            conn.has_tx_timestamps = phases != 0
+                || !conn.cold.tx_timestamps.is_empty()
+                || conn.cold.tx_timestamps.signalled();
+            Ok(((), old, conn.cold.tx_timestamps.storage_bytes()))
+        })
     }
 
     pub fn check_write_admission(
@@ -8450,6 +8613,7 @@ impl Endpoint {
             let mut approved = grant?;
             if approved > 0 && !promised {
                 if !endpoint.tx_pool.ensure_tail_for(approved) {
+                    endpoint.write_slot(id)?.return_refused_chunk();
                     let slot = endpoint.slots[id.slot].as_mut().unwrap();
                     slot.connection.throttle_send(SendWriteKind::Copy, approved);
                     if slot.memory_retry.is_none() {
@@ -8578,9 +8742,10 @@ impl Endpoint {
                     room,
                     timestamp,
                 );
-                let settled = writer.settle_pool_charge();
                 let short_write =
                     result == Err(Error::WouldBlock) || result.is_ok_and(|count| count < room);
+                if short_write { writer.return_refused_chunk(); }
+                let settled = writer.settle_pool_charge();
                 if settled
                     || (short_write
                         && writer.slot.connection.send_memory_throttled()
@@ -8728,12 +8893,12 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         self.with_owner_turn(id, |endpoint, finish| {
             endpoint.access_cold_slot(id, true)?;
-            let room = endpoint.buffer_room();
-            let connection = &mut endpoint.slots[id.slot].as_mut().unwrap().connection;
-            let marked = connection.finish_send_in(&mut endpoint.tx_pool, end, more, end_of_record, force, room);
-            if let Some((old, new)) = connection.settle_send_entries_charge() {
-                endpoint.recharge(old, new);
-            }
+            let marked = endpoint.with_room(|endpoint, room| {
+                let connection = &mut endpoint.slots[id.slot].as_mut().unwrap().connection;
+                let marked = connection.finish_send_in(&mut endpoint.tx_pool, end, more, end_of_record, force, room);
+                let (old, new) = connection.settle_send_entries_charge().unwrap_or_default();
+                Ok::<_, EndpointError>((marked, old, new))
+            })?;
             endpoint.refresh_in_turn(id.slot, finish);
             Ok(marked?)
         })
@@ -8803,8 +8968,10 @@ impl Endpoint {
                 .unwrap()
                 .connection
                 .write_urgent_prepared_in(&mut endpoint.tx_pool, bytes, room);
+            let short = result == Err(Error::WouldBlock) || result.is_ok_and(|count| count < room);
+            if short { endpoint.write_slot(id)?.return_refused_chunk(); }
             endpoint.settle_tx_pool_charge();
-            if result == Err(Error::WouldBlock) || result.is_ok_and(|count| count < room) {
+            if short {
                 endpoint.write_room_post_copy_slow(id, false, true);
             }
             let count = result?;
@@ -9909,11 +10076,10 @@ impl Endpoint {
         self.budget.charged() - self.tx_pool_charged + self.tx_pool.storage_bytes()
     }
 
-    #[cfg(debug_assertions)]
-    pub fn recount_charged_bytes(&self) -> usize {
+    fn recount_charged_bytes(&self) -> usize {
         let mut connections = 0usize;
         for slot in self.slots.iter().flatten() {
-            slot.connection.debug_check_charge();
+            slot.connection.check_charge();
             connections += slot.connection.buffer_charge();
         }
         let tx_storage = self.tx_pool.storage_bytes();
@@ -9945,16 +10111,25 @@ impl Endpoint {
         connections + self.tx_pool_charged + reservations + fast_open + self.embedding_charge
     }
 
-    #[cfg(debug_assertions)]
-    pub fn debug_assert_charge_balanced(&self, adapter_charged: usize, burst_active: bool) {
+    /// Counts again what is charged, and panics if the count differs or, but in a group, passes the limit.
+    #[doc(hidden)]
+    pub fn assert_charge_balanced(&self, adapter_charged: usize, burst_active: bool) {
         assert_eq!(
             self.budget.sockets_local(),
             self.slots.iter().flatten().count(),
             "budget socket count drift"
         );
+        let reserves = self.slots.iter().flatten().filter(|slot| slot.has_reserve).count();
+        assert_eq!(self.budget.own_reserve(), self.budget.reserve_for(reserves), "reserves of {reserves} connections");
         if !burst_active {
-            assert_eq!(self.budget.promised(), 0, "dangling burst promise after step");
+            assert_eq!(self.budget.promised_bytes(), 0, "dangling burst promise after step");
         }
+        assert!(
+            self.budget.is_shared_counts() || self.budget.allocated() <= self.budget.high(self.config.max_buffer_bytes),
+            "{} octets charged at a limit of {}",
+            self.budget.allocated(),
+            self.budget.high(self.config.max_buffer_bytes)
+        );
         let recounted = self.recount_charged_bytes() + adapter_charged;
         assert_eq!(
             self.budget.charged(),
@@ -9966,13 +10141,20 @@ impl Endpoint {
         );
     }
 
-    #[cfg(debug_assertions)]
-    pub fn debug_promised_bytes(&self) -> usize {
-        self.budget.promised()
-    }
+    /// Charges `bytes` for what the embedding program holds, or as many of them as there is room for. To
+    /// know beforehand it uses [`Self::take`] and [`Self::settle_embedding`].
     pub fn set_embedding_charge(&mut self, bytes: usize) {
+        let room = if self.budget.is_shared_counts() { usize::MAX } else { self.buffer_room() };
+        let most = self.embedding_charge.saturating_add(room);
+        let taken = self.take(bytes.saturating_sub(self.embedding_charge));
+        let taken = taken.unwrap_or_else(|| self.take_rest(false));
+        self.settle_embedding(taken, bytes.min(most));
+    }
+
+    /// Ends a [`Self::take`] for what the embedding program holds: that's `bytes` by now.
+    pub fn settle_embedding(&mut self, taken: Taken, bytes: usize) {
         let old = core::mem::replace(&mut self.embedding_charge, bytes);
-        self.recharge(old, bytes);
+        self.settle(taken, old, bytes);
     }
     #[inline(always)]
     pub fn memory_pressure(&self) -> bool {
@@ -10181,28 +10363,29 @@ impl Endpoint {
             .checked_mul(max_segments)
             .and_then(|n| n.checked_mul(core::mem::size_of::<crate::Payload>()))
             .ok_or(Error::NoMemory)?;
-        if needed > self.buffer_room() {
-            return Err(Error::NoMemory.into());
-        }
-        let mut staged = reserved_vec(self.reservations.len())?;
-        let mut charge = 0usize;
-        for _ in &self.reservations {
-            let v: Vec<crate::Payload> = reserved_vec(max_segments)?;
-            charge = charge
-                .checked_add(v.capacity() * core::mem::size_of::<crate::Payload>())
-                .ok_or(Error::NoMemory)?;
-            staged.push(v);
-        }
-        if charge > self.buffer_room() {
-            return Err(Error::NoMemory.into());
-        }
-        let mut old = 0;
-        for (slot, payload) in self.reservations.iter_mut().zip(staged) {
-            old += slot.shared.capacity() * core::mem::size_of::<crate::Payload>();
-            slot.shared = payload;
-        }
-        self.recharge(old, charge);
-        Ok(())
+        self.with_room(|endpoint, room| {
+            if needed > room {
+                return Err(Error::NoMemory.into());
+            }
+            let mut staged = reserved_vec(endpoint.reservations.len())?;
+            let mut charge = 0usize;
+            for _ in &endpoint.reservations {
+                let v: Vec<crate::Payload> = reserved_vec(max_segments)?;
+                charge = charge
+                    .checked_add(v.capacity() * core::mem::size_of::<crate::Payload>())
+                    .ok_or(Error::NoMemory)?;
+                staged.push(v);
+            }
+            if charge > room {
+                return Err(Error::NoMemory.into());
+            }
+            let mut old = 0;
+            for (slot, payload) in endpoint.reservations.iter_mut().zip(staged) {
+                old += slot.shared.capacity() * core::mem::size_of::<crate::Payload>();
+                slot.shared = payload;
+            }
+            Ok(((), old, charge))
+        })
     }
 
     pub fn enable_tx_chunk_source(
@@ -10307,9 +10490,21 @@ impl Endpoint {
             .config
             .output_reservations_charge(count, packet_bytes, gso)
             .ok_or(Error::NoMemory)?;
-        if charge > self.buffer_room() {
-            return Err(Error::NoMemory.into());
-        }
+        self.with_room(|endpoint, room| {
+            if charge > room {
+                return Err(Error::NoMemory.into());
+            }
+            endpoint.make_output_reservations(count, size, gso)?;
+            Ok(((), 0, charge))
+        })
+    }
+
+    fn make_output_reservations(
+        &mut self,
+        count: usize,
+        size: usize,
+        gso: Option<crate::GsoLimits>,
+    ) -> Result<(), EndpointError> {
         let mut owners = reserved_vec(self.slots.len())?;
         owners.resize(self.slots.len(), None);
         let unattempted = ReadyQueue::new(count).map_err(|_| Error::NoMemory)?;
@@ -10329,7 +10524,6 @@ impl Endpoint {
         self.stateless_reservation_listener = None;
         self.free_reservations = count;
         self.unattempted_reservations = unattempted;
-        self.charge(charge);
         Ok(())
     }
 
@@ -13589,8 +13783,9 @@ mod memory_wait_tests {
         let (mut a, mut b, l) = endpoints();
         let (x, _) = connect(&mut a, &mut b, l, 40000);
         let (y, _) = connect(&mut a, &mut b, l, 40001);
+        let taken = a.take_rest(true);
         assert!(a.tx_pool.open_exact(8));
-        a.settle_tx_pool_charge();
+        a.settle(taken, 0, 0);
         a.config.max_buffer_bytes = a.buffer_bytes() + a.reserve_bytes();
         assert_eq!(a.write(y, &[2; 3]), Ok(3));
         assert_eq!(a.write(x, &[3; 8]), Ok(5));
@@ -14129,7 +14324,7 @@ mod memory_wait_tests {
         writable(&mut a, big);
         writable(&mut a, fixed);
         let charged = a.buffer_bytes();
-        a.config.max_buffer_bytes = charged;
+        a.config.max_buffer_bytes = charged + a.reserve_bytes();
         enter_pressure(&mut a, charged - 1, 1);
         let big_charge = a.slot(big).unwrap().connection.buffer_charge();
         assert_eq!(a.send_growth_room(&a.slot(big).unwrap().connection, big_charge), 0);
@@ -15426,8 +15621,7 @@ mod receive_forward_tests {
         let charged: usize = e.slots.iter().flatten().map(|s| s.connection.buffer_charge()).sum();
         assert!(e.slots.iter().flatten().all(|s| s.connection.receive_forward() <= RECEIVE_FORWARD));
         assert_eq!(e.buffer_bytes(), charged + e.tx_pool_bytes());
-        #[cfg(debug_assertions)]
-        e.debug_assert_charge_balanced(0, false);
+        e.assert_charge_balanced(0, false);
     }
     fn read_all(e: &mut Endpoint, id: ConnectionId) -> usize {
         let (mut total, mut out) = (0, [0; 4096]);
@@ -15527,7 +15721,7 @@ mod receive_forward_tests {
         assert!(growth > kept && c.receive_forward() == kept);
         let (old, new) = c.settle_receive_charge().unwrap();
         assert_eq!((new - old, c.receive_forward()), (growth - kept, 0));
-        b.recharge(old, new);
+        b.charge(new - old);
         balanced(&b);
 
         // 4) Prepaid frames & queue overhead under shared memory.
@@ -15727,14 +15921,12 @@ mod route2_bulk_tests {
             for (tx, bytes) in packets { a.input(now + 20, tx.ip, bytes).unwrap(); }
         }
         assert!(a.slots[cid.slot].as_ref().unwrap().connection.receive_rooted());
-        #[cfg(debug_assertions)]
-        a.debug_assert_charge_balanced(0, false);
+        a.assert_charge_balanced(0, false);
         assert!(matches!(
             a.offer_fresh_transmit_group(now + 20, cid, limits, &mut buf, 34, false, |g| Some(receipt_for(20, g.header_len() + g.segment_payload_len(), true))),
             Ok(FreshGroupPoll::Submitted { segments: 4, .. })
         ));
-        #[cfg(debug_assertions)]
-        a.debug_assert_charge_balanced(0, false);
+        a.assert_charge_balanced(0, false);
         assert_eq!(a.read(cid, &mut [0; 12]), Ok(12));
     }
 

@@ -49,8 +49,26 @@ impl RangeSet {
         for p in s.windows(2) { debug_assert!(p[0].1 < p[1].0, "unsorted/adjacent: {p:?}"); }
     }
 
-    fn splice(&mut self, i: usize, j: usize, rep: &[(u32, u32)]) {
+    /// What the next step of a full list takes: beside the old one until that is copied.
+    fn growth(&self) -> usize {
+        let (len, capacity) = match self {
+            Self::Inline { len, .. } => (*len as usize, INLINE_CAP),
+            Self::Heap(v) => (v.len(), v.capacity()),
+        };
+        if len < capacity { 0 } else { 2 * capacity * size_of::<(u32, u32)>() }
+    }
+
+    /// Whether one more run finds a place, now or after a step that `room` allows.
+    fn admits_run(&self, room: usize) -> bool { self.growth() <= room }
+
+    /// Refused, with nothing changed, if the list has to grow and `room` doesn't allow that.
+    fn splice(&mut self, i: usize, j: usize, rep: &[(u32, u32)], room: &mut usize) -> bool {
         let (old_span, rep_len) = (j - i, rep.len());
+        if rep_len > old_span {
+            let growth = self.growth();
+            if growth > *room { return false; }
+            if growth != 0 && *room != usize::MAX { *room -= growth; }
+        }
         match self {
             Self::Inline { len, items } => {
                 let (old_len, new_len) = (*len as usize, *len as usize - old_span + rep_len);
@@ -80,21 +98,34 @@ impl RangeSet {
         }
         #[cfg(debug_assertions)]
         self.debug_check();
+        true
     }
 
-    fn insert(&mut self, start: u32, end: u32) -> usize {
+    /// Marks nothing if there is no room for that.
+    fn insert(&mut self, start: u32, end: u32, room: &mut usize) -> usize {
         if start >= end { return 0; }
         let s = self.as_slice();
         let i = s.partition_point(|&(_, e)| e < start);
         let j = i + s[i..].partition_point(|&(a, _)| a <= end);
         let already: usize = s[i..j].iter().map(|&(a, b)| b.min(end).saturating_sub(a.max(start)) as usize).sum();
         let merged = if i < j { (s[i].0.min(start), s[j - 1].1.max(end)) } else { (start, end) };
-        self.splice(i, j, &[merged]);
+        if !self.splice(i, j, &[merged], room) { return 0; }
         (end - start) as usize - already
     }
 
-    fn remove(&mut self, start: u32, end: u32) -> usize {
+    /// Where a removal of `start..end` ends: at the end of its run if that would fall in two and there is no
+    /// room for another one.
+    fn removal_end(&self, start: u32, end: u32, room: usize) -> u32 {
+        let s = self.as_slice();
+        match s.get(s.partition_point(|&(_, e)| e <= start)) {
+            Some(&(a, b)) if a < start && end < b && !self.admits_run(room) => b,
+            _ => end,
+        }
+    }
+
+    fn remove(&mut self, start: u32, end: u32, room: &mut usize) -> usize {
         if start >= end { return 0; }
+        let end = self.removal_end(start, end, *room);
         let s = self.as_slice();
         let i = s.partition_point(|&(_, e)| e <= start);
         let j = i + s[i..].partition_point(|&(a, _)| a < end);
@@ -103,21 +134,22 @@ impl RangeSet {
         let (mut rep, mut n) = ([(0u32, 0u32); 2], 0);
         if s[i].0 < start { rep[n] = (s[i].0, start); n += 1; }
         if s[j - 1].1 > end { rep[n] = (end, s[j - 1].1); n += 1; }
-        self.splice(i, j, &rep[..n]);
+        let done = self.splice(i, j, &rep[..n], room);
+        debug_assert!(done);
         removed
     }
 
-    fn insert_excluding(&mut self, start: u32, end: u32, excluded: &RangeSet) -> usize {
+    fn insert_excluding(&mut self, start: u32, end: u32, excluded: &RangeSet, room: &mut usize) -> usize {
         if start >= end { return 0; }
         let ex = excluded.as_slice();
-        if ex.is_empty() { return self.insert(start, end); }
+        if ex.is_empty() { return self.insert(start, end, room); }
         let (mut cur, mut added, mut k) = (start, 0usize, ex.partition_point(|&(_, e)| e <= start));
         while k < ex.len() && cur < end && ex[k].0 < end {
-            if cur < ex[k].0 { added += self.insert(cur, ex[k].0); }
+            if cur < ex[k].0 { added += self.insert(cur, ex[k].0, room); }
             cur = ex[k].1.min(end);
             k += 1;
         }
-        if cur < end { added += self.insert(cur, end); }
+        if cur < end { added += self.insert(cur, end, room); }
         added
     }
 
@@ -185,11 +217,26 @@ impl RangeSet {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct PtbMarks {
     pending: RangeSet,
     copy: RangeSet,
     retransmitted: RangeSet,
+    /// How far the lists may still grow. `usize::MAX`, as in a connection without an endpoint, is no bound.
+    room: usize,
+}
+
+impl Default for PtbMarks {
+    fn default() -> Self {
+        Self { pending: RangeSet::default(), copy: RangeSet::default(), retransmitted: RangeSet::default(), room: usize::MAX }
+    }
+}
+
+// The room is no mark.
+impl PartialEq for PtbMarks {
+    fn eq(&self, other: &Self) -> bool {
+        self.pending == other.pending && self.copy == other.copy && self.retransmitted == other.retransmitted
+    }
 }
 
 #[inline]
@@ -216,30 +263,46 @@ impl PtbMarks {
         self.pending.storage_bytes() + self.copy.storage_bytes() + self.retransmitted.storage_bytes()
     }
 
+    /// What to charge: what the lists hold, and the next step of each that is full.
+    pub(super) fn wanted_bytes(&self) -> usize {
+        self.storage_bytes() + self.pending.growth() + self.copy.growth() + self.retransmitted.growth()
+    }
+
+    /// Lets the lists grow until they hold `charged` octets.
+    pub(super) fn set_room(&mut self, charged: usize) { self.room = charged - self.storage_bytes(); }
+
+    pub(super) fn room(&self) -> usize { self.room }
+
+    /// Where a removal of pending marks ends if there is no room to split a run.
+    pub(super) fn removal_end(&self, offset: usize, count: usize, buf_len: usize) -> usize {
+        let (s, e) = clamp_range(offset, count, buf_len);
+        self.pending.removal_end(s, e, self.room) as usize
+    }
+
     pub(super) fn mark_ptb(&mut self, offset: usize, count: usize, buf_len: usize) -> usize {
         let (s, e) = clamp_range(offset, count, buf_len);
-        self.pending.insert_excluding(s, e, &self.retransmitted)
+        self.pending.insert_excluding(s, e, &self.retransmitted, &mut self.room)
     }
 
     pub(super) fn release_ptb(&mut self, offset: usize, count: usize, buf_len: usize) -> (usize, usize) {
         let (s, e) = clamp_range(offset, count, buf_len);
-        (self.pending.remove(s, e), self.copy.remove(s, e))
+        (self.pending.remove(s, e, &mut self.room), self.copy.remove(s, e, &mut self.room))
     }
 
     pub(super) fn mark_ptb_copy(&mut self, offset: usize, count: usize, buf_len: usize) -> usize {
         let (s, e) = clamp_range(offset, count, buf_len);
-        self.copy.insert(s, e)
+        self.copy.insert(s, e, &mut self.room)
     }
 
     pub(super) fn clear_ptb_copy(&mut self, offset: usize, count: usize, buf_len: usize) -> usize {
         let (s, e) = clamp_range(offset, count, buf_len);
-        self.copy.remove(s, e)
+        self.copy.remove(s, e, &mut self.room)
     }
 
     pub(super) fn mark_retransmitted(&mut self, offset: usize, count: usize, buf_len: usize) -> usize {
         let (s, e) = clamp_range(offset, count, buf_len);
-        let cleared = self.pending.remove(s, e);
-        self.retransmitted.insert(s, e);
+        let cleared = self.pending.remove(s, e, &mut self.room);
+        self.retransmitted.insert(s, e, &mut self.room);
         cleared
     }
 

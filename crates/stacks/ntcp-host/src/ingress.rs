@@ -175,6 +175,8 @@ struct Queued {
 
 pub(crate) struct IcmpOutput {
     limits: IcmpOutputLimits,
+    /// How many more messages may be queued. `usize::MAX` for a holder that doesn't count their memory.
+    allowed: usize,
     entries: Vec<Option<Queued>>,
     messages: Vec<Vec<u8>>,
     held: usize,
@@ -192,6 +194,7 @@ impl IcmpOutput {
         limits.validate()?;
         Ok(Self {
             limits,
+            allowed: usize::MAX,
             entries: crate::table(limits.messages, None)?,
             messages: crate::table(limits.messages, Vec::new())?,
             held: 0,
@@ -217,7 +220,7 @@ impl IcmpOutput {
             .map(|(idx, _)| idx)
     }
     fn room(&mut self) -> bool {
-        if self.len < self.limits.messages || self.displaced().is_some() {
+        if self.allowed != 0 && (self.len < self.limits.messages || self.displaced().is_some()) {
             return true;
         }
         self.counters.dropped += 1;
@@ -232,6 +235,7 @@ impl IcmpOutput {
         options: Option<EncodedIpv4Options>,
         error: Option<ErrorMessage>,
     ) -> Option<IpMetadata> {
+        self.allowed -= usize::from(self.allowed != usize::MAX);
         let n = self.limits.messages;
         let queued = Queued {
             ip,
@@ -1530,6 +1534,23 @@ impl Host {
     #[inline]
     pub fn icmp_memory(&self) -> usize {
         self.icmp_output.memory() + self.errors.memory()
+    }
+    /// Lets the host queue `messages` more ICMP messages. Without this there is no bound but the queue's.
+    pub fn allow_icmp(&mut self, messages: usize) {
+        self.icmp_output.allowed = messages;
+    }
+    /// The most that [`Self::icmp_memory`] can grow by with one more message, and once with the first one.
+    pub fn icmp_growth(&self) -> (usize, usize) {
+        (self.icmp_output.limits.message_bytes, self.errors.growth())
+    }
+    #[inline]
+    pub fn icmp_output_limit(&self) -> usize {
+        self.icmp_output.limits.messages
+    }
+    /// Whether incomplete datagrams are held, whose expiry queues ICMP messages.
+    #[inline]
+    pub fn reassembly_holds(&self) -> bool {
+        self.reassembly.holds()
     }
     #[inline]
     pub fn icmp_output_pending(&self) -> usize {

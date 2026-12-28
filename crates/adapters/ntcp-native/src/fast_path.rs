@@ -2212,7 +2212,6 @@ impl FastPathState {
         }
         let _ = self.pending_fast_rx[conn_slot].clear();
         self.pending_fast_rx[conn_slot].ack_waits = false;
-        self.pending_fast_rx[conn_slot].burst_promised = 0;
         self.unread_returned += core::mem::take(&mut self.pending_fast_rx[conn_slot].charged);
         self.clear_long_read(conn_slot);
         if was_active {
@@ -3818,12 +3817,7 @@ impl<P: PacketIo> Network<P> {
                         .as_ref()
                         .is_some_and(|c| !c.close_requested && !c.abort_requested && !c.released);
                 if live {
-                    if !self
-                        .fast_path
-                        .as_deref_mut()
-                        .unwrap()
-                        .materialize_small_rx_front(conn_slot)
-                    {
+                    if !self.small_rx_to_frame(conn_slot) {
                         self.fast_path
                             .as_deref_mut()
                             .unwrap()
@@ -5182,16 +5176,41 @@ impl<P: PacketIo> Network<P> {
         };
         let mut freed = 0;
         if fast_path.pending_fast_rx_count != 0 {
+            // A copy is made before its frame goes, one at a time.
+            let copy = fast_path.rx_frame_charge as usize;
             for queue in &mut fast_path.pending_fast_rx {
                 if freed == goal {
                     break;
                 }
-                freed += queue.collapse_device(goal - freed);
+                if queue.is_empty() { continue; }
                 let memory = queue.memory();
                 self.endpoint.fast_path_charge_unread(core::mem::replace(&mut queue.charged, memory), memory);
+                let Some(taken) = self.endpoint.take_first(copy) else { break };
+                freed += queue.collapse_device(goal - freed);
+                let memory = queue.memory();
+                self.endpoint.settle(taken, core::mem::replace(&mut queue.charged, memory), memory);
             }
         }
         freed
+    }
+
+    /// `materialize_small_rx_front`, with the room for the frame taken first. A small request takes none until
+    /// then. It is the oldest unread segment of its connection, and so the one that has a reserve.
+    #[cold]
+    #[inline(never)]
+    fn small_rx_to_frame(&mut self, conn_slot: usize) -> bool {
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        let entry = fast_path.small_rx[conn_slot];
+        if !entry.is_active() || entry.len() == 0 {
+            return fast_path.materialize_small_rx_front(conn_slot);
+        }
+        let charge = entry.len() + ntcp::FAST_PATH_RX_ENTRY_TRUESIZE;
+        let Some(taken) = self.endpoint.take_first(charge) else { return false };
+        let done = fast_path.materialize_small_rx_front(conn_slot);
+        let new = if done { charge } else { 0 };
+        fast_path.pending_fast_rx[conn_slot].charged += new;
+        self.endpoint.settle(taken, 0, new);
+        done
     }
 
     /// Tells the budget what `conn_slot` holds unread here by now. What a burst brings is told at its
@@ -5199,14 +5218,10 @@ impl<P: PacketIo> Network<P> {
     #[inline]
     fn settle_unread(&mut self, conn_slot: usize) {
         let fast_path = self.fast_path.as_deref_mut().unwrap();
-        let each = fast_path.rx_frame_charge as usize;
         let queue = &mut fast_path.pending_fast_rx[conn_slot];
         let memory = queue.memory();
         if memory != queue.charged {
-            let promised = core::mem::take(&mut queue.burst_promised) as usize * each;
-            let old = core::mem::replace(&mut queue.charged, memory);
-            self.endpoint
-                .fast_path_charge_unread_from_promise(old, memory, promised);
+            self.endpoint.fast_path_charge_unread(core::mem::replace(&mut queue.charged, memory), memory);
         }
     }
 
@@ -5517,8 +5532,7 @@ impl<P: PacketIo> Network<P> {
             return Ok(false);
         }
         self.move_active_fast_rx_to_pending(conn_slot)?;
-        let fast_path = self.fast_path.as_deref_mut().unwrap();
-        if !fast_path.materialize_small_rx_front(conn_slot) {
+        if !self.small_rx_to_frame(conn_slot) {
             return Ok(false);
         }
         self.settle_unread(conn_slot);
@@ -6307,7 +6321,6 @@ impl<P: PacketIo> Network<P> {
             ok
         };
         if copied_tail {
-            self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot].burst_promised += 1;
             self.maybe_release_empty_fast_path_rx_burst();
             self.settle_unread(conn_slot);
             return true;
@@ -6320,7 +6333,6 @@ impl<P: PacketIo> Network<P> {
             && !frame.is_empty()
         {
             let fp = self.fast_path.as_deref_mut().unwrap();
-            fp.pending_fast_rx[conn_slot].burst_promised += 1;
             fp.push_pending_fast_rx_frame(conn_slot, frame);
             self.settle_unread(conn_slot);
             return true;
@@ -8091,7 +8103,6 @@ impl<P: PacketIo> Network<P> {
             if fast_path.try_copybreak_small_rx(conn_slot, src, slot.payload_len, true)
                 || fast_path.append_small_rx(conn_slot, src)
             {
-                fast_path.pending_fast_rx[conn_slot].burst_promised += 1;
                 self.maybe_release_empty_fast_path_rx_burst();
                 return Ok(());
             }
@@ -8112,7 +8123,6 @@ impl<P: PacketIo> Network<P> {
         // any `slot.payload_ptr` copy finish.
         self.maybe_release_empty_fast_path_rx_burst();
         let fp = self.fast_path.as_deref_mut().unwrap();
-        fp.pending_fast_rx[conn_slot].burst_promised += 1;
         fp.push_pending_fast_rx_frame(conn_slot, frame);
         Ok(())
     }
@@ -8129,7 +8139,6 @@ impl<P: PacketIo> Network<P> {
             if self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot].is_active() {
                 self.move_active_fast_rx_to_pending(conn_slot)?;
             }
-            self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot].burst_promised = 0;
             if self.fast_path.as_ref().unwrap().conn_has_pending_rx(conn_slot) {
                 let queue = &mut self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot];
                 let new = queue.memory();

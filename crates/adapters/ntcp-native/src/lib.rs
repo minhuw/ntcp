@@ -998,7 +998,9 @@ impl<P: PacketIo> Network<P> {
             member.share_buffer_memory(&mut endpoint)?;
         }
         let icmp_charge = host.icmp_memory();
-        endpoint.set_embedding_charge(icmp_charge);
+        host.allow_icmp(0);
+        let taken = endpoint.take_first(icmp_charge).ok_or(Error::NoMemory)?;
+        endpoint.settle_embedding(taken, icmp_charge);
         let gso = config.gso(&io);
         endpoint.enable_output_reservations_with_packet_bytes(
             owners,
@@ -1324,8 +1326,9 @@ impl<P: PacketIo> Network<P> {
         self.io.device_counters()
     }
 
-    #[cfg(debug_assertions)]
-    pub fn debug_assert_charge_balanced(&self) {
+    /// Counts again what is charged, and panics if the count differs or, but in a group, passes the limit.
+    #[doc(hidden)]
+    pub fn assert_charge_balanced(&self) {
         let (adapter_charged, burst_active) = match self.fast_path.as_ref() {
             Some(fp) => {
                 let active = fp.active_rx_burst_len != 0 || fp.active_fast_rx_count != 0;
@@ -1340,7 +1343,7 @@ impl<P: PacketIo> Network<P> {
             }
             None => (0, false),
         };
-        self.endpoint.debug_assert_charge_balanced(adapter_charged, burst_active);
+        self.endpoint.assert_charge_balanced(adapter_charged, burst_active);
     }
     /// Stack counters plus backend device counters (use `stack_counters` on
     /// data threads). Propagates any backend error (including

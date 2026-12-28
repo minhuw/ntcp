@@ -562,14 +562,12 @@ impl<P: PacketIo> Stepped for Network<P> {
     #[track_caller]
     fn drive_step(&mut self, now: u64, budget: WorkBudget) {
         let _report = self.drive(now, budget).unwrap();
-        #[cfg(debug_assertions)]
-        self.debug_assert_charge_balanced();
+        self.assert_charge_balanced();
     }
     #[track_caller]
     fn push_step(&mut self, id: ConnId, now: u64) {
         let _report = self.push(id, now).unwrap();
-        #[cfg(debug_assertions)]
-        self.debug_assert_charge_balanced();
+        self.assert_charge_balanced();
     }
     #[track_caller]
     fn write_whole(&mut self, id: ConnId, data: &[u8], options: WriteOptions) {
@@ -598,8 +596,7 @@ impl Station {
     pub fn drive(&mut self, now: u64) -> DriveReport {
         self.now = now;
         let report = self.network.drive(now, BUDGET).unwrap();
-        #[cfg(debug_assertions)]
-        self.network.debug_assert_charge_balanced();
+        self.network.assert_charge_balanced();
         report
     }
     #[track_caller]

@@ -1756,6 +1756,8 @@ pub(crate) struct Connection {
     receive_tuned: bool,
     pub(crate) memory_pressure: bool,
     pub(crate) receive_memory_low: bool,
+    /// Whether the limit has room for one segment if the ordinary budget, `receive_room`, has none.
+    pub(crate) receive_first_fits: bool,
     // Keep these 20 output/TX/read flags contiguous for single unaligned word loads in
     // output_idle, selects_stream, stream_output_only, commit_single_pushed_tail,
     // submit_immediate_stream_in, and consume_stream/consume_frames_stream.
@@ -2257,7 +2259,7 @@ impl Connection {
             slow_path: true, refresh_work: false, send_purge_pending: false,
             large_send_ring: false, large_ledgers, send_backpressured: false,
             send_memory_waiting: false, send_tuned, send_expand_pending: false, receive_tuned,
-            memory_pressure: false, receive_memory_low: true, syn_pending: true,
+            memory_pressure: false, receive_memory_low: true, receive_first_fits: true, syn_pending: true,
             challenge_ack_pending: false, retx_pending: false, probe_pending: false,
             keepalive_pending: false, tlp_pending: false, empty_ack_pending: false, ack_pending: false,
             ack_engine_initialized: false, ack_interactive: false, ack_nomem: false,
@@ -2827,22 +2829,25 @@ impl Connection {
         Some((old, storage))
     }
 
+    /// What is charged for the marks of retransmissions, and what should be, if that differs.
     #[inline]
-    pub(crate) fn settle_send_ptb_charge(&mut self) -> Option<(usize, usize)> {
-        let storage = self.send.ptb_storage_bytes();
-        let storage_u32 = u32::try_from(storage).unwrap_or(u32::MAX);
-        if !self.ptb_active && storage == 0 {
+    pub(crate) fn send_ptb_charge_due(&self) -> Option<(usize, usize)> {
+        let wanted = self.send.ptb_wanted_bytes();
+        if !self.ptb_active && wanted == 0 {
             debug_assert_eq!(self.cold.send_ptb_charged, 0);
             return None;
         }
-        if storage_u32 == self.cold.send_ptb_charged {
-            return None;
-        }
-        if storage != 0 {
-            self.ptb_active = true;
-        }
-        let old = core::mem::replace(&mut self.cold.send_ptb_charged, storage_u32) as usize;
-        Some((old, storage))
+        let charged = self.cold.send_ptb_charged as usize;
+        (charged != wanted).then_some((charged, wanted))
+    }
+
+    /// Charges what the marks hold, and `room` for them to grow, or nothing for that. Gives the charge.
+    pub(crate) fn settle_send_ptb_charge(&mut self, room: Option<usize>) -> usize {
+        let charge = room.unwrap_or_else(|| self.send.ptb_storage_bytes());
+        self.send.set_ptb_room(charge);
+        self.cold.send_ptb_charged = u32::try_from(charge).expect("the marks of one send buffer");
+        self.ptb_active |= charge != 0;
+        charge
     }
 
     #[inline]
@@ -3009,8 +3014,7 @@ impl Connection {
             && self.receive_forward() <= RECEIVE_FORWARD
     }
 
-    #[cfg(debug_assertions)]
-    pub(crate) fn debug_check_charge(&self) {
+    pub(crate) fn check_charge(&self) {
         assert_eq!(
             self.send_entries_charged,
             self.send.entries_storage_bytes(),
@@ -3022,7 +3026,7 @@ impl Connection {
             assert_eq!(self.cold.send_ptb_charged, 0, "inactive ptb has nonzero charge");
             0
         };
-        assert_eq!(ptb, self.send.ptb_storage_bytes(), "send ptb charge drift");
+        assert_eq!(ptb, self.send.ptb_charge(), "send ptb charge drift");
         assert_eq!(
             self.receive_settled_storage,
             self.receive.storage(),
@@ -8756,7 +8760,7 @@ impl Connection {
     #[inline(always)]
     pub(crate) fn refresh_work(&self) -> bool {
         debug_assert!(self.refresh_work || !self.refresh_work_held());
-        debug_assert!(self.refresh_work || self.cold.send_ptb_charged as usize == self.send.ptb_storage_bytes());
+        debug_assert!(self.refresh_work || self.cold.send_ptb_charged as usize == self.send.ptb_charge());
         self.refresh_work
             || self.send.entries_storage_bytes() != self.send_entries_charged
             || (self.large_send_ring | self.large_ledgers)
@@ -10515,6 +10519,13 @@ impl Connection {
         let bound = self.receive_charged + RxQueue::OFO_ROOT_OVERHEAD;
         debug_assert!(self.receive_max_insert_overhead() <= bound);
         bound
+    }
+
+    /// Whether `room` pays for a copy of up to one segment of `len` octets, beside what this connection has charged.
+    #[cold]
+    pub(crate) fn first_segment_fits(&self, room: usize, len: usize) -> bool {
+        let copy = len.min(usize::from(self.config.mss)) + RX_ENTRY_TRUESIZE + self.receive_max_insert_overhead();
+        copy <= room.saturating_add(self.receive_forward())
     }
 
     #[inline]
@@ -16624,7 +16635,7 @@ impl Connection {
         } else {
             self.ack_nomem = true;
             self.immediate_ack();
-            if self.receive.readable() != 0 {
+            if self.receive.readable() != 0 || self.receive_room != usize::MAX && !self.receive_first_fits {
                 self.cold.receive_events.rcv_queue_drops += 1;
                 self.dropped = Some(DropReason::ProtoMem);
                 self.accepted_metadata = false;

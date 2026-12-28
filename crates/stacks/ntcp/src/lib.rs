@@ -120,7 +120,7 @@ pub use endpoint::{
     EndpointError, Event, FreshGroupPoll, FreshPoll, FreshTransmit, FreshTransmitGroup,
     InputDisposition, IpHeader, ListenerId, ManagedProgress, PendingPmtuApplied, PhysicalReceipt,
     PollTransmit, PreparedTransmit, StreamIo, StreamRead, StreamReadFrames, StreamState,
-    SynCookies, Transmit,
+    SynCookies, Taken, Transmit,
 };
 pub use ipv4_options::{
     EncodedIpv4Options, ExpectedRegistrations, ExpectedTimestamps, Ipv4Options, Ipv4OptionsError,

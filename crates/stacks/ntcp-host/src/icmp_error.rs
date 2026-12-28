@@ -76,6 +76,11 @@ impl RateLimiter {
         self.peers.capacity() * core::mem::size_of::<Option<Peer>>()
     }
 
+    /// What the table of destinations will take, until it is there.
+    pub fn growth(&self) -> usize {
+        if self.peers.is_empty() { self.limits.destinations * core::mem::size_of::<Option<Peer>>() } else { 0 }
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc4443#section-2.4
     //# (f) Finally, in order to limit the bandwidth and forwarding costs
     //# incurred by originating ICMPv6 error messages, an IPv6 node MUST limit

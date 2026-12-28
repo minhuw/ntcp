@@ -137,8 +137,7 @@ pub(crate) fn drain_endpoint_sized(
             break;
         }
     }
-    #[cfg(debug_assertions)]
-    ep.debug_assert_charge_balanced(0, false);
+    ep.assert_charge_balanced(0, false);
     pkts
 }
 
@@ -149,8 +148,7 @@ pub(crate) fn drain_endpoint(ep: &mut Endpoint, now: Instant) -> Vec<(Transmit, 
 pub(crate) fn deliver_packets(dst: &mut Endpoint, now: Instant, pkts: &[(Transmit, Vec<u8>)]) {
     for (tx, bytes) in pkts {
         dst.input(now, tx.ip, bytes).unwrap();
-        #[cfg(debug_assertions)]
-        dst.debug_assert_charge_balanced(0, false);
+        dst.assert_charge_balanced(0, false);
     }
 }
 

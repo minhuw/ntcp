@@ -131,7 +131,7 @@ fn ack_nomem_read_follows_the_reserved_window() {
             config.connection.accecn = accecn;
             let (mut a, mut b, client, server) = establish_endpoints(config.clone(), config, 0);
             b.enable_output_reservations().unwrap();
-            b.config.max_buffer_bytes = b.buffer_bytes();
+            b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes();
             let (ip, data) = segments(&mut a, client, 1, 1000).pop().unwrap();
             b.input(0, ip, &data).unwrap();
             let mut buf = [0; 1500];
@@ -165,7 +165,7 @@ fn ack_nomem_read_follows_the_reserved_window() {
 #[test]
 fn forced_in_order_schedule_and_small_segments_filling_fresh_window() {
     let (mut a, mut b, client, server) = pair(65536, false);
-    b.config.max_buffer_bytes = b.buffer_bytes();
+    b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes();
     let sent = segments(&mut a, client, 2, 100);
     b.input(0, sent[0].0, &sent[0].1).unwrap();
     let nomem = drain_endpoint(&mut b, 0);
@@ -262,7 +262,7 @@ fn received_aggregate_of_64kib_at_full_limit_is_cut_to_one_segment() {
         let (mut a, mut b, client, server) = pair(131_072, false);
         let peer = RawPeer::new(&mut a, client);
         let before = b.buffer_bytes();
-        b.config.max_buffer_bytes = before;
+        b.config.max_buffer_bytes = before + b.reserve_bytes();
         let header = wire::Header { sequence: peer.header.sequence, ..peer.header };
         let payload: Vec<u8> = (0..AGG).map(|i| (i % 251) as u8).collect();
         let mut bytes = Vec::with_capacity(65_536);
@@ -320,7 +320,7 @@ fn ten_rounds_of_read_and_out_of_order_frame_at_full_limit() {
     let (mut a, mut b, client, server) = pair(65_536, true);
     let peer = RawPeer::new(&mut a, client);
     let before = b.buffer_bytes();
-    b.config.max_buffer_bytes = before;
+    b.config.max_buffer_bytes = before + b.reserve_bytes();
     let mut at = 0usize;
     let mut out = [0u8; 2048];
     for round in 0..10 {
@@ -366,4 +366,18 @@ fn ten_rounds_of_read_and_out_of_order_frame_at_full_limit() {
         "in-order segment admitted against beyond-limit forward credit reopened window: {:?}",
         acks.iter().map(|(_, p)| window(p)).collect::<Vec<_>>()
     );
+}
+
+/// The first segment comes out of the reserve, not from beyond the limit: without even that room it is refused.
+#[test]
+fn a_first_segment_without_room_below_the_limit_is_refused() {
+    let (mut a, mut b, client, server) = pair(65_536, true);
+    let peer = RawPeer::new(&mut a, client);
+    b.config.max_buffer_bytes = b.buffer_bytes() + 1000;
+    peer.send(&mut b, 0, 1460, 1460, false);
+    assert_eq!((b.readable_bytes(server), b.drop_counts()[crate::DropReason::ProtoMem]), (Ok(0), 1));
+    assert!(b.buffer_bytes() <= b.config.max_buffer_bytes);
+    b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes();
+    peer.send(&mut b, 0, 1460, 1460, false);
+    assert_eq!((b.readable_bytes(server), b.buffer_room()), (Ok(1460), 0));
 }

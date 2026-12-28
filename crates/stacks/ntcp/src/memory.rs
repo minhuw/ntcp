@@ -284,6 +284,15 @@ impl Budget {
         if self.reserved == NETWORK_RESERVE { self.reserved = 0; }
     }
 
+    /// What is set aside, also while a group doesn't count it.
+    pub(crate) fn own_reserve(&self) -> usize {
+        self.reserved
+    }
+
+    pub(crate) fn in_group(&self) -> bool {
+        self.share.is_some()
+    }
+
     #[inline]
     pub(crate) fn is_shared_counts(&self) -> bool {
         self.shared_counts
@@ -405,16 +414,81 @@ impl Budget {
             .saturating_sub(self.charged + self.promised as usize)
     }
 
+    /// Takes `bytes` from the limit before they are allocated, if they fit below `high`. Only this,
+    /// [`Self::take_low`] and [`Self::promise`] raise the count of an owner without a group:
+    /// [`Self::settle`] can only give back. A group's count isn't raised here. Its members look at it
+    /// beforehand and add to it afterwards.
     #[inline]
-    pub(crate) fn promise(&mut self, bytes: usize) {
+    pub(crate) fn take(&mut self, bytes: usize, high: usize) -> bool {
+        let fits = bytes <= high.saturating_sub(self.allocated());
+        if fits && !self.shared_counts {
+            self.charged += bytes;
+        }
+        fits
+    }
+
+    /// [`Self::take`] as long as the count stays low, which most often is all there is to ask.
+    #[inline]
+    pub(crate) fn take_low(&mut self, bytes: usize, own: impl FnOnce() -> BufferMemory) -> bool {
+        let fits = bytes <= self.local_low_room(own);
+        if fits {
+            self.charged += bytes;
+        }
+        fits
+    }
+
+    /// Ends a [`Self::take`] of `taken`: what was `old` is `new` by now. True if that gave memory back.
+    #[inline]
+    pub(crate) fn settle(
+        &mut self,
+        taken: usize,
+        (old, new): (usize, usize),
+        now: Instant,
+        memory: impl FnOnce(&Self) -> BufferMemory,
+    ) -> bool {
+        if !self.shared_counts {
+            debug_assert!(new <= old + taken, "{old} to {new} with {taken} taken");
+            self.charged -= taken;
+        }
+        if new == old {
+            return false;
+        }
+        let memory = memory(self);
+        if new > old {
+            self.raise(new - old, now, memory);
+        } else {
+            self.reduce(old - new, now, memory.low);
+        }
+        new < old
+    }
+
+    /// Sets `bytes` aside for what a burst brings, in place of what was set aside before, if they fit
+    /// below `high`.
+    #[inline]
+    pub(crate) fn promise(&mut self, bytes: usize, high: usize) -> bool {
         debug_assert!(bytes <= u32::MAX as usize);
-        self.promised = bytes as u32;
+        let fits = self.charged_plus(bytes) <= high;
+        if fits {
+            self.promised = bytes as u32;
+        }
+        fits
+    }
+
+    /// Makes up to `bytes` of the promise a [`Self::take`], for [`Self::settle`].
+    #[inline]
+    pub(crate) fn take_promised(&mut self, bytes: usize) -> usize {
+        let taken = bytes.min(self.promised as usize);
+        self.promised -= taken as u32;
+        if !self.shared_counts {
+            self.charged += taken;
+        }
+        taken
     }
 
     #[inline]
-    pub(crate) fn shrink_promise(&mut self, bytes: usize) {
-        let drop = bytes.min(self.promised as usize) as u32;
-        self.promised -= drop;
+    pub(crate) fn shrink_promise_to(&mut self, bytes: usize) {
+        debug_assert!(bytes <= self.promised as usize);
+        self.promised = bytes as u32;
     }
 
     #[inline]
@@ -430,14 +504,8 @@ impl Budget {
         }
     }
 
-    #[cfg(debug_assertions)]
     pub(crate) fn sockets_local(&self) -> usize {
         self.sockets as usize
-    }
-
-    #[cfg(debug_assertions)]
-    pub(crate) fn promised(&self) -> usize {
-        self.promised as usize
     }
 
     pub(crate) fn open_socket(&mut self) {
@@ -463,7 +531,7 @@ impl Budget {
         }
     }
 
-    pub(crate) fn raise(&mut self, bytes: usize, now: Instant, memory: BufferMemory) {
+    fn raise(&mut self, bytes: usize, now: Instant, memory: BufferMemory) {
         self.charged += bytes;
         if let Some(s) = &mut self.share {
             s.reserve += bytes as isize;

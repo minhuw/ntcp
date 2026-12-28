@@ -50,8 +50,7 @@ fn packets(endpoint: &mut Endpoint, now: u64) -> Vec<(IpMetadata, Vec<u8>)> {
         let out = endpoint.poll_transmit(now, &mut bytes, 16).unwrap();
         if let Some(p) = out.packet { assert!(wire::parse(p.ip, &bytes[..p.len]).is_ok()); res.push((p.ip, bytes[..p.len].to_vec())); }
         if !out.more_work {
-            #[cfg(debug_assertions)]
-            endpoint.debug_assert_charge_balanced(0, false);
+            endpoint.assert_charge_balanced(0, false);
             return res;
         }
     }
@@ -60,8 +59,7 @@ fn packets(endpoint: &mut Endpoint, now: u64) -> Vec<(IpMetadata, Vec<u8>)> {
 fn deliver(endpoint: &mut Endpoint, now: u64, pkts: Vec<(IpMetadata, Vec<u8>)>) {
     for (ip, b) in pkts {
         endpoint.input(now, ip, &b).unwrap();
-        #[cfg(debug_assertions)]
-        endpoint.debug_assert_charge_balanced(0, false);
+        endpoint.assert_charge_balanced(0, false);
     }
 }
 fn pump(a: &mut Endpoint, b: &mut Endpoint, now: u64) {
@@ -2986,7 +2984,7 @@ fn proto_mem_drop_does_not_update_received_traffic_class_or_link() {
             ..EndpointConfig::default()
         };
         let (mut a, mut b, _, client, server) = est_cfg(cfg.clone());
-        b.config.max_buffer_bytes = b.buffer_bytes();
+        b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes();
 
         a.write(client, &[0x11; 100]).unwrap();
         let seg1 = packets(&mut a, 100);
@@ -3105,7 +3103,7 @@ fn proto_mem_drop_does_not_update_received_traffic_class_or_link() {
         ).unwrap();
         let sid = srv.accept(listener).unwrap();
 
-        srv.config.max_buffer_bytes = srv.buffer_bytes();
+        srv.config.max_buffer_bytes = srv.buffer_bytes() + srv.reserve_bytes();
         cli.write(cid, &[0xAA; 100]).unwrap();
         let seg1 = crate::test_support::drain_endpoint(&mut cli, 40);
         cli.write(cid, &[0xBB; 100]).unwrap();
