@@ -112,7 +112,16 @@ pub(crate) mod held {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static NOW: AtomicUsize = AtomicUsize::new(0);
     static PEAK: AtomicUsize = AtomicUsize::new(0);
+    std::thread_local! {
+        pub(crate) static WATCH: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
     pub(crate) fn change(old: usize, new: usize) {
+        if new != 0 {
+            let _ = WATCH.try_with(|watch| {
+                let (size, count) = watch.get();
+                if new == size { watch.set((size, count + 1)); }
+            });
+        }
         let counted = |size: usize| if size >= 1000 { size } else { 0 };
         let (old, new) = (counted(old), counted(new));
         if new > old { PEAK.fetch_max(NOW.fetch_add(new - old, Relaxed) + new - old, Relaxed); } else { NOW.fetch_sub(old - new, Relaxed); }

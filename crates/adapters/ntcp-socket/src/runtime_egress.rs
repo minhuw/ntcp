@@ -258,9 +258,17 @@ impl Owner {
             .flatten()
             .map(|caps| ntcp_io::ZeroCopyCapabilities { max_payload_segments: caps.max_payload_segments.min(most), ..caps })
     }
+    #[cfg(test)]
     pub(super) fn enable_egress(&mut self, capacity: usize, gso: Option<ntcp::GsoLimits>) -> Result<()> {
-        let packet_capacity = self.packet_capacity();
-        let zero_copy = self.zero_copy();
+        self.enable_egress_with(capacity, gso, self.packet_capacity(), self.zero_copy())
+    }
+    pub(super) fn enable_egress_with(
+        &mut self,
+        capacity: usize,
+        gso: Option<ntcp::GsoLimits>,
+        packet_capacity: usize,
+        zero_copy: Option<ntcp_io::ZeroCopyCapabilities>,
+    ) -> Result<()> {
         match gso {
             Some(limits) => self.endpoint.enable_output_reservations_with_gso(capacity, limits),
             None => self.endpoint.enable_output_reservations_with_capacity(capacity),

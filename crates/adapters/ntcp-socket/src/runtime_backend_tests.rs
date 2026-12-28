@@ -426,8 +426,11 @@ fn with_limit(limit: usize) -> Result<Owner> {
 /// The program sees no more than EINVAL, so its stderr says why. This runs in a process of its own.
 #[test]
 fn limit_child() {
+    use crate::test_support::held::WATCH;
     let Ok(limit) = std::env::var(LIMIT_CHILD) else { return };
+    WATCH.set((COPY_BYTES, 0));
     assert_eq!(with_limit(limit.parse().unwrap()).err(), Some(EINVAL));
+    assert_eq!(WATCH.get().1, 0, "copy buffer allocated before admission");
 }
 
 #[test]
@@ -436,7 +439,7 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     let slots = owner.egress.as_ref().unwrap().slot_bytes();
     let whole = [&owner.completed, &owner.icmp_packet, &owner.icmp_wire].map(Vec::capacity).iter().sum::<usize>();
     let max_ip_packet = io_geometry(owner.port_io(0).unwrap(), owner.local, false).unwrap().2;
-    let stores = owner.fixed_stores(4).unwrap();
+    let stores = owner.fixed_stores(4, &owner.backend_buffers().unwrap()).unwrap();
     // The port has no chunks of its own, so 64 of 16 KiB from the heap are kept.
     let copies = owner.copy.len() + file_transfer::STAGING_BYTES;
     // Host keeps two datagrams in addition to the owner's, one to assemble and one to hand over.
@@ -462,6 +465,28 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     assert!(least.endpoint.buffer_bytes() + least.endpoint.reserve_bytes() <= needed);
 }
 
+/// The link MTU can change during startup. The allocation and its charge must use the same value.
+#[test]
+fn startup_allocates_only_the_sizes_it_charged() {
+    struct ChangingMtu(std::cell::Cell<u32>);
+    impl PacketIo for ChangingMtu {
+        fn layer(&self) -> ntcp_io::PacketLayer { ntcp_io::PacketLayer::Ethernet }
+        fn local_ip_mtu(&self) -> io::Result<Option<u32>> {
+            Ok(Some(self.0.replace(self.0.get() + 100)))
+        }
+        fn max_packet_len(&self) -> Option<usize> { Some(2048) }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { unreachable!() }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> { unreachable!() }
+    }
+    let reference = with_limit(1 << 30).unwrap();
+    let mut config = SocketConfig::new("external", reference.local, 1 << 30);
+    (config.io.prefix, config.io.egress_capacity) = (Some(24), 4);
+    let io = Box::new(ChangingMtu(std::cell::Cell::new(1500)));
+    let owner = Owner::external_backend(&config, crate::EthernetPacketIo { io, local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap();
+    assert_eq!(owner.endpoint.buffer_bytes() - owner.icmp_packet.capacity(),
+        reference.endpoint.buffer_bytes() - reference.icmp_packet.capacity());
+}
+
 /// The rule in the text for a file without `tcp.mem` leaves 9 MiB for what the owner takes, whatever the port.
 #[test]
 fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
@@ -474,7 +499,7 @@ fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
             let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, mtu);
             wire.lock().unwrap().max_packet_len = Some(frame);
             let owner = Owner::external_backend(&config, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap();
-            let stores = owner.fixed_stores(config.io.egress_capacity).unwrap();
+            let stores = owner.fixed_stores(config.io.egress_capacity, &owner.backend_buffers().unwrap()).unwrap();
             assert!(owner.endpoint.buffer_bytes() > stores);
             if frame == 1294 {
                 // On IPv4 only the owner's buffer shrinks. Host can assemble either family.

@@ -310,6 +310,19 @@ fn join_groups(io: &AfPacket, index: u32, address: std::net::Ipv6Addr) -> Result
     Ok(socket)
 }
 
+/// The same port sizes must govern admission and allocation, even if the MTU changes in between.
+struct BackendBuffers {
+    links: Vec<(u32, usize, usize)>,
+    reassembly: ntcp_host::ReassemblyLimits,
+    largest: usize,
+    completed: usize,
+    icmp: ntcp_host::IcmpOutputLimits,
+    icmp_packet: usize,
+    icmp_wire: usize,
+    packet: usize,
+    zero_copy: Option<ntcp_io::ZeroCopyCapabilities>,
+}
+
 impl Owner {
     #[cfg(test)]
     pub(super) fn mock_owner(
@@ -335,16 +348,7 @@ impl Owner {
         owner.test_now = Some(1000);
         Ok(owner)
     }
-    pub(super) fn attach_backend_host(&mut self, interface: u64) -> Result<()> {
-        self.attach_backend_host_with(interface, None)
-    }
-    pub(super) fn attach_backend_host_with(
-        &mut self,
-        interface: u64,
-        previous: Option<ntcp_host::IdentifierAllocator>,
-    ) -> Result<()> {
-        if self.host.is_some() { return Err(EINVAL); }
-        self.ports.first_mut().ok_or(EINVAL)?.index = u32::try_from(interface).map_err(|_| EINVAL)?;
+    fn backend_buffers(&self) -> Result<BackendBuffers> {
         let mut links = Vec::new();
         links.try_reserve_exact(self.ports.len()).map_err(|_| ENOMEM)?;
         for i in 0..self.ports.len() {
@@ -373,6 +377,33 @@ impl Owner {
         let mtu = links.iter().map(|l| l.0).max().ok_or(EINVAL)?;
         let overhead = links.iter().map(|l| l.1).max().ok_or(EINVAL)?;
         let max_ip_packet = links.iter().map(|l| l.2).max().ok_or(EINVAL)?;
+        let reassembly = reassembly(max_ip_packet);
+        let largest = if self.local.is_ipv4() { reassembly.ipv4_datagram - 20 } else { reassembly.ipv6_datagram - 40 };
+        let icmp = ntcp_host::IcmpOutputLimits {
+            messages: BUDGET,
+            message_bytes: largest.max(ntcp_icmp::ICMPV6_ERROR_LIMIT),
+            hop_limit: self.defaults.hop_limit,
+        };
+        Ok(BackendBuffers {
+            links, reassembly, largest, icmp,
+            completed: reassembly.datagram_capacity(self.local.is_ipv6()).unwrap_or(0).max(max_ip_packet),
+            icmp_packet: icmp.message_bytes + crate::ip::header_len(self.local) + mtu as usize,
+            icmp_wire: overhead + max_ip_packet.max(60),
+            packet: self.packet_capacity(), zero_copy: self.zero_copy(),
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn attach_backend_host(&mut self, interface: u64) -> Result<()> {
+        self.attach_backend_host_with(interface, None, &self.backend_buffers()?)
+    }
+    fn attach_backend_host_with(
+        &mut self,
+        interface: u64,
+        previous: Option<ntcp_host::IdentifierAllocator>,
+        buffers: &BackendBuffers,
+    ) -> Result<()> {
+        if self.host.is_some() { return Err(EINVAL); }
+        self.ports.first_mut().ok_or(EINVAL)?.index = u32::try_from(interface).map_err(|_| EINVAL)?;
         let (mut identity, mut lookup_key) = ([0; 8], [0; 16]);
         ports::fill(&mut identity)?;
         ports::fill(&mut lookup_key)?;
@@ -381,19 +412,8 @@ impl Owner {
         let ports = self.ports.len();
         let (paths, limits) = ntcp_host::managed_limits(&self.defaults, ports, ports, ports, routes, 1)
             .map_err(host_error)?;
-        let reassembly = reassembly(max_ip_packet);
-        let largest = if self.local.is_ipv4() { reassembly.ipv4_datagram - 20 } else { reassembly.ipv6_datagram - 40 };
-        let (paths, mut limits) = ntcp_host::managed_icmp_output_limits(
-            paths,
-            limits,
-            ntcp_host::IcmpOutputLimits {
-                messages: BUDGET,
-                message_bytes: largest.max(ntcp_icmp::ICMPV6_ERROR_LIMIT),
-                hop_limit: self.defaults.hop_limit,
-            },
-        )
-        .map_err(host_error)?;
-        limits.reassembly = reassembly;
+        let (paths, mut limits) = ntcp_host::managed_icmp_output_limits(paths, limits, buffers.icmp).map_err(host_error)?;
+        limits.reassembly = buffers.reassembly;
         let discovery = self.ports.iter().filter(|p| p.resolution == Resolution::Discovery);
         let gateways: usize = discovery.clone().map(|p| p.gateways.len()).sum();
         let nd_ports = discovery.count();
@@ -405,8 +425,7 @@ impl Owner {
                 answers: BUDGET,
             };
         }
-        limits.datagrams = native_datagrams(self.local.is_ipv4(), largest, self.defaults.max_connections);
-        let message_bytes = limits.icmp_output.message_bytes;
+        limits.datagrams = native_datagrams(self.local.is_ipv4(), buffers.largest, self.defaults.max_connections);
         let mut host = ntcp_host::Host::new(
             path::ContextId::new(u64::from_ne_bytes(identity)),
             paths, limits, self.endpoint.caller_timebase(), lookup_key,
@@ -418,7 +437,7 @@ impl Owner {
             None => ntcp_host::Continuity::Fresh,
         })
         .map_err(host_error)?;
-        for (i, &(mtu, _, max_ip_packet)) in links.iter().enumerate() {
+        for (i, &(mtu, _, max_ip_packet)) in buffers.links.iter().enumerate() {
             let receive = ReceiveCapabilities {
                 max_ip_packet,
                 ipv4: if self.local.is_ipv4() {
@@ -460,16 +479,15 @@ impl Owner {
             }
         }
         host.attach(&mut self.endpoint).map_err(host_error)?;
-        let capacity = host.reassembly_capacity(self.local.is_ipv6()).map_or(0, |c| c.emtu_r as usize);
         let storage = |len: usize| -> Result<Vec<u8>> {
             let mut b = Vec::new();
             b.try_reserve_exact(len).map_err(|_| ENOMEM)?;
             b.resize(len, 0);
             Ok(b)
         };
-        self.completed = storage(capacity.max(max_ip_packet))?;
-        self.icmp_packet = storage(message_bytes + crate::ip::header_len(self.local) + mtu as usize)?;
-        self.icmp_wire = storage(overhead + max_ip_packet.max(60))?;
+        self.completed = storage(buffers.completed)?;
+        self.icmp_packet = storage(buffers.icmp_packet)?;
+        self.icmp_wire = storage(buffers.icmp_wire)?;
         self.host = Some(host);
         Ok(())
     }
@@ -526,33 +544,23 @@ impl Owner {
     /// and as many to receive into, fragments, three whole datagrams, an ICMP message and its frame, a buffer for
     /// copies, the private pipe used by `splice` and the most the transmit source can keep for reuse.
     /// Reassembly takes memory only when fragments arrive. The source keeps chunks only after use.
-    fn fixed_stores(&self, capacity: usize) -> Result<usize> {
-        let (mut mtu, mut overhead, mut max_ip_packet) = (0, 0, 0);
-        for i in 0..self.ports.len() {
-            let link = io_geometry(self.port_io(i).ok_or(EOPNOTSUPP)?, self.local, false)?;
-            (mtu, overhead, max_ip_packet) = (link.0.max(mtu), link.1.max(overhead), link.2.max(max_ip_packet));
-        }
-        let reassembly = reassembly(max_ip_packet);
+    fn fixed_stores(&self, capacity: usize, buffers: &BackendBuffers) -> Result<usize> {
+        let BackendBuffers { reassembly, packet, completed, icmp_packet, icmp_wire, .. } = *buffers;
         // Host assembles a datagram in one buffer and hands it over in another. Both fit either family.
         let whole = reassembly.datagram_capacity(false).max(reassembly.datagram_capacity(true)).unwrap_or(0);
-        let completed = reassembly.datagram_capacity(self.local.is_ipv6()).unwrap_or(0).max(max_ip_packet);
-        let datagram = if self.local.is_ipv4() { reassembly.ipv4_datagram } else { reassembly.ipv6_datagram };
-        let icmp = (datagram - crate::ip::header_len(self.local)).max(ntcp_icmp::ICMPV6_ERROR_LIMIT)
-            + crate::ip::header_len(self.local) + mtu as usize;
-        let packet = self.packet_capacity();
         let kept = self.endpoint.tx_store().kept_bytes();
         packet.checked_add(packet.max(completed))
             .and_then(|pair| capacity.checked_mul(pair))
             .and_then(|slots| slots.checked_add(kept))
             .and_then(|bytes| bytes.checked_add(reassembly.buffered_bytes + 2 * whole + completed))
-            .and_then(|bytes| bytes.checked_add(icmp + overhead + max_ip_packet.max(60) + COPY_BYTES + file_transfer::STAGING_BYTES))
+            .and_then(|bytes| bytes.checked_add(icmp_packet + icmp_wire + COPY_BYTES + file_transfer::STAGING_BYTES))
             .ok_or(EINVAL)
     }
     /// Refuses a limit that has no room for `stores`, `capacity` packets on their way out, the Fast Open key and one
     /// connection, and says so.
-    fn check_limit(&self, stores: usize, capacity: usize) -> Result<()> {
+    fn check_limit(&self, stores: usize, capacity: usize, buffers: &BackendBuffers) -> Result<()> {
         let (tcp, limit) = (&self.defaults, self.defaults.max_buffer_bytes);
-        let shared = self.zero_copy().map_or(0, |caps| caps.max_payload_segments * size_of::<ntcp_io::Payload>());
+        let shared = buffers.zero_copy.map_or(0, |caps| caps.max_payload_segments * size_of::<ntcp_io::Payload>());
         let needed = (|| {
             let connection = tcp.connection_charge(0, 0)?.checked_add(tcp.connection_reserve(0))?;
             let output = tcp.output_reservations_charge(capacity, 0, None)?.checked_add(capacity.checked_mul(shared)?)?;
@@ -577,19 +585,18 @@ impl Owner {
         kernel_mtu: bool,
     ) -> Result<Self> {
         let mut owner = Self::from_ports(ports, random_secret()?, tcp)?;
-        let stores = owner.fixed_stores(config.io.egress_capacity)?;
+        let buffers = owner.backend_buffers()?;
+        let capacity = config.io.egress_capacity;
+        let stores = owner.fixed_stores(capacity, &buffers)?;
         // Before the Fast Open key is made: without room it fails with a message that doesn't help.
-        owner.check_limit(stores, config.io.egress_capacity)?;
-        owner.initialize_socket_config(config)?;
+        owner.check_limit(stores, capacity, &buffers)?;
         if !owner.endpoint.charge_fixed(stores) { return Err(ENOMEM); }
+        owner.initialize_socket_config(config)?;
         owner.allocate_copy()?;
-        owner.attach_backend_host(interface)?;
-        if kernel_mtu {
-            owner.enable_reservations(&config.io)?;
-        } else {
-            owner.enable_egress(config.io.egress_capacity, config.io.gso)?;
-            owner.reservation_timeout_us = u64::from(config.io.output_reservation_timeout_ms) * 1000;
-        }
+        owner.attach_backend_host_with(interface, None, &buffers)?;
+        owner.enable_egress_with(capacity, config.io.gso, buffers.packet, buffers.zero_copy)?;
+        if kernel_mtu { owner.enable_mtu_refresh()?; }
+        owner.reservation_timeout_us = u64::from(config.io.output_reservation_timeout_ms) * 1000;
         Ok(owner)
     }
     #[cfg(test)]

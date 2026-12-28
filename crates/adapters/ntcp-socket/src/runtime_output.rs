@@ -35,13 +35,11 @@ impl MtuRefresh {
 }
 
 impl Owner {
-    pub(super) fn enable_reservations(&mut self, config: &crate::IoConfig) -> Result<()> {
-        self.enable_egress(config.egress_capacity, config.gso)?;
+    pub(super) fn enable_mtu_refresh(&mut self) -> Result<()> {
         for port in &mut self.ports {
             let index = port.index;
             port.mtu_refresh = Some(MtuRefresh::spawn(move || ntcp_io::linux::local_ip_mtu(index))?);
         }
-        self.reservation_timeout_us = u64::from(config.output_reservation_timeout_ms) * 1000;
         Ok(())
     }
 
