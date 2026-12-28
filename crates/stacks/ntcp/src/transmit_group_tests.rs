@@ -369,6 +369,15 @@ fn group_without_psh_leaves_the_send_queue_entries_alone() {
     assert_eq!(groups, 4);
 }
 
+// Leave the connection its first segments, but no ordinary room to grow the entry ring.
+fn limit_to_charge_and_reserves(a: &mut Endpoint) -> usize {
+    let charged = a.buffer_bytes();
+    let memory = crate::BufferMemory { low: 0, pressure: charged - 1, high: charged + a.reserve_bytes() };
+    a.share_buffer_memory(&crate::SharedBufferMemory::new(1, memory, 1).unwrap(), 0).unwrap();
+    assert_eq!(a.buffer_room(), 0);
+    charged
+}
+
 /// Each group that fills the window carries PSH and splits a queue entry to mark its end. When the
 /// ring of entries is full and buffer memory has nothing left, the group goes out all the same, the
 /// ring stays as it is, and the peer gets every byte.
@@ -379,9 +388,7 @@ fn group_with_psh_and_a_full_entry_ring_stays_within_buffer_memory() {
     let (bulk, rest) = data.split_at(60_000);
     a.write(id, bulk).unwrap();
     for part in rest.chunks(100) { a.write(id, part).unwrap(); }
-    let high = a.buffer_bytes();
-    let memory = crate::BufferMemory { low: 0, pressure: high - 1, high };
-    a.share_buffer_memory(&crate::SharedBufferMemory::new(1, memory, 1).unwrap(), 0).unwrap();
+    let high = limit_to_charge_and_reserves(&mut a);
     let (mut now, mut flight, mut got, mut full, mut buf) = (2, VecDeque::new(), Vec::new(), 0, std::vec![0; data.len()]);
     loop {
         loop {
@@ -417,9 +424,7 @@ fn segments_with_psh_and_a_full_entry_ring_stay_within_buffer_memory() {
         assert_eq!(a.write_shared(id, payload, false, false, None), Ok(part.len()));
     }
     assert_eq!(ring(&a, id), (62, 64));
-    let high = a.buffer_bytes();
-    let memory = crate::BufferMemory { low: 0, pressure: high - 1, high };
-    a.share_buffer_memory(&crate::SharedBufferMemory::new(1, memory, 1).unwrap(), 0).unwrap();
+    let high = limit_to_charge_and_reserves(&mut a);
     let (mut now, mut got, mut full, mut buf) = (2, Vec::new(), 0, std::vec![0; data.len()]);
     while got.len() < data.len() {
         let wire: Vec<_> = sent(&mut a, now).into_iter().map(|(_, w)| w).collect();

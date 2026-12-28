@@ -467,14 +467,16 @@ impl Budget {
         shared.collect_departed();
         // A sole owner has the whole limit, unless the device of the one before it still holds chunks.
         let owns_share = group.owners.len() > 1 || group.allocated.load(Ordering::Relaxed) != 0;
-        let used = self.charged.checked_add(self.promised_bytes());
+        // First segments and arena growth must still fit beside any promised burst.
+        let needed = self.charged.checked_add(self.promised_bytes())
+            .and_then(|n| n.checked_add(self.reserved))
+            .and_then(|n| n.checked_add(table_reserve));
         let claim = if owns_share {
-            // A share also protects the room set aside for first segments and arena growth.
-            used.and_then(|n| n.checked_add(self.reserved)).and_then(|n| n.checked_add(table_reserve))
+            needed
         } else {
-            // The burst must fit even if nothing is charged yet. A sole owner publishes its
-            // charge when the burst settles and keeps the reserves out of ordinary room locally.
-            used.filter(|&n| n <= group.limits.high).map(|_| self.charged)
+            // A sole owner protects that room locally. Publish only the charge, including
+            // outstanding takes, so settling them later counts each one just once.
+            needed.filter(|&n| n <= group.limits.high).map(|_| self.charged)
         };
         let claimed = match claim {
             Some(n) if group.claim(|free| if n <= free { n } else { 0 }) == n => n,
@@ -1652,6 +1654,81 @@ mod tests {
         assert_eq!((b.share_bytes(), group.buffer_bytes()), (high, high));
         assert!(b.leave_group(5));
         assert_eq!(group.buffer_bytes(), 0);
+    }
+
+    #[test]
+    fn a_sole_owner_needs_room_for_its_open_connection_and_burst() {
+        let cfg = crate::EndpointConfig::default();
+        let segment = alloc::vec![7; usize::from(cfg.connection.mss)];
+        let mut ep = crate::test_support::make_endpoint(cfg, 3, 0);
+        let (local, remote) = crate::test_support::addresses(false, 40000);
+        ep.connect(0, local, remote).unwrap();
+        let taken = ep.take(8).unwrap();
+        let charged = ep.buffer_bytes();
+        let high = charged + ep.reserve_bytes() + 5;
+        let group = SharedBufferMemory::new(1, BufferMemory::resolve(high, None, None), 0).unwrap();
+        assert!(ep.fast_path_promise(6));
+        assert_eq!(ep.share_buffer_memory(&group, 0), Err(crate::Error::NoMemory.into()));
+        assert_eq!((group.connections(), group.buffer_bytes()), (0, 0));
+        assert_eq!((ep.buffer_bytes(), ep.fast_path_promised()), (charged, 6));
+
+        ep.fast_path_set_promise(5);
+        ep.share_buffer_memory(&group, 0).unwrap();
+        assert_eq!((group.connections(), group.buffer_bytes(), ep.buffer_room()), (1, charged, 0));
+        assert_eq!(ep.fast_path_copy_rx_frame(&segment).as_slice(), segment);
+        assert_eq!(group.buffer_bytes(), charged);
+        ep.fast_path_end_burst(0, 5);
+        assert_eq!(group.buffer_bytes(), charged + 5);
+        ep.settle_embedding(taken, 2);
+        assert_eq!((group.buffer_bytes(), ep.buffer_room()), (charged - 1, 6));
+        ep.assert_charge_balanced(5, false);
+        assert!(ep.leave_buffer_memory());
+        assert_eq!((group.connections(), group.buffer_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn a_sole_owner_without_sockets_needs_only_its_arena_reserve() {
+        let mut ep = crate::test_support::make_endpoint(Default::default(), 3, 0);
+        let taken = ep.take_rest(true);
+        let arena = ep.tx_pool.arena_mut();
+        let mut chunks = Vec::new();
+        while arena.table_doubling_reserve() == 0 {
+            chunks.push(arena.insert(ntcp_buffer::TxChunk::heap(8)));
+        }
+        for chunk in chunks { arena.release_drop(chunk); }
+        let table = arena.table_doubling_reserve();
+        ep.settle(taken, 0, 0);
+        assert_eq!(ep.reserve_bytes(), 0);
+        let charged = ep.buffer_bytes();
+        let group = SharedBufferMemory::new(1, BufferMemory::resolve(charged + table, None, None), 0).unwrap();
+        ep.set_embedding_charge(1);
+        assert_eq!(ep.share_buffer_memory(&group, 0), Err(crate::Error::NoMemory.into()));
+        assert_eq!(group.buffer_bytes(), 0);
+        ep.set_embedding_charge(0);
+        ep.share_buffer_memory(&group, 0).unwrap();
+        assert_eq!((group.buffer_bytes(), ep.buffer_room()), (charged, 0));
+        ep.assert_charge_balanced(0, false);
+    }
+
+    #[test]
+    fn a_sole_owner_refuses_overflow_in_either_reserve_on_entry() {
+        let high = usize::MAX;
+        let limits = BufferMemory::resolve(high, None, None);
+        let group = SharedBufferMemory::new(1, limits, 0).unwrap();
+        for table in [0, 1] {
+            let mut b = Budget::new();
+            b.set_socket_reserve(1);
+            b.open_socket();
+            let charged = high - b.reserved() - table;
+            b.raise(charged + 1, 1, limits);
+            assert_eq!(b.begin_share(&group, 0, 2, table), Err(crate::Error::NoMemory));
+            assert_eq!((group.connections(), group.buffer_bytes()), (0, 0));
+            b.reduce(1, 3, limits.low);
+            b.begin_share(&group, 0, 4, table).unwrap();
+            b.finish_share();
+            assert_eq!((b.share_bytes(), group.buffer_bytes()), (0, charged));
+            assert!(b.leave_group(5));
+        }
     }
 
     #[test]
