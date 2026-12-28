@@ -377,3 +377,42 @@ fn stateless_tcp_budget_and_represents_budget_honor_managed_and_disabled_pmtud()
         }
     }
 }
+
+/// Reports of a smaller path MTU mark five runs, which is more than lie inline. The ACK of the data frees their list,
+/// and what is charged for it has to go along, whether something stays in flight or not.
+#[test]
+fn the_marks_of_acknowledged_data_leave_no_charge() {
+    for arrive in [9, 10] {
+        let ((mut a, mut b, id, _, tuple), (header, mss)) = (pair(true), hdr_mss(true));
+        let data: Vec<u8> = (0..10 * mss).map(|i| (i % 251) as u8).collect();
+        assert_eq!(a.write(id, &data), Ok(data.len()));
+        let sent: Vec<_> = (0..10).map(|_| {
+            let (p, bytes, tok) = reserve(&mut a, 10, id, false).unwrap();
+            assert!(a.accept_transmit(10, tok).unwrap());
+            (p, bytes)
+        }).collect();
+        let before = a.buffer_bytes();
+        for k in [0, 2, 4, 6, 8] {
+            let (p, bytes) = &sent[k];
+            assert!(a.pmtu_feedback(11 + k as u64, tuple, seg_info(p, bytes).0.0, 1500, header, 1400).unwrap());
+            #[cfg(debug_assertions)]
+            a.debug_assert_charge_balanced(0, false);
+        }
+        // Room for eight runs of 8 octets.
+        assert_eq!(a.buffer_bytes(), before + 64);
+        for (p, bytes) in &sent[..arrive] {
+            b.input(30, p.ip, bytes).unwrap();
+            for (tx, ack) in drain_endpoint(&mut b, 30) { a.input(30, tx.ip, &ack).unwrap(); }
+            #[cfg(debug_assertions)]
+            a.debug_assert_charge_balanced(0, false);
+        }
+        // The ACK of the ninth segment is a delayed one.
+        while a.send_progress(id).unwrap().acknowledged != (arrive * mss) as u64 {
+            let due = b.next_deadline().unwrap();
+            b.on_timeout(due, 64).unwrap();
+            for (tx, ack) in drain_endpoint(&mut b, due) { a.input(due, tx.ip, &ack).unwrap(); }
+        }
+        #[cfg(debug_assertions)]
+        a.debug_assert_charge_balanced(0, false);
+    }
+}

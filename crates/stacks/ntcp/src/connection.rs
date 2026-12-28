@@ -8745,6 +8745,7 @@ impl Connection {
     #[inline(always)]
     pub(crate) fn refresh_work(&self) -> bool {
         debug_assert!(self.refresh_work || !self.refresh_work_held());
+        debug_assert!(self.refresh_work || self.cold.send_ptb_charged as usize == self.send.ptb_storage_bytes());
         self.refresh_work
             || self.send.entries_storage_bytes() != self.send_entries_charged
             || (self.large_send_ring | self.large_ledgers)
@@ -9708,6 +9709,7 @@ impl Connection {
         self.cold.tx_timestamps
             .cancel_from(self.acknowledged + retained as u64);
         self.send.truncate(pool, retained);
+        self.refresh_work |= self.cold.send_ptb_charged != 0;
         if retained == 0 {
             // The peer has nothing left to take. What is written later gets a time of its own in `end_orphan`.
             self.cold.orphan_waits = None;

@@ -10864,12 +10864,15 @@ impl Endpoint {
         // No group is planned while a SACK or D-SACK block is due, but the report of a gap that has
         // closed since can be left over. It has no block to send any more, and the group's
         // cumulative ACK covers the bytes, so the group may settle it. That frees tracking
-        // storage, which the connection's next refresh takes off its charge.
+        // storage. Its charge goes here: the next refresh may be far off.
         let closed_gap = slot.connection.receive_rooted();
         let stream_drained =
             slot.connection
                 .submit_immediate_group_in(&mut self.tx_pool, now, plan, receipt);
         debug_assert!(!slot.connection.refresh_work() || closed_gap);
+        if closed_gap && let Some((old, new)) = slot.connection.settle_receive_charge() {
+            self.recharge(old, new);
+        }
         let owner_drained = self.finish_fresh_stream_submit(index, finish_owner, stream_drained);
         Ok(FreshGroupPoll::Submitted {
             more_work: true,
@@ -15449,6 +15452,33 @@ mod route2_bulk_tests {
             }),
             Ok(FreshGroupPoll::Submitted { segments: 2, .. })
         ));
+    }
+
+    /// The report of a gap that has closed goes with the next group, and what it takes to keep it goes off the charge.
+    #[test]
+    fn a_group_that_settles_a_report_gives_its_charge_back() {
+        let (limits, now, mut buf) = (gso_limits(), 1_000_000, [0u8; 128]);
+        let (mut a, mut b, cid, sid) = establish_pair(bulk_config(false, None), bulk_config(false, None), now);
+        let mss = a.transport_info(cid).unwrap().mss as usize;
+        assert_eq!(a.write(cid, &vec![7; mss * 4]), Ok(mss * 4));
+        b.set_nagle(sid, false).unwrap();
+        let sent: Vec<_> = [&b"first "[..], b"second"].iter().map(|part| {
+            b.write(sid, part).unwrap();
+            crate::test_support::drain_endpoint(&mut b, now + 10)
+        }).collect();
+        for packets in sent.iter().rev() {
+            for (tx, bytes) in packets { a.input(now + 20, tx.ip, bytes).unwrap(); }
+        }
+        assert!(a.slots[cid.slot].as_ref().unwrap().connection.receive_rooted());
+        #[cfg(debug_assertions)]
+        a.debug_assert_charge_balanced(0, false);
+        assert!(matches!(
+            a.offer_fresh_transmit_group(now + 20, cid, limits, &mut buf, 34, false, |g| Some(receipt_for(20, g.header_len() + g.segment_payload_len(), true))),
+            Ok(FreshGroupPoll::Submitted { segments: 4, .. })
+        ));
+        #[cfg(debug_assertions)]
+        a.debug_assert_charge_balanced(0, false);
+        assert_eq!(a.read(cid, &mut [0; 12]), Ok(12));
     }
 
     #[test]

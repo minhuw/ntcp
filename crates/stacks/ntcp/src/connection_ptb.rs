@@ -229,6 +229,7 @@ impl Connection {
                 }
             }
         }
+        self.ptb_charge_changes();
         if added {
             self.ptb_active = true;
             if !self.cold.ptb.restart {
@@ -660,7 +661,14 @@ impl Connection {
         (self.cold.ptb.span, self.cold.ptb.next)
     }
 
+    /// Only the whole refresh settles what is charged for the marks, and it doesn't come by itself. Called where they
+    /// change, and for an ACK before it drops some.
+    fn ptb_charge_changes(&mut self) {
+        self.refresh_work |= self.cold.send_ptb_charged != 0 || self.send.ptb_storage_bytes() != 0;
+    }
+
     fn ptb_settle(&mut self) {
+        self.ptb_charge_changes();
         if self.cold.ptb.pending == 0 {
             self.cold.ptb.next = None;
             self.cold.ptb.lost_edge = None;
