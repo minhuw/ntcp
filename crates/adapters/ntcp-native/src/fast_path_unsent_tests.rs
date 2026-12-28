@@ -2327,6 +2327,13 @@ fn leave_room(h: &mut FastPathHarness, room: usize) {
     assert_eq!(h.server.endpoint.buffer_room(), room);
 }
 
+/// Leaves room for blocks of `octets` in all, with the arena page they may need. The budget is asked before the
+/// heap, so with less than that the heap wouldn't be.
+fn leave_room_for_blocks(h: &mut FastPathHarness, octets: usize) {
+    let page = h.server.endpoint.tx_store().arena().growth_bytes();
+    leave_room(h, page + octets);
+}
+
 /// A try to hand a connection over gathers all of its flights. So one that was refused is tried again for a reason:
 /// there is more room in the budget, its own peer has done something, or 10 ms are over. That the network is driven is
 /// none, nor is a frame for somebody else, and one that closes waits like the others.
@@ -2554,7 +2561,7 @@ fn a_round_goes_on_past_octets_in_a_slot_that_find_no_memory() {
             h.server.write_turn(s, segment, true, || now).unwrap();
         }
     }
-    leave_room(&mut h, 1_024);
+    leave_room_for_blocks(&mut h, 1_700);
 
     // The second of two short writes pushes the first. The heap has a block for the younger octets, not for the older.
     let receipt = h.server.try_write(first, &data[..1_000], WriteOptions::default()).unwrap();
@@ -2814,7 +2821,7 @@ fn a_drive_ends_while_octets_in_a_slot_find_no_memory() {
     let first = pairs[0].1;
     let sent = fill_cwnd_far_away(&mut h, first, &data);
     let whole = [&b"xxxxxxxxxx"[..], &data[..sent + 1_000]].concat();
-    leave_room(&mut h, 1_024);
+    leave_room_for_blocks(&mut h, 1_200);
     for (i, &(_, s)) in pairs.iter().enumerate() {
         let bytes = if i == 0 { &data[sent..sent + 1_000] } else { &data[..100] };
         assert_eq!(h.server.try_write(s, bytes, WriteOptions::default()).unwrap().accepted, bytes.len());
@@ -2945,7 +2952,7 @@ fn a_write_joins_the_octets_in_a_slot_that_find_no_memory() {
     let s = h.s;
     let sent = fill_cwnd_far_away(&mut h, s, &data);
     let whole = [&b"xxxxxxxxxx"[..], &data[..sent + 1_700]].concat();
-    leave_room(&mut h, 1_024);
+    leave_room_for_blocks(&mut h, 1_700);
     h.server.write_whole(s, &data[sent..sent + 1_000], WriteOptions::default());
     let now = h.now;
     let refused = refuse::during(|size| matches!(size, 700 | 1_000 | 1_700), || {
@@ -3027,8 +3034,7 @@ fn a_write_does_not_pass_the_octets_in_a_slot() {
         let sent = fill_cwnd_far_away(&mut h, s, &data);
         let whole = [&b"xxxxxxxxxx"[..], &data[..sent + 1_700]].concat();
         // The older spill must fit with its arena page when only the younger block is refused.
-        let page = h.server.endpoint.tx_store().arena().growth_bytes();
-        leave_room(&mut h, page + 1_000);
+        leave_room_for_blocks(&mut h, 1_700);
         h.server.write_whole(s, &data[sent..sent + 1_000], WriteOptions::default());
         let now = h.now;
         let refused = refuse::during(hit, || {
@@ -3055,8 +3061,8 @@ fn octets_in_a_slot_outlast_a_refused_hand_over() {
     let data = make_pattern(20_000, 7, 3);
     // Of the queue and of the slot, what is left after the first try. Chunks of 15,000 have room for the flights and little more.
     for (i, (why, chunk, room, left)) in [
-        ("unread", 16_384, 1_024, (1_400, 1_448)),
-        ("flights", 16_384, 1_024, (1_400, 1_448)),
+        ("unread", 16_384, 1_500, (1_400, 1_448)),
+        ("flights", 16_384, 1_500, (1_400, 1_448)),
         ("queue", 15_000, 22_000, (880, 1_448)),
         ("slot", 16_384, 24_000, (0, 944)),
     ].into_iter().enumerate() {
@@ -3070,8 +3076,7 @@ fn octets_in_a_slot_outlast_a_refused_hand_over() {
         }
         let sent = fill_cwnd_far_away(&mut h, s, &data);
         let whole = [&b"xxxxxxxxxx"[..], &data[..sent + 2_848]].concat();
-        let page = h.server.endpoint.tx_store().arena().growth_bytes();
-        leave_room(&mut h, page + 1_400);
+        leave_room_for_blocks(&mut h, 2_848);
         h.server.write_whole(s, &data[sent..sent + 1_400], WriteOptions::default());
         let now = h.now;
         // The heap has a block for the older octets only, and none for the 37 that wait to be read.
@@ -3082,7 +3087,7 @@ fn octets_in_a_slot_outlast_a_refused_hand_over() {
         });
         assert_eq!((refused, unsent(&h, s), slots(&h)), (each, 1_400, (1, 0)), "{why}");
 
-        leave_room(&mut h, room);
+        leave_room_for_blocks(&mut h, room);
         let before = tries(&h);
         // The peer is silent, so nothing makes room.
         let refused = refuse::during(|size| matches!(size, 37 | 880 | 944 | 1_448), || for _ in 0..3 {

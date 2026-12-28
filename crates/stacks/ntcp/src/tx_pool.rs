@@ -184,7 +184,7 @@ impl TxPool {
     #[inline]
     pub fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { self.store.source.allocate() }
     #[inline]
-    pub(crate) fn chunk_size(&self) -> usize { self.store.source.chunk_size() }
+    pub fn chunk_size(&self) -> usize { self.store.source.chunk_size() }
     #[inline]
     pub(crate) fn live(&self) -> usize { self.store.arena.live() }
     #[cfg(test)]

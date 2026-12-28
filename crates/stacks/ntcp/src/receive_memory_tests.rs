@@ -254,3 +254,116 @@ fn a_few_octets_in_a_device_frame_open_no_window_beyond_the_buffer() {
         assert!(unread == sent && (CAP / 3..=CAP).contains(&unread) && limit == 2 * CAP, "device frames {device}, {small} octets: {unread} unread of {CAP}, limit {limit}");
     }
 }
+
+#[test]
+fn received_aggregate_of_64kib_at_full_limit_is_cut_to_one_segment() {
+    const AGG: usize = 44 * 1460; // 64,240 bytes (~64 KiB aggregate)
+    for (device, gro_mss) in [(false, Some(1460)), (true, Some(1460)), (true, None)] {
+        let (mut a, mut b, client, server) = pair(131_072, false);
+        let peer = RawPeer::new(&mut a, client);
+        let before = b.buffer_bytes();
+        b.config.max_buffer_bytes = before;
+        let header = wire::Header { sequence: peer.header.sequence, ..peer.header };
+        let payload: Vec<u8> = (0..AGG).map(|i| (i % 251) as u8).collect();
+        let mut bytes = Vec::with_capacity(65_536);
+        bytes.resize(60 + AGG, 0);
+        let n = wire::encode(peer.ip, header, &[], &payload, &mut bytes).unwrap();
+        bytes.truncate(n);
+        let meta = crate::RxPacketMetadata {
+            tcp_segment_size: gro_mss.and_then(core::num::NonZeroU16::new),
+            ..Default::default()
+        };
+        if device {
+            b.input_frame(0, peer.ip, 0, Default::default(), RxFrame::from_vec(bytes), meta).unwrap();
+        } else {
+            b.input_with_metadata(0, peer.ip, 0, Default::default(), &bytes, meta).unwrap();
+        }
+        let readable = b.readable_bytes(server).unwrap();
+        let added = b.buffer_bytes() - before;
+        assert!(
+            readable > 0 && readable <= 1460,
+            "device={device} gro={gro_mss:?}: expected at most 1460 readable, got {readable} (added {added} bytes)"
+        );
+        assert!(
+            added <= 1460 + RX_ENTRY_TRUESIZE,
+            "device={device} gro={gro_mss:?}: expected <= {} bytes added, got {added}",
+            1460 + RX_ENTRY_TRUESIZE
+        );
+        let acks = drain_endpoint(&mut b, 0);
+        assert_eq!(acks.len(), 1);
+        let ack_hdr = wire::parse(acks[0].0.ip, &acks[0].1).unwrap().header;
+        assert_eq!(ack_hdr.acknowledgment, header.sequence.wrapping_add(readable as u32));
+        assert_eq!(ack_hdr.window, 0);
+        let mut got = std::vec![0u8; AGG];
+        let mut read_n = b.read(server, &mut got).unwrap();
+        assert_eq!(read_n, readable);
+        // Peer resends the rest once room returns.
+        b.config.max_buffer_bytes = 1 << 20;
+        let rest_hdr = wire::Header {
+            sequence: header.sequence.wrapping_add(readable as u32),
+            ..header
+        };
+        let mut rest = std::vec![0u8; 60 + (AGG - readable)];
+        let rn = wire::encode(peer.ip, rest_hdr, &[], &payload[readable..], &mut rest).unwrap();
+        rest.truncate(rn);
+        b.input_with_metadata(0, peer.ip, 0, Default::default(), &rest, meta).unwrap();
+        while let Ok(k @ 1..) = b.read(server, &mut got[read_n..]) {
+            read_n += k;
+        }
+        assert_eq!(read_n, AGG);
+        assert_eq!(got, payload);
+    }
+}
+
+#[test]
+fn ten_rounds_of_read_and_out_of_order_frame_at_full_limit() {
+    let (mut a, mut b, client, server) = pair(65_536, true);
+    let peer = RawPeer::new(&mut a, client);
+    let before = b.buffer_bytes();
+    b.config.max_buffer_bytes = before;
+    let mut at = 0usize;
+    let mut out = [0u8; 2048];
+    for round in 0..10 {
+        // First in-order segment forced into empty receive queue (1460 B copied -> 1460 B forward credit).
+        peer.send(&mut b, at, 1460, 1460, true);
+        assert_eq!(b.slot(server).unwrap().connection.receive_window(), 0, "round {round}: forced segment must latch zero window");
+        assert_eq!(b.read(server, &mut out), Ok(1460));
+        at += 1460;
+        let drops_before = b.drop_counts()[DropReason::ProtoMem];
+        // 50 B OOO frame needs 50 + 192 + 1216 = 1458 <= 1460 forward credit, so it tests both the
+        // early return and `usable_forward` against beyond-limit receive credit.
+        peer.send(&mut b, at + 10_000 + round * 1000, 50, 50, false);
+        assert_eq!(
+            b.slot(server).unwrap().connection.receive_queue().occupied(),
+            0,
+            "round {round}: OOO frame admitted against beyond-limit receive credit (charged={}, limit={})",
+            b.buffer_bytes(),
+            b.config.max_buffer_bytes
+        );
+        assert_eq!(
+            b.drop_counts()[DropReason::ProtoMem],
+            drops_before + 1,
+            "round {round}: OOO frame not refused with ProtoMem"
+        );
+        assert!(
+            b.buffer_bytes() <= before + 1460 + RX_ENTRY_TRUESIZE,
+            "round {round}: buffer_bytes {} exceeded single-segment bound {}",
+            b.buffer_bytes(),
+            before + 1460 + RX_ENTRY_TRUESIZE
+        );
+    }
+    // Also exercise the main `usable_forward` path (frame > forward - max_overhead, <= forward):
+    // a 1000 B in-order segment must NOT be ordinarily admitted against beyond-limit forward credit
+    // (which would clear `ack_nomem` and reopen the window at a full limit).
+    let header = wire::Header { sequence: peer.header.sequence.wrapping_add(at as u32), ..peer.header };
+    let mut bytes = std::vec![0u8; 60 + 1000];
+    let n = wire::encode(peer.ip, header, &[], &std::vec![7; 1000], &mut bytes).unwrap();
+    bytes.truncate(n);
+    b.input(0, peer.ip, &bytes).unwrap();
+    let acks = drain_endpoint(&mut b, 0);
+    assert!(
+        acks.len() == 1 && window(&acks[0].1) == 0,
+        "in-order segment admitted against beyond-limit forward credit reopened window: {:?}",
+        acks.iter().map(|(_, p)| window(p)).collect::<Vec<_>>()
+    );
+}

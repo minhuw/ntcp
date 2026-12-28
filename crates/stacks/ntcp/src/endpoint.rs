@@ -3649,6 +3649,24 @@ impl Endpoint {
         Some(&mut self.tx_pool)
     }
 
+    /// Current charge held for the transmit pool, to hand back to [`Self::fast_path_tx_revert`] if
+    /// an allocation fails.
+    #[inline]
+    pub fn fast_path_tx_charged(&self) -> usize {
+        self.tx_pool_charged
+    }
+
+    /// Undoes a charge taken by [`Self::fast_path_tx_chunk`] when the allocation failed, without
+    /// waking waiters for room that was never freed.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_tx_revert(&mut self, previous: usize) {
+        if let Some(delta) = self.tx_pool_charged.checked_sub(previous) && delta != 0 {
+            self.tx_pool_charged = previous;
+            self.budget.reduce(delta, self.now, self.config.buffer_memory().low);
+        }
+    }
+
     /// An ACK can give a waiter room before the burst ends.
     #[inline]
     pub fn fast_path_tx_released(&mut self) {
@@ -7857,17 +7875,19 @@ impl Endpoint {
         frame_size: usize,
     ) -> (usize, bool) {
         let forward = connection.receive_forward();
-        if Connection::receive_frame_fits(
-            forward.saturating_sub(connection.receive_max_insert_overhead()),
-            frame_size,
-        ) && (pressure
-            || connection.state() == State::Established
-                && connection.receive_queue_within_limit())
+        let memory = budget.memory(config.buffer_memory());
+        let allocated = budget.allocated();
+        if allocated <= memory.high
+            && Connection::receive_frame_fits(
+                forward.saturating_sub(connection.receive_max_insert_overhead()),
+                frame_size,
+            )
+            && (pressure
+                || connection.state() == State::Established
+                    && connection.receive_queue_within_limit())
         {
             return (usize::MAX, false);
         }
-        let memory = budget.memory(config.buffer_memory());
-        let allocated = budget.allocated();
         let mut room = memory.high.saturating_sub(allocated);
         if !connection.receive_below_min() {
             let sockets = budget.sockets();
@@ -7884,7 +7904,8 @@ impl Endpoint {
                 };
             }
         }
-        (room.saturating_add(forward), allocated < memory.low)
+        let usable_forward = forward.saturating_sub(allocated.saturating_sub(memory.high));
+        (room.saturating_add(usable_forward), allocated < memory.low)
     }
 
     #[cold]

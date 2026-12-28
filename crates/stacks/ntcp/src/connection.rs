@@ -16294,23 +16294,48 @@ impl Connection {
             }
             return;
         }
+        let force_copy = !rmem_admitted;
+        if force_copy {
+            let seg_cap = self
+                .input_segment_size
+                .map_or(usize::from(self.config.mss), |s| {
+                    usize::from(s.get()).min(usize::from(self.config.mss))
+                });
+            if count > seg_cap {
+                count = seg_cap;
+                fin = false;
+                if let Some(plan) = &mut gro_plan {
+                    plan.accepted_end_off = skip + count;
+                    plan.accepted_fin = false;
+                    plan.rejected_constituent = true;
+                }
+            }
+        }
         let had_ooo_before = !IN_ORDER && self.receive.out_of_order_end().is_some();
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.10.7.4
         //# Segments with higher beginning sequence numbers SHOULD be held for later
         //# processing (SHLD-31).
         let text = &payload[skip..skip + count];
         let push = flags & PSH != 0 && skip + count == payload.len();
-        let mut outcome = backing
-            .and_then(|slot| self.receive.append_backed(slot, text, push))
-            .unwrap_or_else(|| {
-                self.receive_payload::<IN_ORDER>(
-                    start,
-                    RxPayload::Borrowed(text),
-                    fin && skip + count == payload.len(),
-                    push,
-                    next.wrapping_add(window),
-                )
-            });
+        let mut outcome = if !force_copy {
+            backing.and_then(|slot| self.receive.append_backed(slot, text, push))
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let rx_payload = if force_copy {
+                RxPayload::Copied(text)
+            } else {
+                RxPayload::Borrowed(text)
+            };
+            self.receive_payload::<IN_ORDER>(
+                start,
+                rx_payload,
+                fin && skip + count == payload.len(),
+                push,
+                next.wrapping_add(window),
+            )
+        });
         // When GRO clipped `accepted_end_off` solely because the trailing bytes were already
         // cached in the OOO queue, promoting that cached tail advances `rcv_nxt` to
         // `fin_position`; deliver the accepted FIN at `fin_position` directly.
@@ -16381,16 +16406,17 @@ impl Connection {
                     && !outcome.sack_overflow
                     && !outcome.out_of_order
                     && outcome.advanced == (outcome.new_bytes != 0)
-                    && (outcome.refused || outcome.new_bytes == payload.len()))
+                    && (outcome.refused || outcome.new_bytes == text.len()))
         );
         self.receive_used += outcome.new_bytes;
         let input_seg_size = self.input_segment_size;
-        let size = input_seg_size.map_or(payload.len(), |s| usize::from(s.get()));
+        let measured_len = if force_copy { text.len() } else { payload.len() };
+        let size = input_seg_size.map_or(measured_len, |s| usize::from(s.get()));
         if self.receive_tuned && offset == 0 && count != 0 && outcome.advanced {
             self.rcv_rtt_measure();
         }
         if offset == 0 && count != 0 && outcome.advanced {
-            self.measure_receive_scaling(size, payload.len(), outcome.truesize);
+            self.measure_receive_scaling(size, measured_len, outcome.truesize);
         }
         if self.receive_tuned
             && outcome.new_bytes != 0
@@ -16460,7 +16486,7 @@ impl Connection {
             let rmss = self.receive_mss();
             if outcome.new_bytes != 0 {
                 let segments = if let Some(size) = input_seg_size {
-                    if IN_ORDER
+                    if (IN_ORDER && count == payload.len())
                         || (skip == 0
                             && count == payload.len()
                             && outcome.new_bytes == payload.len())

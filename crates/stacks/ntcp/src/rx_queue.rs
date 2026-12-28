@@ -21,6 +21,7 @@ impl ReceiveOutcome {
 
 pub(crate) enum RxPayload<'a> {
     Borrowed(&'a [u8]),
+    Copied(&'a [u8]),
     #[cfg(test)]
     Owned(RxFrame),
 }
@@ -28,7 +29,7 @@ pub(crate) enum RxPayload<'a> {
 impl RxPayload<'_> {
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Borrowed(bytes) => bytes,
+            Self::Borrowed(bytes) | Self::Copied(bytes) => bytes,
             #[cfg(test)]
             Self::Owned(frame) => frame,
         }
@@ -37,7 +38,7 @@ impl RxPayload<'_> {
     #[cfg(test)]
     fn into_frame(self, from: usize, to: usize) -> Result<RxFrame, ()> {
         match self {
-            Self::Borrowed(bytes) => heap_copy(&bytes[from..to]),
+            Self::Borrowed(bytes) | Self::Copied(bytes) => heap_copy(&bytes[from..to]),
             Self::Owned(mut frame) => { frame.truncate(to); frame.advance(from); Ok(frame) }
         }
     }
@@ -183,6 +184,7 @@ impl RxQueue {
     fn payload_frame(&mut self, payload: RxPayload<'_>, from: usize, to: usize) -> Result<RxFrame, ()> {
         match payload {
             RxPayload::Borrowed(bytes) => self.frame_of(&bytes[from..to]),
+            RxPayload::Copied(bytes) => heap_copy(&bytes[from..to]),
             #[cfg(test)]
             owned => owned.into_frame(from, to),
         }

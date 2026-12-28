@@ -70,28 +70,43 @@ impl ChunkUnsentQueue {
         endpoint: &mut Endpoint,
         reclaim: &mut impl FnMut() -> io::Result<usize>,
     ) -> Result<(), ChunkAllocError> {
-        let store = endpoint.tx_store_mut();
+        let store = endpoint.tx_store();
         if store.tail_remaining() != 0 { return Ok(()); }
+        let cap = store.chunk_size();
+        if cap == 0 || cap > u32::MAX as usize {
+            return Err(ChunkAllocError::Exhausted);
+        }
+        let prev = endpoint.fast_path_tx_charged();
+        let store = endpoint.fast_path_tx_chunk(cap).ok_or(ChunkAllocError::OutOfMemory)?;
         let chunk = match store.allocate() {
             Some(c) => c,
             None => {
-                let _ = reclaim().map_err(ChunkAllocError::Io)?;
+                let _ = reclaim().map_err(|err| {
+                    endpoint.fast_path_tx_revert(prev);
+                    ChunkAllocError::Io(err)
+                })?;
+                let store = endpoint.tx_store_mut();
                 match store.allocate() {
                     Some(c) => c,
                     None => {
                         store.fast_path_refusals = store.fast_path_refusals.saturating_add(1);
+                        endpoint.fast_path_tx_revert(prev);
                         return Err(ChunkAllocError::Exhausted);
                     }
                 }
             }
         };
-        let cap = chunk.capacity();
-        if cap == 0 || cap > u32::MAX as usize {
+        let actual = chunk.capacity();
+        if actual == 0 || actual > cap {
             drop(chunk);
+            endpoint.fast_path_tx_revert(prev);
             return Err(ChunkAllocError::Exhausted);
         }
-        let store = endpoint.fast_path_tx_chunk(cap).ok_or(ChunkAllocError::OutOfMemory)?;
-        store.open_tail(chunk).then_some(()).ok_or(ChunkAllocError::OutOfMemory)
+        if !endpoint.tx_store_mut().open_tail(chunk) {
+            endpoint.fast_path_tx_revert(prev);
+            return Err(ChunkAllocError::OutOfMemory);
+        }
+        Ok(())
     }
 
     pub(crate) fn append_into_vec_deque(
@@ -143,14 +158,19 @@ impl ChunkUnsentQueue {
             return Ok(());
         }
         spans.try_reserve(1).map_err(|_| ChunkAllocError::OutOfMemory)?;
-        let mut chunk = TxChunk::try_heap(data.len()).ok_or(ChunkAllocError::OutOfMemory)?;
+        let prev = endpoint.fast_path_tx_charged();
+        let _ = endpoint.fast_path_tx_chunk(data.len()).ok_or(ChunkAllocError::OutOfMemory)?;
+        let Some(mut chunk) = TxChunk::try_heap(data.len()) else {
+            endpoint.fast_path_tx_revert(prev);
+            return Err(ChunkAllocError::OutOfMemory);
+        };
         let taken = chunk.append(data);
         debug_assert_eq!(taken, data.len());
-        let store = endpoint.fast_path_tx_chunk(data.len()).ok_or(ChunkAllocError::OutOfMemory)?;
-        let handle = match store.arena_mut().try_insert(chunk) {
+        let handle = match endpoint.tx_store_mut().arena_mut().try_insert(chunk) {
             Ok(h) => h,
             Err(c) => {
                 drop(c);
+                endpoint.fast_path_tx_revert(prev);
                 return Err(ChunkAllocError::OutOfMemory);
             }
         };
@@ -1682,5 +1702,41 @@ mod tests {
         h.pump_server_to_client(&data, 400, 1_000);
         drop(h);
         assert_eq!(pool.live(), 0);
+    }
+
+    #[test]
+    fn write_needing_new_chunk_with_no_room_allocates_nothing() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct CountingSource { size: usize, allocs: Arc<AtomicUsize> }
+        impl ntcp_buffer::TxChunkSource for CountingSource {
+            fn chunk_size(&self) -> usize { self.size }
+            fn allocate(&mut self) -> Option<TxChunk> {
+                self.allocs.fetch_add(1, Ordering::Relaxed);
+                TxChunk::try_heap(self.size)
+            }
+        }
+        let allocs = Arc::new(AtomicUsize::new(0));
+        let mut cfg = ntcp::EndpointConfig::default();
+        cfg.max_buffer_bytes = 4096;
+        let mut ep = ntcp::Endpoint::new(cfg, [9; 32], 0, |_| true).unwrap();
+        ep.enable_tx_chunk_source(Box::new(CountingSource { size: 65_536, allocs: allocs.clone() })).unwrap();
+        ep.set_embedding_charge(ep.buffer_room());
+        assert_eq!(ep.buffer_room(), 0);
+
+        let err = ChunkUnsentQueue::ensure(&mut ep, &mut || Ok(0));
+        assert!(matches!(err, Err(ChunkAllocError::OutOfMemory)), "expected OutOfMemory, got {err:?}");
+        assert_eq!(
+            allocs.load(Ordering::Relaxed),
+            0,
+            "ensure allocated a 64 KiB chunk before asking the budget"
+        );
+
+        let mut q = ChunkUnsentQueue::new(0, 1, 0);
+        let payload = vec![0x5a; 4_097];
+        let hit = crate::test_support::refuse::during(|sz| sz == 4_097, || {
+            let err = q.push_cold_spill_bytes(&mut ep, &payload);
+            assert!(matches!(err, Err(ChunkAllocError::OutOfMemory)));
+        });
+        assert_eq!(hit, 0, "append_heap_span allocated heap chunk before asking the budget");
     }
 }
