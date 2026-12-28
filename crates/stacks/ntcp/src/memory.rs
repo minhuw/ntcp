@@ -859,7 +859,7 @@ impl Budget {
         }
         let allocated = self.allocated();
         if allocated > memory.pressure {
-            self.enter(now);
+            self.enter_pressure(now);
         } else if self.pressure_since != 0 && allocated <= memory.low {
             self.leave(now);
         }
@@ -896,14 +896,16 @@ impl Budget {
         }
     }
 
-    pub(crate) fn attempted(&mut self, total: usize, now: Instant, memory: BufferMemory) {
-        // A refusal is pressure, also where the reserves leave less room than there is to the threshold.
-        if total > memory.pressure.min(memory.high) {
-            self.enter(now);
+    /// Write growth can fail in the allocator even below the threshold. Count the full
+    /// attempt, including any octets past `usize::MAX` when the share counts free room as used.
+    pub(crate) fn attempted_growth(&mut self, before: usize, wanted: usize, now: Instant, memory: BufferMemory) {
+        if before.checked_add(wanted).is_none_or(|total| total > memory.pressure.min(memory.high)) {
+            self.enter_pressure(now);
         }
     }
 
-    fn enter(&mut self, now: Instant) {
+    /// A known budget refusal enters pressure even if the threshold itself is `usize::MAX`.
+    pub(crate) fn enter_pressure(&mut self, now: Instant) {
         let several = self.owns_share;
         if let Some(s) = &mut self.share {
             (s.short, s.refused) = (true, true);
@@ -1598,6 +1600,16 @@ mod tests {
         assert_eq!(member.buffer_share(), 3 * held);
         assert!(member.leave_buffer_memory());
         assert_eq!(group.buffer_bytes(), 0);
+    }
+
+    #[test]
+    fn attempted_growth_distinguishes_an_exact_fit_from_overflow() {
+        let mut budget = Budget::new();
+        let memory = BufferMemory { low: 0, pressure: usize::MAX, high: usize::MAX };
+        budget.attempted_growth(usize::MAX - 1, 1, 1, memory);
+        assert!(!budget.under_pressure());
+        budget.attempted_growth(usize::MAX - 1, 2, 2, memory);
+        assert!(budget.under_pressure());
     }
 
     #[test]

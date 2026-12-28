@@ -327,7 +327,7 @@ struct CopyWrite<'a> {
 
 struct WriteGrant {
     approved: usize,
-    refused_total: Option<usize>,
+    refused_growth: Option<(usize, usize)>,
 }
 
 enum WriteGrowth {
@@ -429,9 +429,7 @@ impl WriteSlot<'_> {
         let held = self.pool.storage_bytes() + chunks;
         let grant = WriteGrant {
             approved,
-            refused_total: refused
-                .filter(|_| approved < accepted)
-                .map(|wanted| before.saturating_add(wanted)),
+            refused_growth: refused.filter(|_| approved < accepted).map(|wanted| (before, wanted)),
         };
         let charges = (old_charge, new_charge);
         (grant, Endpoint::settle_in::<false>(self.budget, self.config, self.now, held, self.pool_charged, taken, charges))
@@ -3845,9 +3843,7 @@ impl Endpoint {
             return Some(Taken(bytes));
         }
         if !first {
-            // `memory_refused`, for a write that has the endpoint in parts.
-            let memory = budget.ordinary_memory(config.buffer_memory());
-            budget.attempted(budget.allocated().saturating_add(bytes), now, memory);
+            budget.enter_pressure(now);
         }
         None
     }
@@ -4525,8 +4521,7 @@ impl Endpoint {
     /// ordinary room that no charge gets to the threshold.
     #[cold]
     fn memory_refused(&mut self) {
-        let memory = self.ordinary_memory();
-        self.budget.attempted(usize::MAX, self.now, memory);
+        self.budget.enter_pressure(self.now);
     }
 
     pub(crate) fn admit_open(&mut self, admission: Result<(), EndpointError>) -> Result<(), EndpointError> {
@@ -8336,9 +8331,9 @@ impl Endpoint {
                 writer.grow_prefix(charge, accepted, kind, available).0
             }
         };
-        let approved = if let Some(total) = grant.refused_total {
+        let approved = if let Some((before, wanted)) = grant.refused_growth {
             let memory = writer.budget.ordinary_memory(writer.config.buffer_memory());
-            writer.budget.attempted(total, writer.now, memory);
+            writer.budget.attempted_growth(before, wanted, writer.now, memory);
             if writer.budget.under_pressure() {
                 writer
                     .slot
@@ -14287,6 +14282,70 @@ mod memory_wait_tests {
         assert!(a.take(101).is_none() && a.memory_pressure());
         a.charge(1);
         assert!(!a.memory_pressure());
+    }
+
+    #[test]
+    fn a_refused_take_enters_pressure_at_the_largest_limit() {
+        let cfg = EndpointConfig {
+            max_buffer_bytes: usize::MAX,
+            buffer_pressure_bytes: Some(usize::MAX),
+            buffer_low_bytes: Some(0),
+            ..config()
+        };
+        let mut ep = crate::test_support::make_endpoint(cfg, 1, 0);
+        ep.set_embedding_charge(1);
+        let exact = ep.take(usize::MAX - 1).unwrap();
+        assert_eq!((ep.buffer_room(), ep.memory_pressure()), (0, false));
+        ep.settle(exact, 0, 0);
+        assert!(ep.take(usize::MAX).is_none());
+        assert!(ep.memory_pressure());
+        assert!(ep.take(usize::MAX).is_none());
+        assert_eq!((ep.buffer_bytes(), ep.memory_counters().memory_pressures), (1, 1));
+        ep.set_embedding_charge(0);
+        assert!(!ep.memory_pressure());
+    }
+
+    #[test]
+    fn a_refused_open_enters_pressure_at_the_largest_limit() {
+        let cfg = EndpointConfig {
+            max_buffer_bytes: usize::MAX,
+            buffer_pressure_bytes: Some(usize::MAX),
+            ..config()
+        };
+        let mut ep = crate::test_support::make_endpoint(cfg, 1, 0);
+        ep.set_embedding_charge(usize::MAX);
+        assert_eq!((ep.buffer_room(), ep.memory_pressure()), (0, false));
+        assert_eq!(ep.connect(0, local(40000), REMOTE), Err(Error::NoMemory.into()));
+        assert!(ep.memory_pressure());
+        ep.set_embedding_charge(0);
+        assert!(!ep.memory_pressure());
+    }
+
+    #[test]
+    fn a_group_remembers_a_refusal_at_the_largest_limit() {
+        for (owners, pressure) in [(2, usize::MAX / 2), (2, usize::MAX), (1, usize::MAX)] {
+            let memory = crate::BufferMemory { low: 0, pressure, high: usize::MAX };
+            let group = crate::SharedBufferMemory::new(owners, memory, 0).unwrap();
+            let mut ep = crate::test_support::make_endpoint(config(), 1, 0);
+            ep.share_buffer_memory(&group, 0).unwrap();
+            let mut other = crate::test_support::make_endpoint(config(), 2, 0);
+            if owners == 2 { other.share_buffer_memory(&group, 1).unwrap(); }
+            ep.set_embedding_charge(1);
+            let exact = ep.take(usize::MAX - 1).unwrap();
+            assert_eq!((ep.buffer_room(), group.memory_pressure()), (0, false));
+            ep.settle(exact, 0, 0);
+            ep.take_memory_returned();
+            // The room outside the share can lift even a lower threshold to the limit.
+            assert_eq!(ep.ordinary_memory().pressure, usize::MAX);
+            assert!(!ep.take_short_of_memory());
+            assert!(ep.take(usize::MAX).is_none());
+            assert!(group.memory_pressure() && ep.short_of_memory());
+            assert_eq!(other.memory_pressure(), owners == 2);
+            assert_eq!(group.buffer_bytes(), 1);
+            ep.set_embedding_charge(0);
+            assert!(!group.memory_pressure() && !ep.short_of_memory() && !other.memory_pressure());
+            assert!(ep.take_short_of_memory() && !ep.take_short_of_memory());
+        }
     }
 
     #[test]
