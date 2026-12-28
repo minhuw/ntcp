@@ -772,9 +772,9 @@ pub struct SharedFlowLimits {
     /// The limit for the buffer memory of all members together, which they never pass: what is queued to
     /// send or unread, the lists for it, what is set aside for the connections, what each member allocates for
     /// itself, the inboxes, and the packets that one member hands to another. What a member that has gone leaves in
-    /// its device counts until the device has given it back. Only the program knows what it can spare, so there is no
-    /// default. The limits in the members' own `tcp` don't hold in a group, nor does this grow or shrink with its
-    /// members.
+    /// its device counts until the device has given it back. The source's empty chunks count until then too. Only the
+    /// program knows what it can spare, so there is no default. The limits in the members' own `tcp` don't hold in a
+    /// group, nor does this grow or shrink with its members.
     ///
     /// An inbox takes `inbox_packets + 1` times `packet_bytes`, and a sole member has none. A member that finds no
     /// room for what it allocates for itself isn't built: [`Error::LimitTooSmall`].
@@ -1737,6 +1737,8 @@ impl Shared {
             let bytes = source.take_returned();
             back += bytes;
             *held -= bytes;
+            // Removing the source frees the empty chunks it kept, before we return their room below.
+            if *held == 0 { back += source.kept_bytes(); }
             *held != 0
         });
         self.any_left.store(!left.is_empty(), Ordering::Release);

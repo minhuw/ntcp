@@ -107,9 +107,9 @@ fn no_memory_limit() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         "tcp.mem is missing: it limits buffer memory and has no default. Write tcp.mem=LOW PRESSURE LIMIT, in octets. \
-         With LOW = 5242880 + C * (2 * R + 3 * S + 131072), PRESSURE = LOW / 3 * 4 and LIMIT = LOW * 2 all connections \
+         With LOW = 9437184 + C * (2 * R + 3 * S + 131072), PRESSURE = LOW / 3 * 4 and LIMIT = LOW * 2 all connections \
          can have full buffers. C is tcp.max_connections (512 if not set), R and S are the largest sizes in tcp.rmem and \
-         tcp.wmem (32 MiB and 4 MiB), and the first 5 MiB are for ntcp's own packets. A smaller limit is allowed: writes then wait and new connections can be refused, but no \
+         tcp.wmem (32 MiB and 4 MiB), and the first 9 MiB are for ntcp's own packets and chunks. A smaller limit is allowed: writes then wait and new connections can be refused, but no \
          data is lost",
     )
 }

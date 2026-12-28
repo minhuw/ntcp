@@ -125,6 +125,10 @@ impl TxSource {
     fn take_returned(&mut self) -> usize {
         match self { Self::Heap(s) => s.take_returned(), Self::Custom(s) => s.take_returned() }
     }
+
+    fn kept_bytes(&self) -> usize {
+        match self { Self::Heap(s) => s.kept_bytes(), Self::Custom(s) => s.kept_bytes() }
+    }
 }
 
 struct TxStore {
@@ -197,6 +201,8 @@ impl TxPool {
     pub fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { self.store.source.allocate() }
     #[inline]
     pub fn chunk_size(&self) -> usize { self.store.source.chunk_size() }
+    /// [`TxChunkSource::kept_bytes`] of the pool's source, which `storage_bytes` doesn't have.
+    pub fn kept_bytes(&self) -> usize { self.store.source.kept_bytes() }
     #[inline]
     pub(crate) fn live(&self) -> usize { self.store.arena.live() }
 
@@ -487,6 +493,7 @@ mod tests {
     impl TxChunkSource for LimitedSource {
         fn chunk_size(&self) -> usize { self.0 }
         fn take_returned(&mut self) -> usize { 0 }
+        fn kept_bytes(&self) -> usize { 0 }
         fn allocate(&mut self) -> Option<TxChunk> {
             self.1 = self.1.checked_sub(1)?;
             TxChunk::try_heap(self.0)

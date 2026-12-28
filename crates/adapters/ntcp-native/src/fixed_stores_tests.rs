@@ -87,13 +87,18 @@ struct Pair {
 }
 
 impl Pair {
-    fn new(config: NetworkConfig) -> Self {
+    fn new(config: NetworkConfig) -> Self { Self::with_chunks(config, false) }
+
+    /// `heap`: the network's chunks come from the heap.
+    fn with_chunks(config: NetworkConfig, heap: bool) -> Self {
         let mut peer = config.clone();
         (peer.local_address, peer.tcp.max_buffer_bytes) = ([10, 0, 0, 2].into(), 1 << 30);
         peer.link = Link::Ethernet { local_mac: [2, 0, 0, 0, 0, 2], next_hop: EthernetNextHop::Fixed([2, 0, 0, 0, 0, 1]) };
         let (to_client, to_server) = (Queue::default(), Queue::default());
         let io = |from: &Queue, to: &Queue| TestIo::new(from, to, TestIoStats::new());
-        let mut server = Network::new(config, io(&to_server, &to_client), [1; 32], 0).unwrap();
+        let mut server_io = io(&to_server, &to_client);
+        server_io.heap_chunks = heap;
+        let mut server = Network::new(config, server_io, [1; 32], 0).unwrap();
         let mut client = Network::new(peer, io(&to_client, &to_server), [2; 32], 0).unwrap();
         let listener = server.listen(80, 1).unwrap();
         let c = client.connect(([10, 0, 0, 1], 80).into()).unwrap();
@@ -172,4 +177,32 @@ fn buffers_grow_with_a_limit_just_above_the_stores() {
     let counters = p.server.stack_counters();
     assert!(p.server.buffer_capacities(p.s).unwrap().0 > before, "the send buffer stays at {before} octets");
     assert_eq!((counters.memory_pressures, counters.memory_throttled_writes), (0, 0));
+}
+
+/// A network whose device copies keeps up to 64 empty chunks from the heap after a large write. They are there without
+/// a connection's data in them, so they have to count from the start: else others could take their room.
+#[test]
+fn chunks_kept_for_reuse_count_as_the_allocator_has_them() {
+    const DATA: usize = 3 << 20;
+    let config = config(16);
+    let mut p = Pair::with_chunks(config, true);
+    let data = vec![7; DATA];
+    let (mut sent, mut got) = (0, 0);
+    let ((), kept) = refuse::kept(|| {
+        p.server.set_send_buffer(p.s, 2 * DATA).unwrap();
+        p.drive_until(|p| {
+            while sent < DATA && let Ok(report) = p.server.try_write(p.s, &data[sent..], WriteOptions::default()) { sent += report.accepted; }
+            got += read_all_len(&mut p.client, p.c).len();
+            got == DATA && p.server.transport_info(p.s).unwrap().send_used == 0
+        });
+    });
+    // Nothing is queued or unread any more at either end, but the chunks are still there, all that may be.
+    let source = p.server.backend().tx_chunk_source();
+    let most = source.kept_bytes();
+    assert_eq!((source.chunk_size(), most), (16_384, 64 * 16_384));
+    assert!((most as isize..most as isize + 65_536).contains(&kept), "{kept} octets more than before the write");
+    let stores = p.server.config().fixed_stores(p.server.backend()).unwrap();
+    assert_eq!(stores, p.server.config().fixed_stores(&port()).unwrap() + most);
+    assert!(p.server.stack_counters().buffer_bytes >= stores);
+    p.server.assert_charge_balanced();
 }

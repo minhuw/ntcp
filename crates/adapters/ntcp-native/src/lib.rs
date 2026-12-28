@@ -889,11 +889,12 @@ impl<P: PacketIo> Network<P> {
         if config.tcp.ipv4_options_enabled {
             return Err(Error::Unsupported("IPv4 option origination on native fixed-hop ports"));
         }
-        let fixed_stores = config.fixed_stores(&io).ok_or(Error::Capacity)?;
+        let source = io.tx_chunk_source();
+        let fixed_stores = config.stores_with_chunks(&io, source.kept_bytes()).ok_or(Error::Capacity)?;
         let group = flows.map(|(flows, _)| flows);
         // One connection too, unless other members can give back the room for that.
         let connections = if group.is_some_and(|g| g.limits().members > 1) { 0 } else { 1 };
-        let own = config.buffer_budget(connections, &io).ok_or(Error::Capacity)?;
+        let own = config.budget_with_stores(connections, &io, fixed_stores).ok_or(Error::Capacity)?;
         let (limit, needed) = group.map_or((config.tcp.max_buffer_bytes, own), |g| g.limit_and_need(own));
         if limit < needed {
             return Err(Error::LimitTooSmall { limit, needed });
@@ -1023,7 +1024,7 @@ impl<P: PacketIo> Network<P> {
         let mut endpoint = Endpoint::for_local_address(tcp, secret, now, local)?;
         endpoint.set_rx_frame_reserve(rx_frame_charge);
         host.attach(&mut endpoint)?;
-        endpoint.enable_tx_chunk_source(io.tx_chunk_source())?;
+        endpoint.enable_tx_chunk_source(source)?;
         // Another member may have taken the room meanwhile.
         let small = || {
             let (limit, needed) = group.map_or((limit, needed), |g| g.limit_and_need(own));

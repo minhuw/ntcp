@@ -314,6 +314,11 @@ pub trait TxChunkSource: Send {
     /// last call, of those it still held when their owner released them. A
     /// source around another one passes on what that one gives.
     fn take_returned(&mut self) -> usize;
+    /// Maximum octets kept in empty chunks for reuse, constant for the life of
+    /// the source. An owner counts them against its limit for as long as it has the
+    /// source, because no `TxChunk` stands for them. 0 if a chunk's memory goes
+    /// back at once, or if it is a place in a store that the driver has anyway.
+    fn kept_bytes(&self) -> usize;
 }
 
 /// Bounded per-source LIFO capacity for recycled heap transmit chunks.
@@ -536,6 +541,7 @@ impl TxChunkSource for HeapChunkSource {
         self.chunk_size
     }
     fn take_returned(&mut self) -> usize { 0 }
+    fn kept_bytes(&self) -> usize { HEAP_RECYCLER_CAP.saturating_mul(self.chunk_size) }
     fn allocate(&mut self) -> Option<TxChunk> {
         if self.chunk_size == 0 {
             return TxChunk::try_heap(0);
@@ -796,6 +802,7 @@ mod tests {
             }
         };
         assert_eq!(cached_len, HEAP_RECYCLER_CAP);
+        assert_eq!(cached_len * source_c.chunk_size(), source_c.kept_bytes());
 
         let mut popped = Vec::with_capacity(HEAP_RECYCLER_CAP);
         for expected in ptrs[..HEAP_RECYCLER_CAP].iter().rev() {

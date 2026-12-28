@@ -890,8 +890,9 @@ pub trait PacketIo {
     }
 
     // Where an owner of this backend gets its transmit chunks: memory the
-    // backend can give the device by reference. Called once per owner; the
-    // source and its chunks outlive any borrow of the backend. The default
+    // backend can give the device by reference. Called once per owner, and
+    // to work out what an owner needs; the source and its chunks outlive any
+    // borrow of the backend. The default
     // allocates heap chunks, for a backend that copies on transmit.
     fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
         Box::new(HeapChunkSource::default())

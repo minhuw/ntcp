@@ -437,7 +437,8 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     let whole = [&owner.completed, &owner.icmp_packet, &owner.icmp_wire].map(Vec::capacity).iter().sum::<usize>();
     let max_ip_packet = io_geometry(owner.port_io(0).unwrap(), owner.local, false).unwrap().2;
     let stores = owner.fixed_stores(4).unwrap();
-    assert_eq!(stores, slots + whole + reassembly(max_ip_packet).buffered_bytes);
+    // The port has no chunks of its own, so 64 of 16 KiB from the heap are kept.
+    assert_eq!(stores, slots + whole + reassembly(max_ip_packet).buffered_bytes + 64 * 16_384);
 
     let tcp = &owner.defaults;
     let connection = tcp.connection_charge(0, 0).unwrap() + tcp.connection_reserve(0) + EndpointConfig::network_reserve();
@@ -457,7 +458,7 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     assert!(least.endpoint.buffer_bytes() + least.endpoint.reserve_bytes() <= needed);
 }
 
-/// The rule in the text for a file without `tcp.mem` leaves 5 MiB for what the owner takes, whatever the port.
+/// The rule in the text for a file without `tcp.mem` leaves 9 MiB for what the owner takes, whatever the port.
 #[test]
 fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
     let mut largest = 0;
@@ -470,11 +471,14 @@ fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
             let owner = Owner::external_backend(&config, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap();
             let stores = owner.fixed_stores(config.io.egress_capacity).unwrap();
             assert!(owner.endpoint.buffer_bytes() > stores);
-            if frame == 1514 { assert!((90_000..150_000).contains(&stores), "{stores}"); }
+            if frame == 1514 { assert!((90_000..150_000).contains(&(stores - 64 * 16_384)), "{stores}"); }
             largest = largest.max(stores);
         }
     }
     let reason = SocketConfig::parse("io.interface=ntcp0\nio.address=10.73.0.2\n").unwrap_err().to_string();
-    assert!(reason.contains("LOW = 5242880 + "), "{reason}");
-    assert!((4_750_000..4_850_000).contains(&largest), "{largest}");
+    assert!(reason.contains("LOW = 9437184 + "), "{reason}");
+    let packets = largest - 64 * 16_384;
+    assert!((4_750_000..4_850_000).contains(&packets), "{packets}");
+    // DPDK keeps 64 chunks of 64 KiB instead.
+    assert!(packets + 64 * 65_536 < 9_437_184, "{packets}");
 }

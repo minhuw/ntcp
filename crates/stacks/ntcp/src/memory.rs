@@ -890,14 +890,16 @@ pub struct LeavingShare {
 }
 
 impl LeavingShare {
-    /// Gives the group all of it back but for the chunks that the device still holds. Gives those chunks' source and
-    /// their octets. As the source gets them back, [`SharedBufferMemory::return_packet`] takes them out of the count.
+    /// Leaves the device's outstanding chunks and their source in the count. Returns the source and the octets still
+    /// on the device. Give those back with [`SharedBufferMemory::return_packet`] as the device releases them, and
+    /// `source.kept_bytes()` once the last one is back and the source has been dropped.
     pub fn leave(&mut self) -> Option<(Box<dyn ntcp_buffer::TxChunkSource>, usize)> {
         let mut left = self.chunks.take();
         if let Some((source, held)) = &mut left { *held -= source.take_returned(); }
         let left = left.filter(|&(_, held)| held != 0);
         self.budget.count_fixed(self.fixed, false);
-        self.budget.leave_group_but(self.now, left.as_ref().map_or(0, |&(_, held)| held));
+        let kept = left.as_ref().map_or(0, |(source, held)| source.kept_bytes() + held);
+        self.budget.leave_group_but(self.now, kept);
         left
     }
 }

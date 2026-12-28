@@ -1478,6 +1478,7 @@ mod tests {
     impl TxChunkSource for LimitedChunkSource {
         fn chunk_size(&self) -> usize { self.chunk_size }
         fn take_returned(&mut self) -> usize { 0 }
+        fn kept_bytes(&self) -> usize { 0 }
         fn allocate(&mut self) -> Option<TxChunk> {
             if self.remaining == 0 {
                 return None;
@@ -1755,6 +1756,7 @@ mod tests {
         impl ntcp_buffer::TxChunkSource for CountingSource {
             fn chunk_size(&self) -> usize { self.size }
             fn take_returned(&mut self) -> usize { 0 }
+            fn kept_bytes(&self) -> usize { 0 }
             fn allocate(&mut self) -> Option<TxChunk> {
                 self.allocs.fetch_add(1, Ordering::Relaxed);
                 TxChunk::try_heap(self.size)
@@ -1791,6 +1793,7 @@ mod tests {
         struct Heap;
         impl ntcp_buffer::TxChunkSource for Heap {
             fn take_returned(&mut self) -> usize { 0 }
+            fn kept_bytes(&self) -> usize { 0 }
             fn chunk_size(&self) -> usize { 65_536 }
             fn allocate(&mut self) -> Option<TxChunk> { TxChunk::try_heap(65_536) }
         }

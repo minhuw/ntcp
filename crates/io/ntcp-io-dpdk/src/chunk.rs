@@ -276,6 +276,8 @@ impl TxChunkSource for DpdkChunkSource {
         unsafe { self.recycler.as_ref() }.returned.swap(0, Ordering::Acquire)
     }
 
+    fn kept_bytes(&self) -> usize { CHUNK_RECYCLER_CAP * self.chunk_size() }
+
     fn allocate(&mut self) -> Option<TxChunk> {
         // SAFETY: `self.recycler` is live while `self` exists.
         let recycler = unsafe { self.recycler.as_ref() };

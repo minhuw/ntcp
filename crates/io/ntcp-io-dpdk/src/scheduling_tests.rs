@@ -1566,10 +1566,13 @@ unsafe fn chunk_and_transmit_packet_ring_test(io: &mut Dpdk) {
         assert_eq!((c2.as_ptr(), src.cached_count(), chunk::chunk_refcnt(&c2)), (first_ptr, 0, 1));
         drop(c2);
 
+        let before = chunk::live_dpdk_chunks() - src.cached_count();
         let batch: Vec<_> = (0..chunk::CHUNK_RECYCLER_CAP + 4).map(|_| src.allocate().unwrap()).collect();
         assert_eq!(src.cached_count(), 0);
         drop(batch);
         assert_eq!(src.cached_count(), chunk::CHUNK_RECYCLER_CAP);
+        // So many octets of EAL's memory stay without a chunk in use, and the source says so.
+        assert_eq!((chunk::live_dpdk_chunks() - before) * src.chunk_size(), src.kept_bytes());
 
         let mut survivor = src.allocate().unwrap();
         survivor.append(&[0xab; 128]);

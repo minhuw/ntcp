@@ -523,8 +523,9 @@ impl Owner {
         Ok(routes)
     }
     /// Octets that the owner allocates for packets, however few its connections hold: `capacity` slots to send from
-    /// and as many to receive into, reassembly, and one buffer each for a whole datagram, an ICMP message and its
-    /// frame. Reassembly takes its memory only as fragments arrive.
+    /// and as many to receive into, reassembly, one buffer each for a whole datagram, an ICMP message and its frame,
+    /// and the empty chunks that it keeps for reuse. Reassembly takes its memory only as fragments arrive.
+    /// The source keeps chunks only after use.
     fn fixed_stores(&self, capacity: usize) -> Result<usize> {
         let (mut mtu, mut overhead, mut max_ip_packet) = (0, 0, 0);
         for i in 0..self.ports.len() {
@@ -537,8 +538,10 @@ impl Owner {
         let icmp = (datagram - crate::ip::header_len(self.local)).max(ntcp_icmp::ICMPV6_ERROR_LIMIT)
             + crate::ip::header_len(self.local) + mtu as usize;
         let packet = self.packet_capacity();
+        let kept = self.endpoint.tx_store().kept_bytes();
         capacity
             .checked_mul(packet + packet.max(completed))
+            .and_then(|slots| slots.checked_add(kept))
             .and_then(|slots| slots.checked_add(reassembly.buffered_bytes + completed + icmp + overhead + max_ip_packet.max(60)))
             .ok_or(EINVAL)
     }

@@ -557,6 +557,9 @@ impl<M: SlabMemory> TxChunkSource for TxChunkSlabSource<M> {
         self.returned.swap(0, Ordering::Acquire)
     }
 
+    /// The slab is the driver's, whether its places are empty or not.
+    fn kept_bytes(&self) -> usize { 0 }
+
     fn allocate(&mut self) -> Option<TxChunk> {
         self.slab.allocate_for(self.number)
     }

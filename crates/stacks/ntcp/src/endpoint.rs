@@ -845,26 +845,26 @@ pub struct EndpointConfig {
     ///   octets to send, and one received frame. That is 4,765 octets on DPDK at an MTU of 1,500. With the first
     ///   connection come 7,840 octets once.
     /// - ICMP messages that wait, and 1,536 octets for each of `max_connections`, for a packet that waits.
-    /// - What ntcp-native allocates for itself when a network is made: 12.6 MB for resends and small packets on the fast
-    ///   path, reassembly, and by default one MTU for each of `max_connections`. With 256 of them that is 13.1 MB. The
-    ///   last are places for packets that arrive while their connection's own last one waits for the device. An aggregate
-    ///   from LRO is longer than its place: it counts with its whole buffer, or is dropped if there is no room.
+    /// - What ntcp-native has for itself, from the start: 12.6 MB for resends and small packets on the fast path, up to 64
+    ///   empty chunks for reuse (4 MiB on DPDK, 1 MiB from the default heap source, none on iavf and mlx5), reassembly,
+    ///   and by default one MTU for each of `max_connections`. With 256 of them that is 17.3 MB on DPDK. The last are
+    ///   places for packets that arrive while their connection's own last one waits for the device. An aggregate from LRO
+    ///   is longer than its place: it counts with its whole buffer, or is dropped if there is no room.
     ///
     /// What doesn't count, and who controls it:
     /// - The driver's packet buffers, also those for its own copies of what is sent: the port's options,
     ///   `mbufs_per_queue` for DPDK, `rx_buffers_per_queue`, `tx_chunks_per_queue` and `tx_bounce_buffers_per_queue`
     ///   for iavf and mlx5, `frame_count` for AF_XDP. For af-packet and tun it is one burst at most.
-    /// - Chunks that the device still holds when their network is dropped. iavf and mlx5 free them at once. A DPDK port
-    ///   keeps them until it closes, at most 64 MiB for each queue of 1,024 descriptors.
+    /// - Outside a group, chunks that the device still holds when its network is dropped. iavf and mlx5 free them at
+    ///   once. A DPDK port keeps them until it closes, at most 64 MiB for each queue of 1,024 descriptors.
     /// - Frames that the program has borrowed with `try_read_frames`, until it drops them.
     /// - The program's own memory in `try_write_shared`.
-    /// - Up to 64 empty chunks that a network keeps for reuse, 4 MiB on DPDK.
     /// - What ntcp keeps of connections besides data, their records, tables and empty lists: 4.25 MB with 252
     ///   connections, measured.
     ///
     /// How to choose it: ntcp-native's `NetworkConfig::memory_for` gives the limit with which connections with full
     /// buffers of a given size are never held back. For 256 connections with 64 KiB each way on DPDK that is about
-    /// 203 MB, as each connection can keep three chunks and twice the sum is needed. With less nothing is lost:
+    /// 211 MB, as each connection can keep three chunks and twice the sum is needed. With less nothing is lost:
     /// writes wait until there is room, received frames without room are dropped and sent again by the peer, and new
     /// connections are refused. A network whose limit has no room for its own buffers and one connection isn't made.
     ///
@@ -16079,6 +16079,7 @@ mod deferred_timer_model_tests {
         impl ntcp_buffer::TxChunkSource for CountingSource {
             fn chunk_size(&self) -> usize { self.0 }
             fn take_returned(&mut self) -> usize { 0 }
+            fn kept_bytes(&self) -> usize { 0 }
             fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> {
                 self.1.fetch_add(1, Ordering::SeqCst);
                 ntcp_buffer::TxChunk::try_heap(self.0)

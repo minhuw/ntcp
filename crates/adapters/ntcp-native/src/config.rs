@@ -85,6 +85,9 @@ impl NetworkConfig {
     /// stores leave, can refuse the last connections of the others, or a member that takes the place of one that
     /// has gone, until those members are driven and give it back.
     pub fn buffer_budget(&self, connections: usize, io: &impl PacketIo) -> Option<usize> {
+        self.budget_with_stores(connections, io, self.fixed_stores(io)?)
+    }
+    pub(crate) fn budget_with_stores(&self, connections: usize, io: &impl PacketIo, stores: usize) -> Option<usize> {
         let reservations = self.tcp.max_connections.checked_add(1)?;
         let reserve = if connections == 0 {
             0
@@ -105,12 +108,16 @@ impl NetworkConfig {
                 self.gso(io),
             )?)?
             .checked_add(self.icmp_output().queue_bytes())?
-            .checked_add(self.fixed_stores(io)?)
+            .checked_add(stores)
     }
     /// Octets for data that a network on `io` has for itself, however few its connections hold: places for
-    /// packets that wait, buffers for the one packet it is working on, the fast path's own stores, and
-    /// reassembly. It takes them when it is made, but those for reassembly only as fragments arrive.
+    /// packets that wait, buffers for the one packet it is working on, the fast path's own stores, empty chunks
+    /// for reuse, and reassembly. The network counts them at startup, even though it allocates reassembly
+    /// buffers only as fragments arrive and keeps chunks only after use.
     pub(crate) fn fixed_stores(&self, io: &impl PacketIo) -> Option<usize> {
+        self.stores_with_chunks(io, io.tx_chunk_source().kept_bytes())
+    }
+    pub(crate) fn stores_with_chunks(&self, io: &impl PacketIo, kept: usize) -> Option<usize> {
         let waiting = match self.retained_receive_packets {
             Some(places) => places,
             None => self.tcp.max_connections.checked_add(1)?,
@@ -127,6 +134,7 @@ impl NetworkConfig {
             .checked_mul(datagram)?
             .checked_add(reassembly.buffered_bytes)?
             .checked_add(RECEIVE_BYTES + datagram + 2 * whole + icmp)?
+            .checked_add(kept)?
             .checked_add(fast_path)
     }
     /// The limit, `buffer_bytes` of [`Self::new`], with which `connections` connections can all have full
@@ -151,7 +159,7 @@ impl NetworkConfig {
     ///   `send` above 24 MiB and `receive` far less, they can bring pressure for that moment.
     /// - Chunks that the device keeps after the peer has acknowledged their data. The driver's options bound
     ///   them, on DPDK 64 MiB for the default 1,024 descriptors. A device that keeps so many can bring pressure
-    ///   if the limit is less than 360 MiB.
+    ///   if the limit is less than 352 MiB.
     ///
     /// A group needs this for each member, and room for its inboxes: see `SharedFlowLimits::buffer_memory`.
     ///
@@ -172,10 +180,12 @@ impl NetworkConfig {
             }
             let frame = io.rx_frame_truesize().unwrap_or(0) as usize;
             let icmp = config.icmp_output();
+            let source = io.tx_chunk_source();
+            let stores = config.stores_with_chunks(io, source.kept_bytes())?;
             config
                 .tcp
-                .full_buffers_charge(connections, send, receive, frame, io.tx_chunk_source())?
-                .checked_add(config.buffer_budget(connections, io)?)?
+                .full_buffers_charge(connections, send, receive, frame, source)?
+                .checked_add(config.budget_with_stores(connections, io, stores)?)?
                 .checked_add(icmp.messages.checked_mul(icmp.message_bytes)?)
         };
         // IPv4 can take the fast path, which has stores of its own; IPv6 has the smaller segments.

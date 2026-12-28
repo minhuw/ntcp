@@ -361,9 +361,14 @@ fn a_member_that_waits_hears_that_another_one_found_what_a_dropped_one_left() {
 /// The next member of a group of one has no more room than the device of the one before has left.
 #[test]
 fn the_next_sole_member_waits_for_the_chunks_of_the_one_before() {
+    for kept in [0, 64 * CHUNK] { sole_member_with_chunks(kept); }
+}
+
+fn sole_member_with_chunks(kept: usize) {
     let build = |flows| {
+        let pool = if kept == 0 { TestChunkPool::new(CHUNK, 4_096) } else { TestChunkPool::that_keeps_chunks(CHUNK, 4_096) };
         FastPathHarness::builder()
-            .connect(false).port(8_603).server_flows(Some(flows)).server_tso(Some(default_bulk_tso_caps(true))).server_chunks(CHUNK, 4_096)
+            .connect(false).port(8_603).server_flows(Some(flows)).server_tso(Some(default_bulk_tso_caps(true))).server_pool(pool)
             .build_with(|cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0), |_| {})
     };
     let stores = { let h = build(group(1, 1 << 30).unwrap()); h.server.config.fixed_stores(&h.server.io).unwrap() };
@@ -379,12 +384,13 @@ fn the_next_sole_member_waits_for_the_chunks_of_the_one_before() {
     let held = first.server_pool.as_ref().unwrap().live() * CHUNK;
     first.server_stats.fail_reclaim.set(true);
     drop(first);
-    assert!(held >= 60_000 && count() == held, "{held} held, {} counted", count());
+    // The group keeps the old source until the last chunk comes back. It can still have its empty chunks.
+    assert!(held >= 60_000 && count() == held + kept, "{held} held, {kept} kept, {} counted", count());
 
     let mut next = build(flows.clone());
-    assert_eq!(count(), held + next.server.buffer_share());
+    assert_eq!(count(), held + kept + next.server.buffer_share());
     let room = |h: &FastPathHarness| h.server.endpoint.buffer_room();
-    assert!(room(&next) <= high - stores - held);
+    assert!(room(&next) <= high - stores - held - kept);
     drop(chunks);
     // It asks once it is short.
     next.server.endpoint.set_embedding_charge(usize::MAX);

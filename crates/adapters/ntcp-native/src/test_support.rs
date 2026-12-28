@@ -427,6 +427,8 @@ pub(crate) struct TestChunkPool {
     pub(crate) allocs: AtomicUsize,
     pub(crate) refusals: AtomicUsize,
     returned: AtomicUsize,
+    /// What its sources say that they keep empty. The pool itself gives every chunk back at once.
+    kept: usize,
 }
 
 thread_local! {
@@ -443,7 +445,14 @@ impl TestChunkPool {
             allocs: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
             returned: AtomicUsize::new(0),
+            kept: 0,
         })
+    }
+    /// Counts as a DPDK port's or the heap's, which keep 64 chunks.
+    pub(crate) fn that_keeps_chunks(chunk_size: usize, limit: usize) -> Arc<Self> {
+        let mut pool = Self::new(chunk_size, limit);
+        Arc::get_mut(&mut pool).unwrap().kept = 64 * chunk_size;
+        pool
     }
     pub(crate) fn live(&self) -> usize { self.live.load(Ordering::Acquire) }
 
@@ -535,6 +544,7 @@ impl TxChunkSource for TestChunkSource {
     fn allocate(&mut self) -> Option<TxChunk> { self.0.try_alloc_chunk() }
     fn chunk_size(&self) -> usize { self.0.chunk_size }
     fn take_returned(&mut self) -> usize { self.0.returned.swap(0, Ordering::Acquire) }
+    fn kept_bytes(&self) -> usize { self.0.kept }
 }
 
 impl<P: PacketIo> Network<P> {
@@ -652,6 +662,8 @@ pub(crate) struct TestIo {
     pub(crate) max_packet_len: usize,
     pub(crate) in_place_max_inline: Option<usize>,
     pub(crate) chunk_pool: Option<Arc<TestChunkPool>>,
+    /// Chunks come from the heap, as with a backend that has none of its own.
+    pub(crate) heap_chunks: bool,
     pub(crate) reclaimable_chunks: Vec<TxChunk>,
     pub(crate) device_chunks: Vec<DeviceChunk>,
     /// How many of `device_chunks` lie before the last mark, and the packets since then.
@@ -685,6 +697,7 @@ impl TestIo {
             max_packet_len: 1514,
             in_place_max_inline: None,
             chunk_pool: None,
+            heap_chunks: false,
             reclaimable_chunks: Vec::new(),
             device_chunks: Vec::new(),
             marked: (0, 0),
@@ -781,6 +794,7 @@ impl PacketIo for TestIo {
     fn tx_completion(&self) -> TxCompletion { self.tx_completion }
     fn tcp_segmentation_capabilities(&self) -> Option<TcpSegmentationCapabilities> { self.tso }
     fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
+        if self.heap_chunks { return Box::new(ntcp_io::HeapChunkSource::default()); }
         let pool = self.chunk_pool.clone().unwrap_or_else(|| TestChunkPool::new(65_536, usize::MAX));
         Box::new(TestChunkSource(pool))
     }
@@ -1201,7 +1215,7 @@ pub(crate) struct HarnessBuilder {
     server_af_packet_sw: bool,
     client_af_packet_sw: bool,
     server_in_place: Option<usize>,
-    server_chunks: Option<(usize, usize)>,
+    server_chunks: Option<Arc<TestChunkPool>>,
     server_rx_truesize: Option<u32>,
     client_rx_truesize: Option<u32>,
     add_ipv4_nop_options: bool,
@@ -1275,7 +1289,8 @@ impl HarnessBuilder {
     pub(crate) fn server_af_packet_sw(mut self) -> Self { self.server_af_packet_sw = true; self }
     pub(crate) fn client_af_packet_sw(mut self) -> Self { self.client_af_packet_sw = true; self }
     pub(crate) fn server_in_place(mut self, max_inline: usize) -> Self { self.server_in_place = Some(max_inline); self }
-    pub(crate) fn server_chunks(mut self, sz: usize, lim: usize) -> Self { self.server_chunks = Some((sz, lim)); self }
+    pub(crate) fn server_chunks(self, sz: usize, lim: usize) -> Self { self.server_pool(TestChunkPool::new(sz, lim)) }
+    pub(crate) fn server_pool(mut self, pool: Arc<TestChunkPool>) -> Self { self.server_chunks = Some(pool); self }
     pub(crate) fn server_rx_truesize(mut self, ts: u32) -> Self { self.server_rx_truesize = Some(ts); self }
     pub(crate) fn client_rx_truesize(mut self, ts: u32) -> Self { self.client_rx_truesize = Some(ts); self }
     pub(crate) fn add_ipv4_nop_options(mut self, enabled: bool) -> Self { self.add_ipv4_nop_options = enabled; self }
@@ -1357,8 +1372,7 @@ impl HarnessBuilder {
             server_io.in_place_max_inline = Some(cap);
             server_io.verify_wire = true;
         }
-        let server_pool = self.server_chunks.map(|(csz, clim)| {
-            let p = TestChunkPool::new(csz, clim);
+        let server_pool = self.server_chunks.map(|p| {
             server_io.chunk_pool = Some(p.clone());
             server_io.verify_wire = true;
             client_io.chunk_pool = Some(TestChunkPool::new(65_536, 512));

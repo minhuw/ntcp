@@ -8,7 +8,7 @@ const FRAME: u32 = 2_368;
 
 fn port(chunk: usize) -> TestIo {
     let mut io = TestIo::new(&Queue::default(), &Queue::default(), TestIoStats::new());
-    (io.rx_frame_truesize, io.chunk_pool) = (Some(FRAME), Some(TestChunkPool::new(chunk, usize::MAX)));
+    (io.rx_frame_truesize, io.chunk_pool) = (Some(FRAME), Some(TestChunkPool::that_keeps_chunks(chunk, usize::MAX)));
     io
 }
 
@@ -28,7 +28,9 @@ fn stores(connections: usize) -> usize {
     let reassembly = 63 * 1_508 + 1_508 + 188 * ntcp_host_fragment_bytes();
     // One packet each: received, put together here and twice in the host, and an ICMP message with its frame.
     let single = 65_575 + 14 + 3 * 1_500 + (1_480 + 40 + 1_500) + 1_514;
-    ring + joined_writes + small_requests + waiting + reassembly + single
+    // Empty chunks of 64 KiB.
+    let kept = 64 * 65_536;
+    ring + joined_writes + small_requests + waiting + reassembly + single + kept
 }
 
 /// The list entry of a fragment, from the sum that the host charges for a datagram.
@@ -113,7 +115,7 @@ fn what_comes_on_top_for_a_moment_fits_below_the_thresholds() {
         let copies = send + (send + 65_536 + 64 * 1_024);
         assert!(limit / 2 - send + copies + in_advance(&config, &io) <= pressure, "{what}: {} of {pressure}", limit / 2 + copies - send);
         // One chunk for each descriptor of a DPDK queue.
-        assert_eq!(limit / 2 + DESCRIPTORS * 65_536 <= pressure, limit >= 360 << 20, "{what}: {limit}");
+        assert_eq!(limit / 2 + DESCRIPTORS * 65_536 <= pressure, limit >= 352 << 20, "{what}: {limit}");
     }
 }
 
@@ -153,7 +155,7 @@ fn full_buffers_of_every_connection_stay_below_the_low_threshold() {
             let mut h = FastPathHarness::builder()
                 .port(8_200 + 2 * i as u16 + j as u16)
                 .server_rx_truesize(FRAME)
-                .server_chunks(chunk, usize::MAX)
+                .server_pool(TestChunkPool::that_keeps_chunks(chunk, usize::MAX))
                 .connect(false)
                 .whole_limit()
                 .build_with(
@@ -220,7 +222,7 @@ fn full_buffers_of_every_member_stay_below_the_low_threshold_of_the_group() {
         let mut members: Vec<_> = (0..MEMBERS as u8).map(|k| {
             let mut h = FastPathHarness::builder()
                 .port(8_220 + i as u16).server_flows(Some(flows.clone())).server_member(k)
-                .server_rx_truesize(FRAME).server_chunks(CHUNK, usize::MAX).connect(false).whole_limit()
+                .server_rx_truesize(FRAME).server_pool(TestChunkPool::that_keeps_chunks(CHUNK, usize::MAX)).connect(false).whole_limit()
                 .build_with(|cfg| sizes(cfg, 65_536), |cfg| sizes(cfg, size));
             let pairs = connect_all(&mut h, connections);
             (h, pairs)
@@ -272,7 +274,7 @@ fn slow_connections_beside_fast_ones_stay_below_the_low_threshold() {
         .port(8_210)
         .burst(false)
         .server_rx_truesize(FRAME)
-        .server_chunks(CHUNK, usize::MAX)
+        .server_pool(TestChunkPool::that_keeps_chunks(CHUNK, usize::MAX))
         .connect(false)
         .whole_limit()
         .build_with(|cfg| sizes(cfg, 1 << 30), |cfg| sizes(cfg, limit));
