@@ -74,7 +74,9 @@ impl NetworkConfig {
     /// covering output reservations, per-connection open charges, first-segment reserves,
     /// and ICMP queue slots. When one of them has closed another can open, once the others have
     /// nothing unread or unacknowledged. A group needs the sum of what its members need, and there
-    /// the room that a member gives back is anybody's.
+    /// the room that a member gives back is anybody's. While a member holds room in advance
+    /// ([`crate::SharedFlowLimits::memory_batch_bytes`]), the last connections of the others can be
+    /// refused with that sum, until it is driven and gives that back.
     pub fn buffer_budget(&self, connections: usize, io: &impl PacketIo) -> Option<usize> {
         let reservations = self.tcp.max_connections.checked_add(1)?;
         let reserve = if connections == 0 {

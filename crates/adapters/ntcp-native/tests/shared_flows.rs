@@ -1585,6 +1585,25 @@ fn sharing(members: usize, high: usize, pressure: usize, batch: usize) -> Shared
 /// What a Network of this group holds and sets aside with `n` connections that have no data.
 fn at_rest(c: &NetworkConfig, n: usize) -> usize { c.buffer_budget(n, &BurstWire::new(Queue::default(), Queue::default(), 1500)).unwrap() }
 
+/// With the sum of what the members need each can open all of its connections: at once if nobody takes room in advance,
+/// and otherwise after the others were driven.
+#[test]
+fn the_sum_of_what_the_members_need_is_enough_for_a_group() {
+    const EACH: usize = 40;
+    for batch in [0, 1 << 20] {
+        let mut config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+        config.tcp.max_buffer_bytes = at_rest(&config, EACH);
+        let buffer_memory = summed_memory(2, &config.tcp);
+        let mut all = Sharers::new(2, SharedFlowLimits { memory_batch_bytes: batch, buffer_memory, ..flow_limits(2, 64) }, Dispatch::rss(2), config);
+        let open = |all: &mut Sharers, opened: &mut [usize; 2]| for k in 0..2 { while opened[k] < EACH && all.open_from(k).is_some() { opened[k] += 1; } };
+        let mut opened = [0; 2];
+        open(&mut all, &mut opened);
+        assert!(batch != 0 || opened == [EACH; 2], "{opened:?} opened at once");
+        for _ in 0..30 { all.step(); open(&mut all, &mut opened); }
+        assert_eq!(opened, [EACH; 2], "batch {batch}");
+    }
+}
+
 #[test]
 fn random_runs_of_members_that_share_a_small_limit() {
     const MEMBERS: usize = 4;

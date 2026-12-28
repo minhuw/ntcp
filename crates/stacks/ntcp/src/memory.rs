@@ -243,8 +243,10 @@ pub(crate) struct Budget {
     /// One of several owners in a group. What it holds, has promised and sets aside lies in
     /// its share, and to that it keeps as an owner without a group does to its limit.
     owns_share: bool,
-    /// Memory of this owner was freed and hasn't gone back to the group. Room that was only taken and
-    /// not used isn't news for those who wait.
+    /// Memory of this owner was freed and hasn't gone back to the group. Only such room is announced when it goes back.
+    /// If room was merely taken for a moment, an owner that was refused because of that isn't told: two that wait could
+    /// wake each other forever. It tries again when its own timer is due, 2 to 201 ms after each refusal, or before that
+    /// when anybody gives back memory that was freed.
     freed: bool,
     pressure_since: u64,
     pressures: u64,
