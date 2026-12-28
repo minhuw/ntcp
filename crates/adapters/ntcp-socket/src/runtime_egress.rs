@@ -300,9 +300,9 @@ impl Owner {
             return false;
         }
         let op = if let Op::Wait(op, _) = op { &**op } else { op };
-        // A read with something beside and `Stage` only look, and `Discard` has nothing to do with the connection.
-        // Their callers hold signals until the answer, and those of `splice` the turn with the private pipe.
-        if matches!(op, Op::Ready | Op::Stage(..) | Op::Discard(_)) || matches!(op, Op::ReadTo(.., beside) if !beside.is_empty()) { return false; }
+        // A read with something beside, `UrgentRemaining` and `Stage` only look. `Discard` only drains a pipe.
+        // Their callers hold signals until the answer, and for `Stage` and `Discard` also the private pipe.
+        if matches!(op, Op::Ready | Op::UrgentRemaining | Op::Stage(..) | Op::Discard(_)) || matches!(op, Op::ReadTo(.., beside) if !beside.is_empty()) { return false; }
         let held = |cid: ConnectionId| {
             self.endpoint.is_output_reserved(cid) || self.egress.as_ref().is_some_and(|e| e.retained_rx(cid))
         };

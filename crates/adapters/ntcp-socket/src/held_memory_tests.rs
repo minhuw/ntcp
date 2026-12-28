@@ -631,11 +631,17 @@ fn a_pipe_that_fills_up_meanwhile_is_waited_for_without_the_turn() {
     let caller = std::thread::spawn(move || (unsafe { splice_out(fd, pipe[1], 3000, 0) }, errno()));
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(!caller.is_finished() && turn_is_free(), "{} {}", caller.is_finished(), turn_is_free());
+    // The retry asks for the urgent mark with signals held. Reserve output before making room in the pipe.
+    reserve_output(&wire, fd, &mut h, b"more");
     let mut out = [0u8; 4096];
     assert_eq!(raw(unsafe { syscall(SYS_read, pipe[0], out.as_mut_ptr(), 4096) }), Ok(4096));
+    let mut ready = pollfd { fd: pipe[0], events: POLLIN, revents: 0 };
+    let delivered = raw(unsafe { syscall(SYS_poll, &mut ready, 1, 500) });
+    wire.state.lock().unwrap().block = false;
     assert_eq!(join(caller, "a caller whose pipe was full").0, 3000);
     assert_eq!(raw(unsafe { syscall(SYS_read, pipe[0], out.as_mut_ptr(), 4096) }), Ok(3000));
     assert!(out[..3000] == pattern(3000));
+    assert_eq!(delivered, Ok(1), "the retry waited for output before delivery");
 }
 
 /// Unread data fills the limit. `splice` asks for no memory, so it goes on: for a socket with a lot unread, and
