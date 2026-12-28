@@ -1348,6 +1348,8 @@ pub(crate) struct ConnectionCold {
     receive_min: usize,
     /// What a collapse may allocate if `receive_room` is a number. All of it is taken.
     pub(crate) collapse_room: usize,
+    /// The most octets that a read may copy out of a frame with the urgent mark in it. The endpoint takes them first.
+    pub(crate) urgent_copy: u32,
     receive_max: usize,
     rcvq_space: usize,
     rcvq_seq: u64,
@@ -2214,7 +2216,7 @@ impl Connection {
                 fast_path_full_until: 0,
                 send_wait_bytes: 0, send_wait_entries: None,
                 send_min: send_sizes.min, send_max: send_sizes.max,
-                receive_min: receive_sizes.min, collapse_room: 0, receive_max: receive_sizes.max,
+                receive_min: receive_sizes.min, collapse_room: 0, urgent_copy: u32::MAX, receive_max: receive_sizes.max,
                 rcvq_space: 0, rcvq_seq: 0,
                 frto: FrtoState::Inactive, congestion_undo: None, dsack_undo_disabled: false,
                 last_tlp_retrans: None,
@@ -4504,7 +4506,7 @@ impl Connection {
         }
         let (frames, count) = if self.terminal_readable_bytes() != 0 {
             let (frames, count, _storage) = if self.has_rcv_up {
-                self.read_frames_with_urgent_limit(out)
+                self.read_frames_with_urgent_limit(out)?
             } else {
                 self.receive.read_frames_with_storage(out)
             };
@@ -9931,8 +9933,18 @@ impl Connection {
         if take_frames != 0 {
             Some((take_frames, prev_bytes))
         } else {
-            Some((0, limit.min(readable)))
+            Some((0, limit.min(readable).min(self.cold.urgent_copy as usize)))
         }
+    }
+
+    /// How many octets a read of up to `max_frames` frames has to copy: the part before the urgent mark of a frame that
+    /// goes on behind it, because the queue keeps the frame.
+    #[inline]
+    pub(crate) fn urgent_copy_bytes(&self, max_frames: usize) -> usize {
+        if !self.has_rcv_up || max_frames == 0 { return 0; }
+        // Whole frames go first. Only a mark inside the very first frame needs a copy on this read.
+        let before = self.cold.rcv_up.unwrap_or(0).saturating_sub(self.received_read);
+        if before < self.receive.peek_frames_bytes(1) as u64 { before as usize } else { 0 }
     }
 
     #[cold]
@@ -9940,21 +9952,23 @@ impl Connection {
     fn read_frames_with_urgent_limit(
         &mut self,
         out: &mut [Option<crate::RxFrame>],
-    ) -> (usize, usize, usize) {
+    ) -> Result<(usize, usize, usize), Error> {
         let Some((take_frames, take_bytes)) = self.urgent_frames_plan(out.len()) else {
-            return self.receive.read_frames_with_storage(out);
+            return Ok(self.receive.read_frames_with_storage(out));
         };
         if take_bytes == 0 {
-            return (0, 0, self.receive.storage());
+            return Ok((0, 0, self.receive.storage()));
         }
         if take_frames != 0 {
-            return self.receive.read_frames_with_storage(&mut out[..take_frames]);
+            return Ok(self.receive.read_frames_with_storage(&mut out[..take_frames]));
         }
-        let mut buf = alloc::vec![0u8; take_bytes];
+        let mut buf = alloc::vec::Vec::new();
+        buf.try_reserve_exact(take_bytes).map_err(|_| Error::NoMemory)?;
+        buf.resize(take_bytes, 0);
         let (count, storage) = self.receive.read_with_storage(&mut buf);
         buf.truncate(count);
         out[0] = Some(crate::RxFrame::from_vec(buf));
-        (1, count, storage)
+        Ok((1, count, storage))
     }
 
     #[inline(always)]
@@ -10143,7 +10157,7 @@ impl Connection {
         if self.receive.readable() == 0 && !self.receive.eof() {
             return Err(Error::WouldBlock);
         }
-        Ok(self.consume_frames_stream(out))
+        self.consume_frames_stream(out)
     }
 
     #[inline(always)]
@@ -10153,7 +10167,7 @@ impl Connection {
         state: State,
         available: usize,
         reserved: bool,
-    ) -> (usize, usize, bool, bool, usize) {
+    ) -> Result<(usize, usize, bool, bool, usize), Error> {
         if self.read_cold_flags_word() != 0 {
             return self.consume_frames_stream_cold_with_wait(out, state, available, reserved);
         }
@@ -10164,7 +10178,7 @@ impl Connection {
         let waiting = !reserved && available <= count && state == State::Established && !eof;
         debug_assert_eq!(waiting, !reserved && self.would_wait_now());
         let update = count != 0 && !eof && self.read_window_update_non_eof();
-        (frames, count, waiting, update, storage)
+        Ok((frames, count, waiting, update, storage))
     }
 
     #[cold]
@@ -10175,17 +10189,17 @@ impl Connection {
         _state: State,
         _available: usize,
         reserved: bool,
-    ) -> (usize, usize, bool, bool, usize) {
-        let (frames, count, update, storage) = self.consume_frames_stream_cold(out);
+    ) -> Result<(usize, usize, bool, bool, usize), Error> {
+        let (frames, count, update, storage) = self.consume_frames_stream_cold(out)?;
         let waiting = !reserved && self.would_wait_now();
-        (frames, count, waiting, update, storage)
+        Ok((frames, count, waiting, update, storage))
     }
 
     #[inline(always)]
     pub(crate) fn consume_frames_stream(
         &mut self,
         out: &mut [Option<crate::RxFrame>],
-    ) -> (usize, usize, bool, usize) {
+    ) -> Result<(usize, usize, bool, usize), Error> {
         if self.read_cold_flags_word() != 0 {
             return self.consume_frames_stream_cold(out);
         }
@@ -10193,7 +10207,7 @@ impl Connection {
         self.receive_used -= count;
         self.received_read = self.received_read.saturating_add(count as u64);
         let update = count != 0 && self.read_window_update_active();
-        (frames, count, update, storage)
+        Ok((frames, count, update, storage))
     }
 
     #[cold]
@@ -10201,9 +10215,9 @@ impl Connection {
     fn consume_frames_stream_cold(
         &mut self,
         out: &mut [Option<crate::RxFrame>],
-    ) -> (usize, usize, bool, usize) {
+    ) -> Result<(usize, usize, bool, usize), Error> {
         let (frames, count, storage) = if self.has_rcv_up {
-            self.read_frames_with_urgent_limit(out)
+            self.read_frames_with_urgent_limit(out)?
         } else {
             self.receive.read_frames_with_storage(out)
         };
@@ -10224,7 +10238,7 @@ impl Connection {
             }
         }
         let update = count != 0 && self.read_window_update();
-        (frames, count, update, storage)
+        Ok((frames, count, update, storage))
     }
 
     pub(crate) fn read_window_update(&mut self) -> bool {

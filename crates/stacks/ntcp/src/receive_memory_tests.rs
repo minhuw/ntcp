@@ -740,3 +740,73 @@ fn a_member_marks_the_ends_of_records_as_if_it_was_alone() {
     }
     assert!(marked.is_sorted() && marked[0] < marked[1] && marked[3] == 499, "{marked:?}");
 }
+
+/// With the limit full, several short reads reach a mark inside a frame. They stop at the same octet as a single
+/// read with ample room. An allocation failure leaves the stream untouched and the charge balanced.
+#[test]
+fn a_read_up_to_an_urgent_mark_copies_only_what_it_has_room_for() {
+    const KEPT: usize = crate::memory::COLLAPSE_CHUNK_BYTES;
+    const BEHIND: usize = 7;
+    let cases = [1_000, 8_948, 58_400].into_iter().flat_map(|len| [(len, false), (len, true)]);
+    for ((len, closed), (full, stream)) in cases.flat_map(|c| [(c, (false, false)), (c, (false, true)), (c, (true, false)), (c, (true, true))]) {
+        let case = std::format!("frame {len}, closed {closed}, limit full {full}, stream {stream}");
+        let (mut a, mut b, client, server) = pair(131_072, true);
+        let peer = RawPeer::new(&mut a, client);
+        let data: Vec<u8> = (0..1 + len).map(|i| (i % 251) as u8).collect();
+        let arrive = |b: &mut Endpoint, at: usize, part: &[u8], flags: u8, urgent: usize, ack: u32| {
+            let sequence = peer.header.sequence.wrapping_add(at as u32);
+            let header = wire::Header { sequence, acknowledgment: ack, flags: wire::ACK | flags, urgent_pointer: urgent as u16, ..peer.header };
+            let mut bytes = std::vec![0; 60 + part.len()];
+            let n = wire::encode(peer.ip, header, &[], part, &mut bytes).unwrap(); bytes.truncate(n);
+            let meta = crate::RxPacketMetadata { tcp_segment_size: core::num::NonZeroU16::new(1460).filter(|_| part.len() > 1460), ..Default::default() };
+            b.input_frame(0, peer.ip, 0, Default::default(), device_frame(bytes), meta).unwrap();
+        };
+        // The first octet tells of the mark, which then lies in the long frame.
+        let ack = peer.header.acknowledgment;
+        arrive(&mut b, 0, &data[..1], wire::URG, 1 + len - BEHIND, ack);
+        arrive(&mut b, 1, &data[1..], if closed { wire::FIN } else { 0 }, 0, ack);
+        drain_endpoint(&mut b, 0);
+        if closed {
+            b.shutdown(server).unwrap();
+            drain_endpoint(&mut b, 0);
+            arrive(&mut b, 2 + len, &[], 0, 0, ack.wrapping_add(1));
+            assert_eq!(b.state(server), Ok(State::Closed), "{case}");
+        }
+        // Exercise the stream handle in a group and the direct call on an endpoint on its own.
+        let mut other = leave_room(&mut b, if full { 0 } else { len }, stream);
+        let read = |b: &mut Endpoint, out: &mut [Option<RxFrame>; 4]| {
+            let read = if stream { b.stream_io(server).unwrap().read_frames_with_state(out, None) } else { b.read_frames_with_state(server, out, None) };
+            match read.unwrap() { StreamReadFrames::Read { result, .. } => result.map(|(frames, bytes, _)| (frames, bytes)), _ => panic!("nothing to read") }
+        };
+        let (mut out, mut got, mut copies) = ([const { None }; 4], Vec::new(), 0);
+        let mut next = |b: &mut Endpoint, got: &mut Vec<u8>| {
+            let (counts, peak) = crate::allocation_tests::peak(|| read(b, &mut out));
+            let (frames, bytes) = counts.unwrap();
+            let before = got.len();
+            for frame in &mut out[..frames] { got.extend_from_slice(&frame.take().unwrap()); }
+            assert!(bytes > 0, "{case}: no progress");
+            assert_eq!(got.len() - before, bytes, "{case}");
+            b.assert_charge_balanced(0, false);
+            peak
+        };
+        assert_eq!((next(&mut b, &mut got), got.len()), (0, 1), "{case}: the first frame needs no copy");
+        let refused = crate::allocation_tests::fail_after(0, || read(&mut b, &mut [const { None }; 4]));
+        assert_eq!(refused, Err(EndpointError::Connection(Error::NoMemory)), "{case}");
+        b.assert_charge_balanced(0, false);
+        let before_mark = len - BEHIND;
+        // In some cases the others give their room back after the first copy.
+        let back = full && stream && !closed && before_mark > KEPT;
+        while b.urgent_remaining(server).unwrap() != 0 {
+            let short = full && (!back || copies == 0);
+            let peak = next(&mut b, &mut got);
+            assert!(peak <= if short { KEPT } else { len }, "{case}: {peak} octets allocated");
+            assert_eq!(b.urgent_remaining(server).unwrap() as usize, 1 + before_mark - got.len(), "{case}");
+            copies += 1;
+            if back { drop(other.take()); }
+        }
+        let expected = if back { 2 } else if full { before_mark.div_ceil(KEPT) } else { 1 };
+        assert_eq!((got.len(), copies), (1 + before_mark, expected), "{case}");
+        assert_eq!((next(&mut b, &mut got), got.len()), (0, 1 + len), "{case}: the rest needs no copy");
+        assert!(got == data, "{case}");
+    }
+}

@@ -230,7 +230,10 @@ impl StreamIo<'_> {
         timestamps: Option<&mut Option<RxReadTimestamps>>,
     ) -> Result<StreamReadFrames, EndpointError> {
         let index = self.id.slot;
-        self.endpoint.with_owner_turn_cold(self.id, |endpoint, finish| {
+        let endpoint = self.endpoint;
+        let bytes = endpoint.slots[index].as_ref().unwrap().connection.urgent_copy_bytes(out.len());
+        let copy = if bytes == 0 { None } else { Some(endpoint.take_urgent_copy(index, bytes)?) };
+        let read = endpoint.with_owner_turn_cold(self.id, |endpoint, finish| {
             let mut update = None;
             let read = endpoint.slots[index].as_mut().unwrap().read_frames_with_state(
                 endpoint.now, self.reserved, out, timestamps, &mut update,
@@ -244,7 +247,13 @@ impl StreamIo<'_> {
                 finish,
             );
             Ok(read)
-        })
+        });
+        // On success the caller now owns the copy. On failure no memory was retained.
+        if let Some(taken) = copy {
+            endpoint.settle(taken, 0, 0);
+            endpoint.return_unused_room();
+        }
+        read
     }
 
     pub fn read(self, out: &mut [u8]) -> Result<usize, EndpointError> {
@@ -1559,7 +1568,7 @@ impl Slot {
         let quiet_clock = self.prepare_read_open(now, reserved)?;
         let (frames, count, waiting, update, storage) = if admitted {
             self.connection
-                .consume_frames_stream_with_wait(out, state, available, reserved)
+                .consume_frames_stream_with_wait(out, state, available, reserved)?
         } else {
             let (frames, count, update, storage) = self.connection.read_frames_stream(out)?;
             let waiting = !reserved && self.connection.would_wait_now();
@@ -9190,18 +9199,23 @@ impl Endpoint {
         out: &mut [Option<RxFrame>],
         timestamps: Option<&mut Option<RxReadTimestamps>>,
     ) -> Result<StreamReadFrames, EndpointError> {
-        self.read_slot_with_state(
-            id,
-            StreamReadFrames::Empty,
-            #[inline(always)]
-            |slot, now, reserved, update| {
-                slot.read_frames_with_state(now, reserved, out, timestamps, update)
-            },
-            |read| (
-                matches!(read, StreamReadFrames::Connecting | StreamReadFrames::Empty),
-                matches!(read, StreamReadFrames::Read { result: Err(_), .. }),
-            ),
-        )
+        self.stream_io(id)?.read_frames_with_state(out, timestamps)
+    }
+
+    /// Pay for a copy ending at an urgent mark inside the first frame. If the entire prefix won't fit beside
+    /// the reserves, use the room for one collapse chunk. The two operations never run together.
+    #[cold]
+    #[inline(never)]
+    fn take_urgent_copy(&mut self, index: usize, bytes: usize) -> Result<Taken, EndpointError> {
+        self.want(bytes);
+        let taken = if bytes <= self.room(false) {
+            self.take(bytes)
+        } else {
+            self.take_first(bytes.min(crate::memory::COLLAPSE_CHUNK_BYTES))
+        }.ok_or(Error::NoMemory)?;
+        self.slots[index].as_mut().unwrap().connection.cold.urgent_copy =
+            u32::try_from(taken.0).expect("a frame is below 4 GiB");
+        Ok(taken)
     }
 
     #[inline]
