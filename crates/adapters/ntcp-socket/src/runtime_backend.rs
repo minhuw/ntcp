@@ -523,8 +523,8 @@ impl Owner {
         Ok(routes)
     }
     /// Octets that the owner allocates for packets, however few its connections hold: `capacity` slots to send from
-    /// and as many to receive into, reassembly, one buffer each for a whole datagram, an ICMP message and its frame,
-    /// a buffer for copies, the private pipe used by `splice` and the most the transmit source can keep for reuse.
+    /// and as many to receive into, fragments, three whole datagrams, an ICMP message and its frame, a buffer for
+    /// copies, the private pipe used by `splice` and the most the transmit source can keep for reuse.
     /// Reassembly takes memory only when fragments arrive. The source keeps chunks only after use.
     fn fixed_stores(&self, capacity: usize) -> Result<usize> {
         let (mut mtu, mut overhead, mut max_ip_packet) = (0, 0, 0);
@@ -533,16 +533,19 @@ impl Owner {
             (mtu, overhead, max_ip_packet) = (link.0.max(mtu), link.1.max(overhead), link.2.max(max_ip_packet));
         }
         let reassembly = reassembly(max_ip_packet);
+        // Host assembles a datagram in one buffer and hands it over in another. Both fit either family.
+        let whole = reassembly.datagram_capacity(false).max(reassembly.datagram_capacity(true)).unwrap_or(0);
         let completed = reassembly.datagram_capacity(self.local.is_ipv6()).unwrap_or(0).max(max_ip_packet);
         let datagram = if self.local.is_ipv4() { reassembly.ipv4_datagram } else { reassembly.ipv6_datagram };
         let icmp = (datagram - crate::ip::header_len(self.local)).max(ntcp_icmp::ICMPV6_ERROR_LIMIT)
             + crate::ip::header_len(self.local) + mtu as usize;
         let packet = self.packet_capacity();
         let kept = self.endpoint.tx_store().kept_bytes();
-        capacity
-            .checked_mul(packet + packet.max(completed))
+        packet.checked_add(packet.max(completed))
+            .and_then(|pair| capacity.checked_mul(pair))
             .and_then(|slots| slots.checked_add(kept))
-            .and_then(|slots| slots.checked_add(reassembly.buffered_bytes + completed + icmp + overhead + max_ip_packet.max(60) + COPY_BYTES + file_transfer::STAGING_BYTES))
+            .and_then(|bytes| bytes.checked_add(reassembly.buffered_bytes + 2 * whole + completed))
+            .and_then(|bytes| bytes.checked_add(icmp + overhead + max_ip_packet.max(60) + COPY_BYTES + file_transfer::STAGING_BYTES))
             .ok_or(EINVAL)
     }
     /// Refuses a limit that has no room for `stores`, `capacity` packets on their way out, the Fast Open key and one

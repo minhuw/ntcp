@@ -439,7 +439,8 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     let stores = owner.fixed_stores(4).unwrap();
     // The port has no chunks of its own, so 64 of 16 KiB from the heap are kept.
     let copies = owner.copy.len() + file_transfer::STAGING_BYTES;
-    assert_eq!(stores, slots + whole + reassembly(max_ip_packet).buffered_bytes + 64 * 16_384 + copies);
+    // Host keeps two datagrams in addition to the owner's, one to assemble and one to hand over.
+    assert_eq!(stores, slots + whole + 2 * 2034 + reassembly(max_ip_packet).buffered_bytes + 64 * 16_384 + copies);
 
     let tcp = &owner.defaults;
     let connection = tcp.connection_charge(0, 0).unwrap() + tcp.connection_reserve(0) + EndpointConfig::network_reserve();
@@ -467,7 +468,7 @@ fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
     let copies = COPY_BYTES + file_transfer::STAGING_BYTES;
     let mut largest = 0;
     for (local, prefix) in [(IpAddr::from([192, 0, 2, 1]), 24), ("2001:db8::1".parse().unwrap(), 64)] {
-        for (mtu, frame) in [(1500, 1514), (1500, 65_549), (65_535, 65_549)] {
+        for (mtu, frame) in [(1280, 1294), (1500, 1514), (1500, 65_549), (65_535, 65_549)] {
             let mut config = SocketConfig::new("external", local, 1 << 30);
             config.io.prefix = Some(prefix);
             let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, mtu);
@@ -475,6 +476,14 @@ fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
             let owner = Owner::external_backend(&config, crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) }).unwrap();
             let stores = owner.fixed_stores(config.io.egress_capacity).unwrap();
             assert!(owner.endpoint.buffer_bytes() > stores);
+            if frame == 1294 {
+                // On IPv4 only the owner's buffer shrinks. Host can assemble either family.
+                assert_eq!(owner.completed.capacity(), if local.is_ipv4() { 1280 } else { 1500 });
+                let slots = owner.egress.as_ref().unwrap().slot_bytes();
+                let icmp = owner.icmp_packet.capacity() + owner.icmp_wire.capacity();
+                assert_eq!(stores, slots + owner.completed.capacity() + 2 * 1500 + icmp
+                    + reassembly(1280).buffered_bytes + 64 * 16_384 + copies);
+            }
             if frame == 1514 { assert!((90_000..150_000).contains(&(stores - 64 * 16_384 - copies)), "{stores}"); }
             largest = largest.max(stores);
         }
@@ -482,7 +491,8 @@ fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
     let reason = SocketConfig::parse("io.interface=ntcp0\nio.address=10.73.0.2\n").unwrap_err().to_string();
     assert!(reason.contains("LOW = 9437184 + "), "{reason}");
     let packets = largest - 64 * 16_384 - copies;
-    assert!((4_750_000..4_850_000).contains(&packets), "{packets}");
+    let host = 2 * 65_535;
+    assert!((4_750_000 + host..4_850_000 + host).contains(&packets), "{packets}");
     // DPDK keeps 64 chunks of 64 KiB instead.
     assert!(packets + copies + 64 * 65_536 < 9_437_184, "{packets}");
 }
