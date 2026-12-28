@@ -1346,6 +1346,8 @@ pub(crate) struct ConnectionCold {
     send_min: usize,
     send_max: usize,
     receive_min: usize,
+    /// What a collapse may allocate if `receive_room` is a number. All of it is taken.
+    pub(crate) collapse_room: usize,
     receive_max: usize,
     rcvq_space: usize,
     rcvq_seq: u64,
@@ -2210,7 +2212,7 @@ impl Connection {
                 fast_path_full_until: 0,
                 send_wait_bytes: 0, send_wait_entries: None,
                 send_min: send_sizes.min, send_max: send_sizes.max,
-                receive_min: receive_sizes.min, receive_max: receive_sizes.max,
+                receive_min: receive_sizes.min, collapse_room: 0, receive_max: receive_sizes.max,
                 rcvq_space: 0, rcvq_seq: 0,
                 frto: FrtoState::Inactive, congestion_undo: None, dsack_undo_disabled: false,
                 last_tlp_retrans: None,
@@ -10671,9 +10673,11 @@ impl Connection {
         let limit = self.receive_limit();
         let (len, truesize) = self.rcv_scaling;
         let win = |space: usize| (space as u64 * u64::from(len) / u64::from(truesize)) as usize;
-        let mut collapsed = self.receive.collapse_ofo(limit, win);
+        // Without a number, at least as much as the queue holds is taken beside the segment.
+        let room = if self.receive_room == usize::MAX { self.receive.storage() } else { self.cold.collapse_room };
+        let mut collapsed = self.receive.collapse_ofo(limit, room, win);
         if self.receive.readable() != 0 {
-            collapsed += self.receive.collapse_inorder(win);
+            collapsed += self.receive.collapse_inorder(room, win);
         }
         self.cold.receive_events.rcv_collapsed += u64::from(collapsed);
         if self.receive.rmem() <= self.receive_limit() {
@@ -10687,8 +10691,8 @@ impl Connection {
         false
     }
 
-    pub(crate) fn collapse_device_frames(&mut self) -> u32 {
-        self.receive.collapse_device()
+    pub(crate) fn collapse_device_frames(&mut self, room: usize) -> u32 {
+        self.receive.collapse_device(room)
     }
 
     #[cfg(debug_assertions)]

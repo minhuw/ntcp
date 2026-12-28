@@ -405,3 +405,109 @@ fn a_first_segment_without_room_below_the_limit_is_refused() {
     peer.send(&mut b, 0, 1460, 1460, false);
     assert_eq!((b.readable_bytes(server), b.buffer_room()), (Ok(1460), 0));
 }
+
+/// A device's frame. Its memory is the allocator's, so that a test sees it go.
+fn device_frame(bytes: Vec<u8>) -> RxFrame {
+    static DEVICE: ntcp_buffer::RxFrameVtable = ntcp_buffer::RxFrameVtable { release };
+    // SAFETY: the context is the Box that `device_frame` gave up.
+    unsafe fn release(context: *mut (), _: usize) { drop(unsafe { std::boxed::Box::from_raw(context.cast::<Vec<u8>>()) }) }
+    let (data, len, capacity) = (bytes.as_ptr(), bytes.len(), bytes.capacity());
+    let context = std::boxed::Box::into_raw(std::boxed::Box::new(bytes)).cast();
+    // SAFETY: the bytes stay where they are until `release`.
+    unsafe { RxFrame::from_raw_parts(core::ptr::NonNull::new(data.cast_mut()).unwrap(), len as u32, capacity as u32, &DEVICE, context, 0) }
+}
+
+/// What a collapse changes is settled although it frees no device frame: it packs only what lies behind one that is
+/// larger than its room, or the heap refuses in the middle of one.
+#[test]
+fn a_collapse_that_frees_no_device_frame_settles_its_charge() {
+    const LARGE: usize = 8_948;
+    const ROOM: usize = 5_000;
+    for refused in [false, true] {
+        let (mut a, mut b, client, server) = pair(131_072, true);
+        let peer = RawPeer::new(&mut a, client);
+        let mut end = 0;
+        let mut arrive = |b: &mut Endpoint, len: usize, spare: usize, device: bool| {
+            let header = wire::Header { sequence: peer.header.sequence.wrapping_add(end as u32), ..peer.header };
+            let payload: Vec<u8> = (end..end + len).map(|i| (i % 251) as u8).collect();
+            let mut bytes = Vec::with_capacity(60 + len + spare); bytes.resize(60 + len, 0);
+            let n = wire::encode(peer.ip, header, &[], &payload, &mut bytes).unwrap(); bytes.truncate(n);
+            let frame = if device { device_frame(bytes) } else { RxFrame::from_vec(bytes) };
+            b.input_frame(0, peer.ip, 0, Default::default(), frame, Default::default()).unwrap();
+            end += len;
+        };
+        arrive(&mut b, LARGE, 0, true);
+        for _ in 0..5 { arrive(&mut b, 1_000, 3_000, false); }
+        drain_endpoint(&mut b, 0);
+        b.assert_charge_balanced(0, false);
+        b.config.max_buffer_bytes = b.buffer_bytes() + if refused { 1 << 20 } else { ROOM };
+        let receive = |b: &Endpoint| { let c = &b.slot(server).unwrap().connection; (c.receive_queue().storage(), c.receive_forward()) };
+        let ((held, credit), before) = (receive(&b), b.buffer_bytes());
+        let freed = if refused { crate::allocation_tests::fail_after(1, || b.collapse_device_frames(1)) } else { b.collapse_device_frames(1) };
+        assert_eq!(freed, 0);
+        let ((left, kept), after) = (receive(&b), b.buffer_bytes());
+        // One chunk of 4,096 octets came, and what is copied to it is still in the frame as well. Or two came, and the
+        // five frames went.
+        if refused { assert!(left > held && left <= held + 4_096 + 64, "{held} to {left}"); } else { assert!(left + 5 * 3_000 <= held, "{held} to {left}"); }
+        assert_eq!((after, kept), if refused { (before - credit + left - held, 0) } else { (before - credit - (held - left) + 4_096, 4_096) });
+        b.assert_charge_balanced(0, false);
+        let (mut got, mut out) = (Vec::new(), std::vec![0; 1 << 16]);
+        while let Ok(n @ 1..) = b.read(server, &mut out) { got.extend_from_slice(&out[..n]); }
+        assert!(got.len() == end && got.iter().enumerate().all(|(i, &x)| x == (i % 251) as u8), "{} of {end} octets", got.len());
+    }
+}
+
+/// A frame goes only once all of it is copied, and a merged run is as long as many chunks. Both ways into a
+/// collapse, in order and behind a hole, with room for none of the run's chunks, for some, and for all.
+#[test]
+fn a_collapse_allocates_nothing_beyond_the_limit() {
+    const RUN: usize = 40 * 1460;
+    const SMALL: usize = 18;
+    let cases = [0, 1460].into_iter().flat_map(|hole| [false, true].map(|device_run| (hole, device_run)));
+    for ((hole, device_run), by_segment) in cases.flat_map(|c| [(c, false), (c, true)]) {
+        for room in [0, 10_000, 30_000, 2 * RUN] {
+            let case = std::format!("hole {hole}, device run {device_run}, by a segment {by_segment}, room {room}");
+            let (mut a, mut b, client, server) = pair(131_072, true);
+            let peer = RawPeer::new(&mut a, client);
+            let packet = |at: usize, len: usize, capacity: usize| {
+                let header = wire::Header { sequence: peer.header.sequence.wrapping_add(at as u32), ..peer.header };
+                let payload: Vec<u8> = (at..at + len).map(|i| (i % 251) as u8).collect();
+                let mut bytes = Vec::with_capacity(capacity.max(60 + len)); bytes.resize(60 + len, 0);
+                let n = wire::encode(peer.ip, header, &[], &payload, &mut bytes).unwrap(); bytes.truncate(n);
+                bytes
+            };
+            let small = |b: &mut Endpoint, at| {
+                let frame = device_frame(packet(at, SMALL, 2304));
+                crate::allocation_tests::peak(|| b.input_frame(0, peer.ip, 0, Default::default(), frame, Default::default()).unwrap()).1
+            };
+            small(&mut b, hole);
+            let meta = crate::RxPacketMetadata { tcp_segment_size: core::num::NonZeroU16::new(1460), ..Default::default() };
+            let run = packet(hole + SMALL, RUN, 0);
+            if device_run { b.input_frame(0, peer.ip, 0, Default::default(), device_frame(run), meta).unwrap(); }
+            else { b.input_with_metadata(0, peer.ip, 0, Default::default(), &run, meta).unwrap(); }
+            let mut end = hole + SMALL + RUN;
+            while by_segment && b.slot(server).unwrap().connection.receive_queue_within_limit() { small(&mut b, end); end += SMALL; }
+            drain_endpoint(&mut b, 0);
+            b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes() + room;
+            let (left, held) = (b.config.max_buffer_bytes - b.buffer_bytes(), rmem(&b, server));
+            let peak = if by_segment {
+                let peak = small(&mut b, end);
+                assert!(counters(&b).rcv_collapsed > 1, "{case}: {:?}", counters(&b));
+                peak
+            } else {
+                let (freed, peak) = crate::allocation_tests::peak(|| b.collapse_device_frames(usize::MAX));
+                assert_eq!(freed, 1 + usize::from(device_run && room > RUN), "{case}");
+                peak
+            };
+            assert!(peak <= left, "{case}: {peak} octets allocated with {left} left below the limit");
+            assert!(rmem(&b, server) < held, "{case}: {held} before, {} after", rmem(&b, server));
+            b.assert_charge_balanced(0, false);
+            b.config.max_buffer_bytes = 1 << 24;
+            if hole != 0 { b.input(0, peer.ip, &packet(0, hole, 0)).unwrap(); }
+            let (mut got, mut out) = (Vec::new(), std::vec![0; 1 << 17]);
+            while let Ok(n @ 1..) = b.read(server, &mut out) { got.extend_from_slice(&out[..n]); }
+            assert!(got.len() >= if by_segment && hole != 0 { hole } else { end }, "{case}: {} octets read", got.len());
+            assert!(got.iter().enumerate().all(|(i, &x)| x == (i % 251) as u8), "{case}");
+        }
+    }
+}

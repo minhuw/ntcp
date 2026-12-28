@@ -6300,15 +6300,12 @@ impl Endpoint {
         {
             next = self.occupied.next_of(index);
             if self.slots[index].is_none() { continue; }
-            // A copy is made before what it's made of goes. The reserve has one chunk for that.
+            // A copy is made before what it's made of goes. With no other room there is the reserve's one chunk.
+            let room = self.room(true);
             let taken = self.take_rest(true);
             let slot = self.slots[index].as_mut().unwrap();
-            let released = slot.connection.collapse_device_frames();
-            let (old, new) = match released {
-                0 => (0, 0),
-                _ => slot.connection.settle_receive_charge().unwrap_or_default(),
-            };
-            freed += released as usize;
+            freed += slot.connection.collapse_device_frames(room) as usize;
+            let (old, new) = slot.connection.settle_receive_charge().unwrap_or_default();
             self.settle(taken, old, new);
         }
         freed
@@ -7050,7 +7047,7 @@ impl Endpoint {
                 taken = Taken(frame_charge as usize);
                 (usize::MAX, true)
             } else {
-                let (room, low) = Self::receive_budget_slow(
+                let (mut room, low) = Self::receive_budget_slow(
                     &self.budget, &self.config, &slot.connection, pressure, frame_size, table,
                 );
                 let refused = !Connection::receive_frame_fits(room, frame_size);
@@ -7059,6 +7056,9 @@ impl Endpoint {
                 taken = self.take_rest(true);
                 let connection = &mut self.slots[index].as_mut().unwrap().connection;
                 connection.receive_first_fits = !refused || connection.first_segment_fits(limit, segment.payload.len());
+                connection.cold.collapse_room = limit;
+                // Without a number as much is taken as above.
+                if (limit as u64) < frame_charge { room = room.min(limit.saturating_add(connection.receive_forward())); }
                 (room, low)
             };
             let connection = &mut self.slots[index].as_mut().unwrap().connection;

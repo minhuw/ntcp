@@ -7,12 +7,15 @@ std::thread_local! {
     static FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
     // Net bytes allocated on this thread while `counting` runs.
     pub(super) static COUNTING: Cell<Option<isize>> = const { Cell::new(None) };
+    // The highest that total has been.
+    pub(super) static PEAK: Cell<isize> = const { Cell::new(0) };
 }
 
 fn count(bytes: isize) {
     let _ = COUNTING.try_with(|live| {
         if let Some(total) = live.get() {
             live.set(Some(total + bytes));
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(total + bytes)));
         }
     });
 }
@@ -63,7 +66,9 @@ unsafe impl GlobalAlloc for Allocator {
         }
         let pointer = unsafe { System.realloc(ptr, layout, size) };
         if !pointer.is_null() {
-            count(size as isize - layout.size() as isize);
+            // The old block may be there until the new one is filled.
+            count(size as isize);
+            count(-(layout.size() as isize));
         }
         pointer
     }

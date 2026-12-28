@@ -105,11 +105,6 @@ impl FrameQueue {
     fn front_mut(&mut self) -> Option<&mut RxFrame> { self.first.as_mut().or_else(|| self.rest.front_mut()) }
     fn iter(&self) -> impl DoubleEndedIterator<Item = &RxFrame> { self.first.iter().chain(self.rest.iter()) }
     fn into_iter(self) -> impl Iterator<Item = RxFrame> { self.first.into_iter().chain(self.rest) }
-    fn drain(&mut self, range: core::ops::RangeFrom<usize>) -> impl Iterator<Item = RxFrame> + '_ {
-        let start = range.start.saturating_sub(usize::from(self.first.is_some()));
-        let front = (range.start == 0).then(|| self.first.take()).flatten();
-        front.into_iter().chain(self.rest.drain(start..))
-    }
 }
 
 // Hot in-order fields contiguous; OOO maps and SACK history cold.
@@ -1070,45 +1065,64 @@ impl RxQueue {
 }
 
 const COLLAPSE_CHUNK: usize = 4096;
-type Collapsed = alloc::vec::Vec<(u64, RxFrame, bool)>;
+/// Copies frames one after the other into chunks. A frame goes once all of it is copied, so `room` is what may be
+/// allocated beside the queue. A frame that needs more stays as it is, and what is held never grows.
+struct Collapse {
+    room: usize,
+    left: usize,
+    chunk: Option<(u64, alloc::vec::Vec<u8>, bool)>,
+    freed: u32,
+    device_freed: u32,
+}
 
-fn collapse_frames(sources: Collapsed) -> Result<(Collapsed, u32), Collapsed> {
-    let mut left: usize = sources.iter().map(|(_, f, _)| f.len()).sum();
-    let mut out = Collapsed::new();
-    if out.try_reserve_exact(left.div_ceil(COLLAPSE_CHUNK) + sources.len()).is_err() { return Err(sources); }
-    let (mut freed, mut chunk): (u32, Option<(u64, alloc::vec::Vec<u8>, bool)>) = (0, None);
-    let mut sources = sources.into_iter();
-    while let Some((mut start, mut frame, push)) = sources.next() {
+impl Collapse {
+    fn new(room: usize) -> Self { Self { room, left: 0, chunk: None, freed: 0, device_freed: 0 } }
+
+    /// Looks how many of `frames` the room is enough for, each paid by those that went before it.
+    fn plan<'a>(&mut self, frames: impl Iterator<Item = &'a RxFrame>) {
+        let mut room = self.room;
+        for frame in frames {
+            if frame.len() > room { break; }
+            self.left += frame.len();
+            room = room.saturating_add(frame.truesize() - frame.len());
+        }
+    }
+
+    /// `put` gets each full chunk, and the frame if it stays. The queue has `places` entries free: if the frame
+    /// would need more of them, it goes into one chunk of its own length.
+    fn add(&mut self, mut at: u64, mut frame: RxFrame, push: bool, places: usize, put: &mut impl FnMut(u64, RxFrame, bool)) {
+        let open = self.chunk.as_ref().map_or(0, |(_, b, _)| b.capacity() - b.len());
+        let rest = frame.len().saturating_sub(open);
+        let chunks = rest.div_ceil(COLLAPSE_CHUNK) + usize::from(self.chunk.is_some());
+        let size = if chunks <= places { COLLAPSE_CHUNK } else { rest };
         while !frame.is_empty() {
-            if chunk.as_ref().is_none_or(|(_, b, _)| b.len() == COLLAPSE_CHUNK) {
-                if let Some((at, b, p)) = chunk.take() { out.push((at, RxFrame::from_vec(b), p)); }
+            if self.chunk.as_ref().is_none_or(|(_, b, _)| b.len() == b.capacity()) {
+                self.finish(put);
                 let mut bytes = alloc::vec::Vec::new();
-                if bytes.try_reserve_exact(COLLAPSE_CHUNK.min(left)).is_err() {
-                    out.push((start, frame, push));
-                    out.extend(sources);
-                    return Ok((out, freed));
+                if self.left == 0 { return put(at, frame, push); }
+                if bytes.try_reserve_exact(size.min(self.left).min(self.room)).is_err() {
+                    (self.left, self.room) = (0, 0);
+                    return put(at, frame, push);
                 }
-                chunk = Some((start, bytes, false));
+                self.room -= bytes.capacity();
+                self.chunk = Some((at, bytes, false));
             }
-            let (_, bytes, marked) = chunk.as_mut().unwrap();
+            let (_, bytes, marked) = self.chunk.as_mut().unwrap();
             let take = frame.len().min(bytes.capacity() - bytes.len());
             bytes.extend_from_slice(&frame[..take]);
             *marked |= push;
             frame.advance(take);
-            left -= take;
-            start += take as u64;
+            self.left -= take;
+            at += take as u64;
         }
-        freed += 1;
+        self.room = self.room.saturating_add(frame.truesize());
+        self.freed += 1;
+        self.device_freed += u32::from(!frame.is_heap());
     }
-    if let Some((at, b, p)) = chunk { out.push((at, RxFrame::from_vec(b), p)); }
-    Ok((out, freed))
-}
 
-fn run_collapse(sources: Collapsed) -> (Collapsed, u32, usize) {
-    let dev_before = sources.iter().filter(|(_, f, _)| !f.is_heap()).count();
-    let (frames, freed) = collapse_frames(sources).unwrap_or_else(|kept| (kept, 0));
-    let dev_freed = dev_before - frames.iter().filter(|(_, f, _)| !f.is_heap()).count();
-    (frames, freed, dev_freed)
+    fn finish(&mut self, put: &mut impl FnMut(u64, RxFrame, bool)) {
+        if let Some((at, bytes, push)) = self.chunk.take() { put(at, RxFrame::from_vec(bytes), push); }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1126,9 +1140,9 @@ impl RxQueue {
     fn assert_lend_untaken(&self) { assert!(matches!(self.lend, Lend::None | Lend::Available(_))); }
     fn bloated(frame: &RxFrame, win: &impl Fn(usize) -> usize) -> bool { win(frame.truesize() + RX_ENTRY_TRUESIZE) > frame.len() }
 
-    pub(crate) fn collapse_ofo(&mut self, limit: usize, win: impl Fn(usize) -> usize) -> u32 {
+    pub(crate) fn collapse_ofo(&mut self, limit: usize, room: usize, win: impl Fn(usize) -> usize) -> u32 {
         self.assert_lend_untaken();
-        let (mut collapsed, mut sum_tiny, mut at) = (0, 0, 0);
+        let (mut collapse, mut sum_tiny, mut at) = (Collapse::new(room), 0, 0);
         while let Some((&start, &end)) = self.runs.range(at..).next() {
             at = end;
             let mut entries = self.ofo.range(start..end);
@@ -1139,68 +1153,73 @@ impl RxQueue {
                 continue;
             }
             let Some((&from, _)) = self.ofo.range(start..end).find(|(_, s)| Self::bloated(&s.frame, &win)) else { continue };
-            let Some((freed, _)) = self.collapse_ofo_range(from, end) else { break };
-            collapsed += freed;
+            self.collapse_ofo_range(from, end, &mut collapse);
         }
-        collapsed
+        collapse.freed
     }
 
-    fn collapse_ofo_range(&mut self, from: u64, end: u64) -> Option<(u32, usize)> {
-        let mut sources = Collapsed::new();
-        sources.try_reserve_exact(self.ofo.range(from..end).count()).ok()?;
-        while let Some(entry) = self.ofo.range(from..end).next().map(|(&k, _)| k) {
-            let seg = self.ofo.remove(&entry).unwrap();
+    fn collapse_ofo_range(&mut self, mut from: u64, end: u64, collapse: &mut Collapse) {
+        // As many entries as `map_bytes` counts the same nodes for.
+        let most = self.ofo.len() / 5 * 5 + 4;
+        while let Some((&at, _)) = self.ofo.range(from..end).next() {
+            if collapse.left == 0 { collapse.plan(self.ofo.range(at..end).map(|(_, s)| &s.frame)); }
+            let seg = self.ofo.remove(&at).unwrap();
             self.frames -= seg.frame.truesize();
             self.entries -= 1;
-            sources.push((entry, seg.frame, seg.push));
+            from = at + seg.frame.len() as u64;
+            let places = most - self.ofo.len();
+            collapse.add(at, seg.frame, seg.push, places, &mut |at, frame, push| self.put_ofo(at, frame, push));
         }
-        let (frames, freed, dev_freed) = run_collapse(sources);
-        for (start, frame, push) in frames {
-            self.hold(&frame);
-            self.rooted = true;
-            self.ofo.insert(start, OfoSeg { frame, push });
-        }
-        Some((freed, dev_freed))
+        collapse.finish(&mut |at, frame, push| self.put_ofo(at, frame, push));
     }
 
-    fn collapse_inorder_from(&mut self, first: usize) -> Option<(u32, usize)> {
-        let bytes: usize = self.inorder.iter().skip(first).map(|f| f.len()).sum();
-        let count = self.inorder.len() - first;
-        let mut sources = Collapsed::new();
-        sources.try_reserve_exact(count).ok()?;
-        self.inorder.try_reserve(bytes.div_ceil(COLLAPSE_CHUNK) + count).ok()?;
-        let mut at = self.read + self.inorder.iter().take(first).map(|f| f.len() as u64).sum::<u64>();
-        for frame in self.inorder.drain(first..) {
+    fn put_ofo(&mut self, at: u64, frame: RxFrame, push: bool) {
+        self.hold(&frame);
+        self.rooted = true;
+        self.ofo.insert(at, OfoSeg { frame, push });
+    }
+
+    // Turns the queue round once. The first frame gets the place in front, so the others have enough with theirs.
+    fn collapse_inorder_from(&mut self, first: usize, collapse: &mut Collapse) {
+        let (count, mut front) = (self.inorder.len(), None);
+        for i in 0..count {
+            if i >= first && collapse.left == 0 { collapse.plan(self.inorder.iter().take(count - i)); }
+            let frame = self.inorder.pop_front().unwrap();
             self.frames -= frame.truesize();
             self.entries -= 1;
-            let len = frame.len() as u64;
-            sources.push((at, frame, false));
-            at += len;
+            if i < first { self.put_inorder(&mut front, frame); continue; }
+            let places = self.inorder.capacity() - self.inorder.rest.len() + usize::from(front.is_none());
+            collapse.add(0, frame, false, places, &mut |_, frame, _| self.put_inorder(&mut front, frame));
         }
-        let (frames, freed, dev_freed) = run_collapse(sources);
-        for (_, frame, _) in frames { self.hold(&frame); self.inorder.push_back(frame); }
-        Some((freed, dev_freed))
+        collapse.finish(&mut |_, frame, _| self.put_inorder(&mut front, frame));
+        self.inorder.first = front;
     }
 
-    pub(crate) fn collapse_inorder(&mut self, win: impl Fn(usize) -> usize) -> u32 {
+    fn put_inorder(&mut self, front: &mut Option<RxFrame>, frame: RxFrame) {
+        self.hold(&frame);
+        if front.is_none() { *front = Some(frame); } else { self.inorder.push_back(frame); }
+    }
+
+    pub(crate) fn collapse_inorder(&mut self, room: usize, win: impl Fn(usize) -> usize) -> u32 {
         self.assert_lend_untaken();
+        let mut collapse = Collapse::new(room);
         let first = self.inorder.iter().position(|f| Self::bloated(f, &win));
-        first.and_then(|i| self.collapse_inorder_from(i)).map_or(0, |(freed, _)| freed)
+        if let Some(first) = first { self.collapse_inorder_from(first, &mut collapse); }
+        collapse.freed
     }
 
-    pub(crate) fn collapse_device(&mut self) -> u32 {
+    pub(crate) fn collapse_device(&mut self, room: usize) -> u32 {
         self.assert_lend_untaken();
-        let mut freed = 0;
+        let mut collapse = Collapse::new(room);
         let first = self.inorder.iter().position(|f| !f.is_heap());
-        if let Some(first) = first && let Some((_, d)) = self.collapse_inorder_from(first) { freed += d; }
+        if let Some(first) = first { self.collapse_inorder_from(first, &mut collapse); }
         let mut at = 0;
         while let Some((&start, &end)) = self.runs.range(at..).next() {
             at = end;
             let Some(from) = self.ofo.range(start..end).find(|(_, s)| !s.frame.is_heap()).map(|(&k, _)| k) else { continue };
-            let Some((_, d)) = self.collapse_ofo_range(from, end) else { break };
-            freed += d;
+            self.collapse_ofo_range(from, end, &mut collapse);
         }
-        freed as u32
+        collapse.device_freed
     }
 
     //= https://www.rfc-editor.org/rfc/rfc2018#section-8
@@ -1359,7 +1378,7 @@ impl RxQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::allocation_tests::{counting, fail_after};
+    use crate::allocation_tests::{counting, fail_after, peak};
     use alloc::vec::Vec;
 
     fn heap_frame(bytes: &[u8], spare: usize) -> RxFrame {
@@ -1403,20 +1422,67 @@ mod tests {
         let mut next = |b: usize| { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s as usize % b };
         for round in 0..200 {
             let largest = [100, 1_448, 4_096, 9_000][round % 4];
-            let (mut sources, mut bytes) = (Collapsed::new(), Vec::new());
+            let (mut sources, mut bytes) = (Vec::new(), Vec::new());
             for _ in 0..1 + next(40) {
                 let part: Vec<u8> = (0..1 + next(largest)).map(|_| next(256) as u8).collect();
                 sources.push((7 + bytes.len() as u64, heap_frame(&part, next(200)), false));
                 bytes.extend(part);
             }
             let count = sources.len() as u32;
-            let (chunks, freed) = collapse_frames(sources).unwrap();
-            assert_eq!((chunks.len(), freed), (bytes.len().div_ceil(COLLAPSE_CHUNK), count));
+            let (mut chunks, mut collapse) = (Vec::new(), Collapse::new(usize::MAX));
+            collapse.plan(sources.iter().map(|(_, frame, _)| frame));
+            let mut put = |at, frame, push| chunks.push((at, frame, push));
+            for (at, frame, push) in sources { collapse.add(at, frame, push, usize::MAX, &mut put); }
+            collapse.finish(&mut put);
+            assert_eq!((chunks.len(), collapse.freed), (bytes.len().div_ceil(COLLAPSE_CHUNK), count));
             for (i, ((at, frame, _), expected)) in chunks.iter().zip(bytes.chunks(COLLAPSE_CHUNK)).enumerate() {
                 assert_eq!((*at, frame.truesize()), (7 + (i * COLLAPSE_CHUNK) as u64, expected.len()));
                 assert!(frame[..] == *expected);
             }
         }
+    }
+
+    /// Whatever the frames and the room: the allocator never has more than `room` beside what was held, less is
+    /// held afterwards, not a byte is lost, and with one chunk's room every small frame gets packed.
+    #[test]
+    fn a_collapse_keeps_to_its_room() {
+        let mut s = 0x51ed_270b_u32;
+        let mut next = |b: usize| { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s as usize % b };
+        let (mut refused, mut split) = (0, 0);
+        for round in 0..2_000 {
+            let largest = [100, 1_448, 4_096, 9_000, 60_000][round % 5];
+            let (hole, mut q, mut bytes) = (next(2), RxQueue::new(Seq(0)), Vec::new());
+            for _ in 0..1 + next(24) {
+                let size = if next(3) == 0 { largest } else { largest.min(1_448) };
+                let part: Vec<u8> = (0..1 + next(size)).map(|_| next(256) as u8).collect();
+                let at = Seq((hole + bytes.len()) as u32);
+                assert!(!ins(&mut q, at, RxPayload::Owned(heap_frame(&part, next(2_000))), false, Seq(1 << 30)).refused);
+                bytes.extend(part);
+            }
+            let mut out = alloc::vec![0; bytes.len() + 1];
+            let read = if hole == 0 { q.read(&mut out[..next(bytes.len())]) } else { 0 };
+            let (held, frames, places) = (q.storage(), q.entries, q.inorder.capacity());
+            let room = [0, 4_096, 4_096, 20_000, 100_000, 2_000_000][next(6)];
+            let (freed, most) = peak(|| if hole == 0 {
+                q.collapse_inorder(room, |_| usize::MAX)
+            } else {
+                let mut collapse = Collapse::new(room);
+                q.collapse_ofo_range(1, 1 + bytes.len() as u64, &mut collapse);
+                collapse.freed
+            });
+            // The tree's own nodes come and go with its entries, and are counted beside the frames.
+            let nodes = if hole == 0 { 0 } else { map_bytes(q.ofo.len(), OFO_PAIR) };
+            assert!(most <= room + nodes, "round {round}: {most} octets allocated with room for {room}");
+            assert!(q.storage() <= held && q.inorder.capacity() == places, "round {round}: {held} to {}", q.storage());
+            assert!(largest > 4_096 || room < 4_096 || freed as usize == frames, "round {round}: {freed} of {frames}");
+            refused += usize::from(room != 0 && (freed as usize) < frames);
+            split += usize::from(q.entries > frames);
+            q.debug_check();
+            if hole != 0 { ins(&mut q, Seq(0), RxPayload::Borrowed(&[0]), false, Seq(1 << 30)); assert_eq!(q.read(&mut out[..1]), 1); }
+            assert_eq!(q.read(&mut out[read..]), bytes.len() - read);
+            assert!(out[..bytes.len()] == bytes[..], "round {round}");
+        }
+        assert!(refused > 50 && split > 50, "{refused} refused, {split} split");
     }
 
     #[test]
