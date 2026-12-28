@@ -544,16 +544,19 @@ impl Owner {
         }
         Ok(routes)
     }
+    #[cfg(test)]
+    fn fixed_stores(&self, capacity: usize, buffers: &BackendBuffers) -> Result<usize> {
+        self.stores_with_chunks(capacity, buffers, self.endpoint.tx_store().kept_bytes())
+    }
     /// Octets that the owner allocates for packets, however few its connections hold: `capacity` slots to send from
     /// and as many to receive into, fragments, three whole datagrams, the empty ICMP queue, an ICMP message
     /// and its frame, a buffer for copies, the private pipe used by `splice` and the most the transmit source
     /// can keep for reuse. The three datagram buffers are allocated at startup. Fragments take storage as they
     /// arrive and the source keeps chunks only after use.
-    fn fixed_stores(&self, capacity: usize, buffers: &BackendBuffers) -> Result<usize> {
+    fn stores_with_chunks(&self, capacity: usize, buffers: &BackendBuffers, kept: usize) -> Result<usize> {
         let BackendBuffers { reassembly, slots, completed, icmp_packet, icmp_wire, .. } = *buffers;
         // Host assembles a datagram in one buffer and hands it over in another. Both fit either family.
         let whole = reassembly.datagram_capacity(false).max(reassembly.datagram_capacity(true)).unwrap_or(0);
-        let kept = self.endpoint.tx_store().kept_bytes();
         slots.tx.checked_add(slots.rx)
             .and_then(|pair| capacity.checked_mul(pair))
             .and_then(|slots| slots.checked_add(kept))
@@ -590,13 +593,15 @@ impl Owner {
         interface: u64,
         kernel_mtu: bool,
     ) -> Result<Self> {
-        let mut owner = Self::from_ports(ports, random_secret()?, tcp)?;
+        let (mut owner, source) = Self::prepare_ports(ports, random_secret()?, tcp)?;
         let buffers = owner.backend_buffers(!config.segment_routes.is_empty())?;
         let capacity = config.io.egress_capacity;
-        let stores = owner.fixed_stores(capacity, &buffers)?;
-        // Before the Fast Open key is made: without room it fails with a message that doesn't help.
+        let kept = source.kept_bytes();
+        let stores = owner.stores_with_chunks(capacity, &buffers, kept)?;
+        // Report the whole minimum even if the source or the Fast Open key alone wouldn't fit.
         owner.check_limit(stores, capacity, &buffers)?;
-        if !owner.endpoint.charge_fixed(stores) { return Err(ENOMEM); }
+        owner.endpoint.enable_tx_chunk_source(source).map_err(engine)?;
+        if !owner.endpoint.charge_fixed(stores - kept) { return Err(ENOMEM); }
         owner.initialize_socket_config(config)?;
         owner.allocate_copy()?;
         owner.attach_backend_host_with(interface, None, &buffers)?;

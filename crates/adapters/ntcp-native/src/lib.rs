@@ -890,7 +890,8 @@ impl<P: PacketIo> Network<P> {
             return Err(Error::Unsupported("IPv4 option origination on native fixed-hop ports"));
         }
         let source = io.tx_chunk_source();
-        let fixed_stores = config.stores_with_chunks(&io, source.kept_bytes()).ok_or(Error::Capacity)?;
+        let kept = source.kept_bytes();
+        let fixed_stores = config.stores_with_chunks(&io, kept).ok_or(Error::Capacity)?;
         let group = flows.map(|(flows, _)| flows);
         // One connection too, unless other members can give back the room for that.
         let connections = if group.is_some_and(|g| g.limits().members > 1) { 0 } else { 1 };
@@ -973,7 +974,8 @@ impl<P: PacketIo> Network<P> {
             #[cfg(test)]
             group_memory_tests::while_joining(false);
         }
-        if !endpoint.charge_fixed(fixed_stores) { return Err(small()); }
+        endpoint.enable_tx_chunk_source(source)?;
+        if !endpoint.charge_fixed(fixed_stores - kept) { return Err(small()); }
         let mut host = Host::new(
             path::ContextId::new(instance),
             path_limits,
@@ -1041,7 +1043,6 @@ impl<P: PacketIo> Network<P> {
             _ => Self::fixed_link(&mut host, &config, receive)?,
         };
         host.attach(&mut endpoint)?;
-        endpoint.enable_tx_chunk_source(source)?;
         let icmp_charge = host.icmp_memory();
         host.allow_icmp(0);
         let taken = endpoint.take_first(icmp_charge).ok_or(Error::NoMemory)?;
@@ -1404,7 +1405,7 @@ impl<P: PacketIo> Network<P> {
             }
             None => (0, false),
         };
-        let fixed_stores = self.config.fixed_stores(&self.io).unwrap();
+        let fixed_stores = self.config.stores_with_chunks(&self.io, 0).unwrap();
         self.endpoint.assert_charge_balanced(fixed_stores + self.retained.frame_bytes() + adapter_charged, burst_active);
     }
     /// Stack counters plus backend device counters (use `stack_counters` on

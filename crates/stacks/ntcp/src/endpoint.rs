@@ -2083,7 +2083,10 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         self.free_buffers();
         debug_assert_eq!(self.tx_pool.live(), 0, "Endpoint dropped with live TxPool ChunkRefs");
-        self.budget.leave_group_but(self.now, self.fixed_bytes, 0);
+        if self.budget.in_group() {
+            self.tx_pool.take_held();
+            self.budget.leave_group_but(self.now, self.fixed_bytes, 0);
+        }
     }
 }
 
@@ -10273,7 +10276,7 @@ impl Endpoint {
         } else {
             0
         } + self.fast_open_credentials.allocation_bytes();
-        connections + self.tx_pool_charged + reservations + fast_open + self.embedding_charge
+        connections + self.tx_pool_charged + self.tx_pool.kept_bytes() + reservations + fast_open + self.embedding_charge
     }
 
     /// What this endpoint has taken from the limit that its group shares.
@@ -10639,6 +10642,8 @@ impl Endpoint {
         })
     }
 
+    /// Installs a source before opening connections. Its allowance for empty chunks counts as
+    /// fixed storage until the source goes. On refusal the previous source stays installed.
     pub fn enable_tx_chunk_source(
         &mut self,
         source: Box<dyn ntcp_buffer::TxChunkSource>,
@@ -10650,8 +10655,17 @@ impl Endpoint {
         {
             return Err(Error::InvalidState.into());
         }
-        self.tx_pool.release_tail();
+        let (old, new) = (self.tx_pool.kept_bytes(), source.kept_bytes());
+        let taken = self.take_first(new.saturating_sub(old)).ok_or(Error::NoMemory)?;
+        // The old cache is freed before its allowance can be used for the new source or returned.
         self.tx_pool = TxPool::new(source);
+        self.fixed_bytes = self.fixed_bytes - old + new;
+        if new < old {
+            self.budget.release_fixed(old - new);
+        } else {
+            self.budget.count_fixed(new - old);
+        }
+        self.settle(taken, old, new);
         self.settle_tx_pool_charge();
         Ok(())
     }

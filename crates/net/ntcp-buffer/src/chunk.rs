@@ -476,6 +476,7 @@ unsafe fn release_recycled_heap(context: *mut (), token: usize) -> bool {
 /// Heap chunks: the source for every backend that copies on transmit.
 pub struct HeapChunkSource {
     chunk_size: usize,
+    recycle: bool,
     recycler: Option<NonNull<HeapRecycler>>,
 }
 
@@ -488,22 +489,24 @@ impl HeapChunkSource {
     pub const DEFAULT_CHUNK_SIZE: usize = 16 * 1024;
 
     pub fn new(chunk_size: usize) -> Self {
-        Self {
-            chunk_size,
-            recycler: None,
-        }
+        Self { chunk_size, recycle: chunk_size != 0, recycler: None }
+    }
+
+    /// Returns each chunk directly to the heap when its last user lets go.
+    pub fn uncached(chunk_size: usize) -> Self {
+        Self { chunk_size, recycle: false, recycler: None }
     }
 }
 
 impl Clone for HeapChunkSource {
     fn clone(&self) -> Self {
-        Self::new(self.chunk_size)
+        Self { recycler: None, ..*self }
     }
 }
 
 impl PartialEq for HeapChunkSource {
     fn eq(&self, other: &Self) -> bool {
-        self.chunk_size == other.chunk_size
+        self.chunk_size == other.chunk_size && self.recycle == other.recycle
     }
 }
 
@@ -541,10 +544,12 @@ impl TxChunkSource for HeapChunkSource {
         self.chunk_size
     }
     fn take_returned(&mut self) -> usize { 0 }
-    fn kept_bytes(&self) -> usize { HEAP_RECYCLER_CAP.saturating_mul(self.chunk_size) }
+    fn kept_bytes(&self) -> usize {
+        if self.recycle { HEAP_RECYCLER_CAP.saturating_mul(self.chunk_size) } else { 0 }
+    }
     fn allocate(&mut self) -> Option<TxChunk> {
-        if self.chunk_size == 0 {
-            return TxChunk::try_heap(0);
+        if !self.recycle {
+            return TxChunk::try_heap(self.chunk_size);
         }
         let capacity = u32::try_from(self.chunk_size).ok()?;
         let recycler = match self.recycler {

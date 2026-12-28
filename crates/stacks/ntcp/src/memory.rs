@@ -689,6 +689,12 @@ impl Budget {
         }
     }
 
+    pub(crate) fn release_fixed(&self, bytes: usize) {
+        if let Some(s) = &self.share {
+            s.group.weigh(|| { s.group.fixed.fetch_sub(bytes, Ordering::Relaxed); });
+        }
+    }
+
     pub(crate) fn sockets(&self) -> usize {
         if self.owns_share {
             self.share.as_ref().unwrap().group.sockets.load(Ordering::Relaxed)
@@ -890,7 +896,14 @@ impl Budget {
         if self.owns_share {
             group.reserved.fetch_sub(self.reserved, Ordering::Relaxed);
         }
-        group.allocated.fetch_sub(s.reserve - kept, Ordering::Release);
+        if s.reserve < kept {
+            // A sole owner can still have up to a batch of charges that it hasn't published.
+            // Publish the part that stays with the device before the next owner can join.
+            assert!(!self.owns_share && kept <= self.charged);
+            group.allocated.fetch_add(kept - s.reserve, Ordering::Release);
+        } else {
+            group.allocated.fetch_sub(s.reserve - kept, Ordering::Release);
+        }
         group.sockets.fetch_sub(self.sockets as usize, Ordering::Relaxed);
         (self.owns_share, self.freed) = (false, false);
         self.pressure_since = 0;
@@ -944,6 +957,123 @@ mod tests {
         }
 
         fn leave_group(&mut self, now: Instant) -> bool { self.leave_group_but(now, 0, 0) }
+    }
+
+    #[test]
+    fn bare_endpoint_gives_the_heap_its_last_chunk_back() {
+        let size = ntcp_buffer::HeapChunkSource::DEFAULT_CHUNK_SIZE;
+        let high = size + ntcp_buffer::ChunkArena::FIRST_PAGE_BYTES;
+        let config = crate::EndpointConfig { max_buffer_bytes: high, ..Default::default() };
+        let mut ep = crate::test_support::make_endpoint(config, 1, 0);
+        let mut live = 0;
+        crate::allocation_tests::counting(&mut live, || {
+            let pool = ep.fast_path_tx_chunk(size).unwrap();
+            let chunk = pool.allocate().unwrap();
+            assert!(pool.open_tail(chunk));
+        });
+        assert_eq!(ep.buffer_bytes(), size + ep.tx_store().arena().storage_bytes());
+        assert_eq!(ep.buffer_bytes() + ep.buffer_room(), high);
+        assert!(live >= size as isize);
+        crate::allocation_tests::counting(&mut live, || {
+            assert!(ep.tx_store_mut().release_idle_tail());
+            ep.fast_path_tx_released();
+        });
+        assert_eq!((ep.buffer_bytes(), live), (0, 0));
+        assert_eq!(ep.tx_store().kept_bytes(), 0);
+    }
+
+    #[test]
+    fn bare_endpoint_charges_only_the_installed_source() {
+        let source = |size| Box::new(ntcp_buffer::HeapChunkSource::new(size));
+        let high = 64 * 256;
+        let config = crate::EndpointConfig { max_buffer_bytes: high, ..Default::default() };
+        let group = SharedBufferMemory::new(2, config.buffer_memory(), 0).unwrap();
+        let mut ep = crate::test_support::make_endpoint(config, 1, 0);
+        ep.enable_tx_chunk_source(source(128)).unwrap();
+        assert_eq!((ep.buffer_bytes(), ep.buffer_room()), (high / 2, high / 2));
+        ep.share_buffer_memory(&group, 0).unwrap();
+        for size in [256, 128, 256] {
+            ep.enable_tx_chunk_source(source(size)).unwrap();
+            assert_eq!(ep.enable_tx_chunk_source(source(257)), Err(crate::Error::NoMemory.into()));
+            assert_eq!((ep.tx_store().chunk_size(), ep.buffer_bytes()), (size, 64 * size));
+            assert_eq!(group.group.fixed.load(Ordering::Relaxed), 64 * size);
+            ep.assert_charge_balanced(0, false);
+            ep.take_memory_returned();
+            assert_eq!(group.buffer_bytes(), 64 * size);
+        }
+        drop(ep);
+        assert_eq!((group.buffer_bytes(), group.group.fixed.load(Ordering::Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn bare_endpoint_frees_the_source_before_returning_its_share() {
+        struct Source(SharedBufferMemory, Arc<AtomicUsize>);
+        impl crate::TxChunkSource for Source {
+            fn chunk_size(&self) -> usize { 128 }
+            fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { None }
+            fn kept_bytes(&self) -> usize { 512 }
+            fn take_returned(&mut self) -> usize { 0 }
+        }
+        impl Drop for Source {
+            fn drop(&mut self) { self.1.store(self.0.buffer_bytes(), Ordering::Relaxed); }
+        }
+        let group = SharedBufferMemory::new(2, BufferMemory::resolve(1024, None, None), 0).unwrap();
+        for handoff in [false, true] {
+            let mut ep = crate::test_support::make_endpoint(Default::default(), 1, 0);
+            let at_drop = Arc::new(AtomicUsize::new(0));
+            ep.share_buffer_memory(&group, 0).unwrap();
+            ep.enable_tx_chunk_source(Box::new(Source(group.clone(), at_drop.clone()))).unwrap();
+            if handoff {
+                ep.free_buffers();
+                assert!(ep.take_buffer_share().unwrap().leave().is_none());
+            } else {
+                drop(ep);
+            }
+            assert_eq!((at_drop.load(Ordering::Relaxed), group.buffer_bytes()), (512, 0));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bare_endpoint_leaves_the_source_with_the_last_device_chunk() {
+        use ntcp_io::{mem::{AlignedRegion, HugepagePolicy}, slab::{TxChunkSlab, TxChunkSlabSource, TxChunkSlabVtable}};
+        const SIZE: usize = 4096;
+        static VTABLE: TxChunkSlabVtable<AlignedRegion> = TxChunkSlabVtable::new();
+        // A real slab source with one empty block of its own beside the driver's slab.
+        struct Source(TxChunkSlabSource<AlignedRegion>, Box<[u8; SIZE]>);
+        impl crate::TxChunkSource for Source {
+            fn chunk_size(&self) -> usize { self.0.chunk_size() }
+            fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { self.0.allocate() }
+            fn kept_bytes(&self) -> usize { self.1.len() }
+            fn take_returned(&mut self) -> usize { self.0.take_returned() }
+        }
+        let memory = AlignedRegion::allocate(SIZE, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(memory, 1, SIZE, &VTABLE).unwrap();
+        let high = 4 * SIZE;
+        for owners in [1, 2] {
+            let group = SharedBufferMemory::new(owners, BufferMemory::resolve(high, None, None), high * 2).unwrap();
+            let mut ep = crate::test_support::make_endpoint(Default::default(), 1, 0);
+            ep.share_buffer_memory(&group, 0).unwrap();
+            ep.enable_tx_chunk_source(Box::new(Source(slab.source(), Box::new([0; SIZE])))).unwrap();
+            let pool = ep.fast_path_tx_chunk(SIZE).unwrap();
+            let mut chunk = pool.allocate().unwrap();
+            chunk.append(&[1]);
+            let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
+            assert!(pool.open_tail(chunk));
+            ep.free_buffers();
+            let mut leaving = ep.take_buffer_share().unwrap();
+            drop(ep);
+            let (mut source, held) = leaving.leave().unwrap();
+            assert_eq!((held, group.buffer_bytes()), (SIZE, 2 * SIZE));
+            assert_eq!(source.take_returned(), 0);
+            drop(dma);
+            group.return_packet(source.take_returned());
+            assert_eq!(group.buffer_bytes(), SIZE);
+            let kept = source.kept_bytes();
+            drop(source);
+            group.return_packet(kept);
+            assert_eq!(group.buffer_bytes(), 0);
+        }
     }
 
     #[test]

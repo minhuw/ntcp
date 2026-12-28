@@ -875,7 +875,8 @@ impl Owner {
     }
     #[cfg(test)]
     fn with_ports(ports: Vec<backend::Port>, secret: [u8; 32], config: EndpointConfig) -> Result<Self> {
-        let mut owner = Self::from_ports(ports, secret, config)?;
+        let (mut owner, source) = Self::prepare_ports(ports, secret, config)?;
+        owner.endpoint.enable_tx_chunk_source(source).map_err(engine)?;
         owner.allocate_copy()?;
         Ok(owner)
     }
@@ -884,7 +885,9 @@ impl Owner {
         self.copy.resize(COPY_BYTES, 0);
         Ok(())
     }
-    fn from_ports(ports: Vec<backend::Port>, secret: [u8; 32], config: EndpointConfig) -> Result<Self> {
+    fn prepare_ports(
+        ports: Vec<backend::Port>, secret: [u8; 32], config: EndpointConfig,
+    ) -> Result<(Self, Box<dyn ntcp::TxChunkSource>)> {
         let local = ports.first().ok_or(EINVAL)?.address;
         let mut addresses = Vec::new();
         addresses.try_reserve_exact(ports.len()).map_err(|_| ENOMEM)?;
@@ -904,21 +907,22 @@ impl Owner {
         let started = clock.sample().map_err(clock_failure)?.ticks;
         #[cfg(test)]
         let (test_origin, started) = (started, 0);
-        let mut endpoint = Endpoint::new(config, secret, started, move |r| match r {
+        let endpoint = Endpoint::new(config, secret, started, move |r| match r {
             AddressValidation::Bind { local: b } => b.is_unspecified() || unicast(b),
             AddressValidation::Open { local: s, remote } => own(s) && valid(remote),
             AddressValidation::Incoming { source, destination } => own(destination) && valid(source),
             AddressValidation::Route { .. } => false,
         })
         .map_err(engine)?;
-        let mut tx_chunk_size = None;
-        if ports.len() == 1 && let Some(eth) = &ports[0].ethernet {
+        let (source, tx_chunk_size) = if ports.len() == 1 && let Some(eth) = &ports[0].ethernet {
             let source = eth.io.tx_chunk_source();
-            tx_chunk_size = Some(source.chunk_size());
-            endpoint.enable_tx_chunk_source(source).map_err(engine)?;
-        }
+            let size = source.chunk_size();
+            (source, Some(size))
+        } else {
+            (Box::new(ntcp_io::HeapChunkSource::default()) as Box<dyn ntcp::TxChunkSource>, None)
+        };
         let ephemeral = endpoint.ephemeral_ports().map_err(engine)?;
-        Ok(Self {
+        let owner = Self {
             fast_open_keys: None,
             #[cfg(feature = "tfo-linux-cookie")]
             external_fast_open_keys: Vec::new(),
@@ -944,7 +948,8 @@ impl Owner {
             child_timestamps: HashMap::new(), rx_software_children: 0, pending: Default::default(),
             child_timeouts: HashMap::new(), children_reclaimed: 0,
             connection_options: HashMap::new(), pending_dscp_rebinds: HashMap::new(), options_reclaimed: 0, backend_mark_nonzero: false,
-        })
+        };
+        Ok((owner, source))
     }
     fn check_address(&self, addr: SocketAddr) -> Result<()> {
         if addr.is_ipv4() != self.local.is_ipv4() { return Err(EAFNOSUPPORT); }

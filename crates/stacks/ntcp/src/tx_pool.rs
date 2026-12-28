@@ -184,8 +184,9 @@ impl TxPool {
         Self::with_source(TxSource::Custom(source))
     }
 
+    // A bare endpoint has no fixed stores, even with a limit smaller than one chunk.
     pub(crate) fn heap_default() -> Self {
-        Self::with_source(TxSource::Heap(HeapChunkSource::default()))
+        Self::with_source(TxSource::Heap(HeapChunkSource::uncached(HeapChunkSource::DEFAULT_CHUNK_SIZE)))
     }
 
     #[cfg(test)]
@@ -211,13 +212,15 @@ impl TxPool {
         let bytes = self.store.source.take_returned();
         self.store.arena.give_back(bytes);
     }
-    /// The source and the octets of the chunks that the device still holds. For the end of an endpoint.
+    /// At teardown, free the source's cache before its charge goes back. If the device still
+    /// holds chunks, hand the source and their charge to whoever waits for them instead.
     pub(crate) fn take_held(&mut self) -> Option<(Box<dyn TxChunkSource>, usize)> {
         let held = self.store.arena.held();
+        let heap = TxSource::Heap(HeapChunkSource::uncached(HeapChunkSource::DEFAULT_CHUNK_SIZE));
+        let source = core::mem::replace(&mut self.store.source, heap);
         if held == 0 { return None; }
         self.store.arena.give_back(held);
-        let heap = TxSource::Heap(HeapChunkSource::new(self.chunk_size()));
-        match core::mem::replace(&mut self.store.source, heap) {
+        match source {
             TxSource::Custom(source) => Some((source, held)),
             TxSource::Heap(_) => unreachable!("no device holds chunks from the heap"),
         }
