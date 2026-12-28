@@ -139,6 +139,117 @@ fn a_sum_that_does_not_fit_or_an_mtu_that_is_none_has_no_limit() {
     assert!(of(68, 1, 1, 1).is_some() && of(65_535, 1, 1, 1).is_some());
 }
 
+#[test]
+fn configured_reassembly_fits_even_when_twice_the_budget_exceeds_the_default_limit() {
+    const SIZE: usize = 64 << 10;
+    for datagrams in [64, 512, 2_048] {
+        let mut io = TestIo::ip(&Queue::default(), &Queue::default());
+        io.heap_chunks = true;
+        let mut cfg = NetworkConfig::new([10, 0, 0, 1].into(), 1500, 0);
+        cfg.tcp.max_connections = 1;
+        let c = &mut cfg.tcp.connection;
+        (c.send_capacity, c.send_capacity_max, c.receive_capacity, c.receive_capacity_max) = (SIZE, 0, SIZE, 0);
+        cfg.reassembly_datagrams = datagrams;
+        let default = NetworkConfig::memory_for(1500, 1, SIZE, SIZE, &io).unwrap();
+        let limit = cfg.memory_for_config(SIZE, SIZE, &io).unwrap();
+        assert_eq!(limit, default + 2 * (datagrams - 64) * 1_508);
+        cfg.tcp.max_buffer_bytes = limit;
+        crate::Network::new(cfg, io, [1; 32], 0).unwrap();
+    }
+}
+
+#[test]
+fn configured_icmp_payloads_count_in_addition_to_queue_slots_and_packet_buffers() {
+    let io = TestIo::ip(&Queue::default(), &Queue::default());
+    for (address, bytes) in [("10.0.0.1", 1_480), ("fd00::1", 1_460)] {
+        let mut cfg = NetworkConfig::new(address.parse().unwrap(), 1500, 0);
+        cfg.tcp.max_connections = 3;
+        let beyond_budget = |c: &NetworkConfig| {
+            c.memory_for_config(65_536, 65_536, &io).unwrap() / 2 - c.buffer_budget(3, &io).unwrap()
+        };
+        cfg.icmp_output_messages = 0;
+        let tcp = beyond_budget(&cfg);
+        for messages in [1, 64, 128] {
+            cfg.icmp_output_messages = messages;
+            assert_eq!(beyond_budget(&cfg), tcp + messages * bytes);
+        }
+    }
+}
+
+#[test]
+fn only_the_default_limit_takes_the_larger_of_the_two_families() {
+    let mut io = port(16 << 10);
+    io.rx_frame_truesize = Some(4_096);
+    let v4 = config(4);
+    let mut v6 = NetworkConfig::new("fd00::1".parse().unwrap(), 1500, 0);
+    (v6.link, v6.tcp.max_connections) = (v4.link, 4);
+    for burst in [false, true] {
+        io.burst_supported = burst;
+        let limit = |c: &NetworkConfig| c.memory_for_config(4 << 20, 4 << 20, &io).unwrap();
+        let (a, b) = (limit(&v4), limit(&v6));
+        assert_eq!(a > b, burst);
+        assert_eq!(NetworkConfig::memory_for(1500, 4, 4 << 20, 4 << 20, &io), Some(a.max(b)));
+    }
+}
+
+#[test]
+fn configured_waiting_places_timestamp_records_fast_path_and_recycled_chunks() {
+    let mut io = port(65_536);
+    let mut cfg = config(4);
+    let default = cfg.memory_for_config(1, 1, &io).unwrap();
+    cfg.retained_receive_packets = Some(11);
+    let extra = (11 - 5) * 1_500;
+    assert_eq!(cfg.memory_for_config(1, 1, &io), Some(default + 2 * extra));
+    // The receive timestamp records turn off the fast path.
+    (cfg.tx_timestamp_phases, cfg.rx_timestamp_ranges) = (3, 7);
+    let records = cfg.tcp.connection_charge(3, 7).unwrap() - cfg.tcp.connection_charge(0, 0).unwrap();
+    let limit = default + 2 * (extra + 4 * records) - 2 * FAST_PATH_STORE_BYTES;
+    assert_eq!(cfg.memory_for_config(1, 1, &io), Some(limit));
+    io.chunk_pool = Some(TestChunkPool::new(65_536, usize::MAX));
+    assert_eq!(cfg.memory_for_config(1, 1, &io), Some(limit - 2 * 64 * 65_536));
+}
+
+#[test]
+fn configured_mss_and_tcp_timestamps_change_the_cost_of_a_full_receive_buffer() {
+    let io = port(65_536);
+    let mut cfg = config(4);
+    let receive = 65_536usize;
+    // One octet to send keeps the ledgers the same size for all three segment lengths.
+    let held = |c: &NetworkConfig| c.memory_for_config(1, receive, &io).unwrap() / 2 - c.buffer_budget(4, &io).unwrap();
+    let rest = held(&cfg) - 4 * 2 * receive;
+    cfg.tcp.connection.mss = 1_000;
+    for (timestamps, segment) in [(true, 988), (false, 1_000)] {
+        cfg.tcp.connection.timestamps = timestamps;
+        assert_eq!(held(&cfg), rest + 4 * (receive * (2_368 + 192)).div_ceil(segment));
+    }
+}
+
+#[test]
+fn configured_limit_checks_the_family_mtu_and_rejects_overflow() {
+    let io = port(65_536);
+    for (address, min) in [("10.0.0.1", 68), ("fd00::1", 1280)] {
+        for mtu in [0, min - 1, min, 65_535, 65_536, u32::MAX] {
+            let mut cfg = NetworkConfig::new(address.parse().unwrap(), mtu, 0);
+            cfg.link = config(1).link;
+            assert_eq!(cfg.memory_for_config(1, 1, &io).is_some(), (min..=65_535).contains(&mtu));
+        }
+    }
+    let max = usize::MAX;
+    for cfg in [
+        config(max),
+        NetworkConfig { reassembly_datagrams: max, ..config(1) },
+        NetworkConfig { retained_receive_packets: Some(max), ..config(1) },
+        NetworkConfig { icmp_output_messages: max, ..config(1) },
+        NetworkConfig { icmp_output_messages: max / 1_480 / 2, ..config(1) },
+        NetworkConfig { tx_timestamp_phases: max, ..config(1) },
+        NetworkConfig { rx_timestamp_ranges: max, ..config(1) },
+    ] {
+        assert_eq!(cfg.memory_for_config(1, 1, &io), None);
+    }
+    assert_eq!(config(1).memory_for_config(max, 1, &io), None);
+    assert_eq!(config(1).memory_for_config(1, max, &io), None);
+}
+
 /// Every connection of the server has a full send and a full receive buffer, in writes of one chunk that
 /// take turns. The server never uses more than its low threshold, below which tuned buffers still grow.
 #[test]

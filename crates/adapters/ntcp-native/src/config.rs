@@ -171,30 +171,44 @@ impl NetworkConfig {
         receive: usize,
         io: &impl PacketIo,
     ) -> Option<usize> {
-        let charge = |address: IpAddr| {
+        let limit = |address: IpAddr| {
             let mut config = Self::new(address, mtu, 0);
             config.tcp.max_connections = connections;
             if io.layer() == PacketLayer::Ethernet {
                 // Only the kind of link counts here, not who is on it.
                 config.link = Link::Ethernet { local_mac: [0; 6], next_hop: EthernetNextHop::Fixed([0; 6]) };
             }
-            let frame = io.rx_frame_truesize().unwrap_or(0) as usize;
-            let icmp = config.icmp_output();
-            let source = io.tx_chunk_source();
-            let stores = config.stores_with_chunks(io, source.kept_bytes())?;
-            config
-                .tcp
-                .full_buffers_charge(connections, send, receive, frame, source)?
-                .checked_add(config.budget_with_stores(connections, io, stores)?)?
-                .checked_add(icmp.messages.checked_mul(icmp.message_bytes)?)
+            config.memory_for_config(send, receive, io)
         };
         // IPv4 can take the fast path, which has stores of its own; IPv6 has the smaller segments.
-        let all = match mtu {
-            68..1280 => charge(Ipv4Addr::LOCALHOST.into())?,
-            1280..=65535 => charge(Ipv4Addr::LOCALHOST.into())?.max(charge(Ipv6Addr::LOCALHOST.into())?),
-            _ => return None,
-        };
-        all.checked_mul(2)
+        match mtu {
+            68..1280 => limit(Ipv4Addr::LOCALHOST.into()),
+            1280..=65535 => Some(limit(Ipv4Addr::LOCALHOST.into())?.max(limit(Ipv6Addr::LOCALHOST.into())?)),
+            _ => None,
+        }
+    }
+    /// The limit for `tcp.max_connections` full buffers in each direction on `io`, using this
+    /// network's address family, link, TCP settings and stores. `send` and `receive` are octets per
+    /// connection. The default thresholds and the restrictions in [`Self::memory_for`] apply.
+    ///
+    /// Returns `None` for an invalid MTU for this address family or if the sizes overflow.
+    pub fn memory_for_config(&self, send: usize, receive: usize, io: &impl PacketIo) -> Option<usize> {
+        if !self.valid_mtu() {
+            return None;
+        }
+        let connections = self.tcp.max_connections;
+        let frame = io.rx_frame_truesize().unwrap_or(0) as usize;
+        let icmp = self.icmp_output();
+        // Check the payloads first. Even the smallest message buffer is larger than the
+        // fixed queue slot that the host counts with unchecked multiplication in the budget.
+        let payloads = icmp.messages.checked_mul(icmp.message_bytes)?;
+        let source = io.tx_chunk_source();
+        let stores = self.stores_with_chunks(io, source.kept_bytes())?;
+        self.tcp
+            .full_buffers_charge(connections, send, receive, frame, source)?
+            .checked_add(self.budget_with_stores(connections, io, stores)?)?
+            .checked_add(payloads)?
+            .checked_mul(2)
     }
     /// Linux `tcp_init_mem` buffer thresholds `(low, pressure, max)` in bytes for `memory_bytes`.
     pub fn memory_cap_for(memory_bytes: usize) -> (usize, usize, usize) {
@@ -259,6 +273,10 @@ impl NetworkConfig {
             icmp_output_messages: 64,
             icmp_rate: crate::IcmpRateLimits::default(),
         }
+    }
+    fn valid_mtu(&self) -> bool {
+        let min = if self.local_address.is_ipv4() { 68 } else { 1280 };
+        (min..=65535).contains(&self.mtu)
     }
     fn ip_header_len(&self) -> usize {
         if self.local_address.is_ipv4() { 20 } else { 40 }
@@ -333,9 +351,7 @@ impl NetworkConfig {
         if !is_unicast_host(self.local_address) {
             return Err(Error::InvalidConfig("an explicitly owned unicast address is required"));
         }
-        let min_mtu = if self.local_address.is_ipv4() { 68 } else { 1280 };
-        if self.mtu < min_mtu
-            || self.mtu > 65535
+        if !self.valid_mtu()
             || *self.ephemeral_ports.start() == 0
             || self.ephemeral_ports.is_empty()
             || self.retained_receive_packets == Some(0)
