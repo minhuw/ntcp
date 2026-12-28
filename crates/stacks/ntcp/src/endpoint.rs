@@ -318,15 +318,27 @@ pub enum TxChunkError<E> {
     Io(E),
 }
 
-// Keep the charge until the new chunk is in the arena, including through a reclaim callback.
+// Keep the take through reclaim. Settling it before insertion could put the group under
+// pressure and then announce a return on every retry against an empty source.
 struct TxChunkCharge<'a> {
     endpoint: &'a mut Endpoint,
-    previous: usize,
+    taken: Taken,
     claimed: usize,
 }
 
 impl TxChunkCharge<'_> {
-    fn commit(self) { core::mem::forget(self); }
+    #[inline]
+    fn commit(self) {
+        let ep = &mut *self.endpoint;
+        let bytes = self.taken.0;
+        if bytes != 0 {
+            // Keep the pool's advance for the next chunk too.
+            let memory = ep.ordinary_memory();
+            ep.budget.settle(bytes, (0, bytes), ep.now, |_| memory);
+            ep.tx_pool_charged += bytes;
+        }
+        core::mem::forget(self);
+    }
 }
 
 impl Drop for TxChunkCharge<'_> {
@@ -334,13 +346,11 @@ impl Drop for TxChunkCharge<'_> {
     fn drop(&mut self) {
         let ep = &mut *self.endpoint;
         // A source can unwind even when releasing the old tail after the new one went in.
-        let keep = self.previous.max(ep.tx_pool.storage_bytes());
-        let delta = ep.tx_pool_charged - keep;
-        ep.tx_pool_charged = keep;
+        ep.settle_taken::<false>(self.taken, 0, 0);
         if ep.budget.owns_share() {
-            ep.budget.cancel_tx_chunk(delta, self.claimed, ep.ordinary_high(), ep.now);
-        } else if delta != 0 {
-            ep.budget.reduce(delta, ep.now, ep.ordinary_memory().low);
+            ep.budget.cancel_tx_chunk(self.claimed, ep.ordinary_high(), ep.now);
+        } else if self.taken.0 != 0 {
+            ep.budget.end_local_pressure(ep.now, ep.ordinary_memory().low);
         }
     }
 }
@@ -4065,11 +4075,11 @@ impl Endpoint {
     // Charge the chunk and the peak cost of inserting it before asking the source or heap.
     #[inline]
     fn fast_path_tx_chunk(&mut self, capacity: usize) -> Option<TxChunkCharge<'_>> {
-        let previous = self.tx_pool_charged;
         let growth = capacity.checked_add(self.tx_pool.arena().growth_bytes())?;
         let reserve_delta = self.tx_pool.arena().next_table_doubling_reserve_delta();
         let needed = self.tx_pool.storage_bytes().checked_add(growth)?;
         let check_needed = needed.checked_add(reserve_delta)?;
+        let mut taken = Taken(0);
         let mut claimed = 0;
         if check_needed > self.tx_pool_charged {
             // The share can grow just for the next table, even if the chunk itself is paid for.
@@ -4090,14 +4100,13 @@ impl Endpoint {
                     .min(memory.pressure.saturating_sub(allocated))
                     .min(memory.high.saturating_sub(allocated).saturating_sub(reserve_delta));
                 let bytes = extra.max(step);
-                let taken = self.budget.take(bytes, memory.high);
-                debug_assert!(taken, "at most what check_extra left");
+                let fits = self.budget.take(bytes, memory.high);
+                debug_assert!(fits, "at most what check_extra left");
                 Self::debug_check_limit(&self.budget, &self.config);
-                self.budget.settle(bytes, (0, bytes), self.now, |_| memory);
-                self.tx_pool_charged += bytes;
+                taken = Taken(bytes);
             }
         }
-        Some(TxChunkCharge { endpoint: self, previous, claimed })
+        Some(TxChunkCharge { endpoint: self, taken, claimed })
     }
 
     /// Open a fresh tail from the installed source. If it is empty, call `reclaim` and try once

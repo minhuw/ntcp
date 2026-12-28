@@ -591,9 +591,8 @@ impl Budget {
     /// A failed allocation can give back only its own claim. The adapter may still need the
     /// earlier room to put flights back. A temporary claim neither wakes writers nor consumes
     /// the notification for memory that was actually freed.
-    pub(crate) fn cancel_tx_chunk(&mut self, bytes: usize, claimed: usize, high: usize, now: Instant) {
+    pub(crate) fn cancel_tx_chunk(&mut self, claimed: usize, high: usize, now: Instant) {
         debug_assert!(self.owns_share);
-        self.charged -= bytes;
         let freed = core::mem::take(&mut self.freed);
         self.return_unused_up_to(high, now, claimed);
         self.freed = freed;
@@ -904,6 +903,13 @@ impl Budget {
                 s.returned = true;
             }
         }
+        self.end_local_pressure(now, own_low);
+    }
+
+    /// A canceled take can end pressure from an earlier refusal without freeing any memory.
+    #[inline]
+    pub(crate) fn end_local_pressure(&mut self, now: Instant, own_low: usize) {
+        debug_assert!(!self.owns_share);
         if self.pressure_since == 0 {
             return;
         }

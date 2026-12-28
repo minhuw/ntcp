@@ -655,6 +655,43 @@ mod tests {
     }
 
     #[test]
+    fn dry_chunk_retries_above_the_pressure_threshold_do_not_announce_room() {
+        for owners in [1, 2] {
+            let (mut ep, group) = member(owners, 8192);
+            let mut peer = crate::Endpoint::new(Default::default(), [2; 32], 0, |_| true).unwrap();
+            if owners == 2 { peer.share_buffer_memory(&group, 1).unwrap(); }
+            ep.enable_tx_chunk_source(Box::new(LimitedSource(4096, 0))).unwrap();
+            let peak = ep.tx_store().chunk_size() + ep.tx_store().arena().growth_bytes();
+            assert!(peak > group.buffer_memory().pressure);
+
+            // A dry retry can end pressure from an earlier refusal. The next has nothing to report.
+            for refused in [false, false, true, false] {
+                if refused { assert!(ep.fast_path_copy_tx_chunk(&[0; 8192]).is_none()); }
+                let dry = ep.fast_path_open_tx_tail::<()>(|| {
+                    // A sole owner publishes only settled charges. A share covers the whole take.
+                    assert_eq!(group.buffer_bytes(), if owners == 2 { peak } else { 0 });
+                    assert_eq!(group.memory_pressure(), refused);
+                    Ok(0)
+                });
+                assert!(matches!(dry, Err(crate::TxChunkError::Exhausted)));
+                assert_eq!((ep.buffer_bytes(), ep.fast_path_tx_charged(), group.buffer_bytes()), (0, 0, 0));
+                assert!(!group.memory_pressure());
+                assert_eq!(ep.take_memory_returned(), refused);
+                assert_eq!(peer.poll_shared_memory(), refused && owners == 2);
+            }
+            assert_eq!(ep.memory_counters().memory_pressures, 1);
+
+            let chunk = ep.fast_path_copy_tx_chunk(&[0; 4096]).unwrap();
+            assert_eq!(group.buffer_bytes(), peak);
+            assert!(group.memory_pressure());
+            ep.tx_store_mut().release_drop(chunk);
+            ep.fast_path_tx_released();
+            assert!(ep.take_memory_returned() && !group.memory_pressure());
+            assert_eq!(peer.poll_shared_memory(), owners == 2);
+        }
+    }
+
+    #[test]
     fn dry_chunk_retries_neither_wake_a_waiter_nor_hide_a_release() {
         let config = crate::EndpointConfig { max_buffer_bytes: 65_536, ..Default::default() };
         let batch = 1024;
