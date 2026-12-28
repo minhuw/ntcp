@@ -3277,7 +3277,20 @@ impl Endpoint {
     #[inline(always)]
     pub fn tx_store(&self) -> &crate::TxStore { &self.tx_pool }
 
-    /// Work with the transmit chunks while the store and arena stay with their endpoint.
+    /// Append to paid space, duplicate references or release chunks. Grow the store through
+    /// [`Self::fast_path_open_tx_tail`] or [`Self::fast_path_copy_tx_chunk`].
+    ///
+    /// ```compile_fail,E0596
+    /// fn allocate(ep: &mut ntcp::Endpoint) { let _ = ep.tx_store_mut().allocate(); }
+    /// ```
+    ///
+    /// ```compile_fail,E0596
+    /// fn open(ep: &mut ntcp::Endpoint, c: ntcp_buffer::TxChunk) { ep.tx_store_mut().open_tail(c); }
+    /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// fn insert(ep: &mut ntcp::Endpoint, c: ntcp_buffer::TxChunk) { let _ = ep.tx_store_mut().try_insert(c); }
+    /// ```
     ///
     /// ```compile_fail,E0594
     /// fn replace(ep: &mut ntcp::Endpoint, source: Box<dyn ntcp::TxChunkSource>) {

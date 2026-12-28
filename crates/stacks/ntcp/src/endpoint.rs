@@ -35,7 +35,7 @@ use crate::{
     wheel::SocketWheel,
     wire::{self, ACK, Header, IpMetadata, RST, SYN},
 };
-use ntcp_buffer::{TxPacket, TxPart};
+use ntcp_buffer::{ChunkRef, TxChunk, TxPacket, TxPart};
 
 pub(crate) type ReplyHeader<'a> = Option<
     &'a mut dyn FnMut(
@@ -306,6 +306,42 @@ impl StreamIo<'_> {
 #[must_use]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Taken(usize);
+
+/// Why the fast path could not open a transmit chunk.
+#[derive(Debug)]
+pub enum TxChunkError<E> {
+    /// The source has no usable chunk, even after reclaim.
+    Exhausted,
+    /// The budget or the arena refused the allocation.
+    OutOfMemory,
+    /// Reclaim failed.
+    Io(E),
+}
+
+// Keep the charge until the new chunk is in the arena, including through a reclaim callback.
+struct TxChunkCharge<'a> {
+    endpoint: &'a mut Endpoint,
+    previous: usize,
+}
+
+impl TxChunkCharge<'_> {
+    fn commit(self) { core::mem::forget(self); }
+}
+
+impl Drop for TxChunkCharge<'_> {
+    #[cold]
+    fn drop(&mut self) {
+        let ep = &mut *self.endpoint;
+        // A source can unwind even when releasing the old tail after the new one went in.
+        let keep = self.previous.max(ep.tx_pool.storage_bytes());
+        if ep.tx_pool_charged > keep {
+            let delta = ep.tx_pool_charged - keep;
+            ep.tx_pool_charged = keep;
+            ep.budget.reduce(delta, ep.now, ep.ordinary_memory().low);
+            ep.return_unused_room();
+        }
+    }
+}
 
 struct WriteSlot<'a> {
     slot: &'a mut Slot,
@@ -4024,21 +4060,14 @@ impl Endpoint {
         self.ordinary_high().saturating_sub(used - self.budget.common_room())
     }
 
-    /// The difference between the pool charge and live storage is the network's unused remainder.
-    /// Charge room for a chunk and any arena growth. On allocation failure, undo the charge
-    /// with [`Self::fast_path_tx_revert`]. As with [`Self::tx_store_mut`], the store stays installed.
-    ///
-    /// ```compile_fail,E0596
-    /// fn exchange(a: &mut ntcp::Endpoint, b: &mut ntcp::Endpoint) {
-    ///     core::mem::swap(&mut *a.fast_path_tx_chunk(4096).unwrap(), &mut *b.fast_path_tx_chunk(4096).unwrap());
-    /// }
-    /// ```
+    // Charge the chunk and the peak cost of inserting it before asking the source or heap.
     #[inline]
-    pub fn fast_path_tx_chunk(&mut self, capacity: usize) -> Option<crate::TxStoreMut<'_>> {
-        let growth = capacity.saturating_add(self.tx_pool.arena().growth_bytes());
+    fn fast_path_tx_chunk(&mut self, capacity: usize) -> Option<TxChunkCharge<'_>> {
+        let previous = self.tx_pool_charged;
+        let growth = capacity.checked_add(self.tx_pool.arena().growth_bytes())?;
         let reserve_delta = self.tx_pool.arena().next_table_doubling_reserve_delta();
-        let needed = self.tx_pool.storage_bytes().saturating_add(growth);
-        let check_needed = needed.saturating_add(reserve_delta);
+        let needed = self.tx_pool.storage_bytes().checked_add(growth)?;
+        let check_needed = needed.checked_add(reserve_delta)?;
         if check_needed > self.tx_pool_charged {
             self.want(check_needed - self.tx_pool.storage_bytes());
             let memory = self.ordinary_memory();
@@ -4062,25 +4091,70 @@ impl Endpoint {
                 self.tx_pool_charged += bytes;
             }
         }
-        Some(self.tx_store_mut())
+        Some(TxChunkCharge { endpoint: self, previous })
     }
 
-    /// Current charge held for the transmit pool, to hand back to [`Self::fast_path_tx_revert`] if
-    /// an allocation fails.
+    /// Open a fresh tail from the installed source. If it is empty, call `reclaim` and try once
+    /// more under the same charge. On failure the previous tail and charge stay in place.
+    ///
+    /// ```compile_fail,E0624
+    /// fn exchange(a: &mut ntcp::Endpoint, b: &mut ntcp::Endpoint) {
+    ///     core::mem::swap(&mut *a.fast_path_tx_chunk(4096).unwrap(), &mut *b.fast_path_tx_chunk(4096).unwrap());
+    /// }
+    /// ```
+    #[inline]
+    pub fn fast_path_open_tx_tail<E>(
+        &mut self,
+        reclaim: impl FnOnce() -> Result<usize, E>,
+    ) -> Result<(), TxChunkError<E>> {
+        let capacity = self.tx_pool.chunk_size();
+        if capacity == 0 || capacity > u32::MAX as usize {
+            return Err(TxChunkError::Exhausted);
+        }
+        let charge = self.fast_path_tx_chunk(capacity).ok_or(TxChunkError::OutOfMemory)?;
+        let pool = &mut charge.endpoint.tx_pool;
+        let chunk = match pool.allocate() {
+            Some(chunk) => chunk,
+            None => {
+                reclaim().map_err(TxChunkError::Io)?;
+                let Some(chunk) = pool.allocate() else {
+                    pool.fast_path_refusals = pool.fast_path_refusals.saturating_add(1);
+                    return Err(TxChunkError::Exhausted);
+                };
+                chunk
+            }
+        };
+        if chunk.remaining() == 0 || chunk.capacity() > capacity {
+            return Err(TxChunkError::Exhausted);
+        }
+        if !pool.open_tail(chunk) { return Err(TxChunkError::OutOfMemory); }
+        charge.commit();
+        Ok(())
+    }
+
+    /// Copy a spill or retransmission into a separate heap chunk. The caller must release the
+    /// returned reference through this endpoint's [`Self::tx_store_mut`].
+    #[cold]
+    pub fn fast_path_copy_tx_chunk(&mut self, data: &[u8]) -> Option<ChunkRef> {
+        if data.is_empty() || data.len() > u32::MAX as usize { return None; }
+        let charge = self.fast_path_tx_chunk(data.len())?;
+        let mut chunk = TxChunk::try_heap(data.len())?;
+        let taken = chunk.append(data);
+        debug_assert_eq!(taken, data.len());
+        let handle = charge.endpoint.tx_pool.arena_mut().try_insert(chunk).ok()?;
+        charge.commit();
+        Some(handle)
+    }
+
+    /// Current charge held for the transmit pool, including its unused advance. Only the endpoint
+    /// can undo a charge when installation fails.
+    ///
+    /// ```compile_fail,E0599
+    /// fn unbook(ep: &mut ntcp::Endpoint) { ep.fast_path_tx_revert(0); }
+    /// ```
     #[inline]
     pub fn fast_path_tx_charged(&self) -> usize {
         self.tx_pool_charged
-    }
-
-    /// Undoes a charge taken by [`Self::fast_path_tx_chunk`] when the allocation failed, without
-    /// waking waiters for room that was never freed.
-    #[cold]
-    #[inline(never)]
-    pub fn fast_path_tx_revert(&mut self, previous: usize) {
-        if let Some(delta) = self.tx_pool_charged.checked_sub(previous) && delta != 0 {
-            self.tx_pool_charged = previous;
-            self.budget.reduce(delta, self.now, self.ordinary_memory().low);
-        }
     }
 
     /// An ACK can give a waiter room before the burst ends.
@@ -14256,8 +14330,9 @@ mod memory_wait_tests {
         let next = 8 + arena.growth_bytes() + arena.table_doubling_reserve() + arena.next_table_doubling_reserve_delta();
         let limit = a.buffer_bytes() + a.reserve_bytes() + next + 100;
         (a.config.max_buffer_bytes, a.config.buffer_pressure_bytes) = (limit, Some(limit));
-        assert!(a.fast_path_tx_chunk(8).is_some());
-        held.push(a.tx_pool.arena_mut().insert(ntcp_buffer::TxChunk::heap(8)));
+        let chunk = a.fast_path_copy_tx_chunk(&[0; 8]);
+        assert!(chunk.is_some());
+        held.push(chunk.unwrap());
         assert!(!a.over_ordinary(), "{} octets of {limit}, {} set aside", a.buffer_bytes(), a.reserve_bytes());
         for chunk in held { a.tx_pool.arena_mut().release_drop(chunk); }
     }
@@ -15366,11 +15441,12 @@ mod memory_wait_tests {
         let mut ep = crate::test_support::make_endpoint(cfg, 1, 0);
         ep.share_buffer_memory(&group, 0).unwrap();
         ep.enable_tx_chunk_source(Box::new(slab.source())).unwrap();
-        let mut pool = ep.fast_path_tx_chunk(SIZE).unwrap();
-        let mut chunk = pool.allocate().unwrap();
-        chunk.append(&[1]);
-        let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
-        assert!(pool.open_tail(chunk) && pool.release_idle_tail());
+        assert!(ep.fast_path_open_tx_tail::<()>(|| unreachable!()).is_ok());
+        let mut pool = ep.tx_store_mut();
+        let (chunk, _) = pool.append_to_tail_and_dup(&[1]);
+        let (_, dma) = slab.retain_chunk_slice(pool.arena().get(&chunk), 0, 1).unwrap();
+        pool.release_drop(chunk);
+        assert!(pool.release_idle_tail());
         assert_eq!(pool.arena().held(), SIZE);
         let room = 2 * SIZE - ep.buffer_bytes();
         let charged = ep.fast_path_tx_charged();
@@ -16538,9 +16614,9 @@ mod deferred_timer_model_tests {
         a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))).unwrap();
         assert_eq!((a.tx_pool.chunk_size(), a.tx_pool_bytes()), (4096, 0));
         // While the fast path has a chunk, the arena must stay.
-        let chunk = a.tx_store_mut().allocate().unwrap();
         let before = a.buffer_bytes();
-        let held = a.fast_path_tx_chunk(chunk.capacity()).unwrap().try_insert(chunk).ok().unwrap();
+        a.fast_path_open_tx_tail::<()>(|| unreachable!()).unwrap();
+        let (held, _) = a.tx_store_mut().append_to_tail_and_dup(&[0; 4096]);
         assert_eq!(a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))), Err(Error::InvalidState.into()));
         assert_eq!(a.buffer_bytes() - before, 4096 + a.tx_store().arena().storage_bytes());
         assert_eq!(a.tx_store_mut().release_drop(held), 4096);

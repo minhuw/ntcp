@@ -507,8 +507,8 @@ fn an_ack_that_was_set_aside_completes_the_handoff() {
         h.server.write_whole(s, part, WriteOptions::default());
     }
     // The fast path can have released the warmup tail. Leave exactly one flight of room.
-    let mut store = h.server.endpoint.fast_path_tx_chunk(4096).unwrap();
-    assert!(store.open_tail(ntcp_io::TxChunk::heap(4096)));
+    assert!(h.server.endpoint.fast_path_open_tx_tail::<()>(|| unreachable!()).is_ok());
+    let mut store = h.server.endpoint.tx_store_mut();
     let (pad, _) = store.append_to_tail_and_dup(b"p");
     store.release_drop(pad);
     let base = h.server.endpoint.buffer_bytes();

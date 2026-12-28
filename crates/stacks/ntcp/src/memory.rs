@@ -1103,9 +1103,7 @@ mod tests {
         let mut ep = crate::test_support::make_endpoint(config, 1, 0);
         let mut live = 0;
         crate::allocation_tests::counting(&mut live, || {
-            let mut pool = ep.fast_path_tx_chunk(size).unwrap();
-            let chunk = pool.allocate().unwrap();
-            assert!(pool.open_tail(chunk));
+            assert!(ep.fast_path_open_tx_tail::<()>(|| unreachable!()).is_ok());
         });
         assert_eq!(ep.buffer_bytes(), size + ep.tx_store().arena().storage_bytes());
         assert_eq!(ep.buffer_bytes() + ep.buffer_room(), high);
@@ -1254,11 +1252,11 @@ mod tests {
             let mut ep = crate::test_support::make_endpoint(Default::default(), 1, 0);
             ep.share_buffer_memory(&group, 0).unwrap();
             ep.enable_tx_chunk_source(Box::new(Source(slab.source(), Box::new([0; SIZE])))).unwrap();
-            let mut pool = ep.fast_path_tx_chunk(SIZE).unwrap();
-            let mut chunk = pool.allocate().unwrap();
-            chunk.append(&[1]);
-            let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
-            assert!(pool.open_tail(chunk));
+            assert!(ep.fast_path_open_tx_tail::<()>(|| unreachable!()).is_ok());
+            let mut pool = ep.tx_store_mut();
+            let (chunk, _) = pool.append_to_tail_and_dup(&[1]);
+            let (_, dma) = slab.retain_chunk_slice(pool.arena().get(&chunk), 0, 1).unwrap();
+            pool.release_drop(chunk);
             if !handoff {
                 drop(ep);
                 assert_eq!(group.buffer_bytes(), 2 * SIZE);
@@ -1319,11 +1317,11 @@ mod tests {
             let cached = Arc::downgrade(&cache);
             ep.enable_tx_chunk_source(Box::new(Source(slab.source(), group.clone(), cache))).unwrap();
             let [first, last] = [1, 2].map(|byte| {
-                let mut pool = ep.fast_path_tx_chunk(SIZE).unwrap();
-                let mut chunk = pool.allocate().unwrap();
-                chunk.append(&[byte]);
-                let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
-                assert!(pool.open_tail(chunk));
+                assert!(ep.fast_path_open_tx_tail::<()>(|| unreachable!()).is_ok());
+                let mut pool = ep.tx_store_mut();
+                let (chunk, _) = pool.append_to_tail_and_dup(&[byte]);
+                let (_, dma) = slab.retain_chunk_slice(pool.arena().get(&chunk), 0, 1).unwrap();
+                pool.release_drop(chunk);
                 dma
             });
             drop(ep);

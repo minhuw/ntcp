@@ -432,11 +432,11 @@ mod departed {
         let mut ep = Endpoint::new(Default::default(), [1; 32], 0, |_| true).unwrap();
         ep.share_buffer_memory(flows.buffer_memory(), 0).unwrap();
         ep.enable_tx_chunk_source(Box::new(Source(slab.source(), vec![0; kept]))).unwrap();
-        let mut pool = ep.fast_path_tx_chunk(SIZE).unwrap();
-        let mut chunk = pool.allocate().unwrap();
-        chunk.append(&[1]);
-        let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
-        assert!(pool.open_tail(chunk));
+        assert!(ep.fast_path_open_tx_tail::<()>(|| unreachable!()).is_ok());
+        let mut pool = ep.tx_store_mut();
+        let (chunk, _) = pool.append_to_tail_and_dup(&[1]);
+        let (_, dma) = slab.retain_chunk_slice(pool.arena().get(&chunk), 0, 1).unwrap();
+        pool.release_drop(chunk);
         dma
     }
 

@@ -9,19 +9,14 @@ use super::{AllocError, PendingFastRx};
 use ntcp::{
     Endpoint, FAST_PATH_NONE_U16, FastPathFlightSlice, FastPathInjectOutcome, HotFastPathConn, Instant, TxStore, TxStoreMut,
 };
-use ntcp_buffer::{ChunkRef, ChunkSlice, TxChunk, TxPart};
+use ntcp_buffer::{ChunkRef, ChunkSlice, TxPart};
 use std::{collections::VecDeque, io};
 
 pub(crate) const MAX_FAST_PATH_TX_PARTS: usize = 8;
 const CHUNK_NODE_NONE: u32 = u32::MAX;
 pub(crate) const MAX_PENDING_PTB_BYTES: usize = 2048;
 
-#[derive(Debug)]
-pub(crate) enum ChunkAllocError {
-    Exhausted,
-    OutOfMemory,
-    Io(io::Error),
-}
+pub(crate) type ChunkAllocError = ntcp::TxChunkError<io::Error>;
 
 #[derive(Debug)]
 pub(crate) struct ChunkSpan {
@@ -58,43 +53,8 @@ impl ChunkUnsentQueue {
         endpoint: &mut Endpoint,
         reclaim: &mut impl FnMut() -> io::Result<usize>,
     ) -> Result<(), ChunkAllocError> {
-        let store = endpoint.tx_store();
-        if store.tail_remaining() != 0 { return Ok(()); }
-        let cap = store.chunk_size();
-        if cap == 0 || cap > u32::MAX as usize {
-            return Err(ChunkAllocError::Exhausted);
-        }
-        let prev = endpoint.fast_path_tx_charged();
-        let mut store = endpoint.fast_path_tx_chunk(cap).ok_or(ChunkAllocError::OutOfMemory)?;
-        let chunk = match store.allocate() {
-            Some(c) => c,
-            None => {
-                let _ = reclaim().map_err(|err| {
-                    endpoint.fast_path_tx_revert(prev);
-                    ChunkAllocError::Io(err)
-                })?;
-                let mut store = endpoint.tx_store_mut();
-                match store.allocate() {
-                    Some(c) => c,
-                    None => {
-                        store.record_refusal();
-                        endpoint.fast_path_tx_revert(prev);
-                        return Err(ChunkAllocError::Exhausted);
-                    }
-                }
-            }
-        };
-        let actual = chunk.capacity();
-        if actual == 0 || actual > cap {
-            drop(chunk);
-            endpoint.fast_path_tx_revert(prev);
-            return Err(ChunkAllocError::Exhausted);
-        }
-        if !endpoint.tx_store_mut().open_tail(chunk) {
-            endpoint.fast_path_tx_revert(prev);
-            return Err(ChunkAllocError::OutOfMemory);
-        }
-        Ok(())
+        if endpoint.tx_store().tail_remaining() != 0 { return Ok(()); }
+        endpoint.fast_path_open_tx_tail(reclaim)
     }
 
     pub(crate) fn append_into_vec_deque(
@@ -146,22 +106,7 @@ impl ChunkUnsentQueue {
             return Ok(());
         }
         spans.try_reserve(1).map_err(|_| ChunkAllocError::OutOfMemory)?;
-        let prev = endpoint.fast_path_tx_charged();
-        let _ = endpoint.fast_path_tx_chunk(data.len()).ok_or(ChunkAllocError::OutOfMemory)?;
-        let Some(mut chunk) = TxChunk::try_heap(data.len()) else {
-            endpoint.fast_path_tx_revert(prev);
-            return Err(ChunkAllocError::OutOfMemory);
-        };
-        let taken = chunk.append(data);
-        debug_assert_eq!(taken, data.len());
-        let handle = match endpoint.tx_store_mut().try_insert(chunk) {
-            Ok(h) => h,
-            Err(c) => {
-                drop(c);
-                endpoint.fast_path_tx_revert(prev);
-                return Err(ChunkAllocError::OutOfMemory);
-            }
-        };
+        let handle = endpoint.fast_path_copy_tx_chunk(data).ok_or(ChunkAllocError::OutOfMemory)?;
         spans.push_back(ChunkSpan { chunk: handle, offset: 0, len: data.len() as u32 });
         Ok(())
     }
@@ -1380,7 +1325,7 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
 mod tests {
     use super::*;
     use super::super::complete_tcp_checksum_from_pseudo_parts;
-    use ntcp_buffer::TxChunkSource;
+    use ntcp_buffer::{TxChunk, TxChunkSource};
 
     /// Connections share the open chunk. One whose last octets end in an older chunk just where the open one is filled to
     /// writes on in the open one: what follows its octets in the older chunk is another connection's.

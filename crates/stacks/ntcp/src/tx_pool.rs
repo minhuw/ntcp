@@ -486,8 +486,8 @@ impl Drop for TxPool {
     }
 }
 
-/// Fast-path access to the chunks of an endpoint. The adapter charges growth with
-/// [`crate::Endpoint::fast_path_tx_chunk`] and reports releases with [`crate::Endpoint::fast_path_tx_released`].
+/// Fast-path access to an endpoint's existing chunks. Report releases with
+/// [`crate::Endpoint::fast_path_tx_released`].
 /// Only [`crate::Endpoint::enable_tx_chunk_source`] can replace the installed source.
 #[repr(transparent)]
 pub struct TxStoreMut<'a>(pub(crate) &'a mut TxPool);
@@ -503,14 +503,6 @@ impl TxStoreMut<'_> {
     #[inline]
     pub fn reborrow(&mut self) -> TxStoreMut<'_> { TxStoreMut(self.0) }
     #[inline]
-    pub fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { self.0.allocate() }
-    #[inline]
-    pub fn record_refusal(&mut self) {
-        self.0.fast_path_refusals = self.0.fast_path_refusals.saturating_add(1);
-    }
-    #[inline]
-    pub fn open_tail(&mut self, chunk: ntcp_buffer::TxChunk) -> bool { self.0.open_tail(chunk) }
-    #[inline]
     pub fn release_idle_tail(&mut self) -> bool { self.0.release_idle_tail() }
     #[inline]
     pub fn append_to_tail_and_dup(&mut self, bytes: &[u8]) -> (ChunkRef, u32) {
@@ -519,10 +511,6 @@ impl TxStoreMut<'_> {
     #[inline]
     pub fn append_to_tail_no_dup(&mut self, bytes: &[u8]) -> (u32, usize) {
         self.0.append_to_tail_no_dup(bytes)
-    }
-    #[inline]
-    pub fn try_insert(&mut self, chunk: ntcp_buffer::TxChunk) -> Result<ChunkRef, ntcp_buffer::TxChunk> {
-        self.0.arena_mut().try_insert(chunk)
     }
     #[inline]
     pub fn dup(&mut self, handle: &ChunkRef) -> ChunkRef { self.0.dup(handle) }
@@ -546,6 +534,116 @@ mod tests {
             self.1 = self.1.checked_sub(1)?;
             TxChunk::try_heap(self.0)
         }
+    }
+
+    fn member(owners: usize, high: usize) -> (crate::Endpoint, crate::SharedBufferMemory) {
+        let config = crate::EndpointConfig { max_buffer_bytes: high, ..Default::default() };
+        let group = crate::SharedBufferMemory::new(owners, config.buffer_memory(), 0).unwrap();
+        let mut ep = crate::Endpoint::new(config, [1; 32], 0, |_| true).unwrap();
+        ep.share_buffer_memory(&group, 0).unwrap();
+        (ep, group)
+    }
+
+    #[test]
+    fn installed_store_charges_the_page_and_reuses_only_paid_space() {
+        const SIZE: usize = 4096;
+        let high = ChunkArena::new().growth_bytes() + SIZE;
+        for owners in [1, 2] {
+            let (mut ep, group) = member(owners, high);
+            // Only one chunk. A refused request must not even ask the source for it.
+            ep.enable_tx_chunk_source(Box::new(LimitedSource(SIZE, 1))).unwrap();
+            let one = ep.take(1).unwrap();
+            let opened = ep.fast_path_open_tx_tail::<()>(|| unreachable!());
+            assert!(matches!(opened, Err(crate::TxChunkError::OutOfMemory)));
+            assert!(ep.fast_path_copy_tx_chunk(&[0; SIZE]).is_none());
+            assert_eq!((ep.fast_path_tx_charged(), ep.tx_store().arena().live()), (0, 0));
+            ep.settle(one, 0, 0);
+            ep.fast_path_open_tx_tail::<()>(|| unreachable!()).unwrap();
+            assert_eq!((ep.buffer_bytes(), ep.fast_path_tx_charged(), group.buffer_bytes()), (high, high, high));
+            let (span, _) = ep.tx_store_mut().append_to_tail_and_dup(&[1; SIZE]);
+            assert!(ep.take(1).is_none() && ep.fast_path_copy_tx_chunk(b"x").is_none());
+            assert_eq!(ep.tx_store_mut().release_drop(span), SIZE);
+            assert_eq!(ep.buffer_room(), SIZE);
+            let copied = ep.fast_path_copy_tx_chunk(&[2; SIZE]).unwrap();
+            assert_eq!(ep.tx_store().arena().get(&copied).bytes(0..SIZE), &[2; SIZE]);
+            assert_eq!((ep.buffer_room(), ep.fast_path_tx_charged()), (0, high));
+            ep.assert_charge_balanced(0, false);
+            assert_eq!(ep.tx_store_mut().release_drop(copied), SIZE);
+            ep.fast_path_tx_released();
+            drop(ep);
+            assert_eq!(group.buffer_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn installed_store_keeps_its_tail_and_charge_on_reclaim_error_or_unwind() {
+        extern crate std;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let (mut ep, group) = member(2, 65536);
+        ep.enable_tx_chunk_source(Box::new(LimitedSource(4096, 1))).unwrap();
+        ep.fast_path_open_tx_tail::<()>(|| unreachable!()).unwrap();
+        let before = ep.fast_path_tx_charged();
+        for attempt in 0..3 {
+            let result = catch_unwind(AssertUnwindSafe(|| ep.fast_path_open_tx_tail(|| {
+                assert_eq!(group.buffer_bytes(), before + 4096);
+                match attempt {
+                    0 => Err(42),
+                    1 => Ok(0),
+                    _ => panic!("reclaim unwound"),
+                }
+            })));
+            match attempt {
+                0 => assert!(matches!(result, Ok(Err(crate::TxChunkError::Io(42))))),
+                1 => assert!(matches!(result, Ok(Err(crate::TxChunkError::Exhausted)))),
+                _ => assert!(result.is_err()),
+            }
+            assert_eq!((ep.buffer_bytes(), ep.fast_path_tx_charged(), group.buffer_bytes()), (before, before, before));
+            assert_eq!(ep.tx_store().tail_remaining(), 4096);
+            ep.assert_charge_balanced(0, false);
+        }
+        assert_eq!(ep.tx_store().fast_path_refusals, 1);
+        drop(ep);
+        assert_eq!(group.buffer_bytes(), 0);
+    }
+
+    #[test]
+    fn installed_store_drops_a_refused_chunk_and_retries_a_dry_source_once() {
+        use crate::allocation_tests::{counting, fail_after};
+        let (mut ep, group) = member(2, 65536);
+        for heap in [false, true] {
+            // The chunk succeeds. The first page of the arena fails.
+            let mut live = 0;
+            counting(&mut live, || fail_after(1, || {
+                if heap {
+                    assert!(ep.fast_path_copy_tx_chunk(b"copy").is_none());
+                } else {
+                    let opened = ep.fast_path_open_tx_tail::<()>(|| unreachable!());
+                    assert!(matches!(opened, Err(crate::TxChunkError::OutOfMemory)));
+                }
+            }));
+            assert_eq!((live, ep.fast_path_tx_charged(), group.buffer_bytes()), (0, 0, 0));
+            ep.assert_charge_balanced(0, false);
+        }
+        let cost = ep.tx_store().chunk_size() + ep.tx_store().arena().growth_bytes();
+        let mut reclaimed = false;
+        fail_after(0, || ep.fast_path_open_tx_tail::<()>(|| {
+            assert_eq!(group.buffer_bytes(), cost);
+            reclaimed = true;
+            Ok(1)
+        })).unwrap();
+        assert!(reclaimed);
+        assert_eq!((ep.buffer_bytes(), group.buffer_bytes()), (cost, cost));
+    }
+
+    #[test]
+    fn standalone_store_can_still_allocate_open_and_insert() {
+        let mut store = crate::TxStore::new(Box::new(LimitedSource(64, 1)));
+        let chunk = store.allocate().unwrap();
+        assert!(store.open_tail(chunk));
+        assert!(store.release_idle_tail());
+        let held = store.arena_mut().try_insert(TxChunk::heap(23)).ok().unwrap();
+        assert_eq!(store.arena_mut().release_drop(held), 23);
     }
 
     fn append_collect(pool: &mut TxPool, data: &[u8], merge: bool) -> (usize, Vec<(ChunkRef, u32, u32)>) {

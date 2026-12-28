@@ -13112,8 +13112,8 @@ mod tests {
                 expected.extend_from_slice(&msg);
                 assert_eq!(h.server.try_write(h.s, &msg, WriteOptions::default()).unwrap().accepted, 17);
             }
-            let mut store = h.server.endpoint.fast_path_tx_chunk(4096).unwrap();
-            assert!(store.open_tail(ntcp_io::TxChunk::heap(4096)));
+            assert!(h.server.endpoint.fast_path_open_tx_tail::<()>(|| unreachable!()).is_ok());
+            let mut store = h.server.endpoint.tx_store_mut();
             let (pad, _) = store.append_to_tail_and_dup(b"p");
             store.release_drop(pad);
             let base = h.server.endpoint.buffer_bytes();
@@ -13206,8 +13206,8 @@ mod tests {
             assert_eq!(h.server.try_write(h.s, &tail, WriteOptions::default()).unwrap().accepted, tail.len());
 
             if !refuse_flight_sync {
-                let mut store = h.server.endpoint.fast_path_tx_chunk(chunk_sz).unwrap();
-                assert!(store.open_tail(ntcp_io::TxChunk::heap(chunk_sz)));
+                assert!(h.server.endpoint.fast_path_open_tx_tail::<()>(|| unreachable!()).is_ok());
+                let mut store = h.server.endpoint.tx_store_mut();
                 let (pad, _) = store.append_to_tail_and_dup(&vec![0; chunk_sz - 1_023]);
                 store.release_drop(pad);
             }
