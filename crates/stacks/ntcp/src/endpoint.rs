@@ -3873,6 +3873,21 @@ impl Endpoint {
         self.take_up_to(bytes, true)
     }
 
+    /// Copies a connection's oldest unread segment into a frame for the caller. The caller owns
+    /// the copy on return.
+    ///
+    /// # Panics
+    /// Panics if the length exceeds `u32::MAX` or there is no room even with the first-segment reserve.
+    #[inline]
+    #[track_caller]
+    pub fn fast_path_copy_rx_frame(&mut self, bytes: &[u8]) -> RxFrame {
+        u32::try_from(bytes.len()).expect("a frame is below 4 GiB");
+        let taken = self.take_first(bytes.len()).expect("a connection's oldest unread segment has a reserve");
+        let frame = RxFrame::copy_from_slice(bytes);
+        self.settle_taken::<false>(taken, 0, 0);
+        frame
+    }
+
     #[inline]
     fn take_up_to(&mut self, bytes: usize, first: bool) -> Option<Taken> {
         Self::take_in(
@@ -14142,6 +14157,32 @@ mod memory_wait_tests {
         assert_eq!(a.write(x, &[1; 11]), Ok(8));
         let next = crate::rack::Rack::storage_bytes(crate::rack::SPARE + 2).unwrap();
         assert_eq!(a.slot(x).unwrap().connection.send_next_growth_in(&a.tx_pool), Some(next + 3));
+    }
+
+    #[test]
+    fn fast_path_copy_rx_frame_returns_the_reserve_to_a_sole_owner() {
+        let mut a = crate::test_support::make_endpoint(config(), 1, 0);
+        a.connect(0, local(40000), REMOTE).unwrap();
+        let pending = a.take(1).unwrap();
+        let before = a.buffer_bytes();
+        let memory = crate::BufferMemory::resolve(before + a.reserve_bytes(), None, None);
+        let group = crate::SharedBufferMemory::new(1, memory, 0).unwrap();
+        a.share_buffer_memory(&group, 0).unwrap();
+        assert_eq!(a.buffer_room(), 0);
+        let frame = a.fast_path_copy_rx_frame(b"abc");
+        assert_eq!((a.buffer_bytes(), group.buffer_bytes()), (before, before));
+        a.settle(pending, 0, 0);
+        assert_eq!(group.buffer_bytes(), before - 1);
+        assert_eq!(frame.as_slice(), b"abc");
+        a.assert_charge_balanced(0, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "a connection's oldest unread segment has a reserve")]
+    fn fast_path_copy_rx_frame_needs_room_even_for_one_byte() {
+        let mut a = crate::test_support::make_endpoint(config(), 1, 0);
+        let _taken = a.take_rest(true);
+        a.fast_path_copy_rx_frame(b"x");
     }
 
     #[test]

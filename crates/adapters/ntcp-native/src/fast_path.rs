@@ -5281,12 +5281,8 @@ impl<P: PacketIo> Network<P> {
             }
             let small = fast_path.small_rx[conn_slot];
             if small.is_active() {
-                // The program's from here on.
-                let taken = self.endpoint.take_first(small.len()).expect("a connection's oldest unread segment has a reserve");
-                let frame = RxFrame::copy_from_slice(
-                    fast_path.small_rx_pool.slice(small.pool_slot, small.off, small.end),
-                );
-                self.endpoint.settle(taken, 0, 0);
+                let bytes = fast_path.small_rx_pool.slice(small.pool_slot, small.off, small.end);
+                let frame = self.endpoint.fast_path_copy_rx_frame(bytes);
                 fast_path.small_rx[conn_slot] = SmallRxEntry::default();
                 fast_path.small_rx_pool.push(small.pool_slot);
                 let queue = &fast_path.pending_fast_rx[conn_slot];
