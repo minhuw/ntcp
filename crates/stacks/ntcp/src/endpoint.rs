@@ -10377,6 +10377,23 @@ impl Endpoint {
         self.wake_memory_waiters();
         true
     }
+    /// Takes this endpoint out of its group for its end, after [`Self::free_buffers`]. What it had of the group's limit
+    /// counts until [`crate::LeavingShare::leave`]. `None` without a group.
+    pub fn take_buffer_share(&mut self) -> Option<crate::LeavingShare> {
+        if !self.budget.in_group() { return None; }
+        let chunks = self.tx_pool.take_held();
+        let budget = core::mem::replace(&mut self.budget, crate::memory::Budget::new());
+        Some(crate::LeavingShare { budget, fixed: self.fixed_bytes, now: self.now, chunks })
+    }
+    /// Whether this endpoint waits for memory or its group is under pressure.
+    #[inline]
+    pub fn short_of_memory(&self) -> bool { self.budget.under_pressure() || !self.memory_waiters.is_empty() }
+    /// Whether that was so at any time since the last call.
+    #[inline]
+    pub fn take_short_of_memory(&mut self) -> bool { self.budget.take_refused() || self.short_of_memory() }
+    /// The same for any member of the group.
+    #[cold]
+    pub fn group_short_of_memory(&self) -> bool { self.budget.under_pressure() || self.budget.has_group_waiters() }
     #[inline(always)]
     pub fn poll_shared_memory(&mut self) -> bool {
         if !self.budget.poll_returns() {

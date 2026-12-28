@@ -771,11 +771,18 @@ pub struct SharedFlowLimits {
     pub redirected_flows: usize,
     /// The limit for the buffer memory of all members together, which they never pass: what is queued to
     /// send or unread, the lists for it, what is set aside for the connections, what each member allocates for
-    /// itself, the inboxes, and the packets that one member hands to another. Only the program knows what it can spare, so there is no default. The limits
-    /// in the members' own `tcp` don't hold in a group, nor does this grow or shrink with its members.
+    /// itself, the inboxes, and the packets that one member hands to another. What a member that has gone leaves in
+    /// its device counts until the device has given it back. Only the program knows what it can spare, so there is no
+    /// default. The limits in the members' own `tcp` don't hold in a group, nor does this grow or shrink with its
+    /// members.
     ///
     /// An inbox takes `inbox_packets + 1` times `packet_bytes`, and a sole member has none. A member that finds no
     /// room for what it allocates for itself isn't built: [`Error::LimitTooSmall`].
+    ///
+    /// So that all connections of all members can have full buffers at the same time, `high` is what
+    /// [`NetworkConfig::memory_for`] gives for each member, and twice its inbox and `memory_batch_bytes`, added up.
+    /// `low` is half of that and `pressure` two thirds: then no write waits for memory, and there is no pressure, on
+    /// the conditions that `memory_for` names.
     pub buffer_memory: ntcp::BufferMemory,
     /// The most that a member takes of `buffer_memory` in advance. All members together take at most an eighth of
     /// what the inboxes and the members' own memory leave of it, and nothing while a member is missing. With `0`
@@ -809,6 +816,11 @@ struct Shared {
     cookie_listeners: AtomicUsize,
     syn_cookie_keys: OnceLock<[[u8; 16]; 2]>,
     memory: ntcp::SharedBufferMemory,
+    /// For members that have gone: where the chunks come back that their devices still hold, and how many octets.
+    left: Mutex<Vec<(Box<dyn ntcp_io::TxChunkSource>, usize)>>,
+    any_left: AtomicBool,
+    /// Whether a slot's `asks_for_wake` is set.
+    asks_for_wake: AtomicBool,
 }
 
 enum Ownership {
@@ -932,6 +944,10 @@ struct Slot {
     wake: Wake,
     handoff_memory_waiting: AtomicBool,
     handoff_memory_woken: AtomicBool,
+    /// The member's device holds chunks, and nobody was short of memory when the member last looked.
+    asks_for_wake: AtomicBool,
+    /// Somebody is short of memory, and the member is to ask its device for the chunks that it has given back.
+    look: AtomicBool,
 }
 
 impl Slot {
@@ -1464,6 +1480,8 @@ impl SharedFlows {
                 wake: Wake::default(),
                 handoff_memory_waiting: AtomicBool::new(false),
                 handoff_memory_woken: AtomicBool::new(false),
+                asks_for_wake: AtomicBool::new(false),
+                look: AtomicBool::new(false),
             });
         }
         let reassembly = reserve_with(limits.members, || None)?;
@@ -1486,6 +1504,9 @@ impl SharedFlows {
                 cookie_listeners: AtomicUsize::new(0),
                 syn_cookie_keys: OnceLock::new(),
                 memory,
+                left: Mutex::default(),
+                any_left: AtomicBool::new(false),
+                asks_for_wake: AtomicBool::new(false),
             }),
         })
     }
@@ -1494,8 +1515,11 @@ impl SharedFlows {
     pub fn buffer_memory(&self) -> &ntcp::SharedBufferMemory { &self.shared.memory }
     /// The group's limit, and what a member needs of it that takes `bytes` beside what is taken by now.
     pub(crate) fn limit_and_need(&self, bytes: usize) -> (usize, usize) {
+        self.shared.collect_left(usize::MAX);
         (self.shared.memory.buffer_memory().high, self.shared.memory.buffer_bytes().saturating_add(bytes))
     }
+    #[cfg(test)]
+    pub(crate) fn woken(&self, member: usize) -> bool { self.shared.slots[member].wake.woken.load(Ordering::Relaxed) }
     /// What the packets in all inboxes have taken of the shared memory. For tests that stand still meanwhile.
     #[doc(hidden)]
     pub fn inbox_bytes(&self) -> usize { self.shared.slots.iter().map(|slot| slot.inbox.sum(|&(_, taken)| taken)).sum() }
@@ -1679,11 +1703,61 @@ impl SharedFlows {
             listeners,
             listening,
             initial_cookie_flags: AtomicU8::new(0),
+            look_at: None,
         })
     }
 }
 
+/// The last that is left of a member: what it had of the group's limit. All else that it held goes before this.
+pub(crate) struct Leaving {
+    pub(crate) share: ntcp::LeavingShare,
+    shared: Arc<Shared>,
+    index: usize,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(left) = self.share.leave() {
+            lock(&self.shared.left).push(left);
+            self.shared.any_left.store(true, Ordering::Release);
+        }
+        self.shared.wake_memory_waiters(self.index);
+    }
+}
+
 impl Shared {
+    /// Takes the chunks out of the count that devices have given back by now of members that have gone. A device that
+    /// nobody drives any more gives them back when its queue or its port stops. The others that wait for memory hear of
+    /// it, but not the member `but`, which looks itself.
+    fn collect_left(&self, but: usize) {
+        if !self.any_left.load(Ordering::Acquire) { return; }
+        let mut left = lock(&self.left);
+        let mut back = 0;
+        left.retain_mut(|(source, held)| {
+            let bytes = source.take_returned();
+            back += bytes;
+            *held -= bytes;
+            *held != 0
+        });
+        self.any_left.store(!left.is_empty(), Ordering::Release);
+        drop(left);
+        self.memory.return_packet(back);
+        if back != 0 { self.wake_memory_waiters(but); }
+    }
+    #[inline(never)]
+    fn wake_memory_waiters(&self, but: usize) {
+        for (index, slot) in self.slots.iter().enumerate() {
+            if index != but {
+                let handoff = slot.handoff_memory_waiting.load(Ordering::Acquire);
+                if handoff {
+                    slot.handoff_memory_woken.store(true, Ordering::Release);
+                }
+                if handoff || self.memory.waiting(index) {
+                    slot.wake.wake();
+                }
+            }
+        }
+    }
     /// Room for a packet in an inbox, as [`ntcp::SharedBufferMemory::take_packet`] says.
     fn take_packet(&self, bytes: usize) -> Option<usize> {
         self.memory.take_packet(bytes)
@@ -1976,6 +2050,8 @@ pub(crate) struct Member {
     listeners: usize,
     listening: HashMap<u16, (u8, u64, Arc<AtomicU64>, bool)>,
     initial_cookie_flags: AtomicU8,
+    /// When to look once more at what the device has given back.
+    look_at: Option<ntcp::Instant>,
 }
 
 pub(crate) struct Inlet {
@@ -2557,19 +2633,40 @@ impl Member {
             .handoff_memory_woken
             .swap(false, Ordering::AcqRel)
     }
-    #[inline(never)]
-    pub(crate) fn wake_memory_waiters(&self) {
-        for (index, slot) in self.shared.slots.iter().enumerate() {
-            if index != self.index {
-                let handoff = slot.handoff_memory_waiting.load(Ordering::Acquire);
-                if handoff {
-                    slot.handoff_memory_woken.store(true, Ordering::Release);
-                }
-                if handoff || self.shared.memory.waiting(index) {
+    pub(crate) fn wake_memory_waiters(&self) { self.shared.wake_memory_waiters(self.index); }
+    pub(crate) fn leaving(&self, share: ntcp::LeavingShare) -> Leaving {
+        Leaving { share, shared: self.shared.clone(), index: self.index }
+    }
+    /// For a member that is short of memory, before it looks at what the group has: what the devices of members that
+    /// have gone still held.
+    #[inline]
+    pub(crate) fn collect_left(&self) { self.shared.collect_left(self.index); }
+    /// As a drive ends. Only a drive hears of the chunks that a device has given back, so a member whose device `holds`
+    /// some asks to be woken once somebody is short of memory, and one that is `short` wakes those that have asked. If
+    /// somebody was short already, the member looks again at `again` before it asks once more.
+    #[cold]
+    pub(crate) fn device_holds(&mut self, holds: bool, short: bool, again: ntcp::Instant) {
+        let shared = &self.shared;
+        let slot = &shared.slots[self.index];
+        self.look_at = (holds && (slot.look.swap(false, Ordering::AcqRel) || short)).then_some(again);
+        let asks = holds && self.look_at.is_none();
+        slot.asks_for_wake.store(asks, Ordering::Relaxed);
+        if asks { shared.asks_for_wake.store(true, Ordering::Relaxed); }
+        // Whoever comes second, the one that asks or the one that is short, sees what the other one has stored.
+        fence(Ordering::SeqCst);
+        if short && shared.asks_for_wake.swap(false, Ordering::AcqRel) {
+            for slot in &shared.slots {
+                if slot.asks_for_wake.swap(false, Ordering::AcqRel) {
+                    slot.look.store(true, Ordering::Release);
                     slot.wake.wake();
                 }
             }
         }
+    }
+    /// When a member whose device holds chunks is to look at `now` or `again` what it has given back.
+    pub(crate) fn device_deadline(&self, short: bool, now: ntcp::Instant, again: ntcp::Instant) -> Option<ntcp::Instant> {
+        if self.shared.slots[self.index].look.load(Ordering::Acquire) { return Some(now); }
+        if short { Some(again) } else { self.look_at }
     }
     pub(crate) fn redirects(&self) -> bool { self.shared.registers() }
     #[inline]

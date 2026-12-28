@@ -1,6 +1,6 @@
 //! `NetworkConfig::memory_for`: the sum by number, and a run in which every buffer is full.
 use super::*;
-use crate::ConnId;
+use crate::{ConnId, FlowOwnership, SharedFlowLimits, SharedFlows};
 use crate::test_support::{BUDGET, FastPathHarness, Queue, Stepped, TestChunkPool, TestIo, TestIoStats};
 
 /// As on a DPDK port: a received frame counts as 2,368 octets.
@@ -196,6 +196,61 @@ fn full_buffers_of_every_connection_stay_below_the_low_threshold() {
             assert!(peak <= low, "{what}: {peak} of {low}");
             assert_eq!((counters.memory_pressures, counters.memory_throttled_writes), (0, 0), "{what}");
         }
+    }
+}
+
+/// The same for each connection of three members of a group, whose limit is worked out as
+/// [`SharedFlowLimits::buffer_memory`] says. Each member has a peer of its own.
+#[test]
+fn full_buffers_of_every_member_stay_below_the_low_threshold_of_the_group() {
+    const MEMBERS: usize = 3;
+    const CHUNK: usize = 64 << 10;
+    for (i, (connections, size)) in [(4, 4 << 20), (64, 64 << 10)].into_iter().enumerate() {
+        let what = format!("{MEMBERS} x {connections} x {size}");
+        let one = NetworkConfig::memory_for(1500, connections, size, size, &port(CHUNK)).unwrap();
+        let mut limits = SharedFlowLimits::new(MEMBERS, 256, 2_048, 64, ntcp::BufferMemory { low: 0, pressure: 0, high: 0 });
+        let high = limits.members * (one + 2 * (limits.inbox_packets + 1) * limits.packet_bytes + 2 * limits.memory_batch_bytes);
+        limits.buffer_memory = ntcp::BufferMemory { low: high / 2, pressure: high / 3 * 2, high };
+        let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
+        let sizes = |cfg: &mut NetworkConfig, receive| {
+            (cfg.tcp.max_connections, cfg.tcp.max_buffer_bytes) = (connections, 1 << 30);
+            let c = &mut cfg.tcp.connection;
+            (c.send_capacity, c.send_capacity_max, c.receive_capacity, c.receive_capacity_max) = (size, 0, receive, 0);
+        };
+        let mut members: Vec<_> = (0..MEMBERS as u8).map(|k| {
+            let mut h = FastPathHarness::builder()
+                .port(8_220 + i as u16).server_flows(Some(flows.clone())).server_member(k)
+                .server_rx_truesize(FRAME).server_chunks(CHUNK, usize::MAX).connect(false).whole_limit()
+                .build_with(|cfg| sizes(cfg, 65_536), |cfg| sizes(cfg, size));
+            let pairs = connect_all(&mut h, connections);
+            (h, pairs)
+        }).collect();
+        let (data, mut peak, mut idle) = (vec![7; CHUNK], 0, 0);
+        while idle < 200 {
+            let mut taken = 0;
+            for (h, pairs) in &mut members {
+                for &(c, s) in &*pairs {
+                    taken += h.server.try_write(s, &data, crate::WriteOptions::default()).map_or(0, |w| w.accepted);
+                    taken += h.client.try_write(c, &data, crate::WriteOptions::default()).map_or(0, |w| w.accepted);
+                }
+                h.step(100);
+                peak = peak.max(flows.buffer_memory().buffer_bytes());
+            }
+            idle = if taken == 0 { idle + 1 } else { 0 };
+        }
+        for (h, pairs) in &mut members {
+            for &(_, s) in &*pairs {
+                let info = h.server.transport_info(s).unwrap();
+                let queued = info.unacked as usize * 1_448 + info.notsent_bytes as usize;
+                let mut out = vec![0; size];
+                let mut unread = 0;
+                while let Ok(n) = h.server.try_read_len(s, &mut out) && n != 0 { unread += n; }
+                assert!(queued + 1_448 > size && unread + 2 * 1_448 > size, "{what}: {queued} octets queued, {unread} unread");
+            }
+            let counters = h.server.stack_counters();
+            assert_eq!((counters.memory_pressures, counters.memory_throttled_writes, counters.memory_refused_growths), (0, 0, 0), "{what}");
+        }
+        assert!(peak <= high / 2, "{what}: {peak} of {}", high / 2);
     }
 }
 

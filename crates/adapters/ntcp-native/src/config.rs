@@ -151,6 +151,8 @@ impl NetworkConfig {
     ///   them, on DPDK 64 MiB for the default 1,024 descriptors. A device that keeps so many can bring pressure
     ///   if the limit is less than 360 MiB.
     ///
+    /// A group needs this for each member, and room for its inboxes: see `SharedFlowLimits::buffer_memory`.
+    ///
     /// `None` if the sum doesn't fit in a `usize`, or if there is no such MTU.
     pub fn memory_for(
         mtu: u32,

@@ -260,6 +260,8 @@ struct Share {
     seen: u64,
     returned: bool,
     waiting: bool,
+    /// This owner has found less room than it wanted since [`Budget::take_refused`].
+    refused: bool,
 }
 
 pub(crate) const COLLAPSE_CHUNK_BYTES: usize = 4096;
@@ -361,7 +363,8 @@ impl Budget {
         {
             return Err(crate::Error::InvalidArgument);
         }
-        let owns_share = group.owners.len() > 1;
+        // A sole owner has the whole limit, unless the device of the one before it still holds chunks.
+        let owns_share = group.owners.len() > 1 || group.allocated.load(Ordering::Relaxed) != 0;
         let held = if owns_share { self.allocated() + self.reserved } else { self.charged };
         if group.claim(|free| if held <= free { held } else { 0 }) != held {
             group.owners[owner].taken.store(false, Ordering::Release);
@@ -379,6 +382,7 @@ impl Budget {
             seen: group.returns.load(Ordering::SeqCst),
             returned: false,
             waiting: false,
+            refused: false,
         });
         group.weigh();
         self.count_reserve(0);
@@ -755,7 +759,7 @@ impl Budget {
     fn enter(&mut self, now: Instant) {
         let several = self.owns_share;
         if let Some(s) = &mut self.share {
-            s.short = true;
+            (s.short, s.refused) = (true, true);
             if !several {
                 if self.pressure_since != 0 {
                     return;
@@ -821,6 +825,11 @@ impl Budget {
         self.share.as_mut().is_some_and(|s| core::mem::take(&mut s.returned))
     }
 
+    #[inline]
+    pub(crate) fn take_refused(&mut self) -> bool {
+        self.share.as_mut().is_some_and(|s| core::mem::take(&mut s.refused))
+    }
+
     pub(crate) fn set_waiting(&mut self, waiting: bool) {
         if let Some(s) = &mut self.share
             && s.waiting != waiting
@@ -840,7 +849,10 @@ impl Budget {
         })
     }
 
-    pub(crate) fn leave_group(&mut self, now: Instant) -> bool {
+    pub(crate) fn leave_group(&mut self, now: Instant) -> bool { self.leave_group_but(now, 0) }
+
+    /// Gives the group back what this owner has of it, but for `kept`.
+    fn leave_group_but(&mut self, now: Instant, kept: usize) -> bool {
         let Some(s) = self.share.take() else {
             return false;
         };
@@ -851,7 +863,7 @@ impl Budget {
         } else {
             self.charged.checked_add_signed(-s.reserve).unwrap()
         };
-        group.allocated.fetch_sub(published, Ordering::Release);
+        group.allocated.fetch_sub(published - kept, Ordering::Release);
         group.sockets.fetch_sub(self.sockets as usize, Ordering::Relaxed);
         (self.owns_share, self.freed) = (false, false);
         self.pressure_since = 0;
@@ -865,6 +877,28 @@ impl Budget {
         owner.taken.store(false, Ordering::Release);
         group.weigh();
         true
+    }
+}
+
+/// What an owner that ends has of its group's limit, from [`crate::Endpoint::take_buffer_share`]. It counts until
+/// [`Self::leave`], so whoever has it frees the rest of what the owner held before.
+pub struct LeavingShare {
+    pub(crate) budget: Budget,
+    pub(crate) fixed: usize,
+    pub(crate) now: Instant,
+    pub(crate) chunks: Option<(Box<dyn ntcp_buffer::TxChunkSource>, usize)>,
+}
+
+impl LeavingShare {
+    /// Gives the group all of it back but for the chunks that the device still holds. Gives those chunks' source and
+    /// their octets. As the source gets them back, [`SharedBufferMemory::return_packet`] takes them out of the count.
+    pub fn leave(&mut self) -> Option<(Box<dyn ntcp_buffer::TxChunkSource>, usize)> {
+        let mut left = self.chunks.take();
+        if let Some((source, held)) = &mut left { *held -= source.take_returned(); }
+        let left = left.filter(|&(_, held)| held != 0);
+        self.budget.count_fixed(self.fixed, false);
+        self.budget.leave_group_but(self.now, left.as_ref().map_or(0, |&(_, held)| held));
+        left
     }
 }
 
@@ -893,6 +927,8 @@ mod tests {
             drop(member(before));
             assert_eq!(fixed(), 1_000);
             assert!(member(before).leave_buffer_memory());
+            assert_eq!(fixed(), 1_000);
+            assert!(member(before).take_buffer_share().unwrap().leave().is_none());
             assert_eq!((fixed(), shared.buffer_bytes()), (1_000, 1_000));
         }
     }

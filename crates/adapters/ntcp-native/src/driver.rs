@@ -782,6 +782,10 @@ pub(crate) struct RetainedQueueInternalSnap {
 /// counts as all of it.
 pub(crate) const LINK_STILL_US: u64 = 4_000;
 
+/// How often a member whose device holds chunks asks it for them while somebody in its group is short of memory, in
+/// microseconds.
+const DEVICE_LOOK_US: u64 = 1_000;
+
 /// Since when the link has got nothing done, watched while packets are
 /// retained. It has got something done when the backend took a frame, whoever
 /// sent it (`tx_submitted`), or reclaimed a transmit descriptor or buffer.
@@ -965,6 +969,11 @@ impl<P: PacketIo> Network<P> {
         if let Some(inlet) = &self.inlet {
             inlet.begin();
         }
+        if let Some(flows) = &self.flows
+            && self.endpoint.short_of_memory()
+        {
+            flows.collect_left();
+        }
         self.endpoint.poll_shared_memory();
         match self.advance_time(now) {
             Ok(()) => {}
@@ -992,6 +1001,13 @@ impl<P: PacketIo> Network<P> {
         );
         report.discarded = (self.drop_total() - discarded) as usize;
         self.wake_members_for_memory();
+        if let Some(flows) = &mut self.flows {
+            let (holds, short) = (self.endpoint.tx_store().arena().held() != 0, self.endpoint.take_short_of_memory());
+            if holds || short {
+                let again = now.saturating_add(ticks_from_us(self.config.tcp.connection.timebase, DEVICE_LOOK_US).max(1));
+                flows.device_holds(holds, short, again);
+            }
+        }
         self.counters.received += report.received as u64;
         self.counters.transmitted += if FAST_PATH {
             report.transmitted.saturating_sub(fast_tx_segs) as u64
@@ -1599,6 +1615,7 @@ impl<P: PacketIo> Network<P> {
             .chain(self.fast_path_timer_deadline())
             .chain(self.host.next_reassembly_deadline())
             .chain(self.time_wait_flows.next_due())
+            .chain(self.device_deadline())
             .min();
         if !self.control.is_empty()
             && let Some(at) = self.host.next_neighbor_deadline()
@@ -1606,6 +1623,14 @@ impl<P: PacketIo> Network<P> {
             return Some(deadline.map_or(at, |d| d.min(at)));
         }
         deadline
+    }
+    // Others in the group may wait for the room of what this member's device
+    // has sent by now, and only a drive hears of that.
+    #[inline]
+    fn device_deadline(&self) -> Option<Instant> {
+        if self.endpoint.tx_store().arena().held() == 0 { return None; }
+        let again = self.now.saturating_add(ticks_from_us(self.config.tcp.connection.timebase, DEVICE_LOOK_US).max(1));
+        self.flows.as_ref()?.device_deadline(self.endpoint.group_short_of_memory(), self.now, again)
     }
     // Whether drain_events would give anything now: its queues, and the
     // endpoint's events it collects first. When it would not, no live
@@ -1799,7 +1824,9 @@ impl<P: PacketIo> Network<P> {
         if cfg!(debug_assertions) && !report.more_work {
             debug_assert!(!self.work_pending());
             // A stopped network no longer follows its connections' timers.
-            if !self.stopped && !self.shared_neighbors && !self.events_untold() {
+            // Whether others are short of memory can change between two looks.
+            let others = self.shared_neighbors || self.endpoint.tx_store().arena().held() != 0;
+            if !self.stopped && !others && !self.events_untold() {
                 debug_assert_eq!(self.next_deadline(), self.timer_deadline());
             }
         }

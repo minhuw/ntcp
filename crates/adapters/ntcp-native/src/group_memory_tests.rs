@@ -1,7 +1,11 @@
-//! The limit of a group covers its inboxes and what its members have for themselves.
+//! The limit of a group covers its inboxes, what its members have for themselves, and what their devices hold.
 use super::*;
-use crate::test_support::{Queue, TestIo, TestIoStats, refuse};
+use crate::test_support::{
+    BUDGET, CLIENT_MAC, FastPathHarness, Queue, SERVER_MAC, Stepped, TestChunkPool, TestIo, TestIoStats, default_bulk_tso_caps, drain_all_events,
+    read_all_len, refuse,
+};
 
+const CHUNK: usize = 16_384;
 /// 64 places of 2,048 octets for each of two members, and one more for the packet that is being read.
 const INBOXES: usize = 2 * 65 * 2_048;
 
@@ -55,7 +59,6 @@ fn members_join_one_after_the_other_while_the_others_have_connections() {
 /// in its place.
 #[test]
 fn nothing_is_held_in_advance_while_a_member_is_missing() {
-    use crate::test_support::{BUDGET, Stepped};
     let (flows, join) = small(3, 32, |rest| 3 * rest);
     let mut all: Vec<_> = (0..3).map(|member| join(member).unwrap()).collect();
     for network in &mut all { assert_eq!(open(network, 32), 32); }
@@ -121,4 +124,275 @@ fn inboxes_and_stores_come_off_the_limit_or_are_refused() {
     drop(network);
     drop(join(&flows, 1).unwrap());
     assert_eq!(flows.buffer_memory().buffer_bytes(), INBOXES);
+}
+
+/// Two members of a group with `room` beside the inboxes and their stores, and a peer for each. The first one is the
+/// harness's server, whose device keeps the chunks that it sends.
+struct Two { h: FastPathHarness, a: (ConnId, ConnId), b: Network<TestIo>, peer: Network<TestIo>, ends: (ConnId, ConnId), flows: SharedFlows }
+
+impl Two {
+    fn new(port: u16, room: usize) -> Self {
+        let harness = |port, flows| {
+            FastPathHarness::builder()
+                .connect(false).port(port).server_flows(flows).server_tso(Some(default_bulk_tso_caps(true))).server_chunks(CHUNK, 4_096)
+                .build_with(
+                    |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
+                    |cfg| (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (262_144, 0),
+                )
+        };
+        let stores = { let h = harness(port, None); h.server.config.fixed_stores(&h.server.io).unwrap() };
+        let flows = group(2, INBOXES + 2 * stores + room).unwrap();
+        let mut h = harness(port, Some(flows.clone()));
+        let (to_b, to_peer) = (Queue::default(), Queue::default());
+        let mut b_io = TestIo::new(&to_b, &to_peer, TestIoStats::new());
+        b_io.chunk_pool = Some(TestChunkPool::new(CHUNK, 4_096));
+        let b_config = NetworkConfig { local_address: [10, 99, 0, 3].into(), ..h.server.config.clone() };
+        let mut b = Network::with_shared_flows(b_config, b_io, [5; 32], 0, None, &flows, 1).unwrap();
+        let mut config = h.client.config.clone();
+        config.local_address = [10, 99, 0, 9].into();
+        config.link = Link::Ethernet { local_mac: CLIENT_MAC, next_hop: EthernetNextHop::Fixed(SERVER_MAC) };
+        let mut peer = Network::new(config, TestIo::new(&to_peer, &to_b, TestIoStats::new()), [8; 32], 0).unwrap();
+        let a = h.connect_n(1, true)[0];
+        let listener = b.listen(80, 1).unwrap();
+        let c = peer.connect(([10, 99, 0, 3], 80).into()).unwrap();
+        let s = loop {
+            let now = h.tick(1_000);
+            peer.drive_step(now, BUDGET);
+            b.drive_step(now, BUDGET);
+            if let Ok(s) = b.accept(listener) { break s; }
+            assert!(h.now < 30_000_000);
+        };
+        Self { h, a, b, peer, ends: (c, s), flows }
+    }
+
+    fn flows_woken(&self, member: usize) -> bool { self.flows.woken(member) }
+    fn held(&self) -> usize { self.h.server.endpoint.tx_store().arena().held() }
+
+    /// The first one sends until it has nearly all the room, all of it is acknowledged, and its device still has it.
+    fn first_one_sends(&mut self, bytes: usize) {
+        self.h.server_stats.hold_chunks.set(true);
+        let (data, mut sent, mut got) = (vec![7; bytes], 0, 0);
+        while got < bytes {
+            if let Ok(write) = self.h.server.try_write(self.a.1, &data[sent..], WriteOptions::default()) { sent += write.accepted; }
+            self.h.step(1_000);
+            got += read_all_len(&mut self.h.client, self.a.0).len();
+        }
+        for _ in 0..3 { self.h.step(1_000); drain_all_events(&mut self.h.server); }
+        assert_eq!(self.h.server.transport_info(self.a.1).unwrap().send_used, 0);
+        assert!(self.held() > bytes / 2 && self.held() <= bytes + 4 * CHUNK, "{} held", self.held());
+    }
+
+    /// The second one always has data for `ms` ms. How much of it arrives.
+    fn second_one_sends(&mut self, ms: u64, mut each: impl FnMut(&mut Self, u64)) -> usize {
+        let (data, mut got) = (vec![9; 262_144], 0);
+        for _ in 0..ms {
+            let _ = self.b.try_write(self.ends.1, &data, WriteOptions::default());
+            let now = self.h.tick(1_000);
+            self.b.drive_step(now, BUDGET);
+            self.peer.drive_step(now, BUDGET);
+            got += read_all_len(&mut self.peer, self.ends.0).len();
+            drain_all_events(&mut self.b);
+            each(self, now);
+        }
+        got
+    }
+}
+
+const ROOM: usize = 8 << 20;
+
+/// A member that has nothing to do sleeps until its deadline. If its device is done after its last drive, only
+/// another one makes the room anybody's, and the others may wait for it.
+#[test]
+fn a_member_that_sleeps_gives_the_room_of_its_device_back_if_somebody_is_short() {
+    let sent = |sleeps: bool| {
+        let mut two = Two::new(8_600, ROOM);
+        two.first_one_sends(ROOM - 160_000);
+        // Nobody is short of memory yet, so nothing wakes the first one.
+        assert_eq!(two.h.server.next_deadline(), None);
+        two.h.server_stats.hold_chunks.set(false);
+        if !sleeps { two.h.step(1_000); }
+        let mut drives = 0;
+        let got = two.second_one_sends(500, |two, now| if two.h.server.next_deadline().is_some_and(|at| at <= now) {
+            two.h.server.drive_step(now, BUDGET);
+            drives += 1;
+        });
+        assert_eq!((two.held(), two.h.server.next_deadline()), (0, None));
+        assert!(drives <= 4, "{drives} drives of a member with nothing to do");
+        got
+    };
+    let (driven, sleeping) = (sent(false), sent(true));
+    assert!(sleeping > driven / 10 * 9, "{sleeping} octets instead of {driven}");
+}
+
+/// The device keeps its chunks although the other one is short of memory, drive after drive. The first one looks about
+/// once per ms, and not as often as the other one is refused. Once nobody is short it sleeps again.
+#[test]
+fn a_member_whose_device_keeps_its_chunks_looks_only_now_and_then() {
+    let mut two = Two::new(8_604, ROOM);
+    two.first_one_sends(ROOM - 160_000);
+    let (data, mut drives) = (vec![9; 262_144], 0);
+    for step in 0..400 {
+        if step < 200 { let _ = two.b.try_write(two.ends.1, &data, WriteOptions::default()); }
+        let now = two.h.tick(100);
+        two.b.drive_step(now, BUDGET);
+        two.peer.drive_step(now, BUDGET);
+        read_all_len(&mut two.peer, two.ends.0);
+        drain_all_events(&mut two.b);
+        if two.h.server.next_deadline().is_some_and(|at| at <= now) {
+            two.h.server.drive_step(now, BUDGET);
+            drives += 1;
+        }
+    }
+    let refused = two.b.stack_counters().memory_throttled_writes;
+    assert!(refused > 50 && (10..=45).contains(&drives), "{drives} drives in 40 ms, {refused} writes refused in the first 20");
+    assert!(two.held() != 0 && two.h.server.next_deadline().is_none());
+    two.h.server_stats.hold_chunks.set(false);
+}
+
+/// A caller that sleeps without a deadline is woken through its file, but only once somebody is short of memory.
+#[test]
+fn a_member_that_sleeps_is_woken_through_its_file_only_if_somebody_is_short() {
+    use std::io::Read;
+    let mut two = Two::new(8_601, ROOM);
+    let (mut woken, file) = std::io::pipe().unwrap();
+    two.h.server.set_neighbor_wake_fd(file.into()).unwrap();
+    two.first_one_sends(ROOM - 160_000);
+    let asleep = |two: &Two| !two.flows_woken(0);
+    let now = two.h.tick(1_000);
+    two.h.server.drive_step(now, BUDGET);
+    assert!(two.held() != 0 && two.h.server.next_deadline().is_none() && asleep(&two));
+    // The second one has enough.
+    let small = vec![1; 10_000];
+    two.b.write_whole(two.ends.1, &small, WriteOptions::default());
+    for _ in 0..20 {
+        let now = two.h.tick(1_000);
+        two.b.drive_step(now, BUDGET);
+        two.peer.drive_step(now, BUDGET);
+        read_all_len(&mut two.peer, two.ends.0);
+        assert!(asleep(&two) && two.h.server.next_deadline().is_none());
+    }
+    // Now it hasn't.
+    two.h.server_stats.hold_chunks.set(false);
+    let _ = two.b.try_write(two.ends.1, &vec![1; 262_144], WriteOptions::default());
+    let now = two.h.tick(1);
+    two.b.drive_step(now, BUDGET);
+    assert!(!asleep(&two));
+    assert_eq!(woken.read(&mut [0; 64]).unwrap(), 8);
+    two.h.server.drive_step(now, BUDGET);
+    assert_eq!((two.held(), two.h.server.next_deadline()), (0, None));
+}
+
+/// The first one goes while its device still holds chunks. If the device lets go only later, their octets stay in the
+/// group's count until then, and the other one gets them as soon as it is short of memory. A device that lets go when
+/// it is dropped leaves nothing.
+#[test]
+fn what_the_device_of_a_dropped_member_holds_counts_until_it_is_back() {
+    for later in [true, false] {
+        let mut two = Two::new(8_602, ROOM);
+        two.first_one_sends(ROOM - (1 << 20));
+        let (held, flows) = (two.held(), two.flows.clone());
+        let chunks = if later { std::mem::take(&mut two.h.server.io.device_chunks) } else { Vec::new() };
+        // What the harness checks at the end isn't so here.
+        two.h.server_stats.fail_reclaim.set(true);
+        let Two { h, mut b, mut peer, ends, .. } = two;
+        let mut now = h.now;
+        let pool = h.server_pool.clone().unwrap();
+        drop(h);
+        let count = || flows.buffer_memory().buffer_bytes();
+        let left = if later { held } else { 0 };
+        assert_eq!((count(), pool.live() * CHUNK), (INBOXES + b.buffer_share() + left, left));
+        let high = flows.buffer_memory().buffer_memory().high;
+        let mut send = |b: &mut Network<TestIo>, bytes: usize| {
+            let (data, mut sent, mut got) = (vec![9; bytes], 0, 0);
+            let end = now + 5_000_000;
+            while got < bytes {
+                assert!(now < end, "{got} of {bytes} octets");
+                while sent < bytes && let Ok(write) = b.try_write(ends.1, &data[sent..], WriteOptions::default()) { sent += write.accepted; }
+                now += 1_000;
+                b.drive_step(now, BUDGET);
+                peer.drive_step(now, BUDGET);
+                got += read_all_len(&mut peer, ends.0).len();
+                drain_all_events(b);
+                // What is there of the first one's chunks is in the count, at each step.
+                assert!(count() <= high && count() >= INBOXES + b.buffer_share() + pool.live() * CHUNK);
+            }
+        };
+        // Enough for the room beside what the device still has.
+        send(&mut b, 100_000);
+        assert_eq!(count(), INBOXES + b.buffer_share() + left);
+        // Its device lets go. Who isn't short doesn't ask.
+        drop(chunks);
+        assert_eq!((count(), pool.live()), (INBOXES + b.buffer_share() + left, 0));
+        b.set_send_buffer(ends.1, 24 << 20).unwrap();
+        send(&mut b, 24 << 20);
+        assert_eq!(count(), INBOXES + b.buffer_share());
+        drop(b);
+        assert_eq!(count(), INBOXES);
+    }
+}
+
+/// Whoever takes a dropped member's chunks out of the count tells the others that wait for room. They would hear of it
+/// only with their next acknowledgement.
+#[test]
+fn a_member_that_waits_hears_that_another_one_found_what_a_dropped_one_left() {
+    for refused in [false, true] {
+        let mut two = Two::new(8_605, ROOM);
+        two.first_one_sends(ROOM - 160_000);
+        let chunks = std::mem::take(&mut two.h.server.io.device_chunks);
+        two.h.server_stats.fail_reclaim.set(true);
+        let Two { h, mut b, ends, flows, .. } = two;
+        let now = h.now + 1_000;
+        drop(h);
+        let next = (!refused).then(|| join(&flows, 0).unwrap());
+        b.endpoint.set_embedding_charge(b.icmp_charge + b.endpoint.buffer_room());
+        assert!(b.try_write(ends.1, &[9; 100_000], WriteOptions::default()).unwrap().accepted < 100_000);
+        b.drive_step(now, BUDGET);
+        assert!(b.endpoint.short_of_memory() && b.next_deadline().is_some_and(|at| at > now + 5_000) && !flows.woken(1));
+        drop(chunks);
+        let room = b.endpoint.buffer_room();
+        match &next {
+            Some(next) => next.flows.as_ref().unwrap().collect_left(),
+            None => drop(join(&flows, 0).err().expect("the stores don't fit yet")),
+        }
+        assert!(flows.woken(1) && b.endpoint.buffer_room() > room + ROOM / 2);
+    }
+}
+
+/// The next member of a group of one has no more room than the device of the one before has left.
+#[test]
+fn the_next_sole_member_waits_for_the_chunks_of_the_one_before() {
+    let build = |flows| {
+        FastPathHarness::builder()
+            .connect(false).port(8_603).server_flows(Some(flows)).server_tso(Some(default_bulk_tso_caps(true))).server_chunks(CHUNK, 4_096)
+            .build_with(|cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0), |_| {})
+    };
+    let stores = { let h = build(group(1, 1 << 30).unwrap()); h.server.config.fixed_stores(&h.server.io).unwrap() };
+    let high = stores + (2 << 20);
+    let flows = group(1, high).unwrap();
+    let count = || flows.buffer_memory().buffer_bytes();
+    let mut first = build(flows.clone());
+    let (_, s) = first.connect_n(1, true)[0];
+    first.server_stats.hold_chunks.set(true);
+    first.server.write_whole(s, &vec![7; 60_000], WriteOptions::default());
+    for _ in 0..5 { first.step(1_000); }
+    let chunks = std::mem::take(&mut first.server.io.device_chunks);
+    let held = first.server_pool.as_ref().unwrap().live() * CHUNK;
+    first.server_stats.fail_reclaim.set(true);
+    drop(first);
+    assert!(held >= 60_000 && count() == held, "{held} held, {} counted", count());
+
+    let mut next = build(flows.clone());
+    assert_eq!(count(), held + next.server.buffer_share());
+    let room = |h: &FastPathHarness| h.server.endpoint.buffer_room();
+    assert!(room(&next) <= high - stores - held);
+    drop(chunks);
+    // It asks once it is short.
+    next.server.endpoint.set_embedding_charge(usize::MAX);
+    let _ = next.server.endpoint.take(CHUNK);
+    let now = next.tick(1_000);
+    next.server.drive_step(now, BUDGET);
+    assert_eq!(count(), next.server.buffer_share());
+    next.server.endpoint.set_embedding_charge(0);
+    drop(next);
+    assert_eq!(count(), 0);
 }

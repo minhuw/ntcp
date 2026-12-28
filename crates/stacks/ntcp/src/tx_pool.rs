@@ -205,6 +205,17 @@ impl TxPool {
         let bytes = self.store.source.take_returned();
         self.store.arena.give_back(bytes);
     }
+    /// The source and the octets of the chunks that the device still holds. For the end of an endpoint.
+    pub(crate) fn take_held(&mut self) -> Option<(Box<dyn TxChunkSource>, usize)> {
+        let held = self.store.arena.held();
+        if held == 0 { return None; }
+        self.store.arena.give_back(held);
+        let heap = TxSource::Heap(HeapChunkSource::new(self.chunk_size()));
+        match core::mem::replace(&mut self.store.source, heap) {
+            TxSource::Custom(source) => Some((source, held)),
+            TxSource::Heap(_) => unreachable!("no device holds chunks from the heap"),
+        }
+    }
     #[cfg(test)]
     pub(crate) fn chunk_bytes(&self) -> usize { self.store.arena.chunk_bytes() }
 

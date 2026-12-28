@@ -53,7 +53,7 @@ mod hystart;
 mod ipv4_options;
 mod loss_counters;
 mod memory;
-pub use memory::{BufferMemory, MemoryCounters, SharedBufferMemory};
+pub use memory::{BufferMemory, LeavingShare, MemoryCounters, SharedBufferMemory};
 mod pacing;
 mod pmtud;
 pub use pmtud::{

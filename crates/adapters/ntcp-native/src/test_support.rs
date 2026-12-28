@@ -1210,6 +1210,7 @@ pub(crate) struct HarnessBuilder {
     warmup_rpc: bool,
     assert_graduated: bool,
     whole_limit: bool,
+    server_member: u8,
 }
 
 impl Default for HarnessBuilder {
@@ -1241,6 +1242,7 @@ impl Default for HarnessBuilder {
             warmup_rpc: false,
             assert_graduated: false,
             whole_limit: false,
+            server_member: 0,
         }
     }
 }
@@ -1282,6 +1284,8 @@ impl HarnessBuilder {
     pub(crate) fn connect(mut self, enabled: bool) -> Self { self.connect = enabled; self }
     pub(crate) fn warmup_rpc(mut self, enabled: bool) -> Self { self.warmup_rpc = enabled; self }
     pub(crate) fn assert_graduated(mut self, enabled: bool) -> Self { self.assert_graduated = enabled; self }
+    /// The server's number in [`Self::server_flows`], with an address of its own.
+    pub(crate) fn server_member(mut self, member: u8) -> Self { (self.server_member, self.server_ip) = (member, IpAddr::from([10, 99, 0, 2 + member])); self }
     /// The limits are for the fixed stores, too, instead of [`beside_stores`].
     pub(crate) fn whole_limit(mut self) -> Self { self.whole_limit = true; self }
 
@@ -1368,7 +1372,7 @@ impl HarnessBuilder {
         }
         let client = Network::new(client_cfg, client_io, [3; 32], 0).unwrap();
         let mut server = match &self.server_flows {
-            Some(flows) => Network::with_shared_flows(server_cfg, server_io, [4; 32], 0, None, flows, 0),
+            Some(flows) => Network::with_shared_flows(server_cfg, server_io, [4; 32], 0, None, flows, self.server_member.into()),
             None => Network::new(server_cfg, server_io, [4; 32], 0),
         }.unwrap();
         let listener = if server.config.tcp.max_listeners > 0 {

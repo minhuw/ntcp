@@ -556,8 +556,10 @@ pub struct Network<P: PacketIo> {
     rx_burst_slots: Option<Box<[ntcp_io::RxBurstSlot; ntcp_io::RX_BURST_MAX]>>,
     #[cfg(feature = "arrival-log")]
     arrival: arrival::Arrivals,
-    // Last: drop everything holding backend RxFrames before `io`.
+    // Drop everything holding backend RxFrames before `io`.
     io: P,
+    // Last: others may use the member's room only once all that it held is freed.
+    leaving: Option<Box<flows::Leaving>>,
 }
 
 pub(crate) const FAST_PATH_DRIVE_INACTIVE: u8 = 0;
@@ -798,18 +800,15 @@ pub(crate) fn entropy() -> ntcp_host::Entropy {
 impl<P: PacketIo> Drop for Network<P> {
     fn drop(&mut self) {
         self.drop_fast_path();
-        // What this member holds goes before others can use its room.
         self.fast_path = None;
         self.endpoint.free_buffers();
         #[cfg(test)]
         self.check_chunks_returned();
-        if self.endpoint.leave_buffer_memory()
-            && let Some(flows) = &self.flows
-        {
-            flows.wake_memory_waiters();
-        }
         #[cfg(debug_assertions)]
         self.check_frames_released();
+        if let Some(flows) = &self.flows {
+            self.leaving = self.endpoint.take_buffer_share().map(|share| Box::new(flows.leaving(share)));
+        }
     }
 }
 
@@ -1234,6 +1233,7 @@ impl<P: PacketIo> Network<P> {
             #[cfg(feature = "arrival-log")]
             arrival: Default::default(),
             io,
+            leaving: None,
         })
     }
 
