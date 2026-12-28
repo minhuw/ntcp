@@ -589,7 +589,7 @@ impl Owner {
         let mut egress = self.egress.take().unwrap();
         let result = (|| {
             let now = self.clock()?;
-            let _ = self.host.as_mut().expect("host attached").service_changes(&mut self.endpoint, now);
+            self.service_host_changes(now);
             self.retry_pending_dscp_rebinds();
             self.endpoint.poll_listener_cleanup(BUDGET);
             self.drain_icmp_output()?;
@@ -898,7 +898,7 @@ impl Owner {
         self.egress = Some(egress);
         result
     }
-    fn tcp_owner(
+    pub(super) fn tcp_owner(
         &self,
         arrival: ntcp_host::path::LinkId,
         ip: ntcp::IpMetadata,
@@ -932,7 +932,9 @@ impl Owner {
     ) -> std::io::Result<()> {
         let mut completed = std::mem::take(&mut self.completed);
         let outcome = (|| {
-            let Some(datagram) = self.receive_processed_datagram(port, bytes, link_multicast, &mut completed) else { return Ok(()) };
+            let Some(datagram) = self.receive_or_deliver_tcp(port, bytes, link_multicast, &mut completed, stamps, segment_size) else {
+                return Ok(());
+            };
             let packet = datagram.packet();
             let owner = self.processed_owner(datagram);
             let retained = if let Some(owner) = owner && self.endpoint.is_output_reserved(owner) {
@@ -1081,7 +1083,10 @@ impl Owner {
         if deadline > now { return; }
         let Self { host, ports, icmp_wire, .. } = self;
         let host = host.as_mut().expect("host attached");
+        // Failed neighbor resolution discards replies held for that neighbor.
+        let before = host.icmp_memory();
         let _ = host.service_neighbors(now);
+        if host.icmp_memory() != before { self.endpoint.settle(ntcp::Taken::default(), before, host.icmp_memory()); }
         for port in ports.iter_mut() {
             let Some(link) = port.link() else { continue };
             for _ in 0..BUDGET {
@@ -1111,6 +1116,7 @@ impl Owner {
         let Self { host, ports, icmp_packet, icmp_wire, .. } = self;
         let host = host.as_mut().expect("host attached");
         let mut link = Link { ports };
+        let before = host.icmp_memory();
         for _ in 0..BUDGET {
             let result = host.icmp_output(now, icmp_packet, |egress, packet| {
                 let Ok(port) = link.attached(egress.link, egress.next_hop) else {
@@ -1155,6 +1161,7 @@ impl Owner {
                 break;
             }
         }
+        self.endpoint.settle(ntcp::Taken::default(), before, host.icmp_memory());
         Ok(())
     }
 }

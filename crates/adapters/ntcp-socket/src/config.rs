@@ -338,8 +338,9 @@ impl SocketConfig {
     /// on Linux. [`ntcp::EndpointConfig::max_buffer_bytes`] says what counts and how to choose it. Before the first
     /// socket the runtime takes buffers of its own, which count from then on, also against the thresholds:
     /// - `io.egress_capacity` packets to send and as many received ones, each as large as the port allows
-    /// - the fragments of one datagram and three buffers for whole datagrams
-    /// - an ICMP message and its frame
+    /// - three buffers for whole datagrams at startup and room for fragments, which take storage as they arrive
+    /// - the empty ICMP queue, an ICMP message and its frame. Replies count while queued, as does the table
+    ///   for rate limiting once allocated.
     ///
     /// With the default of 32 packets each way these take 0.1 MB for frames of 1,514 octets and 4.9 MB for the
     /// largest, of 65,549. The runtime also counts these stores from the start:

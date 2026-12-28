@@ -443,7 +443,8 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     // The port has no chunks of its own, so 64 of 16 KiB from the heap are kept.
     let copies = owner.copy.len() + file_transfer::STAGING_BYTES;
     // Host keeps two datagrams in addition to the owner's, one to assemble and one to hand over.
-    assert_eq!(stores, slots + whole + 2 * 2034 + reassembly(max_ip_packet).buffered_bytes + 64 * 16_384 + copies);
+    let queue = owner.host().icmp_memory();
+    assert_eq!(stores, slots + whole + 2 * 2034 + reassembly(max_ip_packet).buffered_bytes + queue + 64 * 16_384 + copies);
 
     let tcp = &owner.defaults;
     let connection = tcp.connection_charge(0, 0).unwrap() + tcp.connection_reserve(0) + EndpointConfig::network_reserve();
@@ -463,6 +464,52 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     let s = new(&mut least, SOCK_NONBLOCK);
     assert_eq!(least.execute(s, Op::Connect("192.0.2.9:80".parse().unwrap())).unwrap_err(), EINPROGRESS);
     assert!(least.endpoint.buffer_bytes() + least.endpoint.reserve_bytes() <= needed);
+}
+
+/// The port can deliver a whole batch of requests while no reply can leave.
+#[test]
+fn echo_replies_use_only_the_room_left_and_return_it_on_send_or_drop() {
+    use crate::test_support::held::WATCH;
+    let (src, dst) = (Ipv4Addr::new(10, 73, 0, 3), Ipv4Addr::new(10, 73, 0, 2));
+    let make = |limit| {
+        let mut config = SocketConfig::new("external", dst, limit);
+        (config.io.prefix, config.io.egress_capacity) = (Some(24), 1);
+        let (io, wire) = MockIo::new(ntcp_io::PacketLayer::Ethernet, 9000);
+        let backend = crate::EthernetPacketIo { io: Box::new(io), local_mac: [2; 6], next_hop_mac: Some([4; 6]) };
+        (Owner::external_backend(&config, backend).unwrap(), wire)
+    };
+    let (probe, _) = make(1 << 30);
+    let (each, once) = probe.host().icmp_growth();
+    let idle = probe.endpoint.buffer_bytes();
+    let limit = idle + once + 2 * each;
+    drop(probe);
+    let (mut owner, wire) = make(limit);
+    let queue = owner.host().icmp_memory();
+    let ip = ntcp::IpMetadata { source: src.into(), destination: dst.into() };
+    let mut msg = vec![0; 9000 - 20];
+    ntcp_icmp::encode_echo(ip, ntcp_icmp::EchoKind::Request, 17, 1, &mut msg, 9000 - 28).unwrap();
+    let packet = crate::test_support::ipv4_packet(src, dst, 1, 0, true, 64, &msg);
+    for fail in [false, true] {
+        for _ in 0..BUDGET {
+            wire.lock().unwrap().push_rx(eth_frame([2; 6], [4; 6], 0x0800, &packet));
+        }
+        WATCH.set((msg.len(), 0));
+        owner.with_copy(|owner, buf| owner.receive_batch(buf)).unwrap();
+        assert_eq!(WATCH.get().1, 2, "refused replies must not allocate");
+        let held = owner.host().icmp_memory() - queue;
+        assert!(idle + held <= limit, "{idle} + {held} > {limit}");
+        assert_eq!(held, 2 * msg.len());
+        assert_eq!(owner.endpoint.buffer_bytes(), idle + held);
+        wire.lock().unwrap().block = true;
+        owner.drain_icmp_output().unwrap();
+        // Recounting packets kept for timestamps must leave the ICMP charge alone.
+        owner.kept_packets.settle(&mut owner.endpoint, ntcp::Taken::default());
+        assert_eq!(owner.endpoint.buffer_bytes(), idle + held);
+        { let mut w = wire.lock().unwrap(); w.block = false; w.fail_io = fail; }
+        owner.drain_icmp_output().unwrap();
+        assert_eq!(wire.lock().unwrap().sent.drain(..).count(), if fail { 0 } else { 2 });
+        assert_eq!((owner.host().icmp_memory(), owner.endpoint.buffer_bytes()), (queue, idle));
+    }
 }
 
 /// The link MTU can change during startup. The allocation and its charge must use the same value.
@@ -505,7 +552,7 @@ fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
                 // On IPv4 only the owner's buffer shrinks. Host can assemble either family.
                 assert_eq!(owner.completed.capacity(), if local.is_ipv4() { 1280 } else { 1500 });
                 let slots = owner.egress.as_ref().unwrap().slot_bytes();
-                let icmp = owner.icmp_packet.capacity() + owner.icmp_wire.capacity();
+                let icmp = owner.host().icmp_memory() + owner.icmp_packet.capacity() + owner.icmp_wire.capacity();
                 assert_eq!(stores, slots + owner.completed.capacity() + 2 * 1500 + icmp
                     + reassembly(1280).buffered_bytes + 64 * 16_384 + copies);
             }
@@ -518,6 +565,7 @@ fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
     let packets = largest - 64 * 16_384 - copies;
     let host = 2 * 65_535;
     assert!((4_750_000 + host..4_850_000 + host).contains(&packets), "{packets}");
-    // DPDK keeps 64 chunks of 64 KiB instead.
-    assert!(packets + copies + 64 * 65_536 < 9_437_184, "{packets}");
+    // Even at the largest frame size, counting the empty queue and DPDK's 64 chunks of 64 KiB.
+    let dpdk = packets + copies + 64 * 65_536;
+    assert!(dpdk < 9_437_184, "{dpdk}");
 }

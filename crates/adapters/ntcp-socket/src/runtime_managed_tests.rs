@@ -183,6 +183,21 @@ fn native_ethernet_ingress_reassembly_echo_options_and_srh() {
         let p = crate::ip::parse(ntcp_ethernet::parse_ethernet(&f).unwrap().payload).unwrap();
         assert_eq!(ntcp_icmp::decode_echo(p.ip, p.payload).unwrap().data, [7; 1000]);
 
+        // Expiring the first fragment queues Time Exceeded. After it leaves only the rate limiter stays.
+        let (idle, queue) = (a.endpoint.buffer_bytes(), a.host().icmp_memory());
+        rx(&mut a, &w, &[pad([2; 6], v6, &frags(&req, 42, 504)[0])]);
+        a.test_now = Some(a.now() + 61_000_000);
+        w.lock().unwrap().block = true;
+        a.service_egress().unwrap();
+        let held = a.host().icmp_memory() - queue;
+        assert_eq!(a.host().icmp_output_pending(), 1);
+        assert_eq!(a.endpoint.buffer_bytes(), idle + held);
+        w.lock().unwrap().block = false;
+        a.service_egress().unwrap();
+        let left = a.host().icmp_memory() - queue;
+        assert!(left > 0 && left < held);
+        assert_eq!(a.endpoint.buffer_bytes(), idle + left);
+
         let ((mut a, wa), (mut b, wb)) = (native(v6, 2, 2), native(v6, 3, 2));
         let (l, c) = (listener(&mut b), new(&mut a, SOCK_NONBLOCK));
         assert_eq!(a.execute(c, Op::Connect(SocketAddr::new(b.local, 8080))).unwrap_err(), EINPROGRESS); exchange(&mut a, &mut b, &wa, &wb);

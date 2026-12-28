@@ -431,6 +431,7 @@ impl Owner {
             paths, limits, self.endpoint.caller_timebase(), lookup_key,
         )
         .map_err(host_error)?;
+        host.allow_icmp(0);
         host.set_entropy(Box::new(|b: &mut [u8]| ports::fill(b).map_err(|_| ntcp_host::EntropyError)));
         host.start_identifiers(match previous {
             Some(a) => ntcp_host::Continuity::Transfer(a),
@@ -541,9 +542,10 @@ impl Owner {
         Ok(routes)
     }
     /// Octets that the owner allocates for packets, however few its connections hold: `capacity` slots to send from
-    /// and as many to receive into, fragments, three whole datagrams, an ICMP message and its frame, a buffer for
-    /// copies, the private pipe used by `splice` and the most the transmit source can keep for reuse.
-    /// Reassembly takes memory only when fragments arrive. The source keeps chunks only after use.
+    /// and as many to receive into, fragments, three whole datagrams, the empty ICMP queue, an ICMP message
+    /// and its frame, a buffer for copies, the private pipe used by `splice` and the most the transmit source
+    /// can keep for reuse. The three datagram buffers are allocated at startup. Fragments take storage as they
+    /// arrive and the source keeps chunks only after use.
     fn fixed_stores(&self, capacity: usize, buffers: &BackendBuffers) -> Result<usize> {
         let BackendBuffers { reassembly, packet, completed, icmp_packet, icmp_wire, .. } = *buffers;
         // Host assembles a datagram in one buffer and hands it over in another. Both fit either family.
@@ -553,7 +555,8 @@ impl Owner {
             .and_then(|pair| capacity.checked_mul(pair))
             .and_then(|slots| slots.checked_add(kept))
             .and_then(|bytes| bytes.checked_add(reassembly.buffered_bytes + 2 * whole + completed))
-            .and_then(|bytes| bytes.checked_add(icmp_packet + icmp_wire + COPY_BYTES + file_transfer::STAGING_BYTES))
+            .and_then(|bytes| bytes.checked_add(buffers.icmp.queue_bytes() + icmp_packet + icmp_wire))
+            .and_then(|bytes| bytes.checked_add(COPY_BYTES + file_transfer::STAGING_BYTES))
             .ok_or(EINVAL)
     }
     /// Refuses a limit that has no room for `stores`, `capacity` packets on their way out, the Fast Open key and one
@@ -776,6 +779,31 @@ impl Owner {
             segment_size: received.tcp_segment_size, link_multicast,
         })
     }
+    /// Take room before Host can queue replies, including its table of destinations on first use.
+    /// Only the change in what Host holds stays charged. The error queue has its own count.
+    #[cold]
+    fn with_icmp_room<T>(&mut self, messages: usize, work: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.host().icmp_memory();
+        let (each, once) = self.host().icmp_growth();
+        let messages = messages.min(self.endpoint.buffer_room().saturating_sub(once) / each);
+        let taken = if messages == 0 { None } else { self.endpoint.take(messages * each + once) };
+        if taken.is_some() { self.host.as_mut().unwrap().allow_icmp(messages); }
+        let result = work(self);
+        self.host.as_mut().unwrap().allow_icmp(0);
+        self.endpoint.settle(taken.unwrap_or_default(), before, self.host().icmp_memory());
+        result
+    }
+    pub(super) fn service_host_changes(&mut self, now: u64) {
+        let service = |owner: &mut Self| {
+            let _ = owner.host.as_mut().expect("host attached").service_changes(&mut owner.endpoint, now);
+        };
+        if self.host().reassembly_holds() {
+            // Several incomplete datagrams can expire together.
+            self.with_icmp_room(self.host().icmp_output_limit(), service);
+        } else {
+            service(self);
+        }
+    }
     //= https://www.rfc-editor.org/rfc/rfc1191#section-2
     //= reason=Native IPv4 input validates codec output then dispatches quoted tuple/sequence to endpoint policy; tests reject wrong checksum/tuple/window and observe bounded output after valid PTB.
     //# Upon receipt of such a message (henceforth called a "Datagram Too Big" message), the
@@ -799,7 +827,10 @@ impl Owner {
     ) -> Option<ntcp_host::DeferredIcmp> {
         if self.unmapped_redirect(datagram) { return None; }
         let now = self.clock().ok()?;
-        match self.host.as_mut().expect("host attached").input_icmp_datagram(&mut self.endpoint, now, datagram) {
+        let dispatch = self.with_icmp_room(1, |owner| {
+            owner.host.as_mut().expect("host attached").input_icmp_datagram(&mut owner.endpoint, now, datagram)
+        });
+        match dispatch {
             Ok(ntcp_host::IcmpDispatch::Deferred(deferred)) => Some(deferred),
             _ => None,
         }
@@ -833,27 +864,50 @@ impl Owner {
         link_multicast: bool,
     ) {
         let mut completed = std::mem::take(&mut self.completed);
-        if let Some(d) = self.receive_processed_datagram(port, bytes, link_multicast, &mut completed) {
+        if let Some(d) = self.receive_or_deliver_tcp(port, bytes, link_multicast, &mut completed, stamps, segment_size) {
             self.input_datagram(d, stamps, segment_size);
         }
         self.completed = completed;
     }
-    pub(super) fn receive_processed_datagram<'a>(
+    /// Plain TCP needs no room for an ICMP reply. Only a packet that has to wait for reserved output
+    /// needs a processed envelope as well. As in `receive_processed`, enforce the physical port limit
+    /// here even for a TCP aggregate. TCP checks its segment size below.
+    pub(super) fn receive_or_deliver_tcp<'a>(
         &mut self,
         port: usize,
         bytes: &'a [u8],
         link_multicast: bool,
         out: &'a mut [u8],
+        stamps: ntcp::RxPacketTimestamps,
+        segment_size: Option<core::num::NonZeroU16>,
     ) -> Option<ntcp_host::Processed<'a>> {
         let now = self.clock().ok()?;
         let ingress = self.ports.get(port)?.ingress?;
-        let Self { host, ipv4_clock, .. } = self;
-        let mut recording = Recording { clock: ipv4_clock, now };
-        host.as_mut()
-            .expect("host attached")
-            .receive_processed(ingress, now, bytes, link_multicast, out, Some(&mut recording))
-            .ok()
-            .flatten()
+        let host = self.host.as_mut().expect("host attached");
+        let plain = if let Some(tcp) = ntcp_ip::PlainTcp::parse(bytes) {
+            host.admit_plain_tcp(&self.endpoint, ingress, now, tcp, Default::default()).ok()?;
+            Some((tcp.ip(), tcp.traffic_class(), tcp.payload()))
+        } else if let Some(tcp) = ntcp_ip6::PlainTcp6::parse(bytes) {
+            host.admit_plain_tcp6(&self.endpoint, ingress, now, tcp, Default::default()).ok()?;
+            Some((tcp.ip(), tcp.traffic_class(), tcp.payload()))
+        } else {
+            None
+        };
+        if let Some((ip, traffic_class, payload)) = plain
+            && !self.tcp_owner(ingress.link(), ip, 6, payload).is_some_and(|id| self.endpoint.is_output_reserved(id))
+        {
+            let packet = ntcp_host::IngressPacket { ip, traffic_class, protocol: 6, options: Default::default(), payload };
+            self.input_tcp(ingress, packet, stamps, segment_size);
+            return None;
+        }
+        // Invalid headers, options and fragments can elicit a reply even when no datagram comes back.
+        self.with_icmp_room(1, |owner| {
+            let mut recording = Recording { clock: &mut owner.ipv4_clock, now };
+            owner.host.as_mut().expect("host attached")
+                .receive_processed(ingress, now, bytes, link_multicast, out, Some(&mut recording))
+                .ok()
+                .flatten()
+        })
     }
     pub(super) fn input_datagram(
         &mut self,
@@ -867,6 +921,15 @@ impl Owner {
             let _ = self.input_icmp(datagram);
             return;
         }
+        self.input_tcp(ingress, packet, stamps, segment_size);
+    }
+    fn input_tcp(
+        &mut self,
+        ingress: ntcp_host::IngressContext,
+        packet: ntcp_host::IngressPacket,
+        stamps: ntcp::RxPacketTimestamps,
+        segment_size: Option<core::num::NonZeroU16>,
+    ) {
         if segment_size.is_some() && !self.host().receive_capabilities(ingress).is_ok_and(|c| c.gro) {
             return;
         }

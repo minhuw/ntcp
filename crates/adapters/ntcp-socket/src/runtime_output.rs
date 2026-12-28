@@ -69,7 +69,7 @@ impl Owner {
             let host = self.host.as_mut().expect("host attached");
             let differs = host.paths().link(ingress.link()).is_ok_and(|link| link.mtu != mtu);
             if differs && host.set_link_mtu(ingress.link(), mtu).is_ok() {
-                let _ = host.service_changes(&mut self.endpoint, now);
+                self.service_host_changes(now);
                 true
             } else {
                 false
