@@ -14604,6 +14604,34 @@ mod memory_wait_tests {
         d.assert_charge_balanced(0, false);
     }
 
+    /// Freed room is news for a member that waits, on whichever way it goes back: a packet on its way to another member
+    /// is freed, or the one that got it frees it, or a member gives back what it had kept at first.
+    #[test]
+    fn a_member_that_waits_hears_of_all_that_was_freed() {
+        let (mut a, mut b, _) = endpoints();
+        let group = crate::SharedBufferMemory::new(2, crate::BufferMemory { low: 900_000, pressure: 950_000, high: 1_000_000 }, 10_000).unwrap();
+        a.share_buffer_memory(&group, 0).unwrap();
+        b.share_buffer_memory(&group, 1).unwrap();
+        let news = |b: &mut Endpoint| b.poll_shared_memory() && !b.poll_shared_memory();
+        assert!(!a.take_memory_returned() && !b.poll_shared_memory());
+
+        let packet = group.take_packet(50_000).unwrap();
+        assert!(!b.poll_shared_memory());
+        group.return_packet(packet);
+        assert!(news(&mut b));
+
+        let packet = group.take_packet(50_000).unwrap();
+        a.take_over_packet(packet);
+        assert!(!b.poll_shared_memory() && a.take_memory_returned() && news(&mut b));
+
+        // Less than a batch stays with the member until somebody waits.
+        a.charge(4_000);
+        a.uncharge(4_000);
+        assert!(!a.take_memory_returned() && !a.take_memory_returned() && !b.poll_shared_memory());
+        b.budget.set_waiting(true);
+        assert!(a.take_memory_returned() && news(&mut b) && a.buffer_share() == a.buffer_bytes() + a.reserve_bytes());
+    }
+
     /// Members with a thread each, at a limit that is full again and again. Each exchanges data with a peer of its own, and
     /// for that takes whatever room there is: writes in `grow_prefix`, all else with [`Endpoint::take_rest`].
     #[test]

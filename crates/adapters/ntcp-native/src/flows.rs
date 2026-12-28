@@ -3372,25 +3372,27 @@ mod tests {
 
     #[test]
     fn packets_in_an_inbox_count_until_they_are_freed() {
-        let flows = sharing(10_000, 8);
+        let flows = sharing(40_000, 8);
         let memory = flows.buffer_memory().clone();
         let mut members = join_all(&flows, 2, 0);
         let (short, long) = (vec![1; 60], vec![2; MTU + 500]);
-        let frame = |bytes: &[u8]| ntcp::RxFrame::copy_from_slice(bytes);
+        // A frame counts with its whole buffer, however little lies in it.
+        let frame = |bytes: &[u8]| ntcp::RxFrame::from_vec({ let mut v = Vec::with_capacity(2_048); v.extend_from_slice(bytes); v });
         let size = |bytes: &[u8]| frame(bytes).truesize();
         // One that fits lies in the inbox's own storage. A longer one and a frame have memory of their own.
         assert!(members[0].hand_off(1, &short, handoff()) && memory.buffer_bytes() == 0);
         assert!(members[0].hand_off(1, &long, handoff()) && memory.buffer_bytes() == long.len());
         assert!(matches!(members[0].hand_off_frame(1, frame(&short), handoff()), Ok(true)));
         let held = long.len() + size(&short);
+        assert!(size(&short) >= 2_048);
         assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (held, held));
 
         // The rest of the limit is used up. There is no room for what would allocate, but an ACK gets through.
-        let rest = memory.take_packet(10_000 - held).unwrap();
+        let rest = memory.take_packet(40_000 - held).unwrap();
         assert!(!members[0].hand_off(1, &long, handoff()));
         assert!(matches!(members[0].hand_off_frame(1, frame(&long), handoff()), Err(back) if back[..] == long));
         assert!(matches!(members[0].hand_off_frame(1, frame(&short), handoff()), Ok(false)));
-        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (10_000, held));
+        assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (40_000, held));
         memory.return_packet(rest);
 
         // Whoever takes them out has what they took.

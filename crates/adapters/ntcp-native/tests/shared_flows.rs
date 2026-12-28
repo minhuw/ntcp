@@ -949,23 +949,25 @@ fn shared_buffer_memory_defaults_and_wakes() {
                 join_station(&flows, &table, k, c)
             }).collect();
             let mut lan = Lan::new(members, Dispatch::Queue0, Some(flows.clone()));
-            let (listener, id) = (lan.peer.network.listen(7000, 4).unwrap(), lan.network(1).connect(SocketAddr::new(PEER.into(), 7000)).unwrap());
-            assert!(lan.run(5 * SECOND, |lan| { while lan.peer.network.accept(listener).is_ok() {} lan.network(1).connection_info(id).unwrap().state == State::Established }));
+            let listener = lan.peer.network.listen(7000, 4).unwrap();
+            let [id, other] = [(); 2].map(|()| lan.network(1).connect(SocketAddr::new(PEER.into(), 7000)).unwrap());
+            assert!(lan.run(5 * SECOND, |lan| { while lan.peer.network.accept(listener).is_ok() {} [id, other].iter().all(|&id| lan.network(1).connection_info(id).unwrap().state == State::Established) }));
             assert_eq!(write_ok(lan.network(1), id, &vec![4u8; 128 << 10]), 128 << 10);
             (lan, flows, id)
         };
         let (mut lan, flows, _) = build_refused(None);
-        // Leave less than a segment, so even an exact block is refused.
-        let pressure = charged_by(&mut lan) + 1024; drop((lan, flows));
-        let set_aside = reserves / 2;
-        let (mut lan, flows, id) = build_refused(Some(ntcp::BufferMemory { low: pressure / 2, pressure, high: pressure + set_aside }));
+        // There is pressure, so the connection of member 1 that has more than its share gets nothing. There is room for
+        // a connection of member 0, but not for the timestamps that it is configured for.
+        let pressure = charged_by(&mut lan) - 1024; drop((lan, flows));
+        let set_aside = reserves / 2 + tcp.connection_reserve(0);
+        let (mut lan, flows, id) = build_refused(Some(ntcp::BufferMemory { low: pressure / 2, pressure, high: pressure + reserves + 20_000 }));
         let (mem, wake) = (flows.buffer_memory().clone(), WakeFd::new());
         lan.network(1).set_neighbor_wake_fd(wake.clone_fd()).unwrap();
         assert!(matches!(lan.network(1).try_write(id, &vec![5u8; 4096], WriteOptions::default()), Err(Error::WouldBlock(_))));
         lan.step(); drain_events(lan.network(1)); wake.poll_and_reset(0);
         assert!(matches!(lan.network(0).connect(SocketAddr::new(PEER.into(), 7000)), Err(Error::NoMemory)));
-        // Its reserve finds no room, so nothing was taken that could come back.
-        assert!(!wake.poll_and_reset(0) && lan.network(0).stack_counters().memory_refused_opens == 1 && mem.buffer_bytes() == lan.network(0).stack_counters().buffer_bytes + lan.network(1).stack_counters().buffer_bytes + set_aside);
+        assert!(wake.poll_and_reset(0), "member 1 isn't told");
+        assert!(lan.network(0).stack_counters().memory_refused_opens == 1 && mem.buffer_bytes() == lan.network(0).stack_counters().buffer_bytes + lan.network(1).stack_counters().buffer_bytes + set_aside);
     }
 }
 

@@ -7363,6 +7363,25 @@ mod tests {
         }
     }
 
+    /// What is unread on the fast path goes to the stack with room that only the group has.
+    #[test]
+    fn unread_frames_of_a_member_go_to_the_stack_with_the_room_of_the_group() {
+        let mut fx = Fx::armed(true, false);
+        for _ in 0..3 {
+            fx.t += 100;
+            assert!(matches!(fx.rx_data(&[7; 1_000]), FastPathPipeRxOutcome::FastData { .. }));
+        }
+        let held = fx.srv.buffer_bytes() + fx.srv.reserve_bytes();
+        let high = held + 100_000;
+        let group = crate::SharedBufferMemory::new(2, crate::BufferMemory { low: high - 2, pressure: high - 1, high }, 0).unwrap();
+        fx.srv.share_buffer_memory(&group, 0).unwrap();
+        assert_eq!(fx.srv.buffer_share(), held);
+        let mut unread: Vec<_> = (0..3).map(|_| Some(crate::RxFrame::from_vec(vec![7; 1_000]))).collect();
+        assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, 0, fx.t), Done);
+        assert!(group.buffer_bytes() >= held + 3_000);
+        assert_eq!(fx.srv.read(fx.sid, &mut [0; 4_000]).unwrap(), 3_000);
+    }
+
     /// What an unread segment keeps of a device's memory in the two tests below.
     const UNREAD_FRAME: u32 = 2_048;
 

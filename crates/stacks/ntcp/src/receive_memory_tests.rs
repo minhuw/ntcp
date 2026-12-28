@@ -662,3 +662,23 @@ fn a_member_sends_data_with_its_syn_as_if_it_was_alone() {
     }
     assert!(sent[0].is_err() && sent[4].as_ref().is_ok_and(|&count| count > 1_000), "{sent:?}");
 }
+
+/// The end of a record in the middle of what is queued can need a longer list.
+#[test]
+fn a_member_marks_the_ends_of_records_as_if_it_was_alone() {
+    let mut marked = Vec::new();
+    for room in [0, 1_000, 5_000, 50_000] {
+        let [alone, member] = [false, true].map(|group| {
+            let (_, mut b, _, server) = pair(65_536, true);
+            assert_eq!(b.write(server, &[7; 1_000]), Ok(1_000));
+            let start = b.send_progress(server).unwrap().acknowledged;
+            let _other = leave_room(&mut b, room, group);
+            let ends = (1..500).take_while(|k| b.finish_send(server, start + 2 * k, false, true, false).is_ok()).count();
+            b.assert_charge_balanced(0, false);
+            ends
+        });
+        assert_eq!(member, alone, "room {room}");
+        marked.push(alone);
+    }
+    assert!(marked.is_sorted() && marked[0] < marked[1] && marked[3] == 499, "{marked:?}");
+}

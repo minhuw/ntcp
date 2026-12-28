@@ -2084,6 +2084,29 @@ fn a_device_error_ends_the_drive_that_sends_for_a_parked_connection() {
     assert!(silent.is_empty(), "nothing said of it: {silent:?}");
 }
 
+/// A packet that is longer than a place in the inbox was allocated by the member that handed it over, out of the group's
+/// limit. Once its owner has looked at it, that room is free again.
+#[test]
+fn a_long_packet_from_another_member_leaves_no_room_behind() {
+    let limits = crate::SharedFlowLimits::new(2, 64, 2_048, 64, crate::test_support::summed_memory(2, &Default::default()));
+    let flows = crate::SharedFlows::new(crate::FlowOwnership::ByAddress, limits).unwrap();
+    let mut h = FastPathHarness::builder().port(8_060).server_flows(Some(flows.clone())).build();
+    let memory = flows.buffer_memory().clone();
+    let handoff = crate::flows::Handoff {
+        timestamps: Default::default(), tcp_segment_size: None, fragment: false, reassembled: None, syn: false,
+        ack: false, rst: false, held: false, redirected: false, pending_cookie: false, cookie_hops: 0,
+    };
+    let before = memory.buffer_bytes();
+    assert_eq!(before, h.server.endpoint.buffer_share());
+    // Nobody can read it, which is all the same for its memory.
+    assert!(h.server.flows.as_ref().unwrap().hand_off(0, &[0; 3_000], handoff));
+    assert_eq!((memory.buffer_bytes(), flows.inbox_bytes()), (before + 3_000, 3_000));
+    let now = h.tick(10);
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((h.server.stack_counters().handoffs_received, flows.inbox_bytes()), (1, 0));
+    assert_eq!(memory.buffer_bytes(), h.server.endpoint.buffer_share());
+}
+
 /// A peer that aborts ends the connection, whether or not there is memory.
 #[test]
 fn a_sender_without_memory_hears_a_reset() {
