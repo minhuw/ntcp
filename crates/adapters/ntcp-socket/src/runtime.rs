@@ -44,6 +44,8 @@ const WMEM_MAX: u32 = 4 << 20;
 const TCP_RMEM_TO_WIN_SCALE: u32 = 8;
 const TCP_DEFAULT_SCALING_RATIO: usize = 1 << (TCP_RMEM_TO_WIN_SCALE - 1);
 const CHANGE_LOG: usize = 4096;
+/// The largest frame, which is also enough for BYTES.
+const COPY_BYTES: usize = 65535 + 14;
 
 fn socket_buffer_value(name: i32, value: i32) -> usize {
     let (cap, min) = if name == SO_SNDBUF { (WMEM_MAX, 4608) } else { (RMEM_MAX, 2304) };
@@ -80,9 +82,20 @@ pub enum Op {
     Listen(i32),
     Accept(i32),
     Connect(SocketAddr),
+    /// What the limit knows.
+    #[cfg(test)]
+    Charged,
+    /// For tests, as `Peek`: the reply has the octets.
     Read(usize),
-    ReadTo(usize, i32, Vec<(usize, usize)>, Vec<(usize, Vec<u8>)>),
+    ReadTo(usize, i32, Vec<(usize, usize)>, Vec<Beside>),
+    /// Fails with EAGAIN as long as a read would.
+    Readable,
+    #[cfg_attr(not(test), allow(dead_code))]
     Peek(usize),
+    /// Copies unread octets into this pipe, which must not block.
+    Stage(i32, usize),
+    /// Takes that many octets from the stream.
+    Skip(usize),
     SetTimeout(bool, u64),
     GetTimeout(bool),
     #[cfg(test)]
@@ -353,7 +366,7 @@ impl Runtime {
         }
         answer.recv().unwrap_or(Err(EIO))
     }
-    fn submit(&self, id: u64, op: Op, waiter: Option<Answer>) -> Result<Receiver<Result<Reply>>> {
+    pub(crate) fn submit(&self, id: u64, op: Op, waiter: Option<Answer>) -> Result<Receiver<Result<Reply>>> {
         if self.stop.load(Ordering::Acquire) { return Err(ECANCELED); }
         let (reply, rx) = mpsc::sync_channel(1);
         let deadline = if let Op::Wait(_, Some(d)) = &op { self.monotonic_now().checked_add(*d) } else { None };
@@ -599,6 +612,8 @@ struct Owner {
     control: Option<ntcp_path_control::Server>,
     ports: Vec<backend::Port>,
     receive_cursor: usize,
+    /// Holds a received frame, or octets on their way between the stack and the program. See `with_copy`.
+    copy: Vec<u8>,
     completed: Vec<u8>,
     icmp_packet: Vec<u8>,
     icmp_wire: Vec<u8>,
@@ -855,7 +870,18 @@ impl Owner {
         owner.attach_backend_host(1)?;
         Ok(owner)
     }
+    #[cfg(test)]
     fn with_ports(ports: Vec<backend::Port>, secret: [u8; 32], config: EndpointConfig) -> Result<Self> {
+        let mut owner = Self::from_ports(ports, secret, config)?;
+        owner.allocate_copy()?;
+        Ok(owner)
+    }
+    fn allocate_copy(&mut self) -> Result<()> {
+        self.copy.try_reserve_exact(COPY_BYTES).map_err(|_| ENOMEM)?;
+        self.copy.resize(COPY_BYTES, 0);
+        Ok(())
+    }
+    fn from_ports(ports: Vec<backend::Port>, secret: [u8; 32], config: EndpointConfig) -> Result<Self> {
         let local = ports.first().ok_or(EINVAL)?.address;
         let mut addresses = Vec::new();
         addresses.try_reserve_exact(ports.len()).map_err(|_| ENOMEM)?;
@@ -896,7 +922,7 @@ impl Owner {
             fast_open_configured: false,
             #[cfg(test)]
             fast_open_entropy: None,
-            endpoint, host: None, ports, receive_cursor: 0,
+            endpoint, host: None, ports, receive_cursor: 0, copy: Vec::new(),
             completed: Vec::new(), icmp_packet: Vec::new(), icmp_wire: Vec::new(),
             ipv4_clock: Default::default(), defaults, socket_policy: Default::default(),
             segment_routes: Vec::new(), sockets: BTreeMap::new(),
@@ -959,6 +985,14 @@ impl Owner {
     fn connection_zone(&self, cid: ConnectionId) -> Result<Option<address_policy::Zone>> {
         let Some(link) = self.endpoint.retained_scoped_tuple(cid).map_err(engine)?.zone() else { return Ok(None) };
         self.zones().find(|z| z.link == link).map(Some).ok_or(ENODEV)
+    }
+    /// Lends `work` the one buffer for copies. The runtime does one thing at a time, so nobody else needs it
+    /// meanwhile, and the limit for buffer memory knows it from the start.
+    fn with_copy<T>(&mut self, work: impl FnOnce(&mut Self, &mut [u8]) -> T) -> T {
+        let mut copy = std::mem::take(&mut self.copy);
+        let result = work(self, &mut copy);
+        self.copy = copy;
+        result
     }
     fn options_limit(&self) -> usize { self.defaults.max_connections }
     fn request_limit(&self) -> usize { REQUESTS }
@@ -1141,7 +1175,7 @@ impl Owner {
         for turn in 0..self.pending.begin_pass() {
             let Some((arrival, mut request)) = self.pending.take(now, turn) else { break };
             let early = request.send.as_ref().is_some_and(LogicalSend::waiting_fast_open)
-                || (matches!(&request.op, Op::Wait(op, _) if matches!(**op, Op::Read(_) | Op::Peek(_) | Op::ReadTo(..)))
+                || (matches!(&request.op, Op::Wait(op, _) if matches!(**op, Op::Read(_) | Op::Peek(_) | Op::ReadTo(..) | Op::Readable))
                     && self.sockets.get(&request.id).is_some_and(|s| s.error == 0));
             if early && self.service(&mut request) {
                 self.pending.finish(arrival, &request);
@@ -1162,7 +1196,7 @@ impl Owner {
     #[cfg(test)]
     fn step_once(&mut self) -> Result<()> {
         assert!(self.egress.is_some());
-        let mut input = vec![0; 65535 + self.link_offset()];
+        let frame = 65535 + self.link_offset();
         let mut after_output = Vec::with_capacity(BUDGET);
         self.poll_mtu_refresh();
         let now = self.clock()?;
@@ -1170,7 +1204,7 @@ impl Owner {
         let now = self.clock()?;
         let _ = self.rotate_fast_open_keys(now);
         self.endpoint.on_timeout(now, BUDGET).map_err(engine)?;
-        self.receive_batch(&mut input).map_err(|_| EIO)?;
+        self.with_copy(|owner, copy| owner.receive_batch(&mut copy[..frame])).map_err(|_| EIO)?;
         self.poll_backend_timestamps().map_err(|_| EIO)?;
         for p in &mut self.ports {
             if let Some(b) = &mut p.ethernet {
@@ -1198,7 +1232,7 @@ impl Owner {
     }
     fn run(&mut self, rx: Receiver<Request>, stop: &std::sync::atomic::AtomicBool) {
         assert!(self.egress.is_some());
-        let mut input = vec![0; 65535 + self.link_offset()];
+        let frame = 65535 + self.link_offset();
         let mut after_output = Vec::with_capacity(BUDGET);
         'run: while !stop.load(Ordering::Acquire) {
             self.poll_mtu_refresh();
@@ -1207,7 +1241,7 @@ impl Owner {
             let Ok(now) = self.clock() else { break };
             let _ = self.rotate_fast_open_keys(now);
             if self.endpoint.on_timeout(now, BUDGET).is_err()
-                || self.receive_batch(&mut input).is_err()
+                || self.with_copy(|owner, copy| owner.receive_batch(&mut copy[..frame])).is_err()
                 || self.poll_backend_timestamps().is_err()
                 || self.ports.iter_mut().any(|p| p.ethernet.as_mut().is_some_and(|b| b.io.reclaim_transmit(BUDGET).is_err()))
             {
@@ -2178,14 +2212,18 @@ impl Owner {
             //# If no OPEN precedes this command or the
             //# calling process is not authorized to use this connection, an error is
             //# returned.
-            Op::Read(cap) | Op::Peek(cap) | Op::ReadTo(cap, _, _, _) => {
-                let (foreign, peek) = (matches!(op, Op::ReadTo(..)), matches!(op, Op::Peek(_) | Op::ReadTo(..)));
+            Op::Read(_) | Op::Peek(_) | Op::ReadTo(..) | Op::Readable | Op::Stage(..) | Op::Skip(_) => {
+                let cap = match op {
+                    Op::Read(cap) | Op::Peek(cap) | Op::ReadTo(cap, ..) | Op::Stage(_, cap) | Op::Skip(cap) => cap,
+                    _ => 1,
+                };
+                let peek = !matches!(op, Op::Read(_) | Op::Skip(_));
                 let Handle::Connection(cid) = s.handle else {
                     return Err(if s.deferred_peer.is_some() { EAGAIN } else { ENOTCONN });
                 };
                 if cap == 0 {
-                    if let Op::ReadTo(_, _, _, copies) = &op {
-                        for (a, b) in copies { copy_out(*a as *mut u8, b)?; }
+                    if let Op::ReadTo(_, flags, _, beside) = op {
+                        for b in beside { b.store(0, flags & MSG_PEEK != 0, |op| self.dispatch_op(id, op))?; }
                     }
                     return Ok(out);
                 }
@@ -2199,37 +2237,47 @@ impl Owner {
                 }
                 if terminal && !s.connected && available == 0 { return Err(ENOTCONN); }
                 if available == 0 && s.read_shutdown {
-                    if let Op::ReadTo(_, _, _, copies) = &op {
-                        for (a, b) in copies { copy_out(*a as *mut u8, b)?; }
+                    if let Op::ReadTo(_, flags, _, beside) = op {
+                        for b in beside { b.store(0, flags & MSG_PEEK != 0, |op| self.dispatch_op(id, op))?; }
                     }
                     return Ok(out);
                 }
-                out.bytes.resize(cap.min(BYTES).min(available.max(1)), 0);
-                let n = match (peek, terminal) {
-                    (true, true) => self.endpoint.peek_terminal(cid, &mut out.bytes),
-                    (true, false) => self.endpoint.peek(cid, &mut out.bytes),
-                    (false, true) => self.endpoint.read_terminal(cid, &mut out.bytes),
-                    (false, false) => self.endpoint.read(cid, &mut out.bytes),
-                }
-                .map_err(engine)?;
-                out.bytes.truncate(n);
-                out.value = n as i32;
-                if foreign && let Op::ReadTo(_, flags, destinations, copies) = op {
+                let count = cap.min(BYTES).min(available.max(1));
+                self.with_copy(|owner, copy| -> Result<()> {
+                    let copy = &mut copy[..count];
+                    let n = match (peek, terminal) {
+                        (true, true) => owner.endpoint.peek_terminal(cid, copy),
+                        (true, false) => owner.endpoint.peek(cid, copy),
+                        (false, true) => owner.endpoint.read_terminal(cid, copy),
+                        (false, false) => owner.endpoint.read(cid, copy),
+                    }
+                    .map_err(engine)?;
+                    out.value = n as i32;
+                    let (flags, destinations, beside) = match op {
+                        Op::ReadTo(_, flags, destinations, beside) => (flags, destinations, beside),
+                        Op::Stage(pipe, _) if n != 0 => {
+                            out.value = raw(unsafe { syscall(SYS_write, pipe, copy.as_ptr(), n) })? as i32;
+                            return Ok(());
+                        }
+                        Op::Stage(..) | Op::Skip(_) | Op::Readable => return Ok(()),
+                        _ => { out.bytes = copy[..n].to_vec(); return Ok(()); }
+                    };
                     let mut at = 0;
                     for (address, cap) in destinations {
                         let count = cap.min(n - at);
-                        copy_out(address as *mut u8, &out.bytes[at..at + count])?;
+                        copy_out(address as *mut u8, &copy[at..at + count])?;
                         at += count;
                         if at == n { break; }
                     }
                     if at != n { return Err(EIO); }
-                    for (address, bytes) in copies { copy_out(address as *mut u8, &bytes)?; }
-                    if flags & MSG_PEEK == 0 && n != 0 {
-                        let consumed = if terminal { self.endpoint.read_terminal(cid, &mut out.bytes) } else { self.endpoint.read(cid, &mut out.bytes) }.map_err(engine)?;
+                    let leave = flags & MSG_PEEK != 0 || !beside.is_empty();
+                    for b in beside { b.store(n, flags & MSG_PEEK != 0, |op| owner.dispatch_op(id, op))?; }
+                    if !leave && n != 0 {
+                        let consumed = if terminal { owner.endpoint.read_terminal(cid, &mut copy[..n]) } else { owner.endpoint.read(cid, &mut copy[..n]) }.map_err(engine)?;
                         if consumed != n { return Err(EIO); }
                     }
-                    out.bytes.clear();
-                }
+                    Ok(())
+                })?;
                 if completed_failure && self.endpoint.terminal_readable_bytes(cid).map_err(engine)? == 0 {
                     self.release_failed_connect(id, cid);
                 }
@@ -2241,6 +2289,8 @@ impl Owner {
             Op::Transfer { source, staging, offset, count, flags } => {
                 out.value = self.transfer_once(id, source, staging, offset, count, flags)?;
             }
+            #[cfg(test)]
+            Op::Charged => { out.value = self.endpoint.buffer_bytes() as i32; }
             Op::UrgentRemaining => {
                 let Handle::Connection(cid) = s.handle else { return Err(ENOTCONN) };
                 out.timeout_us = self.endpoint.urgent_remaining(cid).map_err(engine)?;

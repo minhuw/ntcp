@@ -524,8 +524,8 @@ impl Owner {
     }
     /// Octets that the owner allocates for packets, however few its connections hold: `capacity` slots to send from
     /// and as many to receive into, reassembly, one buffer each for a whole datagram, an ICMP message and its frame,
-    /// and the empty chunks that it keeps for reuse. Reassembly takes its memory only as fragments arrive.
-    /// The source keeps chunks only after use.
+    /// a buffer for copies and the most the transmit source can keep for reuse. Reassembly takes memory only when
+    /// fragments arrive. The source keeps chunks only after use.
     fn fixed_stores(&self, capacity: usize) -> Result<usize> {
         let (mut mtu, mut overhead, mut max_ip_packet) = (0, 0, 0);
         for i in 0..self.ports.len() {
@@ -542,7 +542,7 @@ impl Owner {
         capacity
             .checked_mul(packet + packet.max(completed))
             .and_then(|slots| slots.checked_add(kept))
-            .and_then(|slots| slots.checked_add(reassembly.buffered_bytes + completed + icmp + overhead + max_ip_packet.max(60)))
+            .and_then(|slots| slots.checked_add(reassembly.buffered_bytes + completed + icmp + overhead + max_ip_packet.max(60) + COPY_BYTES))
             .ok_or(EINVAL)
     }
     /// Refuses a limit that has no room for `stores`, `capacity` packets on their way out, the Fast Open key and one
@@ -573,12 +573,13 @@ impl Owner {
         interface: u64,
         kernel_mtu: bool,
     ) -> Result<Self> {
-        let mut owner = Self::with_ports(ports, random_secret()?, tcp)?;
+        let mut owner = Self::from_ports(ports, random_secret()?, tcp)?;
         let stores = owner.fixed_stores(config.io.egress_capacity)?;
         // Before the Fast Open key is made: without room it fails with a message that doesn't help.
         owner.check_limit(stores, config.io.egress_capacity)?;
         owner.initialize_socket_config(config)?;
         if !owner.endpoint.charge_fixed(stores) { return Err(ENOMEM); }
+        owner.allocate_copy()?;
         owner.attach_backend_host(interface)?;
         if kernel_mtu {
             owner.enable_reservations(&config.io)?;

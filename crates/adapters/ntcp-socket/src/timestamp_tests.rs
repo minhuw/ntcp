@@ -23,15 +23,16 @@ fn poll_one(a: &mut Owner) -> (ntcp::Transmit, Vec<u8>, Vec<u8>) {
 
 pub(super) mod timestamp_allocator {
     use std::alloc::{GlobalAlloc, Layout, System};
+    use crate::test_support::held;
     use std::cell::Cell;
     std::thread_local! { static FAIL: Cell<bool> = const { Cell::new(false) }; }
     struct Allocator;
     #[global_allocator]
     static ALLOCATOR: Allocator = Allocator;
     unsafe impl GlobalAlloc for Allocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 { if FAIL.try_with(Cell::get).unwrap_or(false) { std::ptr::null_mut() } else { unsafe { System.alloc(layout) } } }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { unsafe { System.dealloc(ptr, layout) } }
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 { if FAIL.try_with(Cell::get).unwrap_or(false) { std::ptr::null_mut() } else { unsafe { System.realloc(ptr, layout, size) } } }
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 { if FAIL.try_with(Cell::get).unwrap_or(false) { std::ptr::null_mut() } else { held::change(0, layout.size()); unsafe { System.alloc(layout) } } }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { held::change(layout.size(), 0); unsafe { System.dealloc(ptr, layout) } }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 { if FAIL.try_with(Cell::get).unwrap_or(false) { std::ptr::null_mut() } else { held::change(layout.size(), size); unsafe { System.realloc(ptr, layout, size) } } }
     }
     pub(crate) fn failing<T>(f: impl FnOnce() -> T) -> T {
         struct Reset; impl Drop for Reset { fn drop(&mut self) { FAIL.set(false); } }

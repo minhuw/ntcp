@@ -347,9 +347,9 @@ fn reported_bits(events: u32, ready: u32) -> u32 {
 
 /// All signals blocked, but for those of faults: blocking them would turn a handled fault
 /// into the end of the process.
-struct HeldSignals(u64);
+pub(crate) struct HeldSignals(u64);
 impl HeldSignals {
-    fn hold() -> Result<Self> {
+    pub(crate) fn hold() -> Result<Self> {
         const FAULTS: [i32; 6] = [SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGSYS];
         let all = !FAULTS.iter().fold(0u64, |set, sig| set | 1 << (sig - 1));
         let mut old = 0u64;
@@ -526,8 +526,6 @@ pub unsafe extern "C" fn ntcp_managed_epoll_ctl(epfd: i32, op: i32, fd: i32, p: 
             }
             _ => return Err(EINVAL),
         }
-        // The runtime rings if it finds the socket ready. It knows nothing of what a peek has read.
-        if op != EPOLL_CTL_DEL && tokens.buffered(id) != 0 { map.bell(epoll)?.ring(); }
         Ok(0)
     }) as i32
 }
@@ -611,8 +609,7 @@ unsafe fn look(epoll: u64, p: *mut epoll_event, room: usize) -> Result<Look> {
         if !r.armed || !tokens.of(r.id).any(|(fd, t)| t.matches(fd)) { plan.push(Action::Drop); continue; }
         let Some(&(bits, observed)) = states.get(&r.id) else { unprobed = true; plan.push(Action::Keep); continue; };
         if bits < 0 { plan.push(Action::Drop); continue; }
-        let value = bits as u32 | if tokens.buffered(r.id) != 0 { EPOLLIN as u32 } else { 0 };
-        let ready = value & awaited_bits(r.events);
+        let ready = bits as u32 & awaited_bits(r.events);
         let claim = eligible_bits(r, ready, observed);
         if claim == 0 {
             plan.push(Action::Drop);

@@ -103,7 +103,7 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
     let dontwait = !blocking(id)?;
     let mut deadline = Deadline::socket(id, false, false)?;
     let input = TOKENS.lock().map_err(|_| EIO)?.get(&fd).ok_or(EBADF)?.input.clone();
-    let mut bytes = lock_input(&input, id, 0, &deadline)?;
+    let _turn = lock_input(&input, id, 0, &deadline)?;
     loop {
         let events = pipe_poll(output, POLLOUT, 0)?;
         if events & POLLERR != 0 {
@@ -123,12 +123,13 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
         }
         let count = if urgent > 1 { n.min((urgent - 1) as usize) } else { n };
         let mut pipe_blocked = false;
-        let result = read_prefix_locked(&input, &mut bytes, id, count, MSG_DONTWAIT, &deadline, |buf| {
-            if buf.is_empty() {
+        let result = (|| {
+            // The octets stay in the stream until the output has them.
+            let pipe = Pipe::new()?;
+            let staged = call(id, Op::Stage(pipe.0[1], count))?.value as usize;
+            if staged == 0 {
                 return Ok(0);
             }
-            let pipe = Pipe::new()?;
-            let staged = raw(unsafe { syscall(SYS_write, pipe.0[1], buf.as_ptr(), buf.len()) })? as usize;
             let res = raw(unsafe {
                 syscall(
                     SYS_splice,
@@ -136,11 +137,12 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
                     output, ptr::null_mut::<loff_t>(),
                     staged, flags | SPLICE_F_NONBLOCK,
                 )
-            })
-            .map(|n| n as usize);
+            });
             pipe_blocked = res == Err(EAGAIN);
-            res
-        });
+            let moved = res?;
+            if call(id, Op::Skip(moved as usize))?.value as i64 != moved { return Err(EIO); }
+            Ok(moved)
+        })();
         match result {
             Err(EAGAIN) if pipe_blocked && !pipe_nonblock => pipe_wait(output, POLLOUT, &mut deadline)?,
             Err(EAGAIN) if !pipe_blocked && !dontwait => wait_until(id, EPOLLIN, &deadline)?,

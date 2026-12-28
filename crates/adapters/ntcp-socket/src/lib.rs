@@ -18,9 +18,11 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicI32, AtomicUsize, Ordering},
+        atomic::{AtomicI32, Ordering},
     },
 };
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 macro_rules! boundary_entry {
     ($name:ident, $target:literal, ($($arg:ident: $ty:ty),*) -> $ret:ty) => {
         #[unsafe(no_mangle)]
@@ -113,11 +115,6 @@ impl Tokens {
         self.aliases.range((id, i32::MIN)..=(id, i32::MAX)).map(|&(_, fd)| (fd, &self.by_fd[&fd]))
     }
     fn holds(&self, id: u64) -> bool { self.of(id).next().is_some() }
-    fn buffered(&self, id: u64) -> usize {
-        self.of(id).next().map_or(0, |(_, t)| {
-            t.input.ready.load(Ordering::Acquire).saturating_sub(t.input.pending.load(Ordering::Acquire))
-        })
-    }
 }
 
 static FD_MUTATION: AtomicI32 = AtomicI32::new(0);
@@ -234,12 +231,8 @@ struct Token {
     ino: ino_t,
     input: Arc<Input>,
 }
-#[derive(Default)]
-struct Input {
-    bytes: Mutex<Vec<u8>>,
-    ready: AtomicUsize,
-    pending: AtomicUsize,
-}
+/// Locked by the reader whose turn it is, also while it waits.
+type Input = Mutex<()>;
 impl Token {
     fn matches(&self, fd: i32) -> bool {
         let mut st: stat = unsafe { std::mem::zeroed() };
@@ -430,16 +423,7 @@ fn owned(fd: i32) -> Result<Option<u64>> {
     }
     Ok(None)
 }
-fn call(id: u64, op: Op) -> Result<Reply> {
-    let buffered = if matches!(op, Op::Ready | Op::Available) {
-        TOKENS.lock().map_err(|_| EIO)?.buffered(id)
-    } else { 0 };
-    let (available, ready) = (matches!(op, Op::Available), matches!(op, Op::Ready));
-    let mut reply = runtime()?.call(id, op)?;
-    if available { reply.value += buffered as i32; }
-    if ready && buffered != 0 { reply.value |= EPOLLIN; }
-    Ok(reply)
-}
+fn call(id: u64, op: Op) -> Result<Reply> { runtime()?.call(id, op) }
 fn ffi(f: impl FnOnce() -> Result<i64>) -> i64 {
     struct Depth;
     impl Drop for Depth { fn drop(&mut self) { DEPTH.with(|d| d.set(d.get() - 1)); } }
@@ -491,9 +475,9 @@ fn store_array<T: Copy>(p: *mut T, values: &[T]) -> Result<()> {
 fn get_input(fd: i32, id: u64) -> Result<Arc<Input>> {
     Ok(TOKENS.lock().map_err(|_| EIO)?.get(&fd).filter(|t| t.id == id).ok_or(EBADF)?.input.clone())
 }
-fn lock_input<'a>(input: &'a Input, id: u64, flags: i32, deadline: &Deadline) -> Result<std::sync::MutexGuard<'a, Vec<u8>>> {
+fn lock_input<'a>(input: &'a Input, id: u64, flags: i32, deadline: &Deadline) -> Result<std::sync::MutexGuard<'a, ()>> {
     loop {
-        match input.bytes.try_lock() {
+        match input.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(EIO),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -504,75 +488,42 @@ fn lock_input<'a>(input: &'a Input, id: u64, flags: i32, deadline: &Deadline) ->
         }
     }
 }
-fn read_into(fd: i32, id: u64, n: usize, flags: i32, output: impl FnOnce(&[u8]) -> Result<()>) -> Result<i64> {
-    let deadline = Deadline::socket(id, false, flags & MSG_DONTWAIT != 0)?;
-    let input = get_input(fd, id)?;
-    let mut bytes = lock_input(&input, id, flags, &deadline)?;
-    read_into_locked(&input, &mut bytes, id, n, flags, &deadline, output)
+/// What a read stores beside the octets, which it then leaves for `Op::Skip`.
+#[derive(Clone, Copy)]
+pub(crate) enum Beside {
+    /// The peer's address, for `recvfrom`: where it goes, and where its length is.
+    Peer(usize, usize),
+    /// The address and the control messages, for `recvmsg`: where the header is, and what it was when the call began.
+    Message(usize, msghdr),
 }
-fn read_into_locked(
-    input: &Input,
-    bytes: &mut Vec<u8>,
-    id: u64,
-    n: usize,
-    flags: i32,
-    deadline: &Deadline,
-    output: impl FnOnce(&[u8]) -> Result<()>,
-) -> Result<i64> {
-    read_prefix_locked(input, bytes, id, n, flags, deadline, |b| { output(b)?; Ok(b.len()) })
-}
-fn read_prefix_locked(
-    input: &Input,
-    bytes: &mut Vec<u8>,
-    id: u64,
-    n: usize,
-    flags: i32,
-    deadline: &Deadline,
-    output: impl FnOnce(&[u8]) -> Result<usize>,
-) -> Result<i64> {
-    if n == 0 {
-        call(id, Op::Read(0))?;
-        output(&[])?;
-        return Ok(0);
-    }
-    if !bytes.is_empty() && n > bytes.len() && input.pending.load(Ordering::Acquire) == bytes.len() {
-        *bytes = call(id, Op::Peek(n.min(runtime::BYTES)))?.bytes;
-        input.pending.store(bytes.len(), Ordering::Release);
-        input.ready.store(bytes.len(), Ordering::Release);
-    }
-    if flags & MSG_PEEK != 0 && bytes.is_empty() {
-        let reply = retry_until(id, Op::Peek(n.min(runtime::BYTES)), flags & MSG_DONTWAIT != 0, EPOLLIN, deadline)?;
-        return Ok(output(&reply.bytes)? as i64);
-    }
-    if bytes.is_empty() {
-        *bytes = retry_until(id, Op::Peek(n.min(runtime::BYTES)), flags & MSG_DONTWAIT != 0, EPOLLIN, deadline)?.bytes;
-        input.pending.store(bytes.len(), Ordering::Release);
-        input.ready.store(bytes.len(), Ordering::Release);
-    }
-    let n = n.min(bytes.len());
-    let submitted = output(&bytes[..n])?;
-    if submitted > n { return Err(EIO); }
-    if flags & MSG_PEEK == 0 {
-        let pending = input.pending.load(Ordering::Acquire);
-        if pending != 0 {
-            let consumed = call(id, Op::Read(submitted.min(pending)))?.value as usize;
-            if consumed != submitted.min(pending) { return Err(EIO); }
-            input.pending.store(pending - consumed, Ordering::Release);
+// The caller waits while the runtime uses these addresses.
+unsafe impl Send for Beside {}
+/// Runs once in the runtime, when it stores something beside the octets.
+#[cfg(test)]
+static WHILE_STORING: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+impl Beside {
+    /// `ask` answers what `call` would.
+    pub(crate) fn store(self, octets: usize, peek: bool, mut ask: impl FnMut(Op) -> Result<Reply>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(run) = WHILE_STORING.lock().unwrap().take() { run(); }
+        let (p, mut m) = match self {
+            Self::Peer(addr, len) => return unsafe { output_addr(ask(Op::Name(true))?.addr.unwrap(), addr as *mut _, len as *mut _) },
+            Self::Message(p, m) => (p as *mut msghdr, m),
+        };
+        if !m.msg_name.is_null() {
+            unsafe { output_addr(ask(Op::Name(true))?.addr.unwrap(), m.msg_name.cast(), &mut m.msg_namelen)?; }
         }
-        bytes.drain(..submitted);
+        let inq = ask(Op::Inq(if peek { 0 } else { octets }))?;
+        let stamp = ask(Op::RxTimestamp(octets))?;
+        let ipv6 = ask(Op::RxIpv6Control)?;
+        copy_recvmsg_control(
+            p, m,
+            (inq.timeout_us != 0).then_some(inq.value),
+            (!stamp.bytes.is_empty()).then_some((stamp.value, &stamp.bytes)),
+            (ipv6.value >= 0).then_some(ipv6.value),
+            (!ipv6.bytes.is_empty()).then_some(&ipv6.bytes),
+        )
     }
-    input.ready.store(bytes.len(), Ordering::Release);
-    Ok(submitted as i64)
-}
-fn copy_to_destinations(bytes: &[u8], destinations: &[(usize, usize)]) -> Result<()> {
-    let mut at = 0;
-    for &(addr, cap) in destinations {
-        let count = cap.min(bytes.len() - at);
-        copy_out(addr as *mut u8, &bytes[at..at + count])?;
-        at += count;
-        if at == bytes.len() { break; }
-    }
-    Ok(())
 }
 fn read_to(
     fd: i32,
@@ -580,21 +531,41 @@ fn read_to(
     n: usize,
     flags: i32,
     destinations: Vec<(usize, usize)>,
-    copies: Vec<(usize, Vec<u8>)>,
+    beside: Vec<Beside>,
 ) -> Result<i64> {
     let input = get_input(fd, id)?;
     #[cfg(test)]
     run_hook(&READ_TO_BEFORE_LOCK);
     let deadline = Deadline::socket(id, false, flags & MSG_DONTWAIT != 0)?;
-    let mut bytes = lock_input(&input, id, flags, &deadline)?;
-    if !bytes.is_empty() {
-        return read_into_locked(&input, &mut bytes, id, n, flags, &deadline, |b| {
-            copy_to_destinations(b, &destinations)?;
-            for (addr, data) in &copies { copy_out(*addr as *mut u8, data)?; }
-            Ok(())
-        });
+    let _turn = lock_input(&input, id, flags, &deadline)?;
+    if beside.is_empty() {
+        return Ok(retry_until(id, Op::ReadTo(n.min(runtime::BYTES), flags, destinations, beside), flags & MSG_DONTWAIT != 0, EPOLLIN, &deadline)?.value as i64);
     }
-    Ok(retry_until(id, Op::ReadTo(n.min(runtime::BYTES), flags, destinations, copies), flags & MSG_DONTWAIT != 0, EPOLLIN, &deadline)?.value as i64)
+    loop {
+        // A handler may jump out of the call. So the runtime has the program's addresses only while signals are held,
+        // and answers such a request at once. The call waits without them.
+        let signals = readiness::HeldSignals::hold()?;
+        match call(id, Op::ReadTo(n.min(runtime::BYTES), flags, destinations.clone(), beside.clone())) {
+            Ok(reply) => {
+                if flags & MSG_PEEK == 0 && reply.value != 0 { take_delivered(id, reply.value as usize, signals)?; }
+                return Ok(reply.value as i64);
+            }
+            // Without room for an octet they never wait.
+            Err(EAGAIN) if flags & MSG_DONTWAIT == 0 && n != 0 => {
+                drop(signals);
+                wait_readable(id, &deadline)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+/// Takes octets from the stream that the program has by now. The runtime has the request before signals come in
+/// again, so a handler that jumps out of the call can't leave the octets there for another read.
+fn take_delivered(id: u64, octets: usize, signals: readiness::HeldSignals) -> Result<()> {
+    let taken = runtime()?.submit(id, Op::Skip(octets), None)?;
+    drop(signals);
+    // Fewer if the stream has lost the rest meanwhile.
+    taken.recv().unwrap_or(Err(EIO)).map(|_| ())
 }
 fn token(flags: i32) -> Result<(i32, Token)> {
     let fd = unsafe { syscall(SYS_socket, AF_UNIX, SOCK_STREAM | (flags & (SOCK_NONBLOCK | SOCK_CLOEXEC)), 0) as i32 };
@@ -644,8 +615,12 @@ impl Deadline {
     }
 }
 fn wait_until(id: u64, events: i32, deadline: &Deadline) -> Result<()> {
-    if events & EPOLLIN != 0 && TOKENS.lock().map_err(|_| EIO)?.buffered(id) != 0 { return Ok(()); }
     runtime()?.wait(id, Op::Await(events), deadline.left()?).map(|_| ())
+}
+/// Until a read has something to answer. EPOLLIN isn't the same: a record in the error queue ends that wait, too.
+/// A socket that doesn't block fails with EAGAIN.
+fn wait_readable(id: u64, deadline: &Deadline) -> Result<()> {
+    runtime()?.wait(id, Op::Readable, deadline.left()?).map(|_| ())
 }
 fn retry(id: u64, op: Op, dontwait: bool, events: i32) -> Result<Reply> {
     retry_until(id, op, dontwait, events, &Deadline::socket(id, events == EPOLLOUT, dontwait)?)
@@ -1016,7 +991,7 @@ unsafe fn vectors_timestamp(
     count: i32,
     flags: i32,
     write: bool,
-    copies: Vec<(usize, Vec<u8>)>,
+    beside: Vec<Beside>,
     (stamp, destination): (Option<u32>, Option<SocketAddr>),
 ) -> Result<i64> {
     if !(0..=1024).contains(&count) { return Err(EINVAL); }
@@ -1041,7 +1016,7 @@ unsafe fn vectors_timestamp(
     if flags & !(MSG_DONTWAIT | MSG_PEEK) != 0 {
         return Err(runtime::unsupported_option("send/recv flags"));
     }
-    read_to(fd, id, total.min(runtime::BYTES), flags, bufs, copies)
+    read_to(fd, id, total.min(runtime::BYTES), flags, bufs, beside)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_managed_readv(fd: i32, v: *const iovec, n: i32) -> ssize_t {
@@ -1072,7 +1047,7 @@ pub unsafe extern "C" fn ntcp_managed_recvmsg(fd: i32, p: *mut msghdr, flags: i3
     ffi(|| {
         let Some(id) = owned(fd)? else { return raw(unsafe { syscall(SYS_recvmsg, fd, p, flags) }) };
         if p.is_null() { return Err(EFAULT); }
-        let mut m = load(p)?;
+        let m = load(p)?;
         if flags & MSG_ERRQUEUE != 0 {
             if flags & !(MSG_ERRQUEUE | MSG_DONTWAIT) != 0 {
                 return Err(runtime::unsupported_option("error queue recv flags"));
@@ -1088,22 +1063,7 @@ pub unsafe extern "C" fn ntcp_managed_recvmsg(fd: i32, p: *mut msghdr, flags: i3
         let vectors = load_array(m.msg_iov, n as usize, 1024)?;
         let total = validate_iovecs(&vectors, true)?;
         let dests: Vec<_> = vectors.iter().map(|v| (v.iov_base as usize, v.iov_len)).collect();
-        read_into(fd, id, total, flags, |bytes| {
-            copy_to_destinations(bytes, &dests)?;
-            if !m.msg_name.is_null() {
-                unsafe { output_addr(call(id, Op::Name(true))?.addr.unwrap(), m.msg_name.cast(), &mut m.msg_namelen)?; }
-            }
-            let inq = call(id, Op::Inq(if flags & MSG_PEEK != 0 { 0 } else { bytes.len() }))?;
-            let stamp = call(id, Op::RxTimestamp(bytes.len()))?;
-            let ipv6 = call(id, Op::RxIpv6Control)?;
-            copy_recvmsg_control(
-                p, m,
-                (inq.timeout_us != 0).then_some(inq.value),
-                (!stamp.bytes.is_empty()).then_some((stamp.value, &stamp.bytes)),
-                (ipv6.value >= 0).then_some(ipv6.value),
-                (!ipv6.bytes.is_empty()).then_some(&ipv6.bytes),
-            )
-        })
+        read_to(fd, id, total, flags, dests, vec![Beside::Message(p as usize, m)])
     }) as ssize_t
 }
 #[unsafe(no_mangle)]
@@ -1131,10 +1091,7 @@ pub unsafe extern "C" fn ntcp_managed_recvfrom(
         if addr.is_null() {
             read_to(fd, id, n, flags, vec![(p as usize, n)], Vec::new())
         } else {
-            read_into(fd, id, n, flags, |bytes| {
-                copy_to_destinations(bytes, &[(p as usize, n)])?;
-                unsafe { output_addr(call(id, Op::Name(true))?.addr.unwrap(), addr, len) }
-            })
+            read_to(fd, id, n, flags, vec![(p as usize, n)], vec![Beside::Peer(addr as usize, len as usize)])
         }
     }) as ssize_t
 }
@@ -1844,27 +1801,38 @@ mod tests {
         assert!(n == 16 && out[2..].iter().all(|&b| b == 0x55) && unsafe { address(ptr::null(), 16) } == Err(EFAULT));
     }
 
+    #[cfg(feature = "linux")]
     #[test]
     fn staged_peek_rollback_shared_input_and_nonblocking_contention() {
-        let ((fd, t), (alias, mut t2)) = (token(SOCK_CLOEXEC).unwrap(), token(SOCK_CLOEXEC).unwrap());
-        let input = t.input.clone();
-        *input.bytes.lock().unwrap() = b"abcdef".to_vec();
-        input.ready.store(6, Ordering::Release);
-        t2.input = input.clone();
-        install(fd, t, 995).unwrap();
-        install(alias, t2, 995).unwrap();
+        if !run_child("tests::staged_peek_rollback_shared_input_and_nonblocking_contention", "NTCP_TEST_SHARED_INPUT_CHILD") { return; }
+        let wire = crate::test_support::mock_abi::Wire::start_default(u32::MAX, true, false);
+        let (fd, mut h) = wire.connected_pair(&[]);
+        let alias = unsafe { dup(fd) };
+        let id = owned(fd).unwrap().unwrap();
+        let unread = || call(id, Op::Available).unwrap().value;
+        wire.inject_peer_and_flush(h, &[], b"abcdef");
         let mut out = [0u8; 8];
         for d in [fd, alias] {
             assert_eq!((unsafe { recv(d, out.as_mut_ptr().cast(), 6, MSG_PEEK | MSG_DONTWAIT) }, &out[..6]), (6, &b"abcdef"[..]));
         }
-        assert_eq!((read_into(fd, 995, 3, MSG_DONTWAIT, |_| Err(EFAULT)), input.ready.load(Ordering::Acquire)), (Err(EFAULT), 6));
+        let mut len = 16;
+        let res = unsafe { recvfrom(fd, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT, ptr::dangling_mut(), &mut len) };
+        assert_eq!((res, errno(), unread()), (-1, EFAULT, 6));
         assert_eq!((unsafe { recv(alias, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) }, &out[..3]), (3, &b"abc"[..]));
         assert_eq!((unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_PEEK | MSG_DONTWAIT) }, &out[..3]), (3, &b"def"[..]));
-        assert_eq!((unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) }, input.ready.load(Ordering::Acquire)), (3, 0));
-        let guard = input.bytes.lock().unwrap();
+        assert_eq!((unsafe { recv(fd, out.as_mut_ptr().cast(), 3, MSG_DONTWAIT) }, unread()), (3, 0));
+        call(id, Op::Flags(F_SETFL, 0)).unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut byte = 0u8;
+            (unsafe { recv(alias, (&raw mut byte).cast(), 1, 0) }, byte)
+        });
+        let input = get_input(fd, id).unwrap();
+        while input.try_lock().is_ok() { std::thread::yield_now(); }
         assert_eq!((unsafe { recv(fd, out.as_mut_ptr().cast(), 1, MSG_DONTWAIT) }, errno()), (-1, EAGAIN));
-        drop(guard);
-        for d in [fd, alias] { TOKENS.lock().unwrap().remove(&d); unsafe { syscall(SYS_close, d); } }
+        h.sequence += 6;
+        wire.inject_peer(h, &[], b"g");
+        assert_eq!(reader.join().unwrap(), (1, b'g'));
+        for d in [fd, alias] { assert_eq!(unsafe { close(d) }, 0); }
     }
 
     #[test]
@@ -2074,6 +2042,9 @@ mod abi_tests;
 
 #[cfg(all(test, feature = "linux"))]
 mod fast_open_abi_tests;
+
+#[cfg(all(test, feature = "linux"))]
+mod held_memory_tests;
 
 #[cfg(all(test, feature = "linux"))]
 mod runtime_stress_tests;

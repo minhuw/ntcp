@@ -8,9 +8,11 @@
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/uio.h>
@@ -435,6 +437,7 @@ static long c_read(int fd) { return read(fd, one_byte, 1); }
 static long c_readv(int fd) { return readv(fd, &one_vec, 1); }
 static long c_recv(int fd) { return recv(fd, one_byte, 1, 0); }
 static long c_recvfrom(int fd) { return recvfrom(fd, one_byte, 1, 0, NULL, NULL); }
+static long c_recvfrom_peer(int fd) { static struct sockaddr_in peer; socklen_t size = sizeof(peer); return recvfrom(fd, one_byte, 1, 0, (struct sockaddr *)&peer, &size); }
 static long c_recvmsg(int fd) { struct msghdr m = {.msg_iov = &one_vec, .msg_iovlen = 1}; return recvmsg(fd, &m, 0); }
 static long c_accept(int fd) { return accept(fd, NULL, NULL); }
 static long c_accept4(int fd) { return accept4(fd, NULL, NULL, SOCK_CLOEXEC); }
@@ -446,6 +449,7 @@ static long c_sendmsg(int fd) { struct msghdr m = {.msg_iov = &one_vec, .msg_iov
 enum side { INPUT, ACCEPT, OUTPUT };
 static const struct { const char *name; enum side side; long (*call)(int); } CALLS[] = {
     {"read", INPUT, c_read}, {"readv", INPUT, c_readv}, {"recv", INPUT, c_recv}, {"recvfrom", INPUT, c_recvfrom}, {"recvmsg", INPUT, c_recvmsg},
+    {"recvfrom with an address", INPUT, c_recvfrom_peer},
     {"accept", ACCEPT, c_accept}, {"accept4", ACCEPT, c_accept4},
     {"write", OUTPUT, c_write}, {"writev", OUTPUT, c_writev}, {"send", OUTPUT, c_send}, {"sendto", OUTPUT, c_sendto}, {"sendmsg", OUTPUT, c_sendmsg},
 };
@@ -594,7 +598,135 @@ static void storm_of_signals_on_connections(void) {
     storm_ends(&st); fprintf(stderr, "slowest storm: %d EINTR on connections\n", interrupted); CHECK(interrupted && !close(listener));
 }
 
+// recvmsg and recvfrom with room for an address and control messages.
+enum { STAMPS = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE };
+struct message { struct msghdr m; struct iovec v[3]; struct sockaddr_in peer; _Alignas(struct cmsghdr) unsigned char control[128]; };
+static ssize_t receive_message(int fd, struct message *r, struct iovec *v, size_t n, size_t control, int flags) {
+    memset(r, 0, sizeof(*r)); memset(r->control, 0xaa, sizeof(r->control));
+    r->m = (struct msghdr){.msg_name = &r->peer, .msg_namelen = sizeof(r->peer), .msg_iov = v, .msg_iovlen = n,
+                           .msg_control = r->control, .msg_controllen = control, .msg_flags = 0x5a5a};
+    return recvmsg(fd, &r->m, flags);
+}
+static ssize_t receive_from(int fd, void *p, size_t n, int flags) {
+    struct sockaddr_in peer; socklen_t size = sizeof(peer); return recvfrom(fd, p, n, flags, (struct sockaddr *)&peer, &size);
+}
+static int unread(int fd) { int n; CHECK(!ioctl(fd, FIONREAD, &n)); return n; }
+static void await_unread(int fd, int n) { double start = now_sec(); while (unread(fd) != n) { CHECK(now_sec() - start < 3); usleep(1000); } }
+// A look leaves data and timestamp, a short control buffer takes only the control message, and a fault takes nothing.
+static void messages_and_faults(void) {
+    int fd = connect4(peer_ip, PEER_PORT, 0); set_opt_int(fd, SOL_SOCKET, SO_TIMESTAMPING, STAMPS); usleep(100000);
+    tell("send 0 12 0"); await_unread(fd, 12);
+    unsigned char a[16], b[16], stamp[48]; struct iovec v[3] = {{a, 5}, {a + 5, 0}, {a + 5, 11}}; struct message r;
+    for (int look = 0; look < 2; ++look) {
+        memset(a, 0xff, sizeof(a)); CHECK(receive_message(fd, &r, v, 3, sizeof(r.control), MSG_PEEK) == 12);
+        for (int i = 0; i < 12; ++i) CHECK(a[i] == i);
+        struct cmsghdr *c = CMSG_FIRSTHDR(&r.m);
+        CHECK(a[12] == 0xff && r.m.msg_flags == 0 && c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_TIMESTAMPING && c->cmsg_len == CMSG_LEN(48));
+        struct timespec at; memcpy(&at, CMSG_DATA(c), sizeof(at)); CHECK(at.tv_sec > 0 && r.m.msg_controllen == CMSG_SPACE(48));
+        if (look) CHECK(!memcmp(stamp, CMSG_DATA(c), 48)); else memcpy(stamp, CMSG_DATA(c), 48);
+    }
+    for (size_t room = 0; room < CMSG_LEN(48); room += 7) {
+        CHECK(receive_message(fd, &r, v, 3, room, MSG_PEEK) == 12 && r.m.msg_flags == MSG_CTRUNC);
+        CHECK(r.m.msg_controllen == (room < sizeof(struct cmsghdr) ? 0 : room) && r.control[room] == 0xaa);
+    }
+    void *bad = mmap_none(4096); struct iovec torn[3] = {{b, 3}, {bad, 4}, {b + 3, 5}};
+    for (int flags = 0; flags <= MSG_PEEK; flags += MSG_PEEK) {
+        FAULT(receive_message(fd, &r, torn, 3, sizeof(r.control), flags)); CHECK(unread(fd) == 12);
+        FAULT(receive_from(fd, bad, 4, flags)); CHECK(unread(fd) == 12);
+    }
+    CHECK(receive_from(fd, b, 4, MSG_PEEK) == 4 && !memcmp(b, a, 4) && unread(fd) == 12);
+    CHECK(receive_from(fd, b, 4, 0) == 4 && !memcmp(b, a, 4) && unread(fd) == 8);
+    v[0].iov_len = 3; v[2].iov_len = 0; CHECK(receive_message(fd, &r, v, 3, sizeof(r.control), 0) == 3 && a[0] == 4 && a[2] == 6);
+    CHECK(!memcmp(stamp, CMSG_DATA(CMSG_FIRSTHDR(&r.m)), 48) && unread(fd) == 5);
+    v[0].iov_len = 16; CHECK(receive_message(fd, &r, v, 1, 20, 0) == 5 && a[0] == 7 && a[4] == 11 && r.m.msg_flags == MSG_CTRUNC && unread(fd) == 0);
+    CHECK_ERRNO(receive_message(fd, &r, v, 1, sizeof(r.control), MSG_DONTWAIT), EAGAIN); CHECK_ERRNO(receive_from(fd, b, 4, MSG_DONTWAIT), EAGAIN);
+    CHECK(r.m.msg_flags == 0x5a5a && r.m.msg_controllen == sizeof(r.control));
+    set_timeout(fd, SO_RCVTIMEO, 60);
+    for (int peek = 0; peek <= MSG_PEEK; peek += MSG_PEEK) {
+        double start = now_sec(); CHECK_ERRNO(receive_message(fd, &r, v, 1, 0, peek), EAGAIN); CHECK_ERRNO(receive_from(fd, b, 4, peek), EAGAIN);
+        CHECK(now_sec() - start >= .119);
+    }
+    CHECK(!close(fd) && !munmap(bad, 4096));
+}
+
+// A handler may jump out of a blocked recvmsg or recvfrom. What arrives later stays unread, and nobody writes to the memory of that call.
+static _Thread_local sigjmp_buf way_out;
+static void jump_out(int sig) { (void)sig; siglongjmp(way_out, 1); }
+struct jumper { int fd, from; socklen_t size; struct msghdr m; struct iovec v; struct sockaddr_in peer; unsigned char data[16], control[128]; };
+static long jump_from_call(void *p) {
+    struct jumper *j = p; if (sigsetjmp(way_out, 1)) return 7;
+    return j->from ? recvfrom(j->fd, j->data, sizeof(j->data), 0, (struct sockaddr *)&j->peer, &j->size) : recvmsg(j->fd, &j->m, 0);
+}
+static void jump_out_of_a_message(void) {
+    struct sigaction act = {.sa_handler = jump_out}; CHECK(!sigaction(SIGUSR2, &act, NULL));
+    for (int from = 0; from < 2; ++from) {
+        static struct jumper j; static unsigned char before[sizeof(j)]; struct aside call; memset(&j, 0xaa, sizeof(j));
+        j.fd = connect4(peer_ip, PEER_PORT, 0); j.from = from; j.size = sizeof(j.peer); j.v.iov_base = j.data; j.v.iov_len = sizeof(j.data);
+        j.m.msg_name = &j.peer; j.m.msg_namelen = sizeof(j.peer); j.m.msg_iov = &j.v; j.m.msg_iovlen = 1; j.m.msg_control = j.control; j.m.msg_controllen = sizeof(j.control);
+        memcpy(before, &j, sizeof(j)); aside_start(&call, from ? "recvfrom" : "recvmsg", jump_from_call, &j); usleep(100000);
+        CHECK(!atomic_load(&call.done) && !pthread_kill(call.thread, SIGUSR2) && aside_join(&call, 2000) == 7);
+        tell("send %d 5 0", from); await_unread(j.fd, 5); usleep(20000); CHECK(unread(j.fd) == 5 && !memcmp(&j, before, sizeof(j)) && !close(j.fd));
+    }
+}
+
+// A message that spans two arrivals has the time of the second, as in Linux.
+static void stamp_of_the_last_octet(void) {
+    int fd = connect4(peer_ip, PEER_PORT, 0); set_opt_int(fd, SOL_SOCKET, SO_TIMESTAMPING, STAMPS); usleep(100000);
+    unsigned char a[8]; struct iovec v = {a, 8}; struct message r; double at[2];
+    for (int i = 0; i < 2; ++i) {
+        tell("send 0 4 0"); await_unread(fd, 4 * (i + 1)); CHECK(receive_message(fd, &r, &v, 1, sizeof(r.control), MSG_PEEK) == 4 * (i + 1) && CMSG_FIRSTHDR(&r.m));
+        struct timespec t; memcpy(&t, CMSG_DATA(CMSG_FIRSTHDR(&r.m)), sizeof(t)); at[i] = (double)t.tv_sec + (double)t.tv_nsec / 1e9; usleep(50000);
+    }
+    CHECK(at[1] - at[0] > .04 && !close(fd));
+}
+// With more pipes open than the kernel gives their full size, the private pipe holds two pages. splice moves less then and stops for nobody.
+// A privileged user gets full pipes whatever is open, so there this only reads the octets.
+static void splice_with_small_pipes(void) {
+    enum { MANY = 1200 }; static int pipes[MANY][2]; int fd = connect4(peer_ip, PEER_PORT, 0), q[2], smallest = 1 << 20; static unsigned char in[65536]; size_t at = 0;
+    CHECK(!pipe2(q, O_NONBLOCK)); for (int i = 0; i < MANY; ++i) CHECK(!pipe2(pipes[i], O_CLOEXEC));
+    for (int i = 0; i < MANY; ++i) { int n = fcntl(pipes[i][0], F_GETPIPE_SZ); if (n < smallest) smallest = n; }
+    tell("send 0 40000 0"); await_unread(fd, 40000);
+    while (at < 40000) { ssize_t n = splice(fd, NULL, q[1], NULL, 40000, SPLICE_F_NONBLOCK); CHECK(n > 0 && read(q[0], in, sizeof(in)) == n); for (ssize_t i = 0; i < n; ++i) { CHECK(in[i] == (at + (size_t)i) % 251); } at += (size_t)n; }
+    fprintf(stderr, "%s: a new pipe holds %d octets\n", smallest < 65536 ? "small pipes" : "NOT TESTED, the kernel gives no small pipes", smallest); CHECK(!close(fd));
+}
+
+// Threads that read one socket in every way, under a storm of signals: each octet goes to exactly one of them.
+struct sharer { struct aside aside; int fd; size_t left[251]; int interrupted; };
+static atomic_size_t shared_left;
+static long share(void *p) {
+    struct sharer *s = p; struct storm st; static _Thread_local unsigned char in[9001]; unsigned seed = (unsigned)(uintptr_t)p >> 4;
+    storm_starts(&st);
+    while (atomic_load(&shared_left)) {
+        seed = seed * 1103515245 + 12345; size_t want = 1 + (seed >> 16) % 9000, look = seed >> 11 & 1; memset(in, 0xff, want + 1);
+        struct iovec v[2] = {{in, want / 2}, {in + want / 2, want - want / 2}}; struct message r; ssize_t n;
+        if (look) { n = receive_message(s->fd, &r, v, 2, sizeof(r.control), MSG_PEEK | MSG_DONTWAIT); CHECK(n > 0 || errno == EAGAIN || errno == EINTR); memset(in, 0xff, want); }
+        switch (seed >> 13 & 3) {
+            case 0: n = recv(s->fd, in, want, 0); break;
+            case 1: n = receive_from(s->fd, in, want, 0); break;
+            case 2: n = receive_message(s->fd, &r, v, 2, sizeof(r.control), 0); break;
+            default: n = receive_message(s->fd, &r, v, 2, 20, MSG_DONTWAIT);
+        }
+        if (n < 0) { CHECK(errno == EINTR || errno == EAGAIN); s->interrupted += errno == EINTR; CHECK(in[0] == 0xff && in[want - 1] == 0xff); continue; }
+        CHECK(n > 0 && (size_t)n <= want && in[n] == 0xff); atomic_fetch_sub(&shared_left, (size_t)n);
+        for (ssize_t i = 0; i < n; ++i) { CHECK(in[i] == (in[0] + i) % 251); ++s->left[in[i]]; }
+    }
+    storm_ends(&st); return 0;
+}
+static void readers_share_a_socket(void) {
+    enum { TOTAL = 251 * 8000, READERS = 3 }; static struct sharer sharers[READERS]; int fd = connect4(peer_ip, PEER_PORT, 0), interrupted = 0;
+    set_opt_int(fd, SOL_SOCKET, SO_TIMESTAMPING, STAMPS); set_timeout(fd, SO_RCVTIMEO, 50); atomic_store(&shared_left, TOTAL); tell("trickle 0 %d", TOTAL);
+    for (int i = 0; i < READERS; ++i) { sharers[i].fd = fd; aside_start(&sharers[i].aside, "a reader", share, &sharers[i]); }
+    for (int i = 0; i < READERS; ++i) { aside_join(&sharers[i].aside, 60000); interrupted += sharers[i].interrupted; }
+    for (int octet = 0; octet < 251; ++octet) { size_t n = 0; for (int i = 0; i < READERS; ++i) n += sharers[i].left[octet]; CHECK(n == TOTAL / 251); }
+    char byte; CHECK_ERRNO(recv(fd, &byte, 1, MSG_DONTWAIT), EAGAIN); fprintf(stderr, "%d EINTR in %d readers\n", interrupted, READERS); CHECK(interrupted && !close(fd));
+}
+
 static const struct { const char *name; void (*run)(void); } CASES[] = {
+    {"messages_and_faults", messages_and_faults},
+    {"jump_out_of_a_message", jump_out_of_a_message},
+    {"stamp_of_the_last_octet", stamp_of_the_last_octet},
+    {"splice_with_small_pipes", splice_with_small_pipes},
+    {"readers_share_a_socket", readers_share_a_socket},
     {"errqueue_beside_reader", errqueue_beside_reader},
     {"event_bits", event_bits},
     {"reset_after_the_end", reset_after_the_end},

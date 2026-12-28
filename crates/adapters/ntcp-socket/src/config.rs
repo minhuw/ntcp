@@ -341,9 +341,13 @@ impl SocketConfig {
     /// - the fragments of one datagram, and one datagram put together
     /// - an ICMP message and its frame
     ///
-    /// With the default of 32 packets each way that is 0.1 MB for frames of 1,514 octets, and 4.8 MB for the largest,
-    /// of 65,549. A limit without room for them and one connection is refused when the first socket is made, with a
-    /// line on stderr that says what is needed.
+    /// With the default of 32 packets each way these take 0.1 MB for frames of 1,514 octets and 4.8 MB for the
+    /// largest, of 65,549. The runtime also counts these stores from the start:
+    /// - the maximum the transmit source keeps for reuse (1 MiB on the heap, 4 MiB on DPDK, none on iavf and mlx5)
+    /// - 65,549 octets for copies between the stack and the program or for a received frame
+    ///
+    /// The first socket is refused if the limit cannot cover all these stores and one connection. The message on
+    /// stderr gives the minimum.
     pub fn parse(text: &str) -> io::Result<Self> {
         if text.len() > MAX_FILE_BYTES {
             return Err(invalid());

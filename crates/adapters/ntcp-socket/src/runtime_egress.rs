@@ -292,7 +292,8 @@ impl Owner {
             return false;
         }
         let op = if let Op::Wait(op, _) = op { &**op } else { op };
-        if matches!(op, Op::Ready) { return false; }
+        // A read with something beside only looks, and its caller holds its signals until the answer.
+        if matches!(op, Op::Ready) || matches!(op, Op::ReadTo(.., beside) if !beside.is_empty()) { return false; }
         let held = |cid: ConnectionId| {
             self.endpoint.is_output_reserved(cid) || self.egress.as_ref().is_some_and(|e| e.retained_rx(cid))
         };

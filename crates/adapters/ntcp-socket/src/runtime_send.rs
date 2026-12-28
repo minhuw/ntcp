@@ -112,8 +112,8 @@ impl LogicalSend {
     pub(super) fn waiting_fast_open(&self) -> bool { self.wait_handshake }
     pub(super) fn continuing_nonblocking(&self) -> bool { self.batch_turns != 0 && self.accepted != 0 && !self.wait_handshake }
     fn done(&self) -> bool { self.accepted == self.total && !self.wait_handshake }
-    fn copy_chunk(&self, count: usize) -> Result<Vec<u8>> {
-        let (mut bytes, mut copied, mut index, mut offset) = (vec![0; count], 0, self.index, self.offset);
+    fn copy_chunk<'a>(&self, bytes: &'a mut [u8]) -> Result<&'a [u8]> {
+        let (count, mut copied, mut index, mut offset) = (bytes.len(), 0, self.index, self.offset);
         while copied < count {
             let (addr, len) = self.sources[index];
             let n = (len - offset).min(count - copied);
@@ -203,9 +203,11 @@ impl Owner {
             if lowat == 0 && send.total != 0 { return Err(EAGAIN); }
             let count = send.total.min(BYTES).min(s.send_capacity);
             let completion = self.reserve_send_completion(id, count != 0, send.zerocopy, 0, true)?;
-            let bytes = send.copy_chunk(count)?;
-            let (local, binding) = self.connect_local(id, remote, zone)?;
-            let n = self.start_connection(id, local, binding, remote, zone, Some(&bytes))?;
+            let n = self.with_copy(|owner, copy| {
+                let bytes = send.copy_chunk(&mut copy[..count])?;
+                let (local, binding) = owner.connect_local(id, remote, zone)?;
+                owner.start_connection(id, local, binding, remote, zone, Some(bytes))
+            })?;
             send.fast_open_started = true;
             send.advance(n);
             if n != 0 && completion {
@@ -277,10 +279,11 @@ impl Owner {
             if n != 0 { self.update_send_batch(id, cid, progress.queued_end, n, goal, batch_start, flags); }
             n
         } else {
-            let bytes = send.copy_chunk(count)?;
-            let n = self.timestamp_write_bits(id, cid, &bytes, flags, send.bits)?;
+            let n = self.with_copy(|owner, copy| {
+                owner.timestamp_write_bits(id, cid, send.copy_chunk(&mut copy[..count])?, flags, send.bits)
+            })?;
             if n != 0 && let Some(state) = &send.lease { state.copied(); }
-            send.short = n < bytes.len();
+            send.short = n < count;
             n
         };
         send.advance(n);
@@ -395,10 +398,8 @@ impl Owner {
         self.reserve_send_completion(id, true, false, bits, false)?;
         let mut source_error = None;
         let cap = self.tx_chunk_size.map_or(BYTES, |s| s.min(BYTES));
-        let transferred = self.timestamp_write_from(id, cid, count.min(cap).min(max_rw_count()), flags, bits, |room| {
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(room).map_err(|_| ENOBUFS)?;
-            bytes.resize(room, 0);
+        let transferred = self.with_copy(|owner, copy| owner.timestamp_write_from(id, cid, count.min(cap).min(max_rw_count()), flags, bits, |room| {
+            let bytes = &mut copy[..room];
             let res = raw(unsafe {
                 match offset {
                     Some(off) => syscall(SYS_sendfile, staging[1], source, off as *mut off_t, bytes.len()),
@@ -410,14 +411,13 @@ impl Owner {
             if avail == 0 {
                 source_error = res.as_ref().err().copied();
                 res?;
-                return Ok(Vec::new());
+                return Ok(&bytes[..0]);
             }
             source_error = res.err();
             let n = raw(unsafe { syscall(SYS_read, staging[0], bytes.as_mut_ptr(), avail as usize) })?;
             assert_eq!(n, avail as i64);
-            bytes.truncate(n as usize);
-            Ok(bytes)
-        });
+            Ok(&bytes[..n as usize])
+        }));
         if source_error == Some(EAGAIN) { return Ok(-EAGAIN); }
         let n = transferred?;
         let end = self.endpoint.send_progress(cid).map_err(engine)?.queued_end;
