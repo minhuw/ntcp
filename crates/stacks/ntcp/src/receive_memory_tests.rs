@@ -652,6 +652,9 @@ fn a_member_sends_data_with_its_syn_as_if_it_was_alone() {
             let (from, to) = (crate::test_support::addr4(2, 41_000), crate::test_support::addr4(3, 80));
             let opened = b.connect_fast_open_with_policy(0, from, to, &std::vec![7; 1 << 20], options, crate::FastOpenClientPolicy::ApplicationProtected);
             b.assert_charge_balanced(0, false);
+            // It keeps no room for what didn't go along.
+            let unused = b.buffer_share().saturating_sub(b.buffer_bytes() + b.reserve_bytes());
+            assert!(unused < 2_000, "room {room}: {unused} octets claimed and not used");
             opened.map(|(_, count)| count).map_err(|error| std::format!("{error:?}"))
         });
         assert_eq!(member, alone, "room {room}");

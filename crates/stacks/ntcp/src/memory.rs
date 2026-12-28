@@ -418,8 +418,8 @@ impl Budget {
     }
 
     /// Gives the group what the share has left over below `high`, but for up to a batch. While memory is short or
-    /// somebody waits for it, all of that. This is the only place where a share shrinks, so within a call what an
-    /// owner has taken stays there. What is given back has been freed before.
+    /// somebody waits for it, all of that. This is the only place where a share shrinks, so what an owner has taken
+    /// stays there until its endpoint calls this. What is given back has been freed before, or was never used.
     pub(crate) fn return_unused(&mut self, high: usize, now: Instant) {
         if !self.owns_share {
             return;

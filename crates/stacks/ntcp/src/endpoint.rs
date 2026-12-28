@@ -3842,6 +3842,12 @@ impl Endpoint {
         Self::want_in(&mut self.budget, &self.config, &self.tx_pool, self.tx_pool_charged, bytes, true);
     }
 
+    /// Gives the group what this endpoint has claimed and doesn't use, but for up to a batch. A call outside a drive
+    /// that has claimed all there was ends with it, since nobody knows when the next drive comes.
+    fn return_unused_room(&mut self) {
+        self.budget.return_unused(self.ordinary_high(), self.now);
+    }
+
     #[inline]
     fn want_in(
         budget: &mut crate::memory::Budget,
@@ -5222,10 +5228,12 @@ impl Endpoint {
             Ok(count) => count,
             Err(error) => {
                 self.recycle_connection(connection);
+                self.return_unused_room();
                 return Err(error.into());
             }
         };
         let id = self.insert(connection, None, None)?;
+        self.return_unused_room();
         self.slots[id.slot].as_mut().unwrap().receive_authority = receive_authority;
         Ok((id, accepted))
     }
@@ -8364,9 +8372,10 @@ impl Endpoint {
         }
     }
 
-    /// Files `index` last among those that wait for memory. That wakes nobody, for a write that is approved may still
-    /// have to copy (`write_room_grow_slow`). If another member has just given something back, the retry is due at once
-    /// instead, and the drive that it makes due wakes them in their order (`poll_shared_memory`).
+    /// Files `index` last among those that wait for memory, and gives the group back what the write had claimed and
+    /// doesn't use. That wakes nobody, for a write that is approved may still have to copy (`write_room_grow_slow`).
+    /// If another member has just given something back, the retry is due at once instead, and the drive that it makes
+    /// due wakes them in their order (`poll_shared_memory`).
     fn memory_throttled(&mut self, index: usize) {
         self.memory_throttled_writes += 1;
         self.memory_refused_growths += 1;
@@ -8384,6 +8393,8 @@ impl Endpoint {
             self.timer_turn
                 .refresh(&mut self.deadlines, index, slot, reserved, false);
         }
+        // The chunk for what is approved is charged already.
+        self.return_unused_room();
     }
 
     pub(crate) fn wake_memory_waiters(&mut self) {
@@ -10292,7 +10303,7 @@ impl Endpoint {
     pub fn take_memory_returned(&mut self) -> bool {
         if self.budget.owns_share() {
             self.settle_tx_pool_charge();
-            self.budget.return_unused(self.ordinary_high(), self.now);
+            self.return_unused_room();
         }
         self.budget.take_returned()
     }
@@ -14558,6 +14569,39 @@ mod memory_wait_tests {
         a.set_user_mss(writer, None).unwrap();
         assert!(held(&a, writer) != 0 && writable(&mut a, writer));
         assert!(taken(a.write(writer, &[2; 500])) != 0);
+    }
+
+    /// A connection that has more than its share under pressure writes again and is refused. Its member had claimed room
+    /// for all of that. It goes back at once, because the member may not be driven for long, and others need it.
+    #[test]
+    fn a_refused_write_leaves_the_room_of_the_group_to_the_others() {
+        let mut c = tuned(1, 0);
+        (c.connection.mss, c.connection.send_capacity, c.connection.send_capacity_max, c.connection.receive_capacity) = (1000, 100_000, 1 << 20, 4_000);
+        let (mut a, mut b, l) = endpoints_cfg(c.clone());
+        let (writer, _) = connect(&mut a, &mut b, l, 40000);
+        connect(&mut a, &mut b, l, 40001);
+        let (mut d, mut e, m) = endpoints_cfg(c);
+        let (other, _) = connect(&mut d, &mut e, m, 40002);
+        let mut sent = 0;
+        for now in 1..40 {
+            sent += taken(a.write(writer, &alloc::vec![1; 40_000 - sent]));
+            exchange(&mut a, &mut b, now);
+        }
+        assert_eq!(sent, 40_000);
+        const FREE: usize = 30_000;
+        let high = a.buffer_bytes() + a.reserve_bytes() + d.buffer_bytes() + d.reserve_bytes() + FREE;
+        let group = crate::SharedBufferMemory::new(2, crate::BufferMemory { low: 1, pressure: 2, high }, 1 << 20).unwrap();
+        a.share_buffer_memory(&group, 0).unwrap();
+        d.share_buffer_memory(&group, 1).unwrap();
+        for ep in [&mut a, &mut d] { ep.take_memory_returned(); }
+        assert!(group.memory_pressure() && group.buffer_bytes() == high - FREE);
+
+        assert_eq!(taken(a.write(writer, &alloc::vec![2; 60_000])), 0);
+        assert!(is_waiting(&a, writer));
+        assert_eq!((group.buffer_bytes(), a.buffer_share()), (high - FREE, a.buffer_bytes() + a.reserve_bytes()));
+        assert_eq!(taken(d.write(other, &[3; 10_000])), 10_000);
+        a.assert_charge_balanced(0, false);
+        d.assert_charge_balanced(0, false);
     }
 
     /// Members with a thread each, at a limit that is full again and again. Each exchanges data with a peer of its own, and
