@@ -1066,7 +1066,8 @@ impl RxQueue {
 
 const COLLAPSE_CHUNK: usize = 4096;
 /// Copies frames one after the other into chunks. A frame goes once all of it is copied, so `room` is what may be
-/// allocated beside the queue. A frame that needs more stays as it is, and what is held never grows.
+/// allocated beside the queue. A frame that needs more stays as it is. Fewer octets are held afterwards, unless the heap
+/// refuses in the middle of a frame: then more, by no more than was taken for it. The entries may become more.
 struct Collapse {
     room: usize,
     left: usize,

@@ -13871,7 +13871,7 @@ mod memory_wait_tests {
     }
 
     #[test]
-    fn one_segment_preparation_is_not_renewed_without_a_write() {
+    fn a_prepared_write_allocates_nothing_until_it_is_written() {
         let (mut a, mut b, l) = endpoints();
         let (x, _) = connect(&mut a, &mut b, l, 40000);
         let (y, _) = connect(&mut a, &mut b, l, 40001);
