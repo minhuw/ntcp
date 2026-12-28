@@ -625,6 +625,11 @@ impl Budget {
         (pressures, ticks + since.map_or(0, |s| now.saturating_sub(s)))
     }
 
+    /// Whether another member has given something back since [`Self::poll_returns`].
+    pub(crate) fn has_returns(&self) -> bool {
+        self.share.as_ref().is_some_and(|s| s.group.returns.load(Ordering::SeqCst) != s.seen)
+    }
+
     #[inline]
     pub(crate) fn poll_returns(&mut self) -> bool {
         let Some(s) = &mut self.share else {

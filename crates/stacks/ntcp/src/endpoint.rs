@@ -318,12 +318,11 @@ struct CopyWrite<'a> {
 struct WriteGrant {
     approved: usize,
     refused_total: Option<usize>,
-    wake: bool,
 }
 
 enum WriteGrowth {
     Granted(WriteGrant),
-    WakeAfterReclaim { old_charge: usize },
+    WakeAfterReclaim,
 }
 
 impl WriteSlot<'_> {
@@ -380,20 +379,24 @@ impl WriteSlot<'_> {
         let mut available = self.growth_room(old_charge);
         if self.shrink_for_growth(accepted, kind, available) {
             if self.settle_pool_charge() {
-                return WriteGrowth::WakeAfterReclaim { old_charge };
+                return WriteGrowth::WakeAfterReclaim;
             }
             available = self.growth_room(old_charge);
         }
-        WriteGrowth::Granted(self.grow_prefix(old_charge, accepted, kind, available))
+        match self.grow_prefix(old_charge, accepted, kind, available) {
+            (_, true) => WriteGrowth::WakeAfterReclaim,
+            (grant, false) => WriteGrowth::Granted(grant),
+        }
     }
 
+    /// Also tells whether that has freed memory.
     fn grow_prefix(
         &mut self,
         old_charge: usize,
         accepted: usize,
         kind: SendWriteKind,
         available: usize,
-    ) -> WriteGrant {
+    ) -> (WriteGrant, bool) {
         let before = self.budget.allocated();
         // All there is, so that nothing here is allocated before it is taken. What isn't used goes back.
         let reserve_room = self.room(true);
@@ -410,15 +413,14 @@ impl WriteSlot<'_> {
         let chunks = if copies && !self.budget.is_shared_counts() { self.pool.growth_bytes(approved) } else { 0 };
         let new_charge = self.slot.connection.buffer_charge();
         let held = self.pool.storage_bytes() + chunks;
-        WriteGrant {
+        let grant = WriteGrant {
             approved,
             refused_total: refused
                 .filter(|_| approved < accepted)
                 .map(|wanted| before.saturating_add(wanted)),
-            wake: Endpoint::settle_in(
-                self.budget, self.config, self.now, held, self.pool_charged, taken, (old_charge, new_charge),
-            ),
-        }
+        };
+        let charges = (old_charge, new_charge);
+        (grant, Endpoint::settle_in(self.budget, self.config, self.now, held, self.pool_charged, taken, charges))
     }
 
     fn shrink_for_growth(&mut self, accepted: usize, kind: SendWriteKind, room: usize) -> bool {
@@ -8132,19 +8134,18 @@ impl Endpoint {
     ) -> Result<usize, EndpointError> {
         let index = id.slot;
         let mut writer = self.write_slot(id)?;
+        // Nobody is woken from here to the copy. A connection that wakes may drop the open chunk and settle the pool's
+        // charge, and the approval counts on both. So what frees memory comes before it.
         let grant = match writer.prepare_write_growth(accepted, kind) {
             WriteGrowth::Granted(grant) => grant,
-            WriteGrowth::WakeAfterReclaim { old_charge } => {
+            WriteGrowth::WakeAfterReclaim => {
                 self.wake_memory_waiters();
                 writer = self.write_slot(id)?;
-                let available = writer.growth_room(writer.slot.connection.buffer_charge());
-                writer.grow_prefix(old_charge, accepted, kind, available)
+                let charge = writer.slot.connection.buffer_charge();
+                let available = writer.growth_room(charge);
+                writer.grow_prefix(charge, accepted, kind, available).0
             }
         };
-        if grant.wake {
-            self.wake_memory_waiters();
-            writer = self.write_slot(id)?;
-        }
         let approved = if let Some(total) = grant.refused_total {
             let memory = writer.budget.ordinary_memory(writer.config.buffer_memory());
             writer.budget.attempted(total, writer.now, memory);
@@ -8299,18 +8300,20 @@ impl Endpoint {
         }
     }
 
+    /// Files `index` last among those that wait for memory. That wakes nobody, for a write that is approved may still
+    /// have to copy (`write_room_grow_slow`). If another member has just given something back, the retry is due at once
+    /// instead, and the drive that it makes due wakes them in their order (`poll_shared_memory`).
     fn memory_throttled(&mut self, index: usize) {
         self.memory_throttled_writes += 1;
         self.memory_refused_growths += 1;
         self.memory_waiters.remove(index);
-        self.budget.set_waiting(true);
-        if self.budget.poll_returns() {
-            self.wake_memory_waiters();
-        }
         self.memory_waiters.push(index);
+        // Whoever gives back from now on sees that somebody waits. What came before is seen here.
         self.budget.set_waiting(true);
-        if self.slots[index].as_ref().unwrap().memory_retry.is_none() {
-            let retry = self.now.saturating_add(self.memory_retry_delay());
+        let returned = self.budget.has_returns();
+        if returned || self.slots[index].as_ref().unwrap().memory_retry.is_none() {
+            let delay = if returned { 0 } else { self.memory_retry_delay() };
+            let retry = self.now.saturating_add(delay);
             self.slots[index].as_mut().unwrap().memory_retry = Some(retry);
             let reserved = self.slot_output_reserved(index);
             let slot = self.slots[index].as_ref().unwrap();
@@ -13726,6 +13729,30 @@ mod memory_wait_tests {
         crate::buffer::SendBuffer::unallocated(1024).entry_growth_bytes(1).unwrap()
             + crate::rack::Rack::storage_bytes(entries).unwrap()
             + crate::sack::Scoreboard::allocation_bytes(entries).unwrap()
+    }
+
+    /// The pool's idle chunk goes back for a write, and that wakes the waiters first. The writer is one of them
+    /// here, with lists for much and nothing queued, so waking takes its lists away before they grow again. If they
+    /// went back twice, the count would be below zero once the connection is gone, and nobody could open one.
+    #[test]
+    fn a_writer_woken_by_its_own_reclaim_gives_its_lists_back_once() {
+        for room in (0..40_000).step_by(500) {
+            let mut cfg = config();
+            (cfg.connection.mss, cfg.connection.send_capacity) = (64, 65_536);
+            let (mut a, mut b, l) = endpoints_cfg(cfg);
+            let fresh = a.buffer_bytes();
+            let (x, _) = connect(&mut a, &mut b, l, 40000);
+            let prepare = |a: &mut Endpoint| a.prepare_write_admission(x, 65_536, None, Default::default());
+            assert_eq!(prepare(&mut a), Ok(65_536));
+            a.config.max_buffer_bytes = a.buffer_bytes() + a.reserve_bytes() + room;
+            for _ in 0..4 { let _ = prepare(&mut a); }
+            let drift = a.buffer_bytes() as isize - a.recount_charged_bytes() as isize;
+            a.abort(x).unwrap();
+            exchange(&mut a, &mut b, 0);
+            a.release(x).unwrap();
+            assert_eq!((drift, a.slots.iter().flatten().count(), a.buffer_bytes()), (0, 0, fresh), "room {room}");
+            a.connect(0, local(40_001), REMOTE).unwrap();
+        }
     }
 
     #[test]
