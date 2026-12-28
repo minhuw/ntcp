@@ -410,3 +410,273 @@ fn packets_kept_for_the_error_queue_stay_below_the_limit_and_leave_it_to_a_write
         if !close_them { for (fd, _) in group { assert_eq!(unsafe { close(fd) }, 0); } }
     }
 }
+
+unsafe fn splice_out(fd: i32, pipe: i32, n: usize, flags: u32) -> isize {
+    unsafe { file_transfer::splice(fd, ptr::null_mut(), pipe, ptr::null_mut(), n, flags) }
+}
+fn program_pipe(flags: i32, size: i32) -> [i32; 2] {
+    let mut pipe = [-1; 2];
+    raw(unsafe { syscall(SYS_pipe2, pipe.as_mut_ptr(), O_CLOEXEC | flags) }).unwrap();
+    raw(unsafe { syscall(SYS_fcntl, pipe[1], F_SETPIPE_SZ, size) }).unwrap();
+    pipe
+}
+/// Also after a panic, which only marks the lock.
+fn turn_is_free() -> bool { !matches!(file_transfer::STAGING.try_lock(), Err(std::sync::TryLockError::WouldBlock)) }
+/// Forks a child that keeps the descriptors, but for the test's output, and ends by itself if nobody ends it.
+fn fork_and_stay() -> i32 {
+    let child = unsafe { fork() };
+    if child == 0 {
+        for fd in 0..3 { unsafe { syscall(SYS_close, fd) }; }
+        unsafe { alarm(20) };
+        loop { unsafe { pause() }; }
+    }
+    child
+}
+/// Ends the process if a caller in this thread never gets its turn.
+fn give_up_after(seconds: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        eprintln!("a caller of splice still waits for its turn");
+        std::process::abort();
+    });
+}
+fn pattern(n: usize) -> Vec<u8> { (0..n).map(|i| (i % 251) as u8).collect() }
+
+/// Two callers for each of six sockets, whose pipes have room for a part only and are read slowly, while children
+/// are forked that keep every descriptor.
+#[test]
+fn callers_of_splice_never_fill_more_than_one_private_pipe() {
+    if !run_child("held_memory_tests::callers_of_splice_never_fill_more_than_one_private_pipe", "NTCP_HELD_TURNS_CHILD") { return; }
+    const N: usize = 32 * SEGMENT;
+    let wire = start(LIMIT);
+    let open: Vec<_> = (0..6).map(|_| wire.connected_pair(&[])).collect();
+    let open: Vec<_> = open.into_iter().map(|(fd, mut h)| {
+        deliver(&wire, &mut h, &pattern(N));
+        (fd, program_pipe(0, 8192), Arc::new(AtomicUsize::new(N)))
+    }).collect();
+    *file_transfer::staged::SEEN.lock().unwrap() = Some(Default::default());
+    let mut threads = Vec::new();
+    for (i, (fd, pipe, left)) in open.iter().enumerate() {
+        for caller in 0..2 {
+            let (fd, output, left, flags) = (*fd, pipe[1], left.clone(), if (i + caller) % 2 == 0 { SPLICE_F_NONBLOCK } else { 0 });
+            threads.push(std::thread::spawn(move || while left.load(Ordering::SeqCst) != 0 {
+                let n = unsafe { splice_out(fd, output, N, flags) };
+                if n > 0 { left.fetch_sub(n as usize, Ordering::SeqCst); continue; }
+                assert_eq!((n, errno()), (-1, EAGAIN));
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }));
+        }
+        let input = pipe[0];
+        threads.push(std::thread::spawn(move || {
+            let (mut got, mut out) = (Vec::new(), [0u8; 3000]);
+            while got.len() < N {
+                let n = raw(unsafe { syscall(SYS_read, input, out.as_mut_ptr(), out.len()) }).unwrap() as usize;
+                got.extend_from_slice(&out[..n]);
+                std::thread::sleep(std::time::Duration::from_micros(300));
+            }
+            assert!(got == pattern(N), "an octet is missing, doubled or out of order");
+        }));
+    }
+    let children: Vec<_> = (0..4).map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        fork_and_stay()
+    }).collect();
+    for t in threads { join(t, "a caller of splice or its reader"); }
+    for child in children { unsafe { assert!(kill(child, SIGKILL) == 0 && waitpid(child, ptr::null_mut(), 0) == child); } }
+    let seen = file_transfer::staged::SEEN.lock().unwrap().take().unwrap();
+    eprintln!("private pipes of {} octets, at most {} octets in them at once", seen.capacity, seen.most);
+    assert!(seen.most > 8192 && seen.most <= file_transfer::STAGING_BYTES, "{} octets", seen.most);
+    assert!(turn_is_free());
+}
+
+static HANDLED: AtomicUsize = AtomicUsize::new(0);
+static HANDLED_IN_A_TURN: AtomicUsize = AtomicUsize::new(0);
+extern "C" fn handle(_: i32) {
+    HANDLED.fetch_add(1, Ordering::SeqCst);
+    if !turn_is_free() { HANDLED_IN_A_TURN.fetch_add(1, Ordering::SeqCst); }
+}
+
+/// Whatever happens in the middle of an attempt, the next caller gets its turn, and the octets that haven't
+/// reached the program's pipe are still in the stream.
+#[test]
+fn the_turn_with_the_private_pipe_comes_back_on_every_way_out() {
+    if !run_child("held_memory_tests::the_turn_with_the_private_pipe_comes_back_on_every_way_out", "NTCP_HELD_WAYS_CHILD") { return; }
+    const N: usize = 8 * SEGMENT;
+    give_up_after(20);
+    let wire = Arc::new(start(LIMIT));
+    let mut action: sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handle as extern "C" fn(i32) as usize;
+    assert_eq!(unsafe { sigaction(SIGUSR1, &action, ptr::null_mut()) }, 0);
+    let on_another_thread = |f: Box<dyn FnOnce() + Send>| std::thread::spawn(f).join().unwrap();
+    const WAYS: [&str; 10] = ["nothing", "no data", "partial", "pipe filled", "reader gone", "signal", "closed", "forked", "reset", "panic"];
+    let mut open: Vec<_> = (0..2 * WAYS.len() + 3).map(|_| wire.connected_pair(&[])).collect();
+    // Two callers sleep all the while, one for data, one for room in its pipe. They don't hold the turn.
+    let ((for_data, mut data), (for_room, mut h)) = (open.pop().unwrap(), open.pop().unwrap());
+    deliver(&wire, &mut h, &pattern(N));
+    let (empty, full) = (program_pipe(0, 65536), program_pipe(0, 4096));
+    raw(unsafe { syscall(SYS_write, full[1], [0u8; 4096].as_ptr(), 4096) }).unwrap();
+    let sleepers = [(for_data, empty[1]), (for_room, full[1])].map(|(fd, output)| {
+        set_blocking(fd);
+        std::thread::spawn(move || unsafe { splice_out(fd, output, N, 0) })
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(sleepers.iter().all(|s| !s.is_finished()));
+    for what in WAYS {
+        let (fd, mut h) = open.pop().unwrap();
+        if what != "no data" { deliver(&wire, &mut h, &pattern(N)); }
+        let pipe = program_pipe(O_NONBLOCK, if what == "partial" { 4096 } else { 65536 });
+        let peer = wire.clone();
+        let child = Arc::new(AtomicI32::new(0));
+        let forked = child.clone();
+        *file_transfer::staged::MEANWHILE.lock().unwrap() = Some(Box::new(move || match what {
+            "pipe filled" => while raw(unsafe { syscall(SYS_write, pipe[1], [0u8; 4096].as_ptr(), 4096) }).is_ok() {},
+            "reader gone" => { unsafe { syscall(SYS_close, pipe[0]) }; }
+            "signal" => { unsafe { syscall(SYS_tgkill, syscall(SYS_getpid), syscall(SYS_gettid), SIGUSR1) }; }
+            "closed" => on_another_thread(Box::new(move || assert_eq!(unsafe { close(fd) }, 0))),
+            "forked" => on_another_thread(Box::new(move || forked.store(fork_and_stay(), Ordering::SeqCst))),
+            "reset" => peer.inject_peer_and_flush(wire::Header { flags: wire::RST | wire::ACK, ..h }, &[], &[]),
+            "panic" => panic!("in the middle of an attempt"),
+            _ => (),
+        }));
+        let n = unsafe { splice_out(fd, pipe[1], N, 0) };
+        let error = if n < 0 { errno() } else { 0 };
+        eprintln!("{what}: {n} {error}");
+        // Without data the attempt ends before its middle.
+        assert_eq!(file_transfer::staged::MEANWHILE.lock().unwrap().take().is_some(), what == "no data", "{what}");
+        assert!(turn_is_free(), "{what}");
+        let expected = match what {
+            "no data" | "pipe filled" => (-1, EAGAIN),
+            "reader gone" => (-1, EPIPE),
+            "panic" => (-1, EIO),
+            "partial" => (4096, 0),
+            _ => (N as isize, 0),
+        };
+        assert_eq!((n, error), expected, "{what}");
+        if n > 0 {
+            let mut out = vec![0; N];
+            assert_eq!(unsafe { libc::read(pipe[0], out.as_mut_ptr().cast(), N) }, n);
+            assert!(out[..n as usize] == pattern(N)[..n as usize], "{what}");
+        }
+        if !matches!(what, "closed" | "reset" | "no data") { assert_eq!(unread(fd), N - n.max(0) as usize, "{what}"); }
+        let child = child.load(Ordering::SeqCst);
+        if child != 0 { unsafe { assert!(kill(child, SIGKILL) == 0 && waitpid(child, ptr::null_mut(), 0) == child); } }
+        // The next caller.
+        let (fd, mut h) = open.pop().unwrap();
+        deliver(&wire, &mut h, b"next");
+        let after = program_pipe(O_NONBLOCK, 65536);
+        assert_eq!(join(std::thread::spawn(move || unsafe { splice_out(fd, after[1], 100, 0) }), "the next caller"), 4, "{what}");
+    }
+    assert!(sleepers.iter().all(|s| !s.is_finished()));
+    deliver(&wire, &mut data, b"data");
+    assert_eq!(raw(unsafe { syscall(SYS_read, full[0], [0u8; 4096].as_mut_ptr(), 4096) }), Ok(4096));
+    assert_eq!(sleepers.map(|s| join(s, "a caller that waited")), [4, 4096]);
+    assert_eq!((HANDLED.load(Ordering::SeqCst), HANDLED_IN_A_TURN.load(Ordering::SeqCst)), (1, 0));
+
+    // A private pipe with fewer pages gets no more than it can hold.
+    let (fd, mut h) = open.pop().unwrap();
+    deliver(&wire, &mut h, &pattern(N));
+    let (id, small) = (owned(fd).unwrap().unwrap(), program_pipe(O_NONBLOCK, 4096));
+    assert_eq!(call(id, Op::Stage(small[1], N)).unwrap().value, 4096);
+    call(id, Op::Discard(small[0])).unwrap();
+    assert_eq!((raw(unsafe { syscall(SYS_read, small[0], [0u8; 1].as_mut_ptr(), 1) }), unread(fd)), (Err(EAGAIN), N));
+}
+
+/// The program's pipe blocks and is filled by somebody else in the middle of an attempt, on a socket that doesn't
+/// block. The caller waits for room, without the turn, and then moves the octets.
+#[test]
+fn a_pipe_that_fills_up_meanwhile_is_waited_for_without_the_turn() {
+    if !run_child("held_memory_tests::a_pipe_that_fills_up_meanwhile_is_waited_for_without_the_turn", "NTCP_HELD_FILLED_CHILD") { return; }
+    give_up_after(20);
+    let wire = start(LIMIT);
+    let (fd, mut h) = wire.connected_pair(&[]);
+    deliver(&wire, &mut h, &pattern(3000));
+    let pipe = program_pipe(0, 4096);
+    *file_transfer::staged::MEANWHILE.lock().unwrap() = Some(Box::new(move || { raw(unsafe { syscall(SYS_write, pipe[1], [1u8; 4096].as_ptr(), 4096) }).unwrap(); }));
+    let caller = std::thread::spawn(move || (unsafe { splice_out(fd, pipe[1], 3000, 0) }, errno()));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!caller.is_finished() && turn_is_free(), "{} {}", caller.is_finished(), turn_is_free());
+    let mut out = [0u8; 4096];
+    assert_eq!(raw(unsafe { syscall(SYS_read, pipe[0], out.as_mut_ptr(), 4096) }), Ok(4096));
+    assert_eq!(join(caller, "a caller whose pipe was full").0, 3000);
+    assert_eq!(raw(unsafe { syscall(SYS_read, pipe[0], out.as_mut_ptr(), 4096) }), Ok(3000));
+    assert!(out[..3000] == pattern(3000));
+}
+
+/// Unread data fills the limit. `splice` asks for no memory, so it goes on: for a socket with a lot unread, and
+/// for a caller that sleeps until something arrives.
+#[test]
+fn a_splice_goes_on_at_a_full_limit() {
+    if !run_child("held_memory_tests::a_splice_goes_on_at_a_full_limit", "NTCP_HELD_SPLICE_CHILD") { return; }
+    let wire = start(4 << 20);
+    let octets = pattern(40 * SEGMENT);
+    let (quiet, mut h) = wire.connected_pair(&[]);
+    let mut others: Vec<_> = (0..120).map(|_| wire.connected_pair(&[])).collect();
+    for (_, h) in &mut others { deliver(&wire, h, &octets); }
+    let refused = || others.iter().filter(|(fd, _)| unread(*fd) < octets.len()).count();
+    assert!(refused() > 0, "the limit isn't full");
+    let pipe = program_pipe(O_NONBLOCK, 65536);
+    set_blocking(quiet);
+    let sleeper = std::thread::spawn(move || unsafe { splice_out(quiet, pipe[1], 100, 0) });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!sleeper.is_finished());
+    deliver(&wire, &mut h, b"hello");
+    assert_eq!(join(sleeper, "splice at a full limit"), 5);
+    assert!(refused() > 0, "the limit was no longer full");
+    let mut out = vec![0; octets.len()];
+    assert_eq!(unsafe { libc::read(pipe[0], out.as_mut_ptr().cast(), 100) }, 5);
+    let (fd, n) = (others[0].0, unread(others[0].0));
+    assert_eq!(unsafe { splice_out(fd, pipe[1], octets.len(), 0) }, n as isize);
+    assert_eq!(unsafe { libc::read(pipe[0], out.as_mut_ptr().cast(), n) }, n as isize);
+    assert!(out[..n] == octets[..n]);
+}
+
+/// From the middle of its attempt on, the output of a caller's connection is reserved for up to 1,000 ms, and the
+/// caller has to wait for that before its octets leave the stream. The turn goes on to the others meanwhile.
+#[test]
+fn callers_of_splice_dont_wait_for_the_output_of_another_connection() {
+    if !run_child("held_memory_tests::callers_of_splice_dont_wait_for_the_output_of_another_connection", "NTCP_HELD_OUTPUT_CHILD") { return; }
+    let wire = Arc::new(start(LIMIT));
+    let mut action: sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = count_signal as extern "C" fn(i32) as usize;
+    assert_eq!(unsafe { sigaction(SIGUSR1, &action, ptr::null_mut()) }, 0);
+    let ((slow, mut h), (quick, mut q)) = (wire.connected_pair(&[]), wire.connected_pair(&[]));
+    deliver(&wire, &mut h, &pattern(SEGMENT));
+    deliver(&wire, &mut q, b"quick");
+    let [first, second, third] = [(); 3].map(|()| program_pipe(O_NONBLOCK, 65536));
+    let (tell, told) = std::sync::mpsc::channel();
+    let peer = wire.clone();
+    *file_transfer::staged::MEANWHILE.lock().unwrap() = Some(Box::new(move || {
+        reserve_output(&peer, slow, &mut h, b"more");
+        tell.send(std::time::Instant::now()).unwrap();
+    }));
+    let caller = std::thread::spawn(move || unsafe { splice_out(slow, first[1], SEGMENT, SPLICE_F_NONBLOCK) });
+    let began = told.recv().unwrap();
+    assert_eq!(unsafe { splice_out(quick, second[1], 100, SPLICE_F_NONBLOCK) }, 5);
+    assert!(began.elapsed() < std::time::Duration::from_millis(500), "waited {:?} for another connection", began.elapsed());
+    // Nor is there anything to wait for in an attempt whose own connection has reserved output.
+    let id = owned(slow).unwrap().unwrap();
+    assert_eq!(call(id, Op::Stage(third[1], 100)).unwrap().value, 100);
+    call(id, Op::Discard(third[0])).unwrap();
+    assert!(began.elapsed() < std::time::Duration::from_millis(500), "waited {:?} in an attempt", began.elapsed());
+    // The slow caller waits for its own connection, and signals come through.
+    assert!(!caller.is_finished());
+    assert_eq!(unsafe { pthread_kill(std::os::unix::thread::JoinHandleExt::as_pthread_t(&caller), SIGUSR1) }, 0);
+    while COUNTED.load(Ordering::SeqCst) == 0 && began.elapsed() < std::time::Duration::from_millis(700) { std::thread::yield_now(); }
+    assert!(COUNTED.load(Ordering::SeqCst) == 1 && !caller.is_finished(), "the signal waited, too");
+    wire.state.lock().unwrap().block = false;
+    assert_eq!(join(caller, "the slow caller"), SEGMENT as isize);
+    assert_eq!(unread(slow), 4);
+}
+
+#[test]
+fn a_blocked_splice_sleeps_beside_a_record_in_the_error_queue() {
+    if !run_child("held_memory_tests::a_blocked_splice_sleeps_beside_a_record_in_the_error_queue", "NTCP_HELD_RECORD_CHILD") { return; }
+    let wire = start(LIMIT);
+    let (fd, mut h) = with_a_record(&wire, wire.connected_pair(&[]));
+    let pipe = program_pipe(O_NONBLOCK, 65536);
+    let caller = std::thread::spawn(move || sleeps_in(|| assert_eq!(unsafe { splice_out(fd, pipe[1], 100, 0) }, 5)));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    deliver(&wire, &mut h, b"hello");
+    let sleeps = join(caller, "splice beside a record");
+    assert!(sleeps < 60, "{sleeps} sleeps in one call");
+}

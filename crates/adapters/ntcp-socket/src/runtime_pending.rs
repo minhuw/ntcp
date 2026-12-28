@@ -22,7 +22,7 @@ enum Side { Input, Output }
 fn side(op: &Op) -> Side {
     let op = if let Op::Wait(op, _) = op { &**op } else { op };
     match op {
-        Op::Read(_) | Op::Peek(_) | Op::ReadTo(..) | Op::Readable | Op::Stage(..) | Op::Skip(_) | Op::Accept(_) => Side::Input,
+        Op::Read(_) | Op::Peek(_) | Op::ReadTo(..) | Op::Readable | Op::Stage(..) | Op::Skip(_) | Op::Discard(_) | Op::Accept(_) => Side::Input,
         Op::Await(events) if events & EPOLLIN != 0 => Side::Input,
         _ => Side::Output,
     }

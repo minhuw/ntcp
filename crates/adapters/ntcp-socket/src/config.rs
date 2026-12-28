@@ -345,6 +345,7 @@ impl SocketConfig {
     /// largest, of 65,549. The runtime also counts these stores from the start:
     /// - the maximum the transmit source keeps for reuse (1 MiB on the heap, 4 MiB on DPDK, none on iavf and mlx5)
     /// - 65,549 octets for copies between the stack and the program or for a received frame
+    /// - 65,536 octets for the private pipe used by `splice`
     ///
     /// The first socket is refused if the limit cannot cover all these stores and one connection. The message on
     /// stderr gives the minimum.

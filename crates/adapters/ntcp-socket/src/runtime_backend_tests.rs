@@ -438,7 +438,7 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
     let max_ip_packet = io_geometry(owner.port_io(0).unwrap(), owner.local, false).unwrap().2;
     let stores = owner.fixed_stores(4).unwrap();
     // The port has no chunks of its own, so 64 of 16 KiB from the heap are kept.
-    let copies = owner.copy.len();
+    let copies = owner.copy.len() + file_transfer::STAGING_BYTES;
     assert_eq!(stores, slots + whole + reassembly(max_ip_packet).buffered_bytes + 64 * 16_384 + copies);
 
     let tcp = &owner.defaults;
@@ -464,7 +464,7 @@ fn a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused() {
 /// The rule in the text for a file without `tcp.mem` leaves 9 MiB for what the owner takes, whatever the port.
 #[test]
 fn the_rule_for_a_limit_has_room_for_the_owners_buffers_on_any_port() {
-    let copies = COPY_BYTES;
+    let copies = COPY_BYTES + file_transfer::STAGING_BYTES;
     let mut largest = 0;
     for (local, prefix) in [(IpAddr::from([192, 0, 2, 1]), 24), ("2001:db8::1".parse().unwrap(), 64)] {
         for (mtu, frame) in [(1500, 1514), (1500, 65_549), (65_535, 65_549)] {

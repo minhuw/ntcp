@@ -96,6 +96,8 @@ pub enum Op {
     Stage(i32, usize),
     /// Takes that many octets from the stream.
     Skip(usize),
+    /// Empties this pipe, which must not block.
+    Discard(i32),
     SetTimeout(bool, u64),
     GetTimeout(bool),
     #[cfg(test)]
@@ -2296,6 +2298,9 @@ impl Owner {
             }
             #[cfg(test)]
             Op::Charged => { out.value = self.endpoint.buffer_bytes() as i32; }
+            Op::Discard(pipe) => {
+                self.with_copy(|_, copy| raw(unsafe { syscall(SYS_read, pipe, copy.as_mut_ptr(), copy.len()) }))?;
+            }
             Op::UrgentRemaining => {
                 let Handle::Connection(cid) = s.handle else { return Err(ENOTCONN) };
                 out.timeout_us = self.endpoint.urgent_remaining(cid).map_err(engine)?;

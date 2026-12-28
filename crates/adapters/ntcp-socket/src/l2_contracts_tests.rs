@@ -1040,10 +1040,12 @@ fn zerocopy_epoll_edge_exclusive_and_oneshot_errqueue_coalescing() {
 }
 
 #[test]
-fn the_limit_knows_the_buffer_for_copies_from_the_start() {
+fn the_limit_knows_the_copy_buffer_and_the_splice_pipe_from_the_start() {
     let node = Node::ipv4(2, VirtualClocks::default_virtual());
     let owner = &node.owner;
     let others = owner.defaults.output_reservations_charge(8, 0, None).unwrap() + owner.endpoint.fast_open_key_registry_usage().1;
     assert_eq!(owner.copy.len(), COPY_BYTES);
-    assert!(owner.endpoint.buffer_bytes() >= others + COPY_BYTES, "{} {others}", owner.endpoint.buffer_bytes());
+    let fixed = COPY_BYTES + file_transfer::STAGING_BYTES;
+    // With the other stores. `a_limit_has_room_for_the_owners_buffers_and_one_connection_or_is_refused` has the exact sum.
+    assert!(owner.endpoint.buffer_bytes() >= others + fixed, "{} {others}", owner.endpoint.buffer_bytes());
 }

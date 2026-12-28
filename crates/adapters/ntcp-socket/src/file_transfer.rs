@@ -122,32 +122,84 @@ fn receive_pipe(fd: i32, id: u64, output: i32, n: usize, flags: u32) -> Result<i
             return Ok(0);
         }
         let count = if urgent > 1 { n.min((urgent - 1) as usize) } else { n };
-        let mut pipe_blocked = false;
-        let result = (|| {
-            // The octets stay in the stream until the output has them.
-            let pipe = Pipe::new()?;
-            let staged = call(id, Op::Stage(pipe.0[1], count))?.value as usize;
-            if staged == 0 {
-                return Ok(0);
-            }
-            let res = raw(unsafe {
-                syscall(
-                    SYS_splice,
-                    pipe.0[0], ptr::null_mut::<loff_t>(),
-                    output, ptr::null_mut::<loff_t>(),
-                    staged, flags | SPLICE_F_NONBLOCK,
-                )
-            });
-            pipe_blocked = res == Err(EAGAIN);
-            let moved = res?;
-            if call(id, Op::Skip(moved as usize))?.value as i64 != moved { return Err(EIO); }
-            Ok(moved)
-        })();
-        match result {
-            Err(EAGAIN) if pipe_blocked && !pipe_nonblock => pipe_wait(output, POLLOUT, &mut deadline)?,
-            Err(EAGAIN) if !pipe_blocked && !dontwait => wait_until(id, EPOLLIN, &deadline)?,
-            other => return other,
+        match receive_once(id, output, count, flags) {
+            Ok(Some(moved)) => return Ok(moved),
+            Ok(None) if pipe_nonblock => return Err(EAGAIN),
+            Ok(None) => pipe_wait(output, POLLOUT, &mut deadline)?,
+            // Not until EPOLLIN: a record in the error queue would end that wait at once, and take turn after turn.
+            Err(EAGAIN) if !dontwait => wait_readable(id, &deadline)?,
+            Err(error) => return Err(error),
         }
+    }
+}
+/// The most that is ever in the private pipe, and what a pipe has room for, unless the kernel gives it fewer pages.
+/// The runtime takes it off the limit when it starts.
+pub(crate) const STAGING_BYTES: usize = runtime::BYTES;
+/// So there is never more than one filled private pipe: callers of `splice` out take turns, each for one attempt.
+/// Nothing in it waits, neither for data nor for room in the program's pipe nor until the connection's output has
+/// left: the runtime answers `Op::Stage` and `Op::Discard` at once. But `splice` takes the lock of the program's
+/// pipe. A reader that copies to memory which has to be fetched first keeps that lock for as long, and then holds
+/// up the other callers here, never the runtime.
+pub(crate) static STAGING: Mutex<()> = Mutex::new(());
+/// Moves unread octets to the program's pipe and takes from the stream what went. None if the pipe has no room.
+fn receive_once(id: u64, output: i32, count: usize, flags: u32) -> Result<Option<i64>> {
+    // A handler that doesn't return would keep the turn for ever. While the caller waits for its turn, signals wait
+    // as they do for the lock of a pipe in the kernel. The six signals of faults still come through: a handler for one
+    // that another thread sends and that jumps out of here keeps the turn. Held, a fault that the program handles, as
+    // for pages of the heap that it protects or for the system calls of a sandbox, would end the process.
+    let signals = readiness::HeldSignals::hold()?;
+    let moved = {
+        let _turn = STAGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pipe = Pipe::new()?;
+        let staged = i64::from(call(id, Op::Stage(pipe.0[1], count))?.value);
+        #[cfg(test)]
+        staged::look(&pipe);
+        if staged == 0 { return Ok(Some(0)); }
+        let moved = raw(unsafe {
+            syscall(
+                SYS_splice,
+                pipe.0[0], ptr::null_mut::<loff_t>(),
+                output, ptr::null_mut::<loff_t>(),
+                staged as usize, flags | SPLICE_F_NONBLOCK,
+            )
+        });
+        // A child that another thread has forked meanwhile keeps the pipe, so what is left has to go before the turn.
+        if moved != Ok(staged) { call(id, Op::Discard(pipe.0[0]))?; }
+        moved
+    };
+    if moved == Err(EAGAIN) { return Ok(None); }
+    let moved = moved?;
+    // This may wait until the connection's output has left, so it comes after the turn.
+    take_delivered(id, moved as usize, signals)?;
+    Ok(Some(moved))
+}
+#[cfg(test)]
+pub(crate) mod staged {
+    use super::*;
+    /// The private pipes, each kept open as a forked child would, and the most octets that were ever in them at once.
+    #[derive(Default)]
+    pub(crate) struct Seen { pipes: Vec<i32>, pub(crate) most: usize, pub(crate) capacity: usize }
+    pub(crate) static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    /// Runs once, in the middle of the next attempt.
+    pub(crate) static MEANWHILE: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+    pub(super) fn look(pipe: &Pipe) {
+        if let Some(seen) = &mut *SEEN.lock().unwrap() {
+            let ask = |fd: i32, what: i32| raw(unsafe { syscall(SYS_fcntl, fd, what, 0) }).unwrap();
+            seen.capacity = seen.capacity.max(ask(pipe.0[0], F_GETPIPE_SZ) as usize);
+            seen.pipes.push(ask(pipe.0[0], F_DUPFD_CLOEXEC) as i32);
+            let mut total = 0;
+            seen.pipes.retain(|&fd| {
+                let mut octets = 0i32;
+                raw(unsafe { syscall(SYS_ioctl, fd, FIONREAD, &mut octets) }).unwrap();
+                total += octets as usize;
+                if octets == 0 { unsafe { syscall(SYS_close, fd) }; }
+                octets != 0
+            });
+            seen.most = seen.most.max(total);
+        }
+        let meanwhile = MEANWHILE.lock().unwrap().take();
+        // Otherwise gives another caller time to come in between.
+        if let Some(run) = meanwhile { run(); } else { std::thread::sleep(std::time::Duration::from_micros(200)); }
     }
 }
 fn reject_splice_offsets(pipe_off: *mut loff_t, sock_off: *mut loff_t) -> Result<()> {

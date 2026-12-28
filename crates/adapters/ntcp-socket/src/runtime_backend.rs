@@ -524,8 +524,8 @@ impl Owner {
     }
     /// Octets that the owner allocates for packets, however few its connections hold: `capacity` slots to send from
     /// and as many to receive into, reassembly, one buffer each for a whole datagram, an ICMP message and its frame,
-    /// a buffer for copies and the most the transmit source can keep for reuse. Reassembly takes memory only when
-    /// fragments arrive. The source keeps chunks only after use.
+    /// a buffer for copies, the private pipe used by `splice` and the most the transmit source can keep for reuse.
+    /// Reassembly takes memory only when fragments arrive. The source keeps chunks only after use.
     fn fixed_stores(&self, capacity: usize) -> Result<usize> {
         let (mut mtu, mut overhead, mut max_ip_packet) = (0, 0, 0);
         for i in 0..self.ports.len() {
@@ -542,7 +542,7 @@ impl Owner {
         capacity
             .checked_mul(packet + packet.max(completed))
             .and_then(|slots| slots.checked_add(kept))
-            .and_then(|slots| slots.checked_add(reassembly.buffered_bytes + completed + icmp + overhead + max_ip_packet.max(60) + COPY_BYTES))
+            .and_then(|slots| slots.checked_add(reassembly.buffered_bytes + completed + icmp + overhead + max_ip_packet.max(60) + COPY_BYTES + file_transfer::STAGING_BYTES))
             .ok_or(EINVAL)
     }
     /// Refuses a limit that has no room for `stores`, `capacity` packets on their way out, the Fast Open key and one
