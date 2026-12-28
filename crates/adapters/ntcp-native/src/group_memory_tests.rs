@@ -402,3 +402,40 @@ fn sole_member_with_chunks(kept: usize) {
     drop(next);
     assert_eq!(count(), 0);
 }
+
+/// The first buffers of a member are the host's two datagrams for reassembly. Another member must
+/// have no way to take their room, even if building the host fails.
+#[test]
+fn a_member_takes_its_room_before_the_host_allocates_and_returns_it_on_error() {
+    use std::cell::Cell;
+    thread_local! {
+        static GROUP: Cell<Option<ntcp::SharedBufferMemory>> = const { Cell::new(None) };
+        static TAKEN: Cell<usize> = const { Cell::new(0) };
+    }
+    let high = INBOXES + config(0).buffer_budget(0, &port()).unwrap();
+    let flows = group(2, high).unwrap();
+    GROUP.set(Some(flows.buffer_memory().clone()));
+    let mut error = None;
+    let refused = refuse::during(|bytes| {
+        if bytes != 1_500 { return false; }
+        let Some(memory) = GROUP.take() else { return false };
+        TAKEN.set(memory.buffer_bytes());
+        true
+    }, || error = join(&flows, 0).err());
+    assert!(matches!(error, Some(Error::Host(ntcp_host::Error::Allocation))), "{error:?}");
+    assert_eq!((refused, TAKEN.get(), flows.buffer_memory().buffer_bytes()), (1, high, INBOXES));
+    drop(join(&flows, 0).unwrap());
+}
+
+#[test]
+fn the_advance_is_for_everybody_together() {
+    let (flows, join) = small(3, 32, |rest| 3 * rest);
+    let mut all: Vec<_> = (0..3).map(|member| join(member).unwrap()).collect();
+    let memory = flows.buffer_memory();
+    let stores = 3 * (65 * 2_048 + all[0].config.fixed_stores(&all[0].io).unwrap());
+    let allowed = (memory.buffer_memory().high - stores) / 8;
+    let needed = 3 * (65 * 2_048 + all[0].config.buffer_budget(1, &all[0].io).unwrap());
+    for network in &mut all { assert_eq!(open(network, 1), 1); }
+    let used = memory.buffer_bytes();
+    assert!(used <= needed + allowed, "{used} taken, {needed} needed and {allowed} allowed in advance");
+}

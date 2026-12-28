@@ -947,6 +947,31 @@ impl<P: PacketIo> Network<P> {
                 answers: config.neighbor_entries,
             };
         }
+        // Host allocates both reassembly buffers. Take the room first, and keep the endpoint alive
+        // until after the host is gone if any later step fails.
+        let rx_frame_charge = config.rx_frame_charge(&io);
+        let mut tcp = config.tcp.clone();
+        if flows.is_none() && tcp.buffer_pressure_bytes.is_none() && tcp.buffer_low_bytes.is_none() {
+            // The default shares, of what the stores leave: a small limit would be under pressure without a connection.
+            let rest = ntcp::EndpointConfig { max_buffer_bytes: tcp.max_buffer_bytes - fixed_stores, ..tcp.clone() }.buffer_memory();
+            tcp.buffer_pressure_bytes = Some(fixed_stores + rest.pressure);
+            tcp.buffer_low_bytes = Some(fixed_stores + rest.low);
+        }
+        let mut endpoint = Endpoint::for_local_address(tcp, secret, now, local)?;
+        endpoint.set_rx_frame_reserve(rx_frame_charge);
+        // Another member may have taken the room meanwhile.
+        let small = || {
+            let (limit, needed) = group.map_or((limit, needed), |g| g.limit_and_need(own));
+            Error::LimitTooSmall { limit, needed }
+        };
+        if let Some(member) = &flows {
+            // Before it counts as there: from then on the others take room in advance.
+            let memory = group.unwrap().buffer_memory();
+            let taken = memory.take_packet(own).ok_or_else(small)?;
+            member.share_buffer_memory(&mut endpoint).inspect_err(|_| memory.return_packet(taken))?;
+            endpoint.take_over_room(taken);
+        }
+        if !endpoint.charge_fixed(fixed_stores) { return Err(small()); }
         let mut host = Host::new(
             path::ContextId::new(instance),
             path_limits,
@@ -1013,31 +1038,8 @@ impl<P: PacketIo> Network<P> {
             }
             _ => Self::fixed_link(&mut host, &config, receive)?,
         };
-        let rx_frame_charge = config.rx_frame_charge(&io);
-        let mut tcp = config.tcp.clone();
-        if flows.is_none() && tcp.buffer_pressure_bytes.is_none() && tcp.buffer_low_bytes.is_none() {
-            // The default shares, of what the stores leave: a small limit would be under pressure without a connection.
-            let rest = ntcp::EndpointConfig { max_buffer_bytes: tcp.max_buffer_bytes - fixed_stores, ..tcp.clone() }.buffer_memory();
-            tcp.buffer_pressure_bytes = Some(fixed_stores + rest.pressure);
-            tcp.buffer_low_bytes = Some(fixed_stores + rest.low);
-        }
-        let mut endpoint = Endpoint::for_local_address(tcp, secret, now, local)?;
-        endpoint.set_rx_frame_reserve(rx_frame_charge);
         host.attach(&mut endpoint)?;
         endpoint.enable_tx_chunk_source(source)?;
-        // Another member may have taken the room meanwhile.
-        let small = || {
-            let (limit, needed) = group.map_or((limit, needed), |g| g.limit_and_need(own));
-            Error::LimitTooSmall { limit, needed }
-        };
-        if let Some(member) = &flows {
-            // Before it counts as there: from then on the others take room in advance.
-            let memory = group.unwrap().buffer_memory();
-            let taken = memory.take_packet(own).ok_or_else(small)?;
-            member.share_buffer_memory(&mut endpoint).inspect_err(|_| memory.return_packet(taken))?;
-            endpoint.take_over_room(taken);
-        }
-        if !endpoint.charge_fixed(fixed_stores) { return Err(small()); }
         let icmp_charge = host.icmp_memory();
         host.allow_icmp(0);
         let taken = endpoint.take_first(icmp_charge).ok_or(Error::NoMemory)?;
