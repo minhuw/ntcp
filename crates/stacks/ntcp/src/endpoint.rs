@@ -10254,6 +10254,12 @@ impl Endpoint {
             || self.stateless_pending() && lane_free(None)
             || !self.cleanup.is_empty()
     }
+    /// The local buffer thresholds or, while sharing memory, the group's configured thresholds.
+    /// These values exclude adjustments for a member's slack and current reserves.
+    pub fn buffer_memory(&self) -> crate::BufferMemory {
+        self.budget.group_limits().unwrap_or_else(|| self.config.buffer_memory())
+    }
+
     pub fn buffer_bytes(&self) -> usize {
         self.budget.charged() - self.tx_pool_charged + self.tx_pool.storage_bytes()
     }

@@ -43,6 +43,18 @@ fn open(network: &mut Network<TestIo>, n: usize) -> usize {
     (0..n).take_while(|_| network.connect(([10, 0, 0, 99], 80).into()).is_ok()).count()
 }
 
+#[test]
+fn buffer_memory_reports_group_thresholds_even_when_reserves_leave_less() {
+    let flows = group(2, 1 << 30).unwrap();
+    let configured = flows.buffer_memory().buffer_memory();
+    let mut network = join(&flows, 0).unwrap();
+    assert_eq!(network.buffer_memory(), configured);
+    assert_eq!(open(&mut network, 1), 1);
+    let reserved = network.buffer_reserve_bytes();
+    assert!(configured.high - reserved < configured.low);
+    assert_eq!(network.buffer_memory(), configured, "{reserved} bytes reserved");
+}
+
 /// Nobody takes room in advance that a member will need which isn't there yet: each one joins and opens its connections
 /// before the next one comes, and none is driven.
 #[test]

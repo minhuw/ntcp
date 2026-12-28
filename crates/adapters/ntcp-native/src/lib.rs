@@ -1312,6 +1312,15 @@ impl<P: PacketIo> Network<P> {
     pub fn now(&self) -> Instant {
         self.now
     }
+    /// The installed low, pressure and high thresholds in bytes. When both low and pressure
+    /// are unset, their local defaults include the fixed stores plus a share of the remaining
+    /// limit. [`Self::config`] leaves those defaults unset so a rebuild recalculates them.
+    ///
+    /// With [`SharedFlows`], returns the group's configured thresholds. These values exclude
+    /// adjustments for a member's slack and current reserves.
+    pub fn buffer_memory(&self) -> ntcp::BufferMemory {
+        self.endpoint.buffer_memory()
+    }
     /// Buffer memory currently set aside inside `tcp.max_buffer_bytes` for open connections'
     /// first-segment reserves.
     pub fn buffer_reserve_bytes(&self) -> usize {

@@ -206,3 +206,36 @@ fn chunks_kept_for_reuse_count_as_the_allocator_has_them() {
     assert!(p.server.stack_counters().buffer_bytes >= stores);
     p.server.assert_charge_balanced();
 }
+
+#[test]
+fn buffer_memory_reports_defaults_after_fixed_stores() {
+    let mut config = config(16);
+    let stores = config.fixed_stores(&port()).unwrap();
+    assert!(stores > 0);
+    config.tcp.max_buffer_bytes = stores + LEFT;
+    let network = Network::new(config, port(), [1; 32], 0).unwrap();
+    let tcp = &network.config().tcp;
+    assert_eq!((tcp.buffer_low_bytes, tcp.buffer_pressure_bytes), (None, None));
+    let expected = BufferMemory { low: stores + LEFT / 2, pressure: stores + 2 * LEFT / 3, high: stores + LEFT };
+    assert_eq!(network.buffer_memory(), expected);
+}
+
+#[test]
+fn buffer_memory_reports_explicit_local_thresholds() {
+    let mut config = config(16);
+    config.tcp.buffer_low_bytes = Some(64 << 20);
+    config.tcp.buffer_pressure_bytes = Some(128 << 20);
+    let expected = config.tcp.buffer_memory();
+    let network = Network::new(config, port(), [1; 32], 0).unwrap();
+    assert_eq!(network.buffer_memory(), expected);
+}
+
+#[test]
+fn buffer_memory_reports_the_group_thresholds() {
+    let memory = BufferMemory { low: 1 << 28, pressure: 1 << 29, high: 1 << 30 };
+    let limits = SharedFlowLimits::new(2, 1, 1500, 1, memory);
+    let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
+    let network = Network::with_shared_flows(config(16), port(), [1; 32], 0, None, &flows, 0).unwrap();
+    assert_ne!(network.config().tcp.buffer_memory(), memory);
+    assert_eq!(network.buffer_memory(), memory);
+}

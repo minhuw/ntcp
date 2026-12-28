@@ -591,6 +591,11 @@ impl Budget {
         self.charged
     }
 
+    /// The configured group thresholds, before `look` caps the member's copy for reserves.
+    pub(crate) fn group_limits(&self) -> Option<BufferMemory> {
+        self.share.as_ref().map(|s| s.group.limits)
+    }
+
     pub(crate) fn memory(&self, own: BufferMemory) -> BufferMemory {
         match &self.share {
             Some(s) => s.limits,
