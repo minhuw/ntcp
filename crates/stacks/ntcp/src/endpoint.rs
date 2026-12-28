@@ -10407,11 +10407,20 @@ impl Endpoint {
         self.tx_pool.shrink();
     }
     pub fn leave_buffer_memory(&mut self) -> bool {
-        if !self.budget.leave_group_but(self.now, self.fixed_bytes, 0) {
+        if !self.budget.in_group() { return false; }
+        // Moving a live member must leave room for its first segments and arena growth.
+        // buffer_bytes counts chunks still on the device and excludes the unused pool advance.
+        let needed = self.buffer_bytes().checked_add(self.budget.promised_bytes())
+            .and_then(|n| n.checked_add(self.reserve_bytes()))
+            .and_then(|n| n.checked_add(self.arena_table_reserve()));
+        if needed.is_none_or(|n| n > self.config.max_buffer_bytes) {
             return false;
         }
+        self.settle_tx_pool_charge();
+        let left = self.budget.leave_group_but(self.now, self.fixed_bytes, 0);
+        debug_assert!(left);
         self.wake_memory_waiters();
-        true
+        left
     }
     /// Takes this endpoint out of its group for its end, after [`Self::free_buffers`]. What it had of the group's limit
     /// counts until [`crate::LeavingShare::leave`]. `None` without a group.
@@ -15026,6 +15035,100 @@ mod memory_wait_tests {
         }
         std::eprintln!("seeds {seeds}: {refused} writes refused, {full} times full");
         assert!(refused != 0 && full != 0);
+    }
+
+    #[test]
+    fn live_leave_keeps_an_oversized_source_in_the_group_until_shutdown() {
+        const HIGH: usize = 16_384;
+        let group = crate::SharedBufferMemory::new(2, crate::BufferMemory::resolve(HIGH, None, None), 0).unwrap();
+        let cfg = EndpointConfig { max_buffer_bytes: HIGH / 2, ..config() };
+        let mut next = crate::test_support::make_endpoint(cfg.clone(), 2, 0);
+        for handoff in [false, true] {
+            let mut ep = crate::test_support::make_endpoint(cfg.clone(), 1, 0);
+            ep.share_buffer_memory(&group, 0).unwrap();
+            ep.enable_tx_chunk_source(Box::new(ntcp_buffer::HeapChunkSource::new(HIGH / 64))).unwrap();
+            assert_eq!(ep.buffer_bytes(), HIGH);
+            assert!(!ep.leave_buffer_memory());
+            assert_eq!((group.buffer_bytes(), ep.buffer_share()), (HIGH, HIGH));
+            assert_eq!(next.share_buffer_memory(&group, 0), Err(Error::InvalidArgument.into()));
+            ep.assert_charge_balanced(0, false);
+            if handoff {
+                ep.free_buffers();
+                let mut share = ep.take_buffer_share().unwrap();
+                drop(ep);
+                assert_eq!(group.buffer_bytes(), HIGH);
+                assert!(share.leave().is_none());
+            } else {
+                drop(ep);
+            }
+            assert_eq!(group.buffer_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn live_leave_needs_room_for_the_connection_reserve_and_the_burst() {
+        let mut cfg = config();
+        let open = cfg.connection_charge(0, 0).unwrap();
+        let reserve = EndpointConfig::network_reserve() + cfg.connection_reserve(0);
+        cfg.max_buffer_bytes = open + reserve + 64;
+        let high = 2 * cfg.max_buffer_bytes;
+        let group = crate::SharedBufferMemory::new(2, crate::BufferMemory::resolve(high, None, None), 0).unwrap();
+        let mut ep = crate::test_support::make_endpoint(cfg, 1, 0);
+        ep.share_buffer_memory(&group, 0).unwrap();
+        ep.connect(0, local(40000), REMOTE).unwrap();
+        ep.set_embedding_charge(32);
+        assert!(ep.fast_path_promise(33));
+        assert_eq!((ep.buffer_bytes(), ep.reserve_bytes()), (open + 32, reserve));
+        assert!(!ep.leave_buffer_memory());
+        assert_eq!((group.connections(), group.buffer_bytes(), ep.fast_path_promised()), (1, open + reserve + 65, 33));
+        ep.fast_path_set_promise(32);
+        assert!(ep.leave_buffer_memory());
+        assert_eq!((group.connections(), group.buffer_bytes(), ep.buffer_room()), (0, 0, 0));
+        assert!(ep.take(1).is_none());
+        let first = ep.take_first(reserve).unwrap();
+        assert!(ep.take_first(1).is_none());
+        ep.settle(first, 0, 0);
+        ep.fast_path_end_burst(0, 0);
+        assert_eq!(ep.buffer_room(), 32);
+        ep.set_embedding_charge(65);
+        assert_eq!((ep.buffer_bytes(), ep.buffer_room()), (open + 64, 0));
+        ep.assert_charge_balanced(0, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_leave_counts_the_device_chunk_but_not_the_unused_pool_advance() {
+        use ntcp_io::{mem::{AlignedRegion, HugepagePolicy}, slab::{TxChunkSlab, TxChunkSlabVtable}};
+        static VTABLE: TxChunkSlabVtable<AlignedRegion> = TxChunkSlabVtable::new();
+        const SIZE: usize = 4096;
+        let memory = AlignedRegion::allocate(SIZE, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(memory, 1, SIZE, &VTABLE).unwrap();
+        let group = crate::SharedBufferMemory::new(1, crate::BufferMemory::resolve(4 * SIZE, None, None), 0).unwrap();
+        let cfg = EndpointConfig { max_buffer_bytes: 2 * SIZE, ..config() };
+        let mut ep = crate::test_support::make_endpoint(cfg, 1, 0);
+        ep.share_buffer_memory(&group, 0).unwrap();
+        ep.enable_tx_chunk_source(Box::new(slab.source())).unwrap();
+        let pool = ep.fast_path_tx_chunk(SIZE).unwrap();
+        let mut chunk = pool.allocate().unwrap();
+        chunk.append(&[1]);
+        let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
+        assert!(pool.open_tail(chunk) && pool.release_idle_tail());
+        assert_eq!(pool.arena().held(), SIZE);
+        let room = 2 * SIZE - ep.buffer_bytes();
+        let charged = ep.fast_path_tx_charged();
+        assert!(charged > 2 * SIZE && ep.fast_path_promise(room + 1));
+        assert!(!ep.leave_buffer_memory());
+        assert_eq!((ep.fast_path_tx_charged(), group.buffer_bytes()), (charged, charged));
+        ep.fast_path_set_promise(room);
+        assert!(ep.leave_buffer_memory());
+        assert_eq!((group.buffer_bytes(), ep.buffer_room()), (0, 0));
+        ep.assert_charge_balanced(0, true);
+        ep.fast_path_end_burst(0, 0);
+        assert_eq!(ep.buffer_room(), room);
+        drop(dma);
+        ep.collect_returned_chunks();
+        assert_eq!((ep.buffer_bytes(), ep.buffer_room()), (0, 2 * SIZE));
+        ep.assert_charge_balanced(0, false);
     }
 
     #[test]

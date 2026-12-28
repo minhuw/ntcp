@@ -1335,7 +1335,8 @@ mod tests {
         let unit = 1usize << (usize::BITS - 5);
         let (held, high) = (6 * unit, 19 * unit);
         let group = SharedBufferMemory::new(2, BufferMemory::resolve(high, None, None), 0).unwrap();
-        let mut member = crate::test_support::make_endpoint(Default::default(), 3, 0);
+        let config = crate::EndpointConfig { max_buffer_bytes: held, ..Default::default() };
+        let mut member = crate::test_support::make_endpoint(config, 3, 0);
         member.share_buffer_memory(&group, 0).unwrap();
         let base = member.buffer_bytes();
         member.set_embedding_charge(held - base);
