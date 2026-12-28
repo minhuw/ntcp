@@ -2518,11 +2518,18 @@ fn a_refused_hand_over_goes_through_once_another_member_gives_memory_back() {
     other.endpoint.set_embedding_charge(2 * FULL);
     assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
     let now = h.tick(100);
-    h.server.drive_step(now, BUDGET);
+    let report = h.server.drive(now, BUDGET).unwrap();
+    h.server.assert_charge_balanced();
     assert!(hand_over_waits(&h, s) && h.server.next_deadline() > Some(now));
+    assert!(!report.more_work && !h.server.work_pending());
+    // The other member can run between the drive deciding there is no more work and checking that decision.
+    // Replay that order exactly, without relying on thread timing.
     other.endpoint.set_embedding_charge(0);
     other.drive_step(now, BUDGET);
     assert_eq!(h.server.next_deadline(), Some(now));
+    assert!(h.server.work_pending() && h.server.timer_deadline() != Some(now));
+    #[cfg(debug_assertions)]
+    h.server.check_idle_report();
     h.server.drive_step(now, BUDGET);
     assert!(!hand_over_waits(&h, s));
 }

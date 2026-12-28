@@ -1827,16 +1827,23 @@ impl<P: PacketIo> Network<P> {
         {
             report.more_work = true;
         }
-        if cfg!(debug_assertions) && !report.more_work {
-            debug_assert!(!self.work_pending());
-            // A stopped network no longer follows its connections' timers.
-            // Whether others are short of memory can change between two looks.
-            let others = self.shared_neighbors || self.endpoint.tx_store().arena().held() != 0;
-            if !self.stopped && !others && !self.events_untold() {
-                debug_assert_eq!(self.next_deadline(), self.timer_deadline());
-            }
-        }
+        #[cfg(debug_assertions)]
+        if !report.more_work { self.check_idle_report(); }
         Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn check_idle_report(&self) {
+        // Another group member can free room after we set more_work. A blocked hand-over then becomes
+        // runnable, changing both work_pending() and next_deadline() without a call on this network.
+        if self.flows.is_some() && self.fast_path_has_handoff_pending() { return; }
+        debug_assert!(!self.work_pending());
+        // A stopped network no longer follows its connections' timers.
+        // Whether others are short of memory can change between two looks.
+        let others = self.shared_neighbors || self.endpoint.tx_store().arena().held() != 0;
+        if !self.stopped && !others && !self.events_untold() {
+            debug_assert_eq!(self.next_deadline(), self.timer_deadline());
+        }
     }
 
     /// Replay up to `limit` packets retained while their owning connection's
