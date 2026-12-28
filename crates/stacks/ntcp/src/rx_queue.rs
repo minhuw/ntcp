@@ -237,9 +237,10 @@ impl RxQueue {
         self.inorder.rest.len() + extra_frames <= self.inorder.rest.capacity()
     }
 
-    /// Additional container overhead (`storage()` increase excluding frame bytes)
-    /// that pushing `extra_frames` in-order frames (plus any OOO frames they may
-    /// promote, and an anchor entry when OOO holes exist) can incur.
+    /// Container memory that pushing `extra_frames` in-order frames (plus any OOO
+    /// frames they may promote, and an anchor entry when OOO holes exist) can
+    /// allocate. If the ring of frames grows, that is all of the new one: the old
+    /// one goes, and `storage()` has it no longer, only when the frames have moved.
     #[inline]
     pub(crate) fn inorder_insert_overhead_bytes(&self, extra_frames: usize) -> usize {
         if !self.rooted {
@@ -261,12 +262,11 @@ impl RxQueue {
         let len = self.inorder.rest.len();
         let cap = self.inorder.rest.capacity();
         let needed = len + extra_frames + self.ofo.len();
-        let deque_growth = if needed <= cap {
+        let new_ring = if needed <= cap {
             0
         } else {
-            // `VecDeque` grows its power-of-two ring capacity (minimum 4 for `RxFrame`).
-            let new_cap = (cap * 2).max(needed.next_power_of_two()).max(4);
-            (new_cap - cap) * size_of::<RxFrame>()
+            // `VecDeque` at least doubles the ring. Round up a larger request for a run of frames.
+            (cap * 2).max(needed.next_power_of_two()).max(4) * size_of::<RxFrame>()
         };
         let anchor_growth = if self.runs.is_empty() {
             0
@@ -274,7 +274,7 @@ impl RxQueue {
             map_bytes(self.anchors.len() + 1, ANCHOR_PAIR)
                 - map_bytes(self.anchors.len(), ANCHOR_PAIR)
         };
-        deque_growth + anchor_growth
+        new_ring + anchor_growth
     }
 
     /// Additional container overhead (`storage()` increase excluding frame bytes)
@@ -1487,6 +1487,36 @@ mod tests {
             assert!(out[..bytes.len()] == bytes[..], "round {round}");
         }
         assert!(refused > 50 && split > 50, "{refused} refused, {split} split");
+    }
+
+    /// The old ring of frames is there until the new one has them. What the queue asks for covers that, from any
+    /// length, for one frame and for a run of them, and if a segment fills a hole before many others.
+    #[test]
+    fn what_a_growing_ring_needs_has_the_old_one_beside_it() {
+        let mut grown = 0;
+        for run in [1, 2, 3, 17, 32] {
+            let mut q = RxQueue::new(Seq(0));
+            while q.entries < 2_000 {
+                let mut frames: Vec<_> = (0..run).map(|_| Some(heap_frame(&[1], 0))).collect();
+                let (needed, places) = (q.inorder_insert_overhead_bytes(run), q.inorder.capacity());
+                let (outcome, most) = peak(|| q.append_owned_frames(&mut frames, false).unwrap());
+                assert!(!outcome.refused && most <= needed, "{run} to {} frames: {most} octets instead of {needed}", q.entries - run);
+                grown += usize::from(places != 0 && q.inorder.capacity() != places);
+            }
+        }
+        for (front, behind) in [0usize, 3, 4, 60, 300].into_iter().flat_map(|front| [1usize, 5, 64, 700].map(|behind| (front, behind))) {
+            let (mut q, edge) = (RxQueue::new(Seq(0)), Seq(front as u32));
+            for i in (0..front).chain(front + 1..front + 1 + behind) {
+                assert!(!ins(&mut q, Seq(i as u32), RxPayload::Owned(heap_frame(&[1], 0)), false, Seq(1 << 20)).refused);
+            }
+            let (needed, places) = (q.inorder_insert_overhead_bytes(1), q.inorder.capacity());
+            let frame = heap_frame(&[1], 0);
+            let (outcome, most) = peak(|| ins(&mut q, edge, RxPayload::Owned(frame), false, Seq(1 << 20)));
+            assert!(!outcome.refused && q.readable() == front + 1 + behind);
+            assert!(most <= needed, "{front} frames, {behind} behind a hole: {most} octets instead of {needed}");
+            grown += usize::from(places != 0 && q.inorder.capacity() != places);
+        }
+        assert!(grown > 40, "only {grown} rings grew");
     }
 
     #[test]

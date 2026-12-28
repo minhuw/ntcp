@@ -810,3 +810,40 @@ fn a_read_up_to_an_urgent_mark_copies_only_what_it_has_room_for() {
         assert!(got == data, "{case}");
     }
 }
+
+/// Give each incoming frame just enough room to enter the queue. Even while a full ring moves to a larger one,
+/// the old charge and the extra memory used by this input must fit together.
+#[test]
+fn a_growing_ring_of_frames_stays_within_the_limit() {
+    const TRUESIZE: usize = 256;
+    let (mut a, mut b, client, server) = pair(4 << 20, true);
+    let peer = RawPeer::new(&mut a, client);
+    let mut grown = 0;
+    for n in 0..4_100usize {
+        let frame = || {
+            let header = wire::Header { sequence: peer.header.sequence.wrapping_add(18 * n as u32), ..peer.header };
+            let mut bytes = Vec::with_capacity(TRUESIZE); bytes.resize(100, 0);
+            let len = wire::encode(peer.ip, header, &[], &[7; 18], &mut bytes).unwrap(); bytes.truncate(len);
+            device_frame(bytes)
+        };
+        let taken_in = |b: &Endpoint| b.readable_bytes(server).unwrap() == 18 * (n + 1);
+        for room in (0..).step_by(256) {
+            b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes() + room;
+            let credit = b.slot(server).unwrap().connection.receive_forward();
+            let frame = frame();
+            let (_, peak) = crate::allocation_tests::peak(|| b.input_frame(0, peer.ip, 0, Default::default(), frame, Default::default()).unwrap());
+            // Even a refused input must stay below the limit while the old ring is still there.
+            assert!(peak <= room + credit + b.reserve_bytes(), "frame {n}: {peak} allocated with {room} free");
+            drain_endpoint(&mut b, 0);
+            if taken_in(&b) {
+                // The first frame of a connection has its reserve.
+                assert!(n == 0 || TRUESIZE + peak <= room + credit, "frame {n}: {} octets more, with room for {room} and {credit} on credit", TRUESIZE + peak);
+                grown += usize::from(n != 0 && peak >= 1_000);
+                break;
+            }
+            assert!(room < 1 << 20, "frame {n} never fits");
+        }
+        b.assert_charge_balanced(0, false);
+    }
+    assert!(grown >= 8, "the ring grew only {grown} times");
+}
