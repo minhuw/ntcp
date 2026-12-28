@@ -5206,7 +5206,7 @@ impl Endpoint {
             tuple, iss, None, options, (false, false), 0, RxPacketTimestamps::default(), receive_authority,
         )?;
         let old_charge = connection.buffer_charge();
-        self.want(initial.len() + self.tx_pool.growth_bytes(initial.len()) + self.budget.open_reserve_delta());
+        self.want_rest(initial.len() + self.tx_pool.growth_bytes(initial.len()) + self.budget.open_reserve_delta());
         let budget = self.room(false).saturating_sub(self.budget.open_reserve_delta());
         let taken = self.take_rest(false);
         let prep = if let Some(cookie) = cookie {

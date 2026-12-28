@@ -638,3 +638,24 @@ fn a_member_uses_what_room_the_group_has_left_as_if_it_was_alone() {
     }
     assert!(unlike.is_empty(), "{unlike:#?}");
 }
+
+/// A connection whose first write is far longer than what goes with its SYN needs room for that part only.
+#[test]
+fn a_member_sends_data_with_its_syn_as_if_it_was_alone() {
+    let mut sent = Vec::new();
+    for room in [2_000, 10_000, 30_000, 60_000, 200_000] {
+        let [alone, member] = [false, true].map(|group| {
+            let (_, mut b, _, _) = pair(65_536, true);
+            b.enable_fast_open().unwrap();
+            let _other = leave_room(&mut b, room, group);
+            let options = ActiveOpenOptions::from(&b.config.connection);
+            let (from, to) = (crate::test_support::addr4(2, 41_000), crate::test_support::addr4(3, 80));
+            let opened = b.connect_fast_open_with_policy(0, from, to, &std::vec![7; 1 << 20], options, crate::FastOpenClientPolicy::ApplicationProtected);
+            b.assert_charge_balanced(0, false);
+            opened.map(|(_, count)| count).map_err(|error| std::format!("{error:?}"))
+        });
+        assert_eq!(member, alone, "room {room}");
+        sent.push(alone);
+    }
+    assert!(sent[0].is_err() && sent[4].as_ref().is_ok_and(|&count| count > 1_000), "{sent:?}");
+}
