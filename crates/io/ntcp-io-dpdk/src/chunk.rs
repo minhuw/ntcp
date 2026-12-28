@@ -1,4 +1,4 @@
-use ntcp_io::{TxChunk, TxChunkSource, TxChunkVtable};
+use ntcp_io::{TxChunk, TxChunkReturns, TxChunkSource, TxChunkVtable};
 use std::{
     cell::UnsafeCell,
     ffi::{c_int, c_void},
@@ -265,6 +265,26 @@ impl Drop for DpdkChunkSource {
     }
 }
 
+// One reference keeps the inline counter alive after the source closes the recycler.
+struct DpdkReturns(NonNull<ChunkRecycler>);
+
+// SAFETY: the recycler is thread-safe and this handle owns one reference.
+unsafe impl Send for DpdkReturns {}
+
+impl AsRef<AtomicUsize> for DpdkReturns {
+    fn as_ref(&self) -> &AtomicUsize {
+        // SAFETY: this reference to the recycler lives as long as the handle.
+        &unsafe { self.0.as_ref() }.returned
+    }
+}
+
+impl Drop for DpdkReturns {
+    fn drop(&mut self) {
+        // SAFETY: give back the reference taken by detach_returns.
+        unsafe { ChunkRecycler::release_ref(self.0.as_ptr()) };
+    }
+}
+
 impl TxChunkSource for DpdkChunkSource {
     fn chunk_size(&self) -> usize {
         // SAFETY: `self.recycler` is live while `self` exists.
@@ -274,6 +294,12 @@ impl TxChunkSource for DpdkChunkSource {
     fn take_returned(&mut self) -> usize {
         // SAFETY: `self.recycler` is live while `self` exists.
         unsafe { self.recycler.as_ref() }.returned.swap(0, Ordering::Acquire)
+    }
+
+    fn detach_returns(&mut self) -> Option<TxChunkReturns> {
+        // SAFETY: the source's reference is still live while we take another.
+        unsafe { self.recycler.as_ref() }.refs.fetch_add(1, Ordering::Relaxed);
+        Some(TxChunkReturns::new(DpdkReturns(self.recycler)))
     }
 
     fn kept_bytes(&self) -> usize { CHUNK_RECYCLER_CAP * self.chunk_size() }

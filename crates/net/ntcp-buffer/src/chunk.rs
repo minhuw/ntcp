@@ -1,5 +1,6 @@
 use alloc::{
     alloc::{Layout, alloc, dealloc},
+    boxed::Box,
     vec::Vec,
 };
 use core::{
@@ -294,6 +295,23 @@ impl fmt::Debug for ChunkSlice<'_> {
     }
 }
 
+/// A departed source's counter of device returns. The group owns this handle,
+/// so the counter and its backing storage must not own the group, even indirectly.
+pub struct TxChunkReturns(Box<dyn AsRef<AtomicUsize> + Send>);
+
+impl TxChunkReturns {
+    /// Keep the source's existing counter alive, for example with an `Arc<AtomicUsize>`.
+    /// Publish returned octets with release ordering once their memory is back.
+    pub fn new(counter: impl AsRef<AtomicUsize> + Send + 'static) -> Self {
+        Self(Box::new(counter))
+    }
+
+    /// Octets returned since the last call here or on the source.
+    pub fn take_returned(&mut self) -> usize {
+        (*self.0).as_ref().swap(0, Ordering::Acquire)
+    }
+}
+
 /// Where an owner gets transmit chunks: memory its backend can hand to the
 /// device by reference (EAL memory, UMEM frames), or the heap for a backend
 /// that copies.
@@ -314,10 +332,18 @@ pub trait TxChunkSource: Send {
     /// last call, of those it still held when their owner released them. A
     /// source around another one passes on what that one gives.
     fn take_returned(&mut self) -> usize;
+    /// At teardown with chunks still on the device, hand off the counter behind
+    /// [`Self::take_returned`], including any returns racing with this call. The
+    /// caller drops the source before polling the counter. Wrappers forward this
+    /// call to the inner source so their caches and group handles can drop.
+    /// Only sources whose chunks never stay on the device may return `None`.
+    fn detach_returns(&mut self) -> Option<TxChunkReturns>;
     /// Maximum octets kept in empty chunks for reuse, constant for the life of
     /// the source. An owner counts them against its limit for as long as it has the
     /// source, because no `TxChunk` stands for them. 0 if a chunk's memory goes
     /// back at once, or if it is a place in a store that the driver has anyway.
+    /// After detaching, the allowance stays charged until the last return and
+    /// the destruction of the counter handle.
     fn kept_bytes(&self) -> usize;
 }
 
@@ -544,6 +570,7 @@ impl TxChunkSource for HeapChunkSource {
         self.chunk_size
     }
     fn take_returned(&mut self) -> usize { 0 }
+    fn detach_returns(&mut self) -> Option<TxChunkReturns> { None }
     fn kept_bytes(&self) -> usize {
         if self.recycle { HEAP_RECYCLER_CAP.saturating_mul(self.chunk_size) } else { 0 }
     }

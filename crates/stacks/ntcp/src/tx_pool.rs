@@ -540,6 +540,7 @@ mod tests {
     impl TxChunkSource for LimitedSource {
         fn chunk_size(&self) -> usize { self.0 }
         fn take_returned(&mut self) -> usize { 0 }
+        fn detach_returns(&mut self) -> Option<ntcp_buffer::TxChunkReturns> { None }
         fn kept_bytes(&self) -> usize { 0 }
         fn allocate(&mut self) -> Option<TxChunk> {
             self.1 = self.1.checked_sub(1)?;

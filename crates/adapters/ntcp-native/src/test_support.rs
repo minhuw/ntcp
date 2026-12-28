@@ -544,6 +544,13 @@ impl TxChunkSource for TestChunkSource {
     fn allocate(&mut self) -> Option<TxChunk> { self.0.try_alloc_chunk() }
     fn chunk_size(&self) -> usize { self.0.chunk_size }
     fn take_returned(&mut self) -> usize { self.0.returned.swap(0, Ordering::Acquire) }
+    fn detach_returns(&mut self) -> Option<ntcp_io::TxChunkReturns> {
+        struct Counter(Arc<TestChunkPool>);
+        impl AsRef<AtomicUsize> for Counter {
+            fn as_ref(&self) -> &AtomicUsize { &self.0.returned }
+        }
+        Some(ntcp_io::TxChunkReturns::new(Counter(self.0.clone())))
+    }
     fn kept_bytes(&self) -> usize { self.0.kept }
 }
 

@@ -19,7 +19,7 @@ mod count;
 mod frame;
 
 pub use arena::{ChunkArena, ChunkRef};
-pub use chunk::{ChunkSlice, HeapChunkSource, TxChunk, TxChunkSource, TxChunkVtable};
+pub use chunk::{ChunkSlice, HeapChunkSource, TxChunk, TxChunkReturns, TxChunkSource, TxChunkVtable};
 pub use count::RxFrameCount;
 pub use frame::{RxFrame, RxFrameVtable};
 

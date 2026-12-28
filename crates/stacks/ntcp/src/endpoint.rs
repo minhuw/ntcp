@@ -16364,6 +16364,7 @@ mod deferred_timer_model_tests {
         impl ntcp_buffer::TxChunkSource for CountingSource {
             fn chunk_size(&self) -> usize { self.0 }
             fn take_returned(&mut self) -> usize { 0 }
+            fn detach_returns(&mut self) -> Option<ntcp_buffer::TxChunkReturns> { None }
             fn kept_bytes(&self) -> usize { 0 }
             fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> {
                 self.1.fetch_add(1, Ordering::SeqCst);

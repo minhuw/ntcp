@@ -9,7 +9,7 @@
 
 extern crate alloc;
 
-pub use ntcp_buffer::{Payload, RxFrame, TxChunkSource, TxPacket, TxPart};
+pub use ntcp_buffer::{Payload, RxFrame, TxChunkReturns, TxChunkSource, TxPacket, TxPart};
 
 #[cfg(test)]
 #[path = "allocation_count_tests.rs"]

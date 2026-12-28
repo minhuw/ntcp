@@ -97,12 +97,18 @@ struct Group {
     pressure_ticks: AtomicU64,
     returns: AtomicU64,
     owners: Box<[Owner]>,
-    // Sources whose devices still held chunks when their owners left.
+    // Counters for devices that still held chunks when their owners left.
     left: AtomicPtr<Left>,
     wake: Option<Box<dyn Fn(Option<usize>) + Send + Sync>>,
 }
 
-struct Left(Vec<(Box<dyn ntcp_buffer::TxChunkSource>, usize)>);
+struct Left(Vec<Departed>);
+
+struct Departed {
+    returns: ntcp_buffer::TxChunkReturns,
+    held: usize,
+    kept: usize,
+}
 
 struct Owner {
     state: AtomicU8,
@@ -242,11 +248,11 @@ impl Drop for Group {
 }
 
 impl Group {
-    // Transfer the entire list to one collector. Source callbacks run outside any lock.
+    // Transfer the entire list to one collector. Poll counters outside any lock.
     fn take_left(&self) -> Option<Box<Left>> {
         let ptr = self.left.swap(core::ptr::null_mut(), Ordering::Acquire);
         // SAFETY: put_left publishes an owned box. Only the swap that removes it can
-        // access it again, and TxChunkSource is Send.
+        // access it again, and TxChunkReturns is Send.
         (!ptr.is_null()).then(|| unsafe { Box::from_raw(ptr) })
     }
 
@@ -266,15 +272,15 @@ impl Group {
         if self.left.load(Ordering::Relaxed).is_null() { return; }
         let Some(mut left) = self.take_left() else { return };
         let mut back = 0;
-        left.0.retain_mut(|(source, held)| {
-            let bytes = source.take_returned();
+        left.0.retain_mut(|device| {
+            let bytes = device.returns.take_returned();
             back += bytes;
-            *held -= bytes;
-            if *held == 0 { back += source.kept_bytes(); }
-            *held != 0
+            device.held -= bytes;
+            if device.held == 0 { back += device.kept; }
+            device.held != 0
         });
         if !left.0.is_empty() { self.put_left(left); }
-        // Every source whose allowance goes back has been dropped by now.
+        // The last return also drops the counter before the cache allowance goes back.
         if back != 0 {
             self.allocated.fetch_sub(back, Ordering::Release);
             self.returned();
@@ -1040,8 +1046,13 @@ impl Drop for LeavingShare {
         let Some(share) = &self.budget.share else { return };
         // Every join and shared-memory poll can collect later completions, including bare endpoints.
         let group = share.group.clone();
-        if let Some(chunks) = self.leave() {
-            group.put_left(Box::new(Left(alloc::vec![chunks])));
+        if let Some((mut source, held)) = self.leave() {
+            // The source itself can own the group. Keep only its counter and
+            // charge the original cache allowance through the last return.
+            let kept = source.kept_bytes();
+            let returns = source.detach_returns().expect("device-held chunks need a return counter");
+            drop(source);
+            group.put_left(Box::new(Left(alloc::vec![Departed { returns, held, kept }])));
         }
         if let Some(wake) = &group.wake { wake(None); }
     }
@@ -1149,6 +1160,7 @@ mod tests {
             fn allocate(&mut self) -> Option<TxChunk> { self.heap.allocate() }
             fn kept_bytes(&self) -> usize { self.heap.kept_bytes() }
             fn take_returned(&mut self) -> usize { self.heap.take_returned() }
+            fn detach_returns(&mut self) -> Option<crate::TxChunkReturns> { self.heap.detach_returns() }
         }
 
         let heap = warm(256);
@@ -1175,6 +1187,7 @@ mod tests {
             fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { None }
             fn kept_bytes(&self) -> usize { 512 }
             fn take_returned(&mut self) -> usize { 0 }
+            fn detach_returns(&mut self) -> Option<crate::TxChunkReturns> { None }
         }
         impl Drop for Source {
             fn drop(&mut self) { self.1.store(self.0.buffer_bytes(), Ordering::Relaxed); }
@@ -1208,6 +1221,7 @@ mod tests {
             fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { self.0.allocate() }
             fn kept_bytes(&self) -> usize { self.1.len() }
             fn take_returned(&mut self) -> usize { self.0.take_returned() }
+            fn detach_returns(&mut self) -> Option<crate::TxChunkReturns> { self.0.detach_returns() }
         }
         let memory = AlignedRegion::allocate(SIZE, HugepagePolicy::RegularOnly).unwrap();
         let slab = TxChunkSlab::from_memory(memory, 1, SIZE, &VTABLE).unwrap();
@@ -1246,6 +1260,72 @@ mod tests {
             drop(source);
             group.return_packet(kept);
             assert_eq!(group.buffer_bytes(), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_observing_source_drops_while_its_device_still_owns_chunks() {
+        use ntcp_io::{mem::{AlignedRegion, HugepagePolicy}, slab::{TxChunkSlab, TxChunkSlabSource, TxChunkSlabVtable}};
+        const SIZE: usize = 4096;
+        const KEPT: usize = 2 * SIZE;
+        const HIGH: usize = 16 * SIZE;
+        static VTABLE: TxChunkSlabVtable<AlignedRegion> = TxChunkSlabVtable::new();
+        struct Source(TxChunkSlabSource<AlignedRegion>, SharedBufferMemory, Arc<[u8; KEPT]>);
+        impl crate::TxChunkSource for Source {
+            fn chunk_size(&self) -> usize { self.0.chunk_size() }
+            fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { self.0.allocate() }
+            fn kept_bytes(&self) -> usize { self.2.len() }
+            fn take_returned(&mut self) -> usize { self.0.take_returned() }
+            fn detach_returns(&mut self) -> Option<crate::TxChunkReturns> { self.0.detach_returns() }
+        }
+        impl Drop for Source {
+            fn drop(&mut self) {
+                // Even a reentrant collector cannot spend the cache while it is being freed.
+                self.1.collect_departed();
+                assert_eq!(self.1.buffer_bytes(), KEPT + 2 * SIZE);
+                assert_eq!(self.1.take_packet(HIGH - KEPT - 2 * SIZE + 1), None);
+            }
+        }
+        let memory = AlignedRegion::allocate(2 * SIZE, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(memory, 2, SIZE, &VTABLE).unwrap();
+        for group_first in [true, false] {
+            let group = SharedBufferMemory::new(2, BufferMemory::resolve(HIGH, None, None), 0).unwrap();
+            let observer = Arc::downgrade(&group.group);
+            let mut ep = crate::test_support::make_endpoint(Default::default(), 1, 0);
+            ep.share_buffer_memory(&group, 0).unwrap();
+            let cache = Arc::new([0; KEPT]);
+            let cached = Arc::downgrade(&cache);
+            ep.enable_tx_chunk_source(Box::new(Source(slab.source(), group.clone(), cache))).unwrap();
+            let [first, last] = [1, 2].map(|byte| {
+                let mut pool = ep.fast_path_tx_chunk(SIZE).unwrap();
+                let mut chunk = pool.allocate().unwrap();
+                chunk.append(&[byte]);
+                let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
+                assert!(pool.open_tail(chunk));
+                dma
+            });
+            drop(ep);
+            assert!(cached.upgrade().is_none());
+            assert_eq!(group.buffer_bytes(), KEPT + 2 * SIZE);
+            if group_first {
+                drop(group);
+                assert!(observer.upgrade().is_none());
+                drop((first, last));
+            } else {
+                let mut next = crate::test_support::make_endpoint(Default::default(), 2, 0);
+                next.share_buffer_memory(&group, 0).unwrap();
+                assert_eq!(next.buffer_room(), HIGH - KEPT - 2 * SIZE);
+                drop(first);
+                assert!(next.poll_shared_memory() && !next.poll_shared_memory());
+                assert_eq!(group.buffer_bytes(), KEPT + SIZE);
+                assert!(next.take(HIGH - KEPT - SIZE + 1).is_none());
+                drop(last);
+                assert_eq!(group.buffer_bytes(), KEPT + SIZE);
+                assert!(next.poll_shared_memory() && !next.poll_shared_memory());
+                assert_eq!((group.buffer_bytes(), next.buffer_room()), (0, HIGH));
+            }
+            assert_eq!(slab.free_count(), 2);
         }
     }
 

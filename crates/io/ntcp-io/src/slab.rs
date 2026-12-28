@@ -8,7 +8,7 @@
 //! - [`TxBounceSlab<M>`]: fixed-slot TX bounce slab supporting raw slot indices
 //!   and RAII leases ([`TxBounceLease<M>`]).
 
-use crate::{FreeIndexRing, RxFrame, RxFrameVtable, TxChunk, TxChunkSource, TxChunkVtable};
+use crate::{FreeIndexRing, RxFrame, RxFrameVtable, TxChunk, TxChunkReturns, TxChunkSource, TxChunkVtable};
 use std::{
     fmt, io,
     marker::PhantomData,
@@ -555,6 +555,10 @@ impl<M: SlabMemory> TxChunkSource for TxChunkSlabSource<M> {
 
     fn take_returned(&mut self) -> usize {
         self.returned.swap(0, Ordering::Acquire)
+    }
+
+    fn detach_returns(&mut self) -> Option<TxChunkReturns> {
+        Some(TxChunkReturns::new(self.returned.clone()))
     }
 
     /// The slab is the driver's, whether its places are empty or not.

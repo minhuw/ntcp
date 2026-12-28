@@ -343,6 +343,40 @@ fn what_the_device_of_a_dropped_member_holds_counts_until_it_is_back() {
     }
 }
 
+#[test]
+fn a_bare_member_or_a_saved_group_can_collect_after_shared_flows_are_gone() {
+    for joined in [true, false] {
+        let mut two = Two::new(8_608, ROOM);
+        two.first_one_sends(100_000);
+        let pool = two.h.server_pool.clone().unwrap();
+        let chunks = std::mem::take(&mut two.h.server.io.device_chunks);
+        two.h.server_stats.fail_reclaim.set(true);
+        let Two { h, b, flows, .. } = two;
+        drop(b);
+        let group = flows.buffer_memory().clone();
+        let available = group.buffer_memory().high - INBOXES;
+        let mut ep = Endpoint::new(Default::default(), [1; 32], 0, |_| true).unwrap();
+        if joined { ep.share_buffer_memory(&group, 1).unwrap(); }
+        drop(h);
+        drop(flows);
+        let held = pool.live() * CHUNK;
+        assert!(held >= 100_000);
+        assert_eq!(group.buffer_bytes(), INBOXES + held);
+        // Either the original member is left alone, or the saved handle is
+        // the only owner until a new member takes the departed sender's slot.
+        if !joined { ep.share_buffer_memory(&group, 0).unwrap(); }
+        drop(group);
+        ep.poll_shared_memory();
+        assert_eq!(ep.buffer_room(), available - held);
+        assert!(ep.take(available - held + 1).is_none());
+        drop(chunks);
+        assert!(ep.poll_shared_memory() && !ep.poll_shared_memory());
+        assert_eq!((ep.buffer_room(), pool.live()), (available, 0));
+        let taken = ep.take(available).unwrap();
+        ep.settle(taken, 0, 0);
+    }
+}
+
 /// Whoever takes a dropped member's chunks out of the count tells the others that wait for room. They would hear of it
 /// only with their next acknowledgement.
 #[test]
@@ -390,6 +424,7 @@ mod departed {
             fn chunk_size(&self) -> usize { self.0.chunk_size() }
             fn allocate(&mut self) -> Option<TxChunk> { self.0.allocate() }
             fn take_returned(&mut self) -> usize { self.0.take_returned() }
+            fn detach_returns(&mut self) -> Option<ntcp_io::TxChunkReturns> { self.0.detach_returns() }
             fn kept_bytes(&self) -> usize { self.1.len() }
         }
         let memory = AlignedRegion::allocate(SIZE, HugepagePolicy::RegularOnly).unwrap();
@@ -518,7 +553,7 @@ fn sole_member_with_chunks(kept: usize) {
     let held = first.server_pool.as_ref().unwrap().live() * CHUNK;
     first.server_stats.fail_reclaim.set(true);
     drop(first);
-    // The group keeps the old source until the last chunk comes back. It can still have its empty chunks.
+    // The old cache allowance counts until the last chunk comes back.
     assert!(held >= 60_000 && count() == held + kept, "{held} held, {kept} kept, {} counted", count());
 
     let mut next = build(flows.clone());

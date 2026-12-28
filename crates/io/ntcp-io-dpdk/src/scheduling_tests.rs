@@ -2004,6 +2004,17 @@ unsafe fn held_chunk_ring_test(io: &mut Dpdk) {
     drop(last);
     assert_eq!((src.cached_count(), src.take_returned(), src.take_returned(), other.take_returned()), (1, src.chunk_size(), 0, 0));
 
+    // The counter alone survives a departing source, including the last mbuf's return.
+    let size = src.chunk_size();
+    let mut departing = chunk::DpdkChunkSource::new(size);
+    let (held, [first, last]) = send(&mut departing);
+    assert!(held.release());
+    let mut returns = departing.detach_returns().unwrap();
+    drop((departing, first));
+    assert_eq!(returns.take_returned(), 0);
+    drop(last);
+    assert_eq!((returns.take_returned(), returns.take_returned()), (size, 0));
+
     // The source is gone before the device lets go: the memory goes back all the same.
     let (held, frames) = send(&mut src);
     assert!(held.release());

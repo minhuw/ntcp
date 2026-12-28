@@ -19,7 +19,7 @@ pub use helpers::{
 pub use linux::monotonic_ns;
 pub use ntcp_buffer::{
     ChunkSlice, HeapChunkSource, Payload, PayloadSlice, RxFrame, RxFrameCount, RxFrameVtable,
-    StablePayloadStorage, TxChunk, TxChunkSource, TxChunkVtable, TxPacket, TxPart,
+    StablePayloadStorage, TxChunk, TxChunkReturns, TxChunkSource, TxChunkVtable, TxPacket, TxPart,
 };
 pub use ring::FreeIndexRing;
 use std::{borrow::Cow, io};
