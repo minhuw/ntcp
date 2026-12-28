@@ -5281,8 +5281,8 @@ impl<P: PacketIo> Network<P> {
             }
             let small = fast_path.small_rx[conn_slot];
             if small.is_active() {
-                // The program's from here on. As the connection's oldest unread segment it has a reserve for the copy.
-                let Some(taken) = self.endpoint.take_first(small.len()) else { return Ok(None) };
+                // The program's from here on.
+                let taken = self.endpoint.take_first(small.len()).expect("a connection's oldest unread segment has a reserve");
                 let frame = RxFrame::copy_from_slice(
                     fast_path.small_rx_pool.slice(small.pool_slot, small.off, small.end),
                 );
