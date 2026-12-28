@@ -8794,6 +8794,9 @@ impl Connection {
         self.receive.release_spare();
     }
 
+    #[cfg(test)]
+    pub(crate) fn request_refresh_work(&mut self) { self.refresh_work = true; }
+
     pub(crate) fn settle_refresh_work(&mut self) {
         self.refresh_work = self.refresh_work_held();
     }

@@ -14640,6 +14640,163 @@ mod memory_wait_tests {
         assert!(refused.into_inner() != 0 && group.buffer_bytes() == 0);
     }
 
+    /// A write is approved for less than it asked for. That counts on a chunk just opened, which nobody holds yet, or on
+    /// room taken for one that comes with the copy. Another member has just given something back, and a connection that
+    /// waits has room again. If that was woken before the copy, its refresh would drop both, and the copy would open a
+    /// chunk that no room was taken for.
+    #[test]
+    fn nobody_is_woken_between_the_approval_of_a_write_and_its_copy() {
+        for whole_chunk in [false, true] {
+            let (mut a, mut b, l) = endpoints();
+            let [waits, writer] = [40000, 40001].map(|port| {
+                let id = a.connect_with_buffer_capacities(0, local(port), REMOTE, 1 << 20, 1024).unwrap();
+                exchange(&mut a, &mut b, 0);
+                b.accept(l).unwrap();
+                id
+            });
+            // Both have their lists, and data in a chunk that isn't open any more.
+            for id in [waits, writer] { assert_eq!(a.write(id, &[1; 64]), Ok(64)); }
+            a.tx_pool.release_tail();
+            a.settle_tx_pool_charge();
+            let chunk = a.tx_pool.chunk_size();
+            let free = if whole_chunk { chunk + 10_000 } else { 100 };
+            let high = a.buffer_bytes() + a.reserve_bytes() + b.buffer_bytes() + b.reserve_bytes() + 2 * chunk;
+            let group = crate::SharedBufferMemory::new(2, Some(crate::BufferMemory { low: 1, pressure: high, high }), 1).unwrap();
+            a.share_buffer_memory(&group, 0).unwrap();
+            b.share_buffer_memory(&group, 1).unwrap();
+            b.set_embedding_charge(b.buffer_room());
+            assert!(group.buffer_bytes() == high && taken(a.write(waits, &[2; 64])) == 0 && is_waiting(&a, waits));
+            // Its next refresh has something to do.
+            a.slots[waits.slot].as_mut().unwrap().connection.request_refresh_work();
+
+            b.uncharge(free);
+            b.embedding_charge -= free;
+            assert!(b.take_memory_returned() && group.buffer_bytes() == high - free);
+            let sent = a.write(writer, &alloc::vec![3; 1 << 20]).unwrap();
+            assert!(if whole_chunk { sent > 8 && sent < chunk } else { sent == 8 }, "{sent}");
+            a.assert_charge_balanced(0, false);
+            assert!(group.buffer_bytes() <= high && a.buffer_bytes() + a.reserve_bytes() <= a.buffer_share());
+            // It hears of that room in the next drive, which is due at once.
+            assert!(is_waiting(&a, waits) && a.next_deadline().is_some_and(|at| at <= a.now));
+            assert!(a.poll_shared_memory());
+            assert_eq!(!is_waiting(&a, waits) && writable(&mut a, waits), a.tx_pool.tail_remaining() != 0 || a.buffer_room() != 0);
+        }
+    }
+
+    /// Three members, each with a peer of its own that isn't in the group, write, read and drive in any order at a limit
+    /// that is often full. Debug builds check in `Budget::settle` that no charge is raised without room taken for it.
+    #[test]
+    fn random_writes_of_members_never_charge_more_than_was_taken() {
+        extern crate std;
+        const CONNECTIONS: usize = 4;
+        /// `counts` holds what was written to and read from each connection, `reset` those of `a` that `b` has reset.
+        struct Pair {
+            a: Endpoint, b: Endpoint, l: ListenerId, ids: Vec<Option<(ConnectionId, ConnectionId)>>,
+            counts: [[usize; 2]; CONNECTIONS], reset: Vec<ConnectionId>,
+        }
+        // NTCP_SEEDS=1-2000 for a long run.
+        let seeds = std::env::var("NTCP_SEEDS").unwrap_or("1-100".into());
+        let (first, last) = seeds.split_once('-').unwrap();
+        let (mut refused, mut full) = (0, 0);
+        for seed in first.parse().unwrap()..=last.parse::<u64>().unwrap() {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut random = |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 8) as usize % below
+            };
+            let mut c = config();
+            c.max_connections = 32;
+            c.connection.mss = [100, 1000][random(2)];
+            c.connection.send_capacity = [20_000, 100_000][random(2)];
+            c.connection.receive_capacity = [4_000, 60_000][random(2)];
+            if random(2) == 0 { c.connection.send_capacity_max = 400_000; }
+            let (mut now, mut port) = (0, 41_000);
+            let mut members: Vec<_> = (0..3).map(|k| {
+                let (mut a, mut b, l) = endpoints_cfg(c.clone());
+                let ids: Vec<_> = (0..CONNECTIONS).map(|i| Some(connect(&mut a, &mut b, l, 40_000 + (k * 10 + i) as u16))).collect();
+                Pair { a, b, l, ids, counts: [[0; 2]; CONNECTIONS], reset: Vec::new() }
+            }).collect();
+            let rest: usize = members.iter().map(|m| m.a.buffer_bytes() + m.a.reserve_bytes()).sum();
+            let high = rest + [3_000, 40_000, 150_000][random(3)];
+            let pressure = if random(2) == 0 { high } else { high / 3 * 2 };
+            let memory = crate::BufferMemory { low: pressure / 2, pressure, high };
+            let group = crate::SharedBufferMemory::new(3, Some(memory), [1, 4_000][random(2)]).unwrap();
+            for (k, m) in members.iter_mut().enumerate() { m.a.share_buffer_memory(&group, k).unwrap(); }
+            let check = |members: &[Pair]| {
+                for m in members { m.a.assert_charge_balanced(0, false); }
+                let shares: usize = members.iter().map(|m| m.a.buffer_share()).sum();
+                assert!(shares == group.buffer_bytes() && shares <= high, "seed {seed}: {shares} of {high}");
+            };
+            let read = |b: &mut Endpoint, id, got: &mut usize| {
+                let mut out = [0; 3_000];
+                let len = taken(b.read(id, &mut out));
+                assert!(out[..len].iter().enumerate().all(|(i, &x)| x == ((*got + i) % 251) as u8), "seed {seed}");
+                *got += len;
+            };
+            let drive = |a: &mut Endpoint, b: &mut Endpoint, now| {
+                a.poll_shared_memory();
+                a.on_timeout(now, 64).unwrap();
+                b.on_timeout(now, 64).unwrap();
+                exchange(a, b, now);
+                a.take_memory_returned();
+            };
+            for _ in 0..400 {
+                let Pair { a, b, l, ids, counts, reset } = &mut members[random(3)];
+                let i = random(CONNECTIONS);
+                match (random(16), ids[i]) {
+                    (0..=7, Some((id, _))) => {
+                        let most = [200, 60_000][random(2)];
+                        let len = 1 + random(most);
+                        let data: Vec<u8> = (counts[i][0]..counts[i][0] + len).map(|at| (at % 251) as u8).collect();
+                        counts[i][0] += taken(a.write(id, &data));
+                    }
+                    (8, Some((_, peer))) => read(b, peer, &mut counts[i][1]),
+                    // What the member itself has unread takes room, too.
+                    (9, Some((_, peer))) => { taken(b.write(peer, &[7; 900])); }
+                    (10, Some((id, _))) => { taken(a.read(id, &mut [0; 3_000])); }
+                    // A connection that waits for memory may do so until it is released, also if its peer has reset it.
+                    (11, Some((id, peer))) => {
+                        b.abort(peer).unwrap();
+                        b.release(peer).unwrap();
+                        exchange(a, b, now);
+                        (ids[i], counts[i]) = (None, [0; 2]);
+                        reset.push(id);
+                    }
+                    (11, None) => if let Ok(id) = a.connect(now, local(port), REMOTE) {
+                        port += 1;
+                        exchange(a, b, now);
+                        ids[i] = Some((id, b.accept(*l).unwrap()));
+                    },
+                    (12, _) => for id in reset.drain(..) {
+                        // The reset may not have been taken.
+                        if a.release(id).is_err() { a.abort(id).unwrap(); a.release(id).unwrap(); }
+                    },
+                    _ => { now += random(20_000) as u64; drive(a, b, now); }
+                }
+                check(&members);
+                full += usize::from(group.buffer_bytes() == high);
+            }
+            refused += members.iter().map(|m| m.a.memory_throttled_writes()).sum::<u64>();
+            // All that was accepted arrives once the peers read.
+            let end = now + 60_000_000;
+            while members.iter().any(|m| m.counts.iter().any(|c| c[0] != c[1])) {
+                now += 10_000;
+                assert!(now < end, "seed {seed} stands still");
+                for Pair { a, b, ids, counts, .. } in &mut members {
+                    for (i, id) in ids.iter().enumerate() {
+                        if let &Some((id, peer)) = id { read(b, peer, &mut counts[i][1]); taken(a.read(id, &mut [0; 3_000])); }
+                    }
+                    drive(a, b, now);
+                }
+                check(&members);
+            }
+        }
+        std::eprintln!("seeds {seeds}: {refused} writes refused, {full} times full");
+        assert!(refused != 0 && full != 0);
+    }
+
     #[test]
     fn shared_buffer_memory_batches_wakes_growth_and_leave() {
         // 1) A batch ahead, what is left of it, shared pressure, and drop leave.

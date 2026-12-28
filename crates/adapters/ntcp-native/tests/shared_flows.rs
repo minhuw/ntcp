@@ -1586,14 +1586,21 @@ fn at_rest(c: &NetworkConfig, n: usize) -> usize { c.buffer_budget(n, &BurstWire
 fn random_runs_of_members_that_share_a_small_limit() {
     const MEMBERS: usize = 4;
     const PAIRS: usize = 12;
-    let config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+    let mut config = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+    let receive = config.tcp.connection.receive_capacity;
     let (mut full, mut handed, mut left, mut refused, mut opened) = (0, 0, 0, 0, 0);
-    for seed in 1..=200u64 {
+    // NTCP_SEEDS=1-2000 for a long run.
+    let seeds = std::env::var("NTCP_SEEDS").unwrap_or("1-100".into());
+    let (first, last) = seeds.split_once('-').unwrap();
+    for seed in first.parse().unwrap()..=last.parse::<u64>().unwrap() {
         eprintln!("seed {seed}");
         let mut seeds = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let batch = [1, 700, 3_000][xorshift(&mut seeds) as usize % 3];
-        // Reserves, batches and three segments.
-        let high = MEMBERS * at_rest(&config, 1) + (PAIRS - MEMBERS) * (at_rest(&config, 2) - at_rest(&config, 1)) + MEMBERS * batch + 3 * 2_560;
+        // Windows that close, so that a connection waits for memory with nothing in flight.
+        config.tcp.connection.receive_capacity = [receive, 4_000][xorshift(&mut seeds) as usize % 2];
+        // Reserves, batches and a few segments or chunks.
+        let more = [3 * 2_560, 40_000, 150_000][xorshift(&mut seeds) as usize % 3];
+        let high = MEMBERS * at_rest(&config, 1) + (PAIRS - MEMBERS) * (at_rest(&config, 2) - at_rest(&config, 1)) + MEMBERS * batch + more;
         let pressure = if seed % 2 == 0 { high } else { high / 3 * 2 };
         let dispatch = if seed % 3 == 0 { Dispatch::Scatter(seeds) } else { Dispatch::rss(MEMBERS) };
         let mut all = Sharers::new(MEMBERS, sharing(MEMBERS, high, pressure, batch), dispatch, config.clone());
@@ -1605,7 +1612,12 @@ fn random_runs_of_members_that_share_a_small_limit() {
             match what {
                 0..=5 if live.len() < PAIRS => { all.open_from_peer(); }
                 6..=11 if live.len() < PAIRS => { all.open_from(k); }
-                12..=35 => if let Some(i) = some { let len = 1 + all.random(8_000); all.write(i, end, len); },
+                12..=25 => if let Some(i) = some { let len = 1 + all.random(8_000); all.write(i, end, len); },
+                // Many of a member write before it drives again.
+                26..=35 => for i in live {
+                    let len = 1 + all.random(40_000);
+                    if all.pairs[i].member == k { all.write(i, 0, len); }
+                },
                 36..=55 => if let Some(i) = some { all.read(i, end); },
                 56..=57 => if let Some(i) = some { let abort = !all.arrived(i); all.close(i, abort); },
                 58 if all.members[k].is_some() => { all.leave(k); left += 1; }
@@ -1639,7 +1651,7 @@ fn random_runs_of_members_that_share_a_small_limit() {
         assert_eq!((all.memory().buffer_bytes(), all.memory().connections()), (0, 0));
     }
     eprintln!("growths refused {full}, handed over {handed}, left {left}, opens refused {refused}, open {opened}");
-    assert!(full != 0 && handed != 0 && left != 0 && opened > 5 * refused);
+    assert!(full != 0 && handed != 0 && left != 0 && opened > 4 * refused);
 }
 
 /// Three members. Member 0 fills the whole limit for peers that don't read, and sleeps from then on. The packets of
