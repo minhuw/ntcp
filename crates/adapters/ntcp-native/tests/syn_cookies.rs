@@ -461,7 +461,7 @@ fn shared_flows_redirected_workers_complete_stateless_syn_cookie_handshake() {
     let make_lan = |mode: ntcp::SynCookies, redirected_flows: usize, backlog: usize| {
         let flows = SharedFlows::new(
             FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: (0..16).map(|i| i % 2).collect() },
-            SharedFlowLimits { members: 2, inbox_packets: 128, packet_bytes: 1500, redirected_flows, ..Default::default() },
+            SharedFlowLimits::new(2, 128, 1500, redirected_flows, summed_memory(2, &Default::default())),
         )
         .unwrap();
         let neighbors = SharedNeighbors::new(
@@ -740,7 +740,7 @@ fn shared_flows_always_flags_active_immediately_before_first_drive() {
 
     let flows = SharedFlows::new(
         FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: (0..16).map(|i| i % 2).collect() },
-        SharedFlowLimits { members: 2, inbox_packets: 64, packet_bytes: 1500, redirected_flows: 2, ..Default::default() },
+        SharedFlowLimits::new(2, 64, 1500, 2, summed_memory(2, &Default::default())),
     )
     .unwrap();
     let make_member = |k: usize| {
@@ -810,7 +810,7 @@ fn shared_flows_syn_cookies_survive_dynamic_listener_changes_and_reject_replaced
     let make_3worker_lan = || {
         let flows = SharedFlows::new(
             FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: (0..16).map(|i| i % 3).collect() },
-            SharedFlowLimits { members: 3, inbox_packets: 128, packet_bytes: 1500, redirected_flows: 16, ..Default::default() },
+            SharedFlowLimits::new(3, 128, 1500, 16, summed_memory(3, &Default::default())),
         )
         .unwrap();
         let make_member = |k: usize| {
@@ -1145,7 +1145,7 @@ fn shared_flows_cookie_ack_followed_immediately_by_rst_resets_before_accept() {
 
     let flows = SharedFlows::new(
         FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: (0..16).map(|i| i % 2).collect() },
-        SharedFlowLimits { members: 2, inbox_packets: 64, packet_bytes: 1500, redirected_flows: 8, ..Default::default() },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
     let make_member = |k: usize| {
@@ -1283,7 +1283,7 @@ fn failed_claim_redirect_does_not_leak_rx_recorded_onto_subsequent_error() {
 
     let flows = SharedFlows::new(
         FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: (0..16).map(|i| i % 2).collect() },
-        SharedFlowLimits { members: 2, inbox_packets: 64, packet_bytes: 1500, redirected_flows: 1, ..Default::default() },
+        SharedFlowLimits::new(2, 64, 1500, 1, summed_memory(2, &Default::default())),
     )
     .unwrap();
     let make_member = |k: usize| {
@@ -1387,13 +1387,7 @@ fn shared_flows_cross_worker_overflow_cookie_supersedes_after_sibling_joins() {
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
     let make_member = |k: usize| {
@@ -1527,13 +1521,7 @@ fn shared_flows_direct_rx_cookie_ack_transfers_redirect_ownership_across_reclaim
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
     let make_member = |k: usize| {
@@ -1746,13 +1734,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
                 key: DEFAULT_FLOW_KEY.to_vec(),
                 table: (0..16).map(|i| i % 3).collect(),
             },
-            SharedFlowLimits {
-                members: 3,
-                inbox_packets: 128,
-                packet_bytes: 1500,
-                redirected_flows: 16,
-                ..Default::default()
-            },
+            SharedFlowLimits::new(3, 128, 1500, 16, summed_memory(3, &Default::default())),
         )
         .unwrap();
 
@@ -1896,13 +1878,7 @@ fn shared_flows_mismatched_timestamps_and_wscale_sibling_workers_preserve_option
                 key: DEFAULT_FLOW_KEY.to_vec(),
                 table: (0..16).map(|i| i % 3).collect(),
             },
-            SharedFlowLimits {
-                members: 3,
-                inbox_packets: 128,
-                packet_bytes: 1500,
-                redirected_flows: 16,
-                ..Default::default()
-            },
+            SharedFlowLimits::new(3, 128, 1500, 16, summed_memory(3, &Default::default())),
         )
         .unwrap();
 
@@ -2056,13 +2032,7 @@ fn shared_flows_pending_cookie_handoff_prevents_duplicate_accept_on_listener_sta
                 key: DEFAULT_FLOW_KEY.to_vec(),
                 table: (0..16).map(|i| i % 2).collect(),
             },
-            SharedFlowLimits {
-                members: 2,
-                inbox_packets: 64,
-                packet_bytes: 1500,
-                redirected_flows: 8,
-                ..Default::default()
-            },
+            SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
         )
         .unwrap();
         let make_member = |k: usize| {
@@ -2295,13 +2265,7 @@ fn shared_flows_forwarded_cookie_ack_retargets_on_listener_close_without_rst() {
                 key: DEFAULT_FLOW_KEY.to_vec(),
                 table: (0..16).map(|i| i % 3).collect(),
             },
-            SharedFlowLimits {
-                members: 3,
-                inbox_packets: 128,
-                packet_bytes: 1500,
-                redirected_flows: 16,
-                ..Default::default()
-            },
+            SharedFlowLimits::new(3, 128, 1500, 16, summed_memory(3, &Default::default())),
         )
         .unwrap();
         let make_member = |k: usize| {
@@ -2754,13 +2718,7 @@ fn shared_flows_redirected_established_and_handoff_supersede_preserve_ownership(
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
     let make_member = |k: usize| {
@@ -3715,13 +3673,7 @@ fn pending_cookie_handoff_keeps_unrelated_established_flows_on_lock_free_fast_pa
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
 
@@ -3872,13 +3824,7 @@ fn shared_listener_retarget_reopen_prevents_duplicate_established_accept() {
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
 
@@ -3998,13 +3944,7 @@ fn shared_regular_handoff_respects_redirect_established_while_queued() {
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
 
@@ -4117,13 +4057,7 @@ fn shared_listener_close_after_rss_owner_local_accept_delivers_trailing_data_wit
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
 
@@ -4573,13 +4507,7 @@ fn normal_syn_following_pending_cookie_handoff_claims_redirect() {
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
 
@@ -4790,13 +4718,7 @@ fn overflow_syn_free_redirect_while_held_ack_queued_exact_single_accept() {
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
 
@@ -4977,13 +4899,7 @@ fn listener_migration_direct_rx_at_budget_two_delivers_both_clients_without_rst(
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 64,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 64, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
 
@@ -5306,13 +5222,8 @@ fn full_inbox_cap2_requeue_self_delivers_without_cpu_backlog_drop() {
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 2, // Exact CAP=2 full-inbox condition!
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        // Exact CAP=2 full-inbox condition!
+        SharedFlowLimits::new(2, 2, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
 
@@ -5413,13 +5324,7 @@ fn tx_blocked_closing_listener_does_not_ping_pong_syn() {
             key: DEFAULT_FLOW_KEY.to_vec(),
             table: (0..16).map(|i| i % 2).collect(),
         },
-        SharedFlowLimits {
-            members: 2,
-            inbox_packets: 16,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..Default::default()
-        },
+        SharedFlowLimits::new(2, 16, 1500, 8, summed_memory(2, &Default::default())),
     )
     .unwrap();
 

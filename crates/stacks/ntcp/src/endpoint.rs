@@ -412,9 +412,9 @@ impl WriteSlot<'_> {
             c.reserve_used |= approved != 0;
         }
         if approved < accepted { c.throttle_send(kind, accepted - approved); }
-        // The chunks for what is approved come with the copy. A group is charged for them afterwards.
+        // The chunks for what is approved come with the copy.
         let copies = kind == SendWriteKind::Copy && self.pool.prepare != crate::tx_pool::PrepareState::Promised;
-        let chunks = if copies && !self.budget.is_shared_counts() { self.pool.growth_bytes(approved) } else { 0 };
+        let chunks = if copies { self.pool.growth_bytes(approved) } else { 0 };
         let new_charge = self.slot.connection.buffer_charge();
         let held = self.pool.storage_bytes() + chunks;
         let grant = WriteGrant {
@@ -3720,11 +3720,7 @@ impl Endpoint {
 
     #[inline]
     fn arena_table_reserve(&self) -> usize {
-        if self.budget.is_shared_counts() {
-            0
-        } else {
-            self.tx_pool.arena().table_doubling_reserve()
-        }
+        self.tx_pool.arena().table_doubling_reserve()
     }
 
     #[inline]
@@ -3748,25 +3744,24 @@ impl Endpoint {
     }
 
     /// Up to where a charge may go: below the reserves, or for a connection's `first` segment, and for one
-    /// chunk to collapse into, up to the limit. A group doesn't bound first segments yet.
+    /// chunk to collapse into, up to the limit.
     #[inline]
     fn high_in(budget: &crate::memory::Budget, config: &EndpointConfig, pool: &TxPool, first: bool) -> usize {
-        match (first, budget.is_shared_counts()) {
-            (true, true) => usize::MAX,
-            (true, false) => budget.high(config.max_buffer_bytes),
-            (false, true) => budget.ordinary_high(config.max_buffer_bytes),
-            (false, false) => budget
+        if first {
+            budget.high(config.max_buffer_bytes)
+        } else {
+            budget
                 .ordinary_high(config.max_buffer_bytes)
-                .saturating_sub(pool.arena().table_doubling_reserve()),
+                .saturating_sub(pool.arena().table_doubling_reserve())
         }
     }
 
     /// Asked wherever the count or the promise has risen: it may not pass the limit itself, whatever bound
-    /// the caller looked at. A group doesn't promise that yet.
+    /// the caller looked at.
     #[inline]
     fn debug_check_limit(budget: &crate::memory::Budget, config: &EndpointConfig) {
         debug_assert!(
-            budget.is_shared_counts() || budget.allocated() <= budget.high(config.max_buffer_bytes),
+            budget.allocated() <= budget.high(config.max_buffer_bytes),
             "{} octets taken at a limit of {}",
             budget.allocated(),
             budget.high(config.max_buffer_bytes)
@@ -3785,9 +3780,6 @@ impl Endpoint {
         let high = Self::high_in(budget, config, pool, first);
         // What the pool has left over is room for everybody.
         let unused = *pool_charged - pool.storage_bytes();
-        if budget.is_shared_counts() {
-            return (bytes <= high.saturating_sub(budget.allocated() - unused)).then_some(Taken(0));
-        }
         if unused != 0 && bytes > high.saturating_sub(budget.allocated()) {
             *pool_charged -= unused;
             budget.settle(0, (unused, 0), now, |budget| budget.ordinary_memory(config.buffer_memory()));
@@ -3827,7 +3819,7 @@ impl Endpoint {
 
     /// Takes all the room there is, for work that finds out itself how much of it to use.
     pub(crate) fn take_rest(&mut self, first: bool) -> Taken {
-        // No other thread can take it in between: with a limit for the group, `room` counts only what lies in this
+        // No other thread can take it in between: in a group `room` counts only what lies in this
         // member's share, a number in its own budget, and never what the group has free.
         self.take_up_to(self.room(first), first).expect("the room there is")
     }
@@ -3938,11 +3930,7 @@ impl Endpoint {
     #[inline]
     pub fn fast_path_tx_chunk(&mut self, capacity: usize) -> Option<&mut TxPool> {
         let growth = capacity.saturating_add(self.tx_pool.arena().growth_bytes());
-        let reserve_delta = if self.budget.is_shared_counts() {
-            0
-        } else {
-            self.tx_pool.arena().next_table_doubling_reserve_delta()
-        };
+        let reserve_delta = self.tx_pool.arena().next_table_doubling_reserve_delta();
         let needed = self.tx_pool.storage_bytes().saturating_add(growth);
         let check_needed = needed.saturating_add(reserve_delta);
         if check_needed > self.tx_pool_charged {
@@ -4044,9 +4032,7 @@ impl Endpoint {
         if new > old { Self::debug_check_limit(&self.budget, &self.config); }
     }
 
-    /// Charge `new` unread octets in place of `old` and release this owner's promise. In a group
-    /// without a limit of its own other owners may have taken the room in the meantime, so these
-    /// charges can exceed the limit by up to one burst per owner.
+    /// Charge `new` unread octets in place of `old` and release this owner's promise.
     #[inline]
     pub fn fast_path_end_burst(&mut self, old: usize, new: usize) {
         let kept_waiting = !self.memory_waiters.is_empty() && self.first_waiter_lacks_room();
@@ -4426,13 +4412,11 @@ impl Endpoint {
     }
 
     /// As in Linux (`__sk_mem_raise_allocated`), a refusal is pressure, also where the reserves leave so little
-    /// ordinary room that no charge gets to the threshold. A group keeps to its threshold.
+    /// ordinary room that no charge gets to the threshold.
     #[cold]
     fn memory_refused(&mut self) {
-        if !self.budget.is_shared_counts() {
-            let memory = self.ordinary_memory();
-            self.budget.attempted(usize::MAX, self.now, memory);
-        }
+        let memory = self.ordinary_memory();
+        self.budget.attempted(usize::MAX, self.now, memory);
     }
 
     pub(crate) fn admit_open(&mut self, admission: Result<(), EndpointError>) -> Result<(), EndpointError> {
@@ -5435,11 +5419,7 @@ impl Endpoint {
             return Ok(());
         }
         let metadata = RxTimestamps::allocation_bytes(ranges).ok_or(Error::NoMemory)?;
-        let reserve = if self.budget.is_shared_counts() {
-            0
-        } else {
-            self.budget.reserve_for(1)
-        };
+        let reserve = self.budget.reserve_for(1);
         let total = Connection::open_bytes(usize::from(self.config.connection.mss))
             .and_then(|bytes| bytes.checked_add(metadata))
             .and_then(|bytes| bytes.checked_add(reserve))
@@ -10207,8 +10187,7 @@ impl Endpoint {
         self.budget.take_over(taken);
     }
 
-    /// Counts again what is charged, and panics if the count differs or passes the limit. A group without a limit
-    /// of its own can pass that.
+    /// Counts again what is charged, and panics if the count differs or passes the limit.
     #[doc(hidden)]
     pub fn assert_charge_balanced(&self, adapter_charged: usize, burst_active: bool) {
         assert_eq!(
@@ -10217,12 +10196,12 @@ impl Endpoint {
             "budget socket count drift"
         );
         let reserves = self.slots.iter().flatten().filter(|slot| slot.has_reserve).count();
-        assert_eq!(self.budget.own_reserve(), self.budget.reserve_for(reserves), "reserves of {reserves} connections");
+        assert_eq!(self.budget.reserved(), self.budget.reserve_for(reserves), "reserves of {reserves} connections");
         if !burst_active {
             assert_eq!(self.budget.promised_bytes(), 0, "dangling burst promise after step");
         }
         assert!(
-            self.budget.is_shared_counts() || self.budget.allocated() <= self.budget.high(self.config.max_buffer_bytes),
+            self.budget.allocated() <= self.budget.high(self.config.max_buffer_bytes),
             "{} octets charged at a limit of {}",
             self.budget.allocated(),
             self.budget.high(self.config.max_buffer_bytes)
@@ -10243,8 +10222,7 @@ impl Endpoint {
     pub fn set_embedding_charge(&mut self, bytes: usize) {
         let more = bytes.saturating_sub(self.embedding_charge);
         Self::want_in(&mut self.budget, &self.config, &self.tx_pool, self.tx_pool_charged, more, true);
-        let room = if self.budget.is_shared_counts() { usize::MAX } else { self.room(false) };
-        let most = self.embedding_charge.saturating_add(room);
+        let most = self.embedding_charge.saturating_add(self.room(false));
         let taken = self.take(more);
         let taken = taken.unwrap_or_else(|| self.take_rest(false));
         self.settle_embedding(taken, bytes.min(most));
@@ -10264,10 +10242,9 @@ impl Endpoint {
         shared: &crate::SharedBufferMemory,
         owner: usize,
     ) -> Result<(), EndpointError> {
-        let own = self.config.buffer_memory();
         // Nothing that is only taken in advance has to fit.
         self.settle_tx_pool_charge();
-        self.budget.share(shared, owner, own, self.now)?;
+        self.budget.share(shared, owner, self.now)?;
         if !self.memory_waiters.is_empty() {
             self.budget.set_waiting(true);
         }
@@ -13827,7 +13804,7 @@ mod memory_wait_tests {
         let base = a.buffer_bytes() + b.buffer_bytes();
         let high = base + a.reserve_bytes() + b.reserve_bytes();
         let mem = crate::BufferMemory { low: 0, pressure: base, high };
-        let group = crate::SharedBufferMemory::new(2, Some(mem), batch).unwrap();
+        let group = crate::SharedBufferMemory::new(2, mem, batch).unwrap();
         a.share_buffer_memory(&group, 0).unwrap();
         b.share_buffer_memory(&group, 1).unwrap();
         (a, b, writer, server, group, base)
@@ -14594,7 +14571,7 @@ mod memory_wait_tests {
         };
         let high = MEMBERS * rest + 60_000;
         let memory = crate::BufferMemory { low: high / 2, pressure: high, high };
-        let group = crate::SharedBufferMemory::new(MEMBERS, Some(memory), 2_000).unwrap();
+        let group = crate::SharedBufferMemory::new(MEMBERS, memory, 2_000).unwrap();
         let (start, refused) = (std::sync::Barrier::new(MEMBERS), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for k in 0..MEMBERS {
@@ -14661,7 +14638,7 @@ mod memory_wait_tests {
             let chunk = a.tx_pool.chunk_size();
             let free = if whole_chunk { chunk + 10_000 } else { 100 };
             let high = a.buffer_bytes() + a.reserve_bytes() + b.buffer_bytes() + b.reserve_bytes() + 2 * chunk;
-            let group = crate::SharedBufferMemory::new(2, Some(crate::BufferMemory { low: 1, pressure: high, high }), 1).unwrap();
+            let group = crate::SharedBufferMemory::new(2, crate::BufferMemory { low: 1, pressure: high, high }, 1).unwrap();
             a.share_buffer_memory(&group, 0).unwrap();
             b.share_buffer_memory(&group, 1).unwrap();
             b.set_embedding_charge(b.buffer_room());
@@ -14722,7 +14699,7 @@ mod memory_wait_tests {
             let high = rest + [3_000, 40_000, 150_000][random(3)];
             let pressure = if random(2) == 0 { high } else { high / 3 * 2 };
             let memory = crate::BufferMemory { low: pressure / 2, pressure, high };
-            let group = crate::SharedBufferMemory::new(3, Some(memory), [1, 4_000][random(2)]).unwrap();
+            let group = crate::SharedBufferMemory::new(3, memory, [1, 4_000][random(2)]).unwrap();
             for (k, m) in members.iter_mut().enumerate() { m.a.share_buffer_memory(&group, k).unwrap(); }
             let check = |members: &[Pair]| {
                 for m in members { m.a.assert_charge_balanced(0, false); }
@@ -14811,7 +14788,7 @@ mod memory_wait_tests {
             let taken = ep.take(bytes).unwrap();
             ep.settle(taken, 0, bytes);
         };
-        let group = crate::SharedBufferMemory::new(2, Some(mem), 1000).unwrap();
+        let group = crate::SharedBufferMemory::new(2, mem, 1000).unwrap();
         a.share_buffer_memory(&group, 0).unwrap();
         assert_eq!(b.share_buffer_memory(&group, 0), Err(Error::InvalidArgument.into()));
         b.share_buffer_memory(&group, 1).unwrap();
@@ -14890,7 +14867,7 @@ mod memory_wait_tests {
         let (set_aside_a, set_aside_b) = (a.reserve_bytes(), b.reserve_bytes());
         let high = base_a + base_b + set_aside_a + set_aside_b;
         let mem = crate::BufferMemory { low: base_a + 5000, pressure: base_a + base_b, high };
-        let group = crate::SharedBufferMemory::new(2, Some(mem), 1000).unwrap();
+        let group = crate::SharedBufferMemory::new(2, mem, 1000).unwrap();
         a.share_buffer_memory(&group, 0).unwrap();
         b.share_buffer_memory(&group, 1).unwrap();
         b.set_embedding_charge(10_600);
@@ -14952,7 +14929,7 @@ mod memory_wait_tests {
         let base = a.buffer_bytes() + b.buffer_bytes();
         let mem = crate::BufferMemory { low: 1, pressure: base - 1, high: 4 * w_charge };
         assert!(base < mem.high);
-        let group = crate::SharedBufferMemory::new(2, Some(mem), 1 << 20).unwrap();
+        let group = crate::SharedBufferMemory::new(2, mem, 1 << 20).unwrap();
         a.share_buffer_memory(&group, 0).unwrap();
         b.share_buffer_memory(&group, 1).unwrap();
         assert!(group.memory_pressure() && group.connections() == 4);
@@ -16182,7 +16159,7 @@ mod receive_forward_tests {
         assert!((1000..1000 + entry).contains(&forward(&b, ids.1)));
         let group = crate::SharedBufferMemory::new(
             2,
-            Some(crate::BufferMemory { low: cap / 2, pressure: cap - 1, high: cap }),
+            crate::BufferMemory { low: cap / 2, pressure: cap - 1, high: cap },
             1,
         )
         .unwrap();

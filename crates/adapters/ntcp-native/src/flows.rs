@@ -769,26 +769,23 @@ pub struct SharedFlowLimits {
     pub packet_bytes: usize,
     /// Max flows of each member's share concurrently held elsewhere via SYN redirect.
     pub redirected_flows: usize,
-    /// Shared buffer-memory thresholds; `None` sums active members' thresholds.
-    pub buffer_memory: Option<ntcp::BufferMemory>,
-    /// The most that a member takes of the shared memory in advance (1 MiB default; `0` disables shared
-    /// buffer memory). Under a set `buffer_memory` all members together take less than an eighth of it.
+    /// The limit for the buffer memory of all members together, which they never pass: what is queued to
+    /// send or unread, the lists for it, what is set aside for the connections, and the packets that one
+    /// member hands to another. Only the program knows what it can spare, so there is no default. The limits
+    /// in the members' own `tcp` don't hold in a group, nor does this grow or shrink with its members.
+    pub buffer_memory: ntcp::BufferMemory,
+    /// The most that a member takes of `buffer_memory` in advance. All members together take less than an
+    /// eighth of it. With `0` each takes just what it needs.
     pub memory_batch_bytes: usize,
 }
 
 impl SharedFlowLimits {
-    /// Limits with default shared buffer memory (sum of members, 1 MiB reserve batch).
-    pub fn new(members: usize, inbox_packets: usize, packet_bytes: usize, redirected_flows: usize) -> Self {
-        Self { members, inbox_packets, packet_bytes, redirected_flows, ..Self::default() }
-    }
-}
-
-impl Default for SharedFlowLimits {
-    fn default() -> Self {
-        Self {
-            members: 0, inbox_packets: 0, packet_bytes: 0, redirected_flows: 0,
-            buffer_memory: None, memory_batch_bytes: ntcp::SharedBufferMemory::DEFAULT_BATCH,
-        }
+    /// Limits with which a member takes up to 1 MiB of `buffer_memory` in advance.
+    pub fn new(
+        members: usize, inbox_packets: usize, packet_bytes: usize, redirected_flows: usize, buffer_memory: ntcp::BufferMemory,
+    ) -> Self {
+        let memory_batch_bytes = ntcp::SharedBufferMemory::DEFAULT_BATCH;
+        Self { members, inbox_packets, packet_bytes, redirected_flows, buffer_memory, memory_batch_bytes }
     }
 }
 
@@ -807,7 +804,7 @@ struct Shared {
     cookie_listened: Box<[AtomicU64]>,
     cookie_listeners: AtomicUsize,
     syn_cookie_keys: OnceLock<[[u8; 16]; 2]>,
-    memory: Option<ntcp::SharedBufferMemory>,
+    memory: ntcp::SharedBufferMemory,
 }
 
 enum Ownership {
@@ -1460,13 +1457,8 @@ impl SharedFlows {
         let reassembly = reserve_with(limits.members, || None)?;
         let listened = reserve_with(1 << 10, AtomicU64::default)?;
         let cookie_listened = reserve_with(1 << 10, AtomicU64::default)?;
-        let memory = match limits.memory_batch_bytes {
-            0 => None,
-            batch => Some(
-                ntcp::SharedBufferMemory::new(limits.members, limits.buffer_memory, batch)
-                    .map_err(|_| Error::InvalidConfig("shared buffer memory needs low < pressure <= its cap"))?,
-            ),
-        };
+        let memory = ntcp::SharedBufferMemory::new(limits.members, limits.buffer_memory, limits.memory_batch_bytes)
+            .map_err(|_| Error::InvalidConfig("shared buffer memory needs low < pressure <= its cap"))?;
         Ok(Self {
             shared: Arc::new(Shared {
                 ownership,
@@ -1488,8 +1480,8 @@ impl SharedFlows {
         })
     }
     pub fn limits(&self) -> SharedFlowLimits { self.shared.limits }
-    /// Shared buffer memory for the group, or `None` when `memory_batch_bytes == 0`.
-    pub fn buffer_memory(&self) -> Option<&ntcp::SharedBufferMemory> { self.shared.memory.as_ref() }
+    /// The buffer memory that the group shares.
+    pub fn buffer_memory(&self) -> &ntcp::SharedBufferMemory { &self.shared.memory }
     /// What the packets in all inboxes have taken of the shared memory. For tests that stand still meanwhile.
     #[doc(hidden)]
     pub fn inbox_bytes(&self) -> usize { self.shared.slots.iter().map(|slot| slot.inbox.sum(|&(_, taken)| taken)).sum() }
@@ -1680,10 +1672,10 @@ impl SharedFlows {
 impl Shared {
     /// Room for a packet in an inbox, as [`ntcp::SharedBufferMemory::take_packet`] says.
     fn take_packet(&self, bytes: usize) -> Option<usize> {
-        self.memory.as_ref().map_or(Some(0), |memory| memory.take_packet(bytes))
+        self.memory.take_packet(bytes)
     }
     fn return_packet(&self, taken: usize) {
-        if let Some(memory) = &self.memory { memory.return_packet(taken); }
+        self.memory.return_packet(taken);
     }
     /// Frees what lies in the inbox of a member that isn't there, and gives its room back. The registry's lock
     /// keeps others from doing the same, and a new member from joining meanwhile. True if there was any.
@@ -2518,9 +2510,7 @@ impl Member {
         if returned { self.wake_memory_waiters(); }
     }
     pub(crate) fn share_buffer_memory(&self, endpoint: &mut ntcp::Endpoint) -> Result<()> {
-        if let Some(memory) = &self.shared.memory {
-            endpoint.share_buffer_memory(memory, self.index)?;
-        }
+        endpoint.share_buffer_memory(&self.shared.memory, self.index)?;
         let initial_flags = match endpoint.syn_cookies() {
             ntcp::SynCookies::Off => 0,
             ntcp::SynCookies::Overflow => LISTENER_COOKIES_ENABLED,
@@ -2555,14 +2545,13 @@ impl Member {
     }
     #[inline(never)]
     pub(crate) fn wake_memory_waiters(&self) {
-        let Some(memory) = &self.shared.memory else { return };
         for (index, slot) in self.shared.slots.iter().enumerate() {
             if index != self.index {
                 let handoff = slot.handoff_memory_waiting.load(Ordering::Acquire);
                 if handoff {
                     slot.handoff_memory_woken.store(true, Ordering::Release);
                 }
-                if handoff || memory.waiting(index) {
+                if handoff || self.shared.memory.waiting(index) {
                     slot.wake.wake();
                 }
             }
@@ -2730,6 +2719,7 @@ pub(crate) struct SharedFlowsInternalSnap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::summed_memory;
 
     const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     const REMOTE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
@@ -2778,7 +2768,7 @@ mod tests {
     fn flow(local: (Ipv4Addr, u16), remote: (Ipv4Addr, u16)) -> Key {
         Key::Flow { local: SocketAddrV4::new(local.0, local.1), remote: SocketAddrV4::new(remote.0, remote.1), syn: false, ack: false, rst: false }
     }
-    fn limits(members: usize) -> SharedFlowLimits { SharedFlowLimits::new(members, 2, MTU, 2) }
+    fn limits(members: usize) -> SharedFlowLimits { SharedFlowLimits::new(members, 2, MTU, 2, summed_memory(members, &Default::default())) }
     fn hashed(members: usize, table: Vec<usize>) -> SharedFlows {
         SharedFlows::new(FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table }, limits(members)).unwrap()
     }
@@ -3376,14 +3366,14 @@ mod tests {
     }
 
     fn sharing(high: usize, inbox_packets: usize) -> SharedFlows {
-        let buffer_memory = Some(ntcp::BufferMemory { low: 1, pressure: high, high });
+        let buffer_memory = ntcp::BufferMemory { low: 1, pressure: high, high };
         SharedFlows::new(FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: vec![0, 1] }, SharedFlowLimits { inbox_packets, buffer_memory, ..limits(2) }).unwrap()
     }
 
     #[test]
     fn packets_in_an_inbox_count_until_they_are_freed() {
         let flows = sharing(10_000, 8);
-        let memory = flows.buffer_memory().unwrap().clone();
+        let memory = flows.buffer_memory().clone();
         let mut members = join_all(&flows, 2, 0);
         let (short, long) = (vec![1; 60], vec![2; MTU + 500]);
         let frame = |bytes: &[u8]| ntcp::RxFrame::copy_from_slice(bytes);
@@ -3424,7 +3414,7 @@ mod tests {
     #[test]
     fn a_packet_that_comes_too_late_for_a_member_is_freed_by_its_sender() {
         let flows = sharing(10_000, 8);
-        let memory = flows.buffer_memory().unwrap().clone();
+        let memory = flows.buffer_memory().clone();
         let mut members = join_all(&flows, 2, 0);
         for joined_again in [false, true] {
             members.truncate(1);
@@ -3448,7 +3438,7 @@ mod tests {
     fn a_packet_for_a_member_that_leaves_is_freed_by_one_of_both() {
         const HIGH: usize = 60_000;
         let flows = sharing(HIGH, 4);
-        let memory = flows.buffer_memory().unwrap().clone();
+        let memory = flows.buffer_memory().clone();
         let sender = flows.join(0, LOCAL.into(), MTU, 0).unwrap();
         let (sent, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
         std::thread::scope(|scope| {

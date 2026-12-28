@@ -381,7 +381,7 @@ fn group_with_psh_and_a_full_entry_ring_stays_within_buffer_memory() {
     for part in rest.chunks(100) { a.write(id, part).unwrap(); }
     let high = a.buffer_bytes();
     let memory = crate::BufferMemory { low: 0, pressure: high - 1, high };
-    a.share_buffer_memory(&crate::SharedBufferMemory::new(1, Some(memory), 1).unwrap(), 0).unwrap();
+    a.share_buffer_memory(&crate::SharedBufferMemory::new(1, memory, 1).unwrap(), 0).unwrap();
     let (mut now, mut flight, mut got, mut full, mut buf) = (2, VecDeque::new(), Vec::new(), 0, std::vec![0; data.len()]);
     loop {
         loop {
@@ -419,7 +419,7 @@ fn segments_with_psh_and_a_full_entry_ring_stay_within_buffer_memory() {
     assert_eq!(ring(&a, id), (62, 64));
     let high = a.buffer_bytes();
     let memory = crate::BufferMemory { low: 0, pressure: high - 1, high };
-    a.share_buffer_memory(&crate::SharedBufferMemory::new(1, Some(memory), 1).unwrap(), 0).unwrap();
+    a.share_buffer_memory(&crate::SharedBufferMemory::new(1, memory, 1).unwrap(), 0).unwrap();
     let (mut now, mut got, mut full, mut buf) = (2, Vec::new(), 0, std::vec![0; data.len()]);
     while got.len() < data.len() {
         let wire: Vec<_> = sent(&mut a, now).into_iter().map(|(_, w)| w).collect();

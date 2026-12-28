@@ -9,7 +9,7 @@ use ntcp_io::{
 };
 use ntcp_io_dpdk::{Eal, Flow, Port, PortConfig, QueueHandle, RssAlgorithm};
 use ntcp_native::{
-    CallerTimebase, ConnId, DEFAULT_FLOW_KEY, Error as NetError, EthernetNextHop, Event,
+    BufferMemory, CallerTimebase, ConnId, DEFAULT_FLOW_KEY, Error as NetError, EthernetNextHop, Event,
     FlowOwnership, Link, Network, NetworkConfig, ReadOutcome, SharedFlowLimits, SharedFlows,
     SharedNeighborLimits, SharedNeighbors, TimestampClock, TimestampEvent, TxTimestampOutcome,
     TxTimestampRequest, TxTimestampStage, WorkBudget, WriteOptions,
@@ -535,9 +535,12 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     eprintln!("PORT {} mac={} queues={} clock={:?} tso={}", port.port_id(), format_mac(mac), port.queues(), port.clock(), port.tcp_segmentation());
 
     let steered = match args.members {
-        Some(members) => Some(steer(&port, &args, SharedFlowLimits {
-            members, inbox_packets: usize::from(config.rx_desc), packet_bytes: usize::from(config.mtu), redirected_flows: 0, ..Default::default()
-        })?),
+        Some(members) => {
+            // 256 MiB for each member.
+            let buffer_memory = BufferMemory { low: members << 27, pressure: members * (170 << 20), high: members << 28 };
+            let limits = SharedFlowLimits::new(members, usize::from(config.rx_desc), usize::from(config.mtu), 0, buffer_memory);
+            Some(steer(&port, &args, limits)?)
+        }
         None => None,
     };
     let shares: Vec<usize> = match args.members {

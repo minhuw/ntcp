@@ -17,6 +17,8 @@ use ntcp_io::{
     TcpSegmentationCapabilities, TcpSegmentationError, TcpSegmentationRequest, TransmitError, TransmitRequest, TxChunk,
     TxChunkSource, TxChunkVtable, TxCompletion, TxOutcome, TxPart,
 };
+include!("../tests/common/summed_memory.rs");
+
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -390,7 +392,7 @@ pub(crate) fn tight_buffer_memory(
     pressure: usize,
     high: usize,
 ) -> ntcp::SharedBufferMemory {
-    ntcp::SharedBufferMemory::new(2, Some(ntcp::BufferMemory { low, pressure, high: high + set_aside }), 1).unwrap()
+    ntcp::SharedBufferMemory::new(2, ntcp::BufferMemory { low, pressure, high: high + set_aside }, 1).unwrap()
 }
 
 pub(crate) fn make_pattern(len: usize, mul: usize, add: usize) -> Vec<u8> {
@@ -1396,17 +1398,15 @@ impl FastPathHarness {
         self.client.drive_step(now, BUDGET);
         self.server.drive_step(now, BUDGET);
     }
-    /// Fills the server's budget for as long as the result holds its charge: another member of a group has all of the
-    /// limit and more, so that what the server gives back makes no room. Only a group without a limit of its own lets
-    /// it. If the other member leaves, the server has its own limit again.
+    /// Fills the server's budget: another member of a group holds all that the server doesn't. What the server gives
+    /// back when a drive ends, `set_embedding_charge(usize::MAX)` takes for the other one, too.
     pub(crate) fn fill_for_good(&mut self) -> ntcp::Endpoint {
-        let config = ntcp::EndpointConfig::default();
-        let both = self.server.config.tcp.buffer_memory().high + config.buffer_memory().high;
-        let group = ntcp::SharedBufferMemory::new(2, None, 1).unwrap();
+        let memory = summed_memory(2, &self.server.config.tcp);
+        let group = ntcp::SharedBufferMemory::new(2, memory, 1).unwrap();
         self.server.endpoint.share_buffer_memory(&group, 0).unwrap();
-        let mut other = ntcp::Endpoint::new(config, [6; 32], 0, |_| true).unwrap();
+        let mut other = ntcp::Endpoint::new(Default::default(), [6; 32], 0, |_| true).unwrap();
         other.share_buffer_memory(&group, 1).unwrap();
-        other.set_embedding_charge(2 * both);
+        other.set_embedding_charge(usize::MAX);
         other
     }
     /// The same for a server alone, for which nobody else can hold the limit: charges what it has given back since

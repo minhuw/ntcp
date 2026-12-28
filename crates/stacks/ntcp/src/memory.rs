@@ -79,15 +79,12 @@ pub struct SharedBufferMemory {
 }
 
 struct Group {
-    /// What the owners hold. In a group with a limit of its own this is the sum of their shares, and
-    /// never above that limit.
+    /// The sum of the owners' shares and of the packets between them, never above the limit. A sole owner
+    /// has no share. For it this is what it holds, but for less than a batch.
     allocated: AtomicUsize,
     /// How much of the shares is set aside as reserves.
     reserved: AtomicUsize,
-    low: AtomicUsize,
-    pressure: AtomicUsize,
-    high: AtomicUsize,
-    summed: bool,
+    limits: BufferMemory,
     batch: usize,
     sockets: AtomicUsize,
     pressure_since: AtomicU64,
@@ -105,15 +102,10 @@ struct Owner {
 impl SharedBufferMemory {
     pub const DEFAULT_BATCH: usize = 1 << 20;
 
-    pub fn new(
-        owners: usize,
-        memory: Option<BufferMemory>,
-        batch: usize,
-    ) -> Result<Self, crate::Error> {
-        if owners == 0
-            || batch == 0
-            || memory.is_some_and(|m| m.low >= m.pressure || m.pressure > m.high)
-        {
+    /// A group for up to `owners`, which never hold more than `limits.high` together. An owner takes up to `batch`
+    /// more than it needs in advance, or with 0 nothing.
+    pub fn new(owners: usize, limits: BufferMemory, batch: usize) -> Result<Self, crate::Error> {
+        if owners == 0 || limits.low >= limits.pressure || limits.pressure > limits.high {
             return Err(crate::Error::InvalidArgument);
         }
         let mut list = Vec::new();
@@ -122,17 +114,13 @@ impl SharedBufferMemory {
             taken: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
         });
-        let m = memory.unwrap_or(BufferMemory { low: 0, pressure: 0, high: 0 });
         // All owners together leave less than an eighth of the limit unused in their shares.
-        let batch = if owners > 1 && memory.is_some() { batch.min(m.high / 8 / owners) } else { batch };
+        let batch = if owners > 1 { batch.min(limits.high / 8 / owners) } else { batch };
         Ok(Self {
             group: Arc::new(Group {
                 allocated: AtomicUsize::new(0),
                 reserved: AtomicUsize::new(0),
-                low: AtomicUsize::new(m.low),
-                pressure: AtomicUsize::new(m.pressure),
-                high: AtomicUsize::new(m.high),
-                summed: m.high == 0,
+                limits,
                 batch,
                 sockets: AtomicUsize::new(0),
                 pressure_since: AtomicU64::new(0),
@@ -149,7 +137,7 @@ impl SharedBufferMemory {
     }
 
     pub fn buffer_memory(&self) -> BufferMemory {
-        self.group.memory()
+        self.group.limits
     }
 
     pub fn memory_pressure(&self) -> bool {
@@ -166,14 +154,13 @@ impl SharedBufferMemory {
 
     /// Takes room for a packet of `bytes` that one owner hands to another. On its way it counts, but lies in no
     /// share. Whoever receives it goes on with [`crate::Endpoint::take_over_packet`]; if nobody does, its room goes
-    /// back with [`Self::return_packet`]. Gives what was taken, or `None` if there is less room. Only a
-    /// group of several with a limit of its own counts them.
+    /// back with [`Self::return_packet`]. Gives what was taken, or `None` if there is less room. A sole owner
+    /// has nobody to hand packets to.
     pub fn take_packet(&self, bytes: usize) -> Option<usize> {
-        if self.group.summed || self.group.owners.len() == 1 {
+        if self.group.owners.len() == 1 {
             return Some(0);
         }
-        let high = self.group.high.load(Ordering::Relaxed);
-        let taken = self.group.claim(high, |free| if bytes <= free { bytes } else { 0 });
+        let taken = self.group.claim(|free| if bytes <= free { bytes } else { 0 });
         (taken == bytes).then_some(taken)
     }
 
@@ -187,21 +174,14 @@ impl SharedBufferMemory {
 }
 
 impl Group {
-    fn memory(&self) -> BufferMemory {
-        BufferMemory {
-            low: self.low.load(Ordering::Relaxed),
-            pressure: self.pressure.load(Ordering::Relaxed),
-            high: self.high.load(Ordering::Relaxed),
-        }
-    }
-
     fn returned(&self) {
         self.returns.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Counts as much more as `amount` takes of what is free below `high`, in one step, so that two owners
-    /// can't take the same room. Whoever gets room comes after those who freed the memory before they gave it back.
-    fn claim(&self, high: usize, amount: impl Fn(usize) -> usize) -> usize {
+    /// Counts as much more as `amount` takes of what is free, in one step, so that two owners can't take the same
+    /// room. Whoever gets room comes after those who freed the memory before they gave it back.
+    fn claim(&self, amount: impl Fn(usize) -> usize) -> usize {
+        let high = self.limits.high;
         let before = self.allocated.try_update(Ordering::Acquire, Ordering::Relaxed, |count| {
             Some(amount(high - count)).filter(|&got| got != 0).map(|got| count + got)
         });
@@ -237,7 +217,6 @@ struct Share {
     owner: u32,
     /// Whether the group was short of memory when this owner last looked.
     short: bool,
-    changing_limits: bool,
     /// What the owner has taken from the group's count, if it owns its share. Else what it holds
     /// beyond what it has published there.
     reserve: isize,
@@ -260,12 +239,8 @@ pub(crate) struct Budget {
     sockets: u32,
     socket_reserve: u32,
     /// Room this owner sets aside until it charges the unread data at the end of the burst.
-    /// In a group without a limit of its own other owners can still take that room. The promises can
-    /// therefore overshoot its limit by at most one burst per owner.
     promised: u32,
-    /// One of several owners in a group without a limit of its own: they count together, but nobody asks.
-    shared_counts: bool,
-    /// One of several owners in a group with a limit. What it holds, has promised and sets aside lies in
+    /// One of several owners in a group. What it holds, has promised and sets aside lies in
     /// its share, and to that it keeps as an owner without a group does to its limit.
     owns_share: bool,
     /// Memory of this owner was freed and hasn't gone back to the group. Room that was only taken and
@@ -292,7 +267,6 @@ impl Budget {
             sockets: 0,
             socket_reserve: 0,
             promised: 0,
-            shared_counts: false,
             owns_share: false,
             freed: false,
             pressure_since: 0,
@@ -318,15 +292,11 @@ impl Budget {
 
     #[inline]
     pub(crate) fn reserved(&self) -> usize {
-        if self.shared_counts { 0 } else { self.reserved }
+        self.reserved
     }
 
     #[inline]
     pub(crate) fn open_reserve_delta(&self) -> usize {
-        if self.shared_counts { 0 } else { self.next_reserve() }
-    }
-
-    fn next_reserve(&self) -> usize {
         if self.reserved == 0 { self.reserve_for(1) } else { self.socket_reserve as usize }
     }
 
@@ -340,25 +310,14 @@ impl Budget {
         self.freed = true;
     }
 
-    /// What is set aside, also while a group doesn't count it.
-    pub(crate) fn own_reserve(&self) -> usize {
-        self.reserved
-    }
-
     pub(crate) fn in_group(&self) -> bool {
         self.share.is_some()
-    }
-
-    #[inline]
-    pub(crate) fn is_shared_counts(&self) -> bool {
-        self.shared_counts
     }
 
     pub(crate) fn share(
         &mut self,
         shared: &SharedBufferMemory,
         owner: usize,
-        own: BufferMemory,
         now: Instant,
     ) -> Result<(), crate::Error> {
         let group = &shared.group;
@@ -367,25 +326,13 @@ impl Budget {
         {
             return Err(crate::Error::InvalidArgument);
         }
-        let limits = if group.summed {
-            group.low.fetch_add(own.low, Ordering::Relaxed);
-            group.pressure.fetch_add(own.pressure, Ordering::Relaxed);
-            group.high.fetch_add(own.high, Ordering::Relaxed);
-            own
-        } else {
-            group.memory()
-        };
-        let several = group.owners.len() > 1;
-        let owns_share = several && !group.summed;
+        let owns_share = group.owners.len() > 1;
         let held = if owns_share { self.allocated() + self.reserved } else { self.charged };
-        if group.summed {
-            group.allocated.fetch_add(held, Ordering::Relaxed);
-        } else if group.claim(limits.high, |free| if held <= free { held } else { 0 }) != held {
+        if group.claim(|free| if held <= free { held } else { 0 }) != held {
             group.owners[owner].taken.store(false, Ordering::Release);
             return Err(crate::Error::NoMemory);
         }
         group.sockets.fetch_add(self.sockets as usize, Ordering::Relaxed);
-        self.shared_counts = several && group.summed;
         self.owns_share = owns_share;
         self.share = Some(Share {
             group: group.clone(),
@@ -393,20 +340,19 @@ impl Budget {
             short: false,
             reserve: if owns_share { held as isize } else { 0 },
             slack: 0,
-            limits,
-            changing_limits: group.summed && several,
+            limits: group.limits,
             seen: group.returns.load(Ordering::SeqCst),
             returned: false,
             waiting: false,
         });
         self.count_reserve(0);
         self.look();
-        self.pressure_since = if several {
+        self.pressure_since = if owns_share {
             0
         } else {
             group.pressure_since.load(Ordering::Relaxed)
         };
-        let memory = self.ordinary_memory(own);
+        let memory = self.ordinary_memory(group.limits);
         self.raise(0, now, memory);
         Ok(())
     }
@@ -417,11 +363,6 @@ impl Budget {
 
     pub(crate) fn share_bytes(&self) -> usize {
         self.share.as_ref().filter(|_| self.owns_share).map_or(0, |s| s.reserve as usize)
-    }
-
-    /// Several owners count together, whichever way.
-    fn among_several(&self) -> bool {
-        self.shared_counts || self.owns_share
     }
 
     /// How far the group's count is from its limit and its thresholds, for [`Self::ordinary_memory`]. Once per
@@ -449,7 +390,7 @@ impl Budget {
         let pressure = self.under_pressure();
         let s = self.share.as_mut().unwrap();
         let batch = missing.max(if pressure { 0 } else { s.group.batch });
-        let got = s.group.claim(s.limits.high, |free| {
+        let got = s.group.claim(|free| {
             if batch <= free { batch } else if missing <= free { missing } else if rest { free } else { 0 }
         });
         s.reserve += got as isize;
@@ -521,7 +462,6 @@ impl Budget {
 
     pub(crate) fn memory(&self, own: BufferMemory) -> BufferMemory {
         match &self.share {
-            Some(s) if s.changing_limits => s.group.memory(),
             Some(s) => s.limits,
             None => own,
         }
@@ -530,9 +470,6 @@ impl Budget {
     #[inline]
     pub(crate) fn ordinary_memory(&self, own: BufferMemory) -> BufferMemory {
         let m = self.memory(own);
-        if self.shared_counts {
-            return m;
-        }
         let high = m.high.saturating_sub(self.reserved);
         if let Some(s) = &self.share && self.owns_share {
             // The thresholds are the group's. An owner that has used up its share isn't at them for that.
@@ -548,7 +485,6 @@ impl Budget {
 
     pub(crate) fn high(&self, own: usize) -> usize {
         match &self.share {
-            Some(s) if s.changing_limits => s.group.high.load(Ordering::Relaxed),
             Some(s) => s.limits.high,
             None => own,
         }
@@ -569,9 +505,6 @@ impl Budget {
     pub(crate) fn charged_plus(&self, promise: usize) -> usize {
         let counted = match &self.share {
             Some(s) if self.owns_share => s.limits.high - s.reserve as usize + self.charged,
-            Some(s) if self.shared_counts => {
-                s.group.allocated.load(Ordering::Relaxed).saturating_add_signed(s.reserve)
-            }
             _ => self.charged,
         };
         counted.saturating_add(promise)
@@ -579,9 +512,6 @@ impl Budget {
 
     #[inline]
     pub(crate) fn local_low_room(&self, own: impl FnOnce() -> BufferMemory) -> usize {
-        if self.shared_counts {
-            return 0;
-        }
         let m = self.share.as_ref().map_or_else(own, |s| s.limits);
         if self.owns_share {
             let m = self.ordinary_memory(m);
@@ -593,14 +523,12 @@ impl Budget {
     }
 
     /// Takes `bytes` from the limit before they are allocated, if they fit below `high`. Only this,
-    /// [`Self::take_low`] and [`Self::promise`] raise the count of an owner without a group or with a share
-    /// in one: [`Self::settle`] can only give back. In a group without a limit of its own the count isn't
-    /// raised here. Its members look at it beforehand and add to it afterwards.
+    /// [`Self::take_low`] and [`Self::promise`] raise the count: [`Self::settle`] can only give back.
     #[inline]
     pub(crate) fn take(&mut self, bytes: usize, high: usize) -> bool {
         self.reach(self.allocated().saturating_add(bytes), high, false);
         let fits = bytes <= high.saturating_sub(self.allocated());
-        if fits && !self.shared_counts {
+        if fits {
             self.charged += bytes;
         }
         fits
@@ -625,10 +553,8 @@ impl Budget {
         now: Instant,
         memory: impl FnOnce(&Self) -> BufferMemory,
     ) -> bool {
-        if !self.shared_counts {
-            debug_assert!(new <= old + taken, "{old} to {new} with {taken} taken");
-            self.charged -= taken;
-        }
+        debug_assert!(new <= old + taken, "{old} to {new} with {taken} taken");
+        self.charged -= taken;
         if new == old {
             return false;
         }
@@ -659,9 +585,7 @@ impl Budget {
     pub(crate) fn take_promised(&mut self, bytes: usize) -> usize {
         let taken = bytes.min(self.promised as usize);
         self.promised -= taken as u32;
-        if !self.shared_counts {
-            self.charged += taken;
-        }
+        self.charged += taken;
         taken
     }
 
@@ -677,7 +601,7 @@ impl Budget {
     }
 
     pub(crate) fn sockets(&self) -> usize {
-        if self.among_several() {
+        if self.owns_share {
             self.share.as_ref().unwrap().group.sockets.load(Ordering::Relaxed)
         } else {
             self.sockets as usize
@@ -691,7 +615,7 @@ impl Budget {
     pub(crate) fn open_socket(&mut self) {
         self.sockets += 1;
         let before = self.reserved;
-        self.reserved += self.next_reserve();
+        self.reserved += self.open_reserve_delta();
         self.count_reserve(before);
         debug_assert!(!self.owns_share || self.allocated() <= self.ordinary_high(0), "a reserve outside the share");
         if let Some(s) = &self.share {
@@ -708,7 +632,7 @@ impl Budget {
     }
 
     pub(crate) fn under_pressure(&self) -> bool {
-        if self.among_several() {
+        if self.owns_share {
             self.share.as_ref().unwrap().group.pressure_since.load(Ordering::Relaxed) != 0
         } else {
             self.pressure_since != 0
@@ -727,7 +651,7 @@ impl Budget {
         let allocated = self.allocated();
         if allocated > memory.pressure {
             self.enter(now);
-        } else if (self.shared_counts || self.pressure_since != 0) && allocated <= memory.low {
+        } else if self.pressure_since != 0 && allocated <= memory.low {
             self.leave(now);
         }
     }
@@ -751,18 +675,11 @@ impl Budget {
                 s.returned = true;
             }
         }
-        if !self.shared_counts && self.pressure_since == 0 {
+        if self.pressure_since == 0 {
             return;
         }
         let low = match &self.share {
-            Some(s) if s.changing_limits => s.group.low.load(Ordering::Relaxed),
-            Some(s) => {
-                if self.shared_counts {
-                    s.limits.low
-                } else {
-                    s.limits.low.min(s.limits.high.saturating_sub(self.reserved))
-                }
-            }
+            Some(s) => s.limits.low.min(s.limits.high.saturating_sub(self.reserved)),
             None => own_low,
         };
         if self.allocated() <= low {
@@ -778,7 +695,7 @@ impl Budget {
     }
 
     fn enter(&mut self, now: Instant) {
-        let several = self.among_several();
+        let several = self.owns_share;
         if let Some(s) = &mut self.share {
             s.short = true;
             if !several {
@@ -795,7 +712,7 @@ impl Budget {
     }
 
     fn leave(&mut self, now: Instant) {
-        let several = self.among_several();
+        let several = self.owns_share;
         if let Some(s) = &mut self.share {
             s.short = false;
             if !several && core::mem::take(&mut self.pressure_since) == 0 {
@@ -857,7 +774,7 @@ impl Budget {
 
     pub(crate) fn has_group_waiters(&self) -> bool {
         self.share.as_ref().is_some_and(|s| {
-            if self.among_several() {
+            if self.owns_share {
                 s.group.owners.iter().any(|o| o.waiting.load(Ordering::Relaxed))
             } else {
                 s.waiting
@@ -878,17 +795,12 @@ impl Budget {
         };
         group.allocated.fetch_sub(published, Ordering::Release);
         group.sockets.fetch_sub(self.sockets as usize, Ordering::Relaxed);
-        (self.shared_counts, self.owns_share, self.freed) = (false, false, false);
+        (self.owns_share, self.freed) = (false, false);
         self.pressure_since = 0;
-        if group.summed {
-            group.low.fetch_sub(s.limits.low, Ordering::Relaxed);
-            group.pressure.fetch_sub(s.limits.pressure, Ordering::Relaxed);
-            group.high.fetch_sub(s.limits.high, Ordering::Relaxed);
-        }
         let owner = &group.owners[s.owner as usize];
         owner.waiting.store(false, Ordering::SeqCst);
         let set_aside = group.reserved.load(Ordering::Relaxed);
-        if group.allocated.load(Ordering::Relaxed).saturating_sub(set_aside) <= group.low.load(Ordering::Relaxed) {
+        if group.allocated.load(Ordering::Relaxed).saturating_sub(set_aside) <= group.limits.low {
             group.leave(now);
         }
         group.returned();
@@ -904,8 +816,6 @@ mod tests {
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
 
-    const ZERO_MEM: BufferMemory = BufferMemory { low: 0, pressure: 0, high: 0 };
-
     #[test]
     fn share_and_budget_sizes_and_sole_owner_fast_path() {
         assert_eq!(core::mem::size_of::<Share>(), core::mem::size_of::<Option<Share>>());
@@ -913,15 +823,14 @@ mod tests {
         assert!(core::mem::size_of::<Budget>() <= 16 * core::mem::size_of::<usize>());
 
         let own = BufferMemory { low: 300, pressure: 500, high: 900 };
-        for fixed in [Some(BufferMemory { low: 200, pressure: 400, high: 600 }), None] {
-            let exp = fixed.unwrap_or(own);
-            let shared = SharedBufferMemory::new(1, fixed, 64).unwrap();
+        for exp in [BufferMemory { low: 200, pressure: 400, high: 600 }, own] {
+            let shared = SharedBufferMemory::new(1, exp, 64).unwrap();
             let mut b = Budget::new();
             b.open_socket();
             b.raise(150, 1, own);
             assert_eq!((b.allocated(), b.sockets()), (150, 1));
-            b.share(&shared, 0, own, 2).unwrap();
-            assert!(!b.shared_counts && !b.share.as_ref().unwrap().changing_limits);
+            b.share(&shared, 0, 2).unwrap();
+            assert!(!b.owns_share);
             assert_eq!((b.memory(own), b.high(own.high), b.allocated()), (exp, exp.high, b.charged()));
             b.open_socket();
             b.raise(400, 10, exp);
@@ -931,7 +840,7 @@ mod tests {
             b.reduce(1, 30, 0);
             assert_eq!((b.allocated(), b.under_pressure()), (exp.low, false));
             b.close_socket();
-            assert!(b.leave_group(40) && !b.shared_counts);
+            assert!(b.leave_group(40));
             assert_eq!((shared.buffer_bytes(), shared.connections()), (0, 0));
             b.raise(400, 50, own);
             assert!(b.under_pressure());
@@ -942,9 +851,9 @@ mod tests {
 
     #[test]
     fn two_thread_owner_handoff_and_shared_group_quiescence() {
-        for summed in [false, true] {
-            let fixed = (!summed).then_some(BufferMemory { low: 400, pressure: 800, high: 1600 });
-            let shared = SharedBufferMemory::new(2, fixed, 128).unwrap();
+        {
+            let limits = BufferMemory { low: 400, pressure: 800, high: 1600 };
+            let shared = SharedBufferMemory::new(2, limits, 128).unwrap();
             let barrier = Arc::new(Barrier::new(2));
             let state = Arc::new(Mutex::new([(0usize, 0isize, 0usize); 2]));
             thread::scope(|scope| {
@@ -955,8 +864,8 @@ mod tests {
                         let mut b = Budget::new();
                         b.open_socket();
                         b.raise(50 + tid * 20, 1, own);
-                        b.share(&shared, tid, own, 2).unwrap();
-                        assert!(b.shared_counts == summed && b.owns_share != summed && b.share.as_ref().unwrap().changing_limits == summed);
+                        b.share(&shared, tid, 2).unwrap();
+                        assert!(b.owns_share);
                         // A full group takes nobody in.
                         barrier.wait();
                         let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (tid as u64 + 1);
@@ -965,7 +874,6 @@ mod tests {
                             for step in 0..64u64 {
                                 let now = round * 100 + step + 10;
                                 match next() % 4 {
-                                    0 if summed => { let m = b.memory(own); b.raise((next() % 200) as usize + 1, now, m); }
                                     0 => {
                                         let bytes = (next() % 200) as usize + 1;
                                         if b.take(bytes, 1600) { b.settle(bytes, (0, bytes), now, |b| b.ordinary_memory(own)); }
@@ -982,27 +890,22 @@ mod tests {
                             barrier.wait();
                             if tid == 0 {
                                 let st = *state.lock().unwrap();
-                                let held = |(c, r, _): (usize, isize, usize)| if summed { c.checked_add_signed(-r).unwrap() } else { r as usize };
-                                assert_eq!(st.iter().map(|&s| held(s)).sum::<usize>(), shared.buffer_bytes());
+                                assert_eq!(st.iter().map(|&(_, r, _)| r as usize).sum::<usize>(), shared.buffer_bytes());
                                 assert_eq!(st.iter().map(|&(_, _, s)| s).sum::<usize>(), shared.connections());
-                                let exp = fixed.unwrap_or(BufferMemory { low: 500, pressure: 900, high: 1800 });
-                                assert_eq!(shared.buffer_memory(), exp);
+                                assert_eq!(shared.buffer_memory(), limits);
                             }
                             barrier.wait();
                         }
-                        assert!(b.leave_group(10_000) && !b.shared_counts);
+                        assert!(b.leave_group(10_000));
                     });
                 }
             });
             assert_eq!((shared.buffer_bytes(), shared.connections()), (0, 0));
-            if summed {
-                assert_eq!(shared.buffer_memory(), ZERO_MEM);
-            }
         }
 
-        for summed in [false, true] {
-            let fixed = (!summed).then_some(BufferMemory { low: 256, pressure: 512, high: 1024 });
-            let shared = SharedBufferMemory::new(1, fixed, 64).unwrap();
+        {
+            let limits = BufferMemory { low: 256, pressure: 512, high: 1024 };
+            let shared = SharedBufferMemory::new(1, limits, 64).unwrap();
             thread::scope(|scope| {
                 for tid in 0..2usize {
                     let shared = shared.clone();
@@ -1014,12 +917,11 @@ mod tests {
                             b.open_socket();
                             let initial = 30 + tid * 17;
                             b.raise(initial, now, own);
-                            while b.share(&shared, 0, own, now).is_err() {
+                            while b.share(&shared, 0, now).is_err() {
                                 thread::yield_now();
                             }
-                            assert!(!b.shared_counts);
                             assert_eq!((b.allocated(), shared.buffer_bytes(), b.sockets(), shared.connections()), (b.charged(), initial, 1, 1));
-                            assert_eq!(b.memory(own), fixed.unwrap_or(own));
+                            assert_eq!(b.memory(own), limits);
                             let mem = b.memory(own);
                             b.raise(450, now + 1, mem);
                             assert_eq!(b.allocated(), b.charged());
@@ -1033,16 +935,13 @@ mod tests {
                 }
             });
             assert_eq!((shared.buffer_bytes(), shared.connections()), (0, 0));
-            if summed {
-                assert_eq!(shared.buffer_memory(), ZERO_MEM);
-            }
         }
     }
 
     fn owner_of(group: &SharedBufferMemory, owner: usize, socket_reserve: usize) -> Budget {
         let mut b = Budget::new();
         b.set_socket_reserve(socket_reserve);
-        b.share(group, owner, group.buffer_memory(), 1).unwrap();
+        b.share(group, owner, 1).unwrap();
         b
     }
 
@@ -1053,7 +952,7 @@ mod tests {
         // As many threads as members, more than two CPUs have.
         for (owners, steps) in [(2, 60_000), (8, 30_000)] {
             let m = BufferMemory::resolve(HIGH, None, None);
-            let group = SharedBufferMemory::new(owners, Some(m), SharedBufferMemory::DEFAULT_BATCH).unwrap();
+            let group = SharedBufferMemory::new(owners, m, SharedBufferMemory::DEFAULT_BATCH).unwrap();
             // What all of them hold, have promised and set aside, counted apart from the budgets: up once it is
             // granted, down before it can go back.
             let (held, refused, start) = (AtomicUsize::new(0), AtomicUsize::new(0), Barrier::new(owners));
@@ -1134,7 +1033,7 @@ mod tests {
     fn one_owner_can_use_more_than_seven_eighths_while_the_others_sleep() {
         const HIGH: usize = 8 << 20;
         let m = BufferMemory { low: HIGH / 2, pressure: HIGH, high: HIGH };
-        let group = SharedBufferMemory::new(8, Some(m), SharedBufferMemory::DEFAULT_BATCH).unwrap();
+        let group = SharedBufferMemory::new(8, m, SharedBufferMemory::DEFAULT_BATCH).unwrap();
         let mut owners: Vec<_> = (0..8).map(|owner| owner_of(&group, owner, 0)).collect();
         for b in &mut owners {
             assert!(b.take(1, HIGH));
@@ -1148,7 +1047,7 @@ mod tests {
     fn two_owners_that_want_the_last_room_get_it_once() {
         const ROUNDS: usize = 50_000;
         let m = BufferMemory { low: 1, pressure: 1_000, high: 1_000 };
-        let group = SharedBufferMemory::new(2, Some(m), 1).unwrap();
+        let group = SharedBufferMemory::new(2, m, 1).unwrap();
         let (turn, got) = (AtomicUsize::new(0), AtomicUsize::new(0));
         // Both leave this at nearly the same instant, which a barrier's wake-ups don't.
         let meet = |until: usize| {
@@ -1184,7 +1083,7 @@ mod tests {
     #[test]
     fn two_bursts_find_room_for_one() {
         let m = BufferMemory { low: 1, pressure: 1_000, high: 1_000 };
-        let group = SharedBufferMemory::new(2, Some(m), 1).unwrap();
+        let group = SharedBufferMemory::new(2, m, 1).unwrap();
         let (mut a, mut b) = (owner_of(&group, 0, 0), owner_of(&group, 1, 0));
         assert!(a.promise(600, 1_000) && !b.promise(600, 1_000) && b.promise(400, 1_000));
         // All of both bursts comes, and is within what they were promised.

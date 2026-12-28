@@ -2,6 +2,7 @@
 // `FastPathState::unsent_tx_conns`, where nobody looks at them, until something lets them send.
 use super::*;
 use crate::test_support::{
+    summed_memory,
     AS_A_CHUNK_GOES, BUDGET, CLIENT_MAC, FastPathHarness, NO_DEVICE, Queue, SERVER_MAC, Stepped, TestChunkPool, TestIo, TestIoStats, default_bulk_tso_caps,
     drain_all_events, make_pattern, read_all_len, refuse, tight_buffer_memory, us_to_ticks,
 };
@@ -1072,10 +1073,10 @@ fn blocked_handoff_leaves_no_room(alone: bool, port: u16) {
     send(&mut h, s, &data[..100_000]);
     // The stack takes over what is in flight and a part of the rest, and all of that is acknowledged.
     let charged = h.server.endpoint.buffer_bytes();
-    h.server.endpoint.set_embedding_charge(MEMORY - charged - if alone { 40_000 } else { 80_000 });
+    h.server.endpoint.set_embedding_charge(MEMORY - charged - 40_000);
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
-    // A server alone has room again for what its peer acknowledges. That's too little here for what is left to hand over.
-    let (other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
+    // What its peer acknowledges makes room for the server again. That's too little here for what is left to hand over.
+    let (mut other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
     let mut got = Vec::new();
     // Withhold TX on the last ACK too: the connection can return and send even under pressure.
     while h.server.transport_info(s).unwrap().send_used != unsent(&h, s) {
@@ -1083,15 +1084,14 @@ fn blocked_handoff_leaves_no_room(alone: bool, port: u16) {
         h.client.drive_step(now, BUDGET);
         let transmit = if h.server.transport_info(s).unwrap().notsent_bytes == unsent(&h, s) { 0 } else { BUDGET.transmit };
         if alone { h.fill_again(&mut filled); }
-        let receive = if alone { 1 } else { BUDGET.receive };
-        refuse::during(|size| size == 1_448, || h.server.drive_step(now, WorkBudget { transmit, receive, ..BUDGET }));
+        refuse::during(|size| size == 1_448, || h.server.drive_step(now, WorkBudget { transmit, receive: 1, ..BUDGET }));
+        if let Some(other) = &mut other { other.set_embedding_charge(usize::MAX); }
         got.extend(h.read_client_str());
         assert!(h.now < us_to_ticks(&h.server, 10_000_000), "stands still at {}", got.len());
     }
     drop(other);
     h.server.endpoint.set_embedding_charge(0);
-    let charged = h.server.endpoint.buffer_bytes();
-    h.server.endpoint.set_embedding_charge(MEMORY - charged);
+    h.server.endpoint.set_embedding_charge(usize::MAX);
     assert!(fast_ok(&h, s) && h.server.is_fast_path_handoff_pending(slot) && unsent(&h, s) != 0,
         "alone {alone}: fast {}, waits {}, {} unsent, {} arrived", fast_ok(&h, s), h.server.is_fast_path_handoff_pending(slot), unsent(&h, s), got.len());
 
@@ -2020,7 +2020,7 @@ fn a_device_error_ends_the_drive_that_sends_for_a_parked_connection() {
     let ways = ["timer", "ACK", "ACK out of place", "ACK from another member", "ACKs from another member, and memory", "ACK, and it fails again"];
     for (i, way) in ways.into_iter().enumerate() {
         let (another, memory) = (way.contains("another member"), way.contains("memory"));
-        let limits = SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64) };
+        let limits = SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64, summed_memory(2, &ntcp::EndpointConfig { max_buffer_bytes: FULL, ..Default::default() })) };
         let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
         let mut h = FastPathHarness::builder().connect(false).port(8_040 + i as u16).server_flows(another.then(|| flows.clone())).build_with(
             |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
@@ -2034,9 +2034,12 @@ fn a_device_error_ends_the_drive_that_sends_for_a_parked_connection() {
             let config = NetworkConfig { local_address: [10, 99, 0, 3].into(), ..h.server.config.clone() };
             let mut other = Network::with_shared_flows(config, io, [5; 32], 0, None, &flows, 1).unwrap();
             other.endpoint.set_embedding_charge(2 * FULL);
-            h.server_stats.as_it_fails.set(Some(Box::new(move || other.endpoint.set_embedding_charge(0))));
+            h.server_stats.as_it_fails.set(Some(Box::new(move || {
+                other.endpoint.set_embedding_charge(0);
+                other.endpoint.take_memory_returned();
+            })));
         } else {
-            h.server.endpoint.set_embedding_charge(FULL);
+            h.server.endpoint.set_embedding_charge(usize::MAX);
         }
         if way.contains("again") {
             let stats = h.server_stats.clone();
@@ -2298,6 +2301,8 @@ fn a_sender_without_memory_takes_no_write() {
             let case = format!("way {i}, shut {shut}, memory {memory}, alone {alone}");
             // Without aggregates, so that the last segments lie in the ring, as what a short write sends.
             let (mut h, _) = senders_without_memory(1, &data, 9_050 + (6 * i + j) as u16, false, |_| {});
+            // Something else lies in the same chunk and stays, so that what is acknowledged frees nothing.
+            let stays = (!alone).then(|| h.server.endpoint.tx_store_mut().append_to_tail_and_dup(b"x").0);
             let (mut other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
             let (c, s, slot) = (h.c, h.s, core_slot(&h, h.s));
             assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
@@ -2306,6 +2311,7 @@ fn a_sender_without_memory_takes_no_write() {
             for _ in 0..100 {
                 if alone && tries == [0; 2] || alone && !memory { h.fill_again(&mut filled); }
                 step_padded(&mut h);
+                if let Some(other) = &mut other { other.set_embedding_charge(usize::MAX); }
                 got.extend(read_all_len(&mut h.client, c));
                 if !h.server.endpoint.fast_path_stays_with_unsent(slot) { continue; }
                 tries[usize::from(unsent(&h, s) == 0)] += 1;
@@ -2328,6 +2334,7 @@ fn a_sender_without_memory_takes_no_write() {
             assert!(tries[0] != 0 && (memory || alone || tries[1] != 0) && got == data, "{case}: tries {tries:?}, {} arrived", got.len());
             let state = h.client.transport_info(c).unwrap().state;
             assert_eq!(state, if shut { ntcp::State::CloseWait } else { ntcp::State::Established }, "{case}");
+            if let Some(stays) = stays { h.server.endpoint.tx_store_mut().arena_mut().release_drop(stays); }
         }
     }
 }
@@ -2472,7 +2479,7 @@ fn a_refused_hand_over_leaves_the_others_their_room() {
 /// The members of a group share one budget, so memory that another one gives back is a reason as well.
 #[test]
 fn a_refused_hand_over_goes_through_once_another_member_gives_memory_back() {
-    let limits = SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64) };
+    let limits = SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64, summed_memory(2, &ntcp::EndpointConfig { max_buffer_bytes: FULL, ..Default::default() })) };
     let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
     let mut h = FastPathHarness::builder().connect(false).port(8_068).server_flows(Some(flows.clone())).build_with(
         |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
@@ -2694,7 +2701,7 @@ fn refused_hand_over_copies_nothing(alone: bool, port: u16) {
     let (mut h, pairs, _) = pairs_with_chunks(1, port, 4_096, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = FULL);
     let (c, s) = pairs[0];
     send(&mut h, s, &data);
-    let (_other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
+    let (mut other, mut filled) = ((!alone).then(|| h.fill_for_good()), 0);
     if alone { h.fill_again(&mut filled); }
     assert!(matches!(h.server.endpoint.set_nagle(h.server_core(), false), Err(EndpointError::FastPathPending)));
     let slot = core_slot(&h, s);
@@ -2707,7 +2714,10 @@ fn refused_hand_over_copies_nothing(alone: bool, port: u16) {
         read_all_len(&mut h.client, c);
         if alone { h.fill_again(&mut filled); }
         h.server.drive_step(now, BUDGET);
+        if let Some(other) = &mut other { other.set_embedding_charge(usize::MAX); }
+        // What the last ACKs free is room for the little that is left.
         let left = in_flight(&h);
+        if !alone && left <= 2 * 4_096 { break; }
         acks += usize::from(left != 0 && left < flight);
         flight = left;
         // Where they would be copied to.

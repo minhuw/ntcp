@@ -9,7 +9,7 @@ use ntcp_io::{
 };
 use ntcp_io_af_xdp::{Port, PortConfig, QueueHandle, Rss, RssFields, RssFunction, Rule, XdpMode};
 use ntcp_native::{
-    CallerTimebase, ConnId, DEFAULT_FLOW_KEY, Error as NetError, EthernetNextHop, Event,
+    BufferMemory, CallerTimebase, ConnId, DEFAULT_FLOW_KEY, Error as NetError, EthernetNextHop, Event,
     FlowOwnership, Link, Network, NetworkConfig, ReadOutcome, SharedFlowLimits, SharedFlows,
     SharedNeighborLimits, SharedNeighbors, WorkBudget, WriteOptions,
 };
@@ -347,7 +347,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         Some(choice) => {
             let ip = args.ips[0];
             addresses.push(port.add_ipv4(ip)?);
-            let limits = SharedFlowLimits { members: threads, inbox_packets: ring_size, packet_bytes: max_ip_packet, redirected_flows: 0, ..Default::default() };
+            // 256 MiB for each thread.
+            let buffer_memory = BufferMemory { low: threads << 27, pressure: threads * (170 << 20), high: threads << 28 };
+            let limits = SharedFlowLimits::new(threads, ring_size, max_ip_packet, 0, buffer_memory);
             let (mirrored, unmirrored) = match (choice != Steering::Software).then(|| mirror_rss(port.rss(), port.rss_tcp4_fields(), &args.queues)) {
                 Some(Ok(m)) => (Some(m), None),
                 Some(Err(why)) if choice == Steering::Rss => return Err(format!("--steering rss: {why}").into()),

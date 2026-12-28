@@ -43,7 +43,7 @@ fn neighbors_for(members: usize) -> SharedNeighbors {
 }
 fn round_robin(m: usize, len: usize) -> Vec<usize> { (0..len).map(|i| i % m).collect() }
 fn flow_limits(members: usize, inbox_packets: usize) -> SharedFlowLimits {
-    SharedFlowLimits { members, inbox_packets, packet_bytes: 1500, redirected_flows: MEMBER_CONNS, ..SharedFlowLimits::default() }
+    SharedFlowLimits::new(members, inbox_packets, 1500, MEMBER_CONNS, summed_memory(members, &Default::default()))
 }
 fn hash_ownership(m: usize, len: usize) -> FlowOwnership { FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: round_robin(m, len) } }
 fn hash_flows(n: usize, inbox: usize) -> SharedFlows { SharedFlows::new(hash_ownership(n, TABLE), flow_limits(n, inbox)).unwrap() }
@@ -857,16 +857,15 @@ fn ports_neighbors_budget_split_and_frame_pool_handoffs() {
     assert!(lan.network(0).stack_counters().rx_frames_held >= data.len().div_ceil(1460) && read_all(lan.network(1), srv_c.unwrap()) == data && (lan.network(0).stack_counters().rx_frames_held, lan.network(0).stack_counters().rx_frames_copied) == (0, 0));
 }
 
+/// What the two members hold, without what they set aside.
+fn charged_by(lan: &mut Lan) -> usize { (0..2).map(|k| lan.network(k).stack_counters().buffer_bytes).sum() }
 fn shared_memory_lan(extra: usize, memory: Option<ntcp::BufferMemory>) -> (Lan, SharedFlows, Vec<ConnId>) {
-    let (flows, table) = (SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { memory_batch_bytes: 1, buffer_memory: memory, ..flow_limits(2, 64) }).unwrap(), neighbors_for(2));
-    let members = (0..2).map(|k| Station::build(PacketLayer::Ethernet, |w| {
-        let mut c = eth_arp_config(ADDRESS, PORT_MAC, None);
-        c.tcp.max_connections = 24;
-        // A group without a limit of its own sets no reserves aside, so they'd be more room.
-        let reserves = ntcp::EndpointConfig::network_reserve() + c.tcp.connection_reserve(0);
-        c.tcp.max_buffer_bytes = c.buffer_budget(1, &w).unwrap() - reserves + extra;
-        Network::with_shared_flows(c, w, SECRET, 0, Some(&table), &flows, k)
-    }).unwrap()).collect();
+    let mut c = eth_arp_config(ADDRESS, PORT_MAC, None);
+    c.tcp.max_connections = 24;
+    c.tcp.max_buffer_bytes = at_rest(&c, 1) + extra;
+    let buffer_memory = memory.unwrap_or_else(|| summed_memory(2, &c.tcp));
+    let (flows, table) = (SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { memory_batch_bytes: 1, buffer_memory, ..flow_limits(2, 64) }).unwrap(), neighbors_for(2));
+    let members = (0..2).map(|k| Station::build(PacketLayer::Ethernet, |w| Network::with_shared_flows(c.clone(), w, SECRET, 0, Some(&table), &flows, k)).unwrap()).collect();
     let mut lan = Lan::new(members, Dispatch::Queue0, Some(flows.clone()));
     let listener = lan.peer.network.listen(7000, 4).unwrap();
     let ids: Vec<_> = (0..2).map(|k| lan.network(k).connect(SocketAddr::new(PEER.into(), 7000)).unwrap()).collect();
@@ -876,27 +875,30 @@ fn shared_memory_lan(extra: usize, memory: Option<ntcp::BufferMemory>) -> (Lan, 
 
 #[test]
 fn shared_buffer_memory_defaults_and_wakes() {
-    assert_eq!((flow_limits(2, 64).memory_batch_bytes, SharedFlowLimits::new(2, 64, 1500, MEMBER_CONNS)), (1 << 20, flow_limits(2, 64)));
-    assert!(SharedFlows::new(hash_ownership(2, 2), flow_limits(2, 64)).unwrap().buffer_memory().is_some() && SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { memory_batch_bytes: 0, ..flow_limits(2, 64) }).unwrap().buffer_memory().is_none());
-    for (low, pressure, high, valid) in [(1, 2, 3, true), (2, 2, 3, false), (1, 4, 3, false)] {
-        assert_eq!(SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { buffer_memory: Some(ntcp::BufferMemory { low, pressure, high }), ..flow_limits(2, 64) }).is_ok(), valid);
+    let limit = ntcp::BufferMemory { low: 1, pressure: 2, high: 3 };
+    assert_eq!(SharedFlowLimits::new(2, 64, 1500, 8, limit).memory_batch_bytes, 1 << 20);
+    // Also without anything in advance the limit holds.
+    let limits = SharedFlowLimits { memory_batch_bytes: 0, buffer_memory: limit, ..flow_limits(2, 64) };
+    assert_eq!(SharedFlows::new(hash_ownership(2, 2), limits).unwrap().buffer_memory().buffer_memory(), limit);
+    for (low, pressure, high, valid) in [(1, 2, 3, true), (2, 2, 3, false), (1, 4, 3, false), (0, 0, 0, false)] {
+        assert_eq!(SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { buffer_memory: ntcp::BufferMemory { low, pressure, high }, ..flow_limits(2, 64) }).is_ok(), valid);
     }
 
     let data = vec![5u8; 2896];
     let (charged, cost) = {
         let (mut lan, flows, ids) = shared_memory_lan(1 << 30, None);
-        let mem = flows.buffer_memory().unwrap();
-        let base = mem.buffer_bytes(); assert_eq!(mem.connections(), 2);
-        write_ok(lan.network(0), ids[0], &data); (base, mem.buffer_bytes() - base)
+        assert_eq!(flows.buffer_memory().connections(), 2);
+        let base = charged_by(&mut lan);
+        write_ok(lan.network(0), ids[0], &data); (base, charged_by(&mut lan) - base)
     };
     let pressure = charged + cost * 3 / 2;
-    // With a limit the group sets aside what each member's connection may need.
+    // The group sets aside what each member's connection may need.
     let tcp = eth_arp_config(ADDRESS, PORT_MAC, None).tcp;
     let reserves = 2 * (ntcp::EndpointConfig::network_reserve() + tcp.connection_reserve(0));
     let mem_cfg = Some(ntcp::BufferMemory { low: charged / 2, pressure, high: pressure + reserves });
 
     let (mut lan, flows, ids) = shared_memory_lan(1 << 30, mem_cfg);
-    let mem = flows.buffer_memory().unwrap().clone();
+    let mem = flows.buffer_memory().clone();
     assert_eq!(write_ok(lan.network(0), ids[0], &data), data.len());
     let taken = write_all(lan.network(1), ids[1], &data);
     assert!(taken < data.len() && mem.waiting(1));
@@ -910,7 +912,7 @@ fn shared_buffer_memory_defaults_and_wakes() {
         use common::wake_fd::WakeFd;
         let setup_wait = |extra, cfg| {
             let (mut lan, flows, ids) = shared_memory_lan(extra, cfg);
-            let (mem, wake) = (flows.buffer_memory().unwrap().clone(), WakeFd::new());
+            let (mem, wake) = (flows.buffer_memory().clone(), WakeFd::new());
             lan.network(1).set_neighbor_wake_fd(wake.clone_fd()).unwrap();
             assert_eq!(write_ok(lan.network(0), ids[0], &data), data.len());
             let taken = write_all(lan.network(1), ids[1], &data);
@@ -938,8 +940,9 @@ fn shared_buffer_memory_defaults_and_wakes() {
         lan.step();
         assert!(!mem.waiting(1) && write_ok(lan.network(1), ids[1], &data[taken..]) == data.len() - taken);
 
-        let build_refused = |memory| {
-            let (flows, table) = (SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { memory_batch_bytes: 1, buffer_memory: memory, ..flow_limits(2, 64) }).unwrap(), neighbors_for(2));
+        let build_refused = |memory: Option<_>| {
+            let buffer_memory = memory.unwrap_or_else(|| summed_memory(2, &Default::default()));
+            let (flows, table) = (SharedFlows::new(hash_ownership(2, 2), SharedFlowLimits { memory_batch_bytes: 1, buffer_memory, ..flow_limits(2, 64) }).unwrap(), neighbors_for(2));
             let members = (0..2).map(|k| {
                 let mut c = eth_arp_config(ADDRESS, PORT_MAC, None); c.tcp.max_connections = 24;
                 if k == 0 { (c.tx_timestamp_phases, c.rx_timestamp_ranges) = (2, 1 << 24); } else { c.tcp.connection.send_capacity = 1 << 18; }
@@ -951,12 +954,12 @@ fn shared_buffer_memory_defaults_and_wakes() {
             assert_eq!(write_ok(lan.network(1), id, &vec![4u8; 128 << 10]), 128 << 10);
             (lan, flows, id)
         };
-        let (lan, flows, _) = build_refused(None);
+        let (mut lan, flows, _) = build_refused(None);
         // Leave less than a segment, so even an exact block is refused.
-        let pressure = flows.buffer_memory().unwrap().buffer_bytes() + 1024; drop((lan, flows));
+        let pressure = charged_by(&mut lan) + 1024; drop((lan, flows));
         let set_aside = reserves / 2;
         let (mut lan, flows, id) = build_refused(Some(ntcp::BufferMemory { low: pressure / 2, pressure, high: pressure + set_aside }));
-        let (mem, wake) = (flows.buffer_memory().unwrap().clone(), WakeFd::new());
+        let (mem, wake) = (flows.buffer_memory().clone(), WakeFd::new());
         lan.network(1).set_neighbor_wake_fd(wake.clone_fd()).unwrap();
         assert!(matches!(lan.network(1).try_write(id, &vec![5u8; 4096], WriteOptions::default()), Err(Error::WouldBlock(_))));
         lan.step(); drain_events(lan.network(1)); wake.poll_and_reset(0);
@@ -1123,7 +1126,7 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
             hash_ownership(2, TABLE),
             SharedFlowLimits {
                 memory_batch_bytes: 1,
-                buffer_memory: mem,
+                buffer_memory: mem.unwrap_or_else(|| summed_memory(2, &Default::default())),
                 ..flow_limits(2, INBOX)
             },
         )
@@ -1175,7 +1178,7 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
         }
         t += TICK;
     }
-    let base_bytes = flows0.buffer_memory().unwrap().buffer_bytes();
+    let base_bytes = flows0.buffer_memory().buffer_bytes();
     drop((m0, p0, flows0));
 
     let high = base_bytes + 48_000 + 65_536 + ntcp_buffer::ChunkArena::new().growth_bytes();
@@ -1252,10 +1255,10 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     // Saturate shared BufferMemory from member 1 until WouldBlock.
     let filler = vec![0xBBu8; 65_536];
     let held_mem = write_all(&mut members[1].0, s1, &filler);
-    assert!(held_mem > 0 && held_mem < filler.len(), "held {held_mem} budget {} high {high}, base {base_bytes}", flows.buffer_memory().unwrap().buffer_bytes());
+    assert!(held_mem > 0 && held_mem < filler.len(), "held {held_mem} budget {} high {high}, base {base_bytes}", flows.buffer_memory().buffer_bytes());
     // Trigger cold handoff on member 0 -> OOM blocks handoff (`Err(Error::NoMemory)`).
     let transfer = members[0].0.set_nodelay(s0, true);
-    assert!(matches!(transfer, Err(Error::NoMemory)), "transfer {transfer:?} high {high} base {base_bytes} used {} held {held_mem}", flows.buffer_memory().unwrap().buffer_bytes());
+    assert!(matches!(transfer, Err(Error::NoMemory)), "transfer {transfer:?} high {high} base {base_bytes} used {} held {held_mem}", flows.buffer_memory().buffer_bytes());
     now += TICK;
     let rep = members[0].0.drive(now, BUDGET).unwrap();
     assert!(!rep.more_work, "OOM-blocked handoff must not busy-poll");
@@ -1433,7 +1436,7 @@ impl Sharers {
         for i in 0..self.pairs.len() { if self.pairs[i].member == k { self.abort(i); } }
         self.check();
     }
-    fn memory(&self) -> &ntcp::SharedBufferMemory { self.flows.buffer_memory().unwrap() }
+    fn memory(&self) -> &ntcp::SharedBufferMemory { self.flows.buffer_memory() }
     fn check(&self) {
         let shares: usize = self.members.iter().flatten().map(|m| { m.net.assert_charge_balanced(); m.net.buffer_share() }).sum();
         let (count, limit) = (self.memory().buffer_bytes(), self.memory().buffer_memory().high);
@@ -1577,7 +1580,7 @@ impl Sharers {
     }
 }
 fn sharing(members: usize, high: usize, pressure: usize, batch: usize) -> SharedFlowLimits {
-    SharedFlowLimits { memory_batch_bytes: batch, buffer_memory: Some(ntcp::BufferMemory { low: pressure / 2, pressure, high }), ..flow_limits(members, 64) }
+    SharedFlowLimits { memory_batch_bytes: batch, buffer_memory: ntcp::BufferMemory { low: pressure / 2, pressure, high }, ..flow_limits(members, 64) }
 }
 /// What a Network of this group holds and sets aside with `n` connections that have no data.
 fn at_rest(c: &NetworkConfig, n: usize) -> usize { c.buffer_budget(n, &BurstWire::new(Queue::default(), Queue::default(), 1500)).unwrap() }

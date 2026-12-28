@@ -28,7 +28,7 @@
 
 use crate::driver::RetainedQueueInternalSnap;
 use crate::flows::SharedFlowsInternalSnap;
-use crate::test_support::Stepped;
+use crate::test_support::{Stepped, summed_memory};
 use crate::{
     ConnId, DEFAULT_FLOW_KEY, DriveReport, Error, EthernetNextHop, Event, FlowOwnership, Link,
     ListenerId, Network, NetworkConfig, NetworkInternalSnap, ReadOutcome, Result,
@@ -623,13 +623,7 @@ impl RealSharedFlowsRebindBfsModel {
     const LISTEN_PORT: u16 = 80;
 
     fn make_flows() -> SharedFlows {
-        let limits = SharedFlowLimits {
-            members: 2,
-            inbox_packets: 16,
-            packet_bytes: 1500,
-            redirected_flows: 8,
-            ..SharedFlowLimits::default()
-        };
+        let limits = SharedFlowLimits::new(2, 16, 1500, 8, summed_memory(2, &Default::default()));
         SharedFlows::new(
             FlowOwnership::Hash {
                 key: DEFAULT_FLOW_KEY.to_vec(),
@@ -1357,14 +1351,7 @@ impl RealFlowOwnershipBfsModel {
                 key: DEFAULT_FLOW_KEY.to_vec(),
                 table: (0..16).map(|i| i % 2).collect(),
             },
-            SharedFlowLimits {
-                members: 2,
-                inbox_packets,
-                packet_bytes: 576,
-                redirected_flows: 4,
-                memory_batch_bytes: 0,
-                ..SharedFlowLimits::default()
-            },
+            SharedFlowLimits { memory_batch_bytes: 0, ..SharedFlowLimits::new(2, inbox_packets, 576, 4, summed_memory(2, &Default::default())) },
         )
         .unwrap()
     }
@@ -2306,14 +2293,7 @@ impl RealRetainedQueueBfsModel {
                 key: DEFAULT_FLOW_KEY.to_vec(),
                 table: (0..16).map(|i| i % 2).collect(),
             },
-            SharedFlowLimits {
-                members: 2,
-                inbox_packets: 8,
-                packet_bytes: 576,
-                redirected_flows: 4,
-                memory_batch_bytes: 0,
-                ..SharedFlowLimits::default()
-            },
+            SharedFlowLimits { memory_batch_bytes: 0, ..SharedFlowLimits::new(2, 8, 576, 4, summed_memory(2, &Default::default())) },
         )
         .unwrap()
     }
@@ -3569,14 +3549,7 @@ impl RealNetworkListenerCloseSharedFlowsBfsModel {
                 key: DEFAULT_FLOW_KEY.to_vec(),
                 table: (0..16).map(|i| i % 2).collect(),
             },
-            SharedFlowLimits {
-                members: 2,
-                inbox_packets: 8,
-                packet_bytes: 576,
-                redirected_flows: 4,
-                memory_batch_bytes: 0,
-                ..SharedFlowLimits::default()
-            },
+            SharedFlowLimits { memory_batch_bytes: 0, ..SharedFlowLimits::new(2, 8, 576, 4, summed_memory(2, &Default::default())) },
         )
         .unwrap()
     }

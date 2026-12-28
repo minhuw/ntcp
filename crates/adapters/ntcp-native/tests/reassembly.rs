@@ -123,7 +123,7 @@ fn reassembly_capacity_ipv6_1280_backpressure_and_shared_flows_matching() {
     let got = read_all(&mut s.network, server);
     assert!(s.network.stack_counters().retained_input == 0 && got.len() == 1440 && got.iter().enumerate().all(|(i, &o)| o == i as u8));
 
-    let limits = SharedFlowLimits { members: 4, inbox_packets: 4, packet_bytes: 1500, redirected_flows: 4, ..SharedFlowLimits::default() };
+    let limits = SharedFlowLimits::new(4, 4, 1500, 4, summed_memory(4, &Default::default()));
     let addr = IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1));
     let join = |flows: &SharedFlows, m, c| Station::build(PacketLayer::Ip, |w| Network::with_shared_flows(c, w, [5; 32], 0, None, flows, m));
     let flows = SharedFlows::new(FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: vec![0, 1, 2, 3] }, limits).unwrap();

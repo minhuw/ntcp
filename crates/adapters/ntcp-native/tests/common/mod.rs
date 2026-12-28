@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 
+include!("summed_memory.rs");
+
 pub const BUDGET: WorkBudget = WorkBudget::new(32, 32, 32, 32);
 pub const BUDGET64: WorkBudget = WorkBudget::new(64, 64, 64, 64);
 pub const FLUSH: WorkBudget = WorkBudget::new(0, 64, 0, 0);

@@ -1699,7 +1699,8 @@ mod tests {
         let (pool, core) = (h.server_pool.clone().unwrap(), h.server_core());
         let _other = h.fill_for_good();
         assert!(!h.server.sync_fast_path_conn_to_cold(core), "there was memory");
-        h.pump_server_to_client(&data, 400, 1_000);
+        // The first ACKs make room for the stack to take the rest, which it sends at its next timeout.
+        h.pump_server_to_client(&data, 800, 1_000);
         drop(h);
         assert_eq!(pool.live(), 0);
     }

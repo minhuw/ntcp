@@ -73,7 +73,7 @@ fn rx_checksum_verdicts_reassembly_and_handoff_verification() {
     assert!(pieces.len() == 3 && lan.deliver_all(&pieces, RxChecksum::Good).is_empty() && lan.a.network.stack_counters().tcp_checksum_errors == 1);
     assert!(lan.deliver_all(&fragment_ip(&packet, 276, 8), RxChecksum::Good) == [3; 600] && lan.a.network.reassembly_counters().completed == 2);
 
-    let limits = SharedFlowLimits { members: 2, inbox_packets: 16, packet_bytes: 1500, redirected_flows: 4, ..SharedFlowLimits::default() };
+    let limits = SharedFlowLimits::new(2, 16, 1500, 4, summed_memory(2, &Default::default()));
     let flows = SharedFlows::new(FlowOwnership::Hash { key: DEFAULT_FLOW_KEY.to_vec(), table: (0..128).map(|i| i % 2).collect() }, limits).unwrap();
     let mut members: Vec<_> = (0..2).map(|k| Station::build(PacketLayer::Ip, |w| Network::with_shared_flows(cfg(A_IP), w.with_max_packet_len(65535), [5; 32], 0, None, &flows, k)).unwrap()).collect();
     let listener = members[1].network.listen(LISTEN, 4).unwrap();

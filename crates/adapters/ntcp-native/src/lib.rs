@@ -40,7 +40,7 @@ pub use arrival::{
 pub use config::{EthernetNextHop, Link, NetworkConfig};
 pub use flows::{DEFAULT_FLOW_KEY, FlowOwnership, SharedFlowLimits, SharedFlows};
 pub use ntcp::{
-    FAST_PATH_MAX_PIPE_FLIGHT, FastPathCoreConnState, FastPathExitReason,
+    BufferMemory, FAST_PATH_MAX_PIPE_FLIGHT, FastPathCoreConnState, FastPathExitReason,
     FastPathGraduateRejectReason, FastPathRxFallbackReason, FastPathTxFallbackReason,
 };
 pub use ntcp_host::{IcmpOutputCounters, IcmpRateLimits, ReassemblyCounters};
@@ -1335,8 +1335,7 @@ impl<P: PacketIo> Network<P> {
         self.endpoint.buffer_share()
     }
 
-    /// Counts again what is charged, and panics if the count differs or, but in a group without a limit of its
-    /// own, passes the limit.
+    /// Counts again what is charged, and panics if the count differs or passes the limit.
     #[doc(hidden)]
     pub fn assert_charge_balanced(&self) {
         let (adapter_charged, burst_active) = match self.fast_path.as_ref() {

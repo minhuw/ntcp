@@ -4834,7 +4834,7 @@ mod tests {
         fn share_tight(&mut self, low: usize, press: usize, high: usize) -> usize {
             let base = self.srv.buffer_bytes();
             let limit = base + self.srv.reserve_bytes() + high;
-            let shared = crate::SharedBufferMemory::new(2, Some(crate::BufferMemory { low: base + low, pressure: base + press, high: limit }), 1).unwrap();
+            let shared = crate::SharedBufferMemory::new(2, crate::BufferMemory { low: base + low, pressure: base + press, high: limit }, 1).unwrap();
             self.srv.share_buffer_memory(&shared, 0).unwrap();
             base
         }

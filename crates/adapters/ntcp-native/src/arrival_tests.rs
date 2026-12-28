@@ -758,9 +758,9 @@ fn random_pushes_give_an_entry_if_they_hold() {
 /// The one that has it logs them, once, with the stamp of the device they came to.
 #[test]
 fn a_frame_that_another_network_hands_over_is_logged_by_its_owner_alone() {
-    use crate::test_support::{Queue, TestIo, TestIoStats};
+    use crate::test_support::{Queue, TestIo, TestIoStats, summed_memory};
     for burst in [true, false] {
-        let limits = crate::SharedFlowLimits::new(2, 64, 2_048, 64);
+        let limits = crate::SharedFlowLimits::new(2, 64, 2_048, 64, summed_memory(2, &Default::default()));
         let flows = crate::SharedFlows::new(crate::FlowOwnership::ByAddress, limits).unwrap();
         let h = FastPathHarness::builder().port(7103).warmup_rpc(true).assert_graduated(true).server_flows(Some(flows.clone())).build();
         let mut log = Log::new(h, 256);

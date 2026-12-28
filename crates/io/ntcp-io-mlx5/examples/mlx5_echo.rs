@@ -9,7 +9,7 @@ use ntcp_io::{
 };
 use ntcp_io_mlx5::{Flow, Port, PortConfig, RxQueueStats, TxQueueStats};
 use ntcp_native::{
-    CallerTimebase, ConnId, DEFAULT_FLOW_KEY, EthernetNextHop, Event, FlowOwnership, Link,
+    BufferMemory, CallerTimebase, ConnId, DEFAULT_FLOW_KEY, EthernetNextHop, Event, FlowOwnership, Link,
     Network, NetworkConfig, ReadOutcome, SharedFlowLimits, SharedFlows, SharedNeighborLimits,
     SharedNeighbors, WorkBudget,
 };
@@ -53,10 +53,10 @@ fn shared_flows(args: &EchoArgs, rss: Option<Rss>, rx_desc: usize, mtu: usize) -
         key: if rss.key.is_empty() { DEFAULT_FLOW_KEY.to_vec() } else { rss.key },
         table: rss.reta.into_iter().map(usize::from).collect(),
     };
-    let limits = SharedFlowLimits {
-        members: usize::from(args.queues), inbox_packets: rx_desc, packet_bytes: mtu, redirected_flows: 1024,
-        ..SharedFlowLimits::default()
-    };
+    let members = usize::from(args.queues);
+    // 256 MiB for each queue.
+    let buffer_memory = BufferMemory { low: members << 27, pressure: members * (170 << 20), high: members << 28 };
+    let limits = SharedFlowLimits::new(members, rx_desc, mtu, 1024, buffer_memory);
     SharedFlows::new(ownership, limits).map(|f| Some(Arc::new(f))).map_err(|e| format!("SharedFlows::new: {e}"))
 }
 
