@@ -3884,13 +3884,14 @@ fn nobody_stands_still_for_want_of_a_buffer_that_joins_flights() {
     }
 }
 
-/// The most that is really allocated at any moment inside a hand-over, against the room there was.
+/// The most that is really allocated at any moment inside a hand-over, against the room there was, also if the
+/// device keeps the chunks.
 #[test]
 fn a_hand_over_allocates_no_more_than_the_room() {
     const LIMIT: usize = 1 << 20;
     let (mut worst, mut done, mut refused) = (isize::MIN, 0, 0);
     for len in [14_000, 60_000, 200_000] {
-        for chunk in [4_096, 16_384] {
+        for (chunk, keeps) in [(4_096, false), (16_384, false), (16_384, true)] {
             for step in 0..45 {
                 let mut h = FastPathHarness::builder().connect(false).port(8_510)
                     .server_tso(Some(default_bulk_tso_caps(true))).server_chunks(chunk, 4_096)
@@ -3909,6 +3910,7 @@ fn a_hand_over_allocates_no_more_than_the_room() {
                     got += read_all_len(&mut h.client, c).len();
                 }
                 for _ in 0..3 { h.step(1_000); }
+                h.server_stats.hold_chunks.set(keeps);
                 h.server.write_whole(s, &make_pattern(len, 7, 3), WriteOptions::default());
                 let now = h.now;
                 h.server.push_step(s, now);
@@ -3924,6 +3926,7 @@ fn a_hand_over_allocates_no_more_than_the_room() {
                 assert!(h.charged() <= LIMIT);
                 h.server.assert_charge_balanced();
                 h.server.endpoint.set_embedding_charge(0);
+                h.server_stats.hold_chunks.set(false);
             }
         }
     }
@@ -3937,7 +3940,7 @@ fn a_return_of_a_whole_flight_allocates_no_more_than_the_room() {
     const LIMIT: usize = 1 << 20;
     let (mut worst, mut done, mut refused, mut ended) = (isize::MIN, 0, 0, 0);
     for len in [2_900, 14_000, 40_000, 80_000] {
-        for chunk in [4_096, 16_384] {
+        for (chunk, keeps) in [(4_096, false), (16_384, false), (16_384, true)] {
             if chunk == 4_096 && len > 14_000 { continue; }
             for step in 0..60 {
                 let mut h = FastPathHarness::builder().connect(false).port(8_540)
@@ -3959,6 +3962,7 @@ fn a_return_of_a_whole_flight_allocates_no_more_than_the_room() {
                 for _ in 0..3 { h.step(1_000); }
                 let core = h.server.connections[s.slot()].value.as_ref().unwrap().core;
                 let _ = h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, s));
+                h.server_stats.hold_chunks.set(keeps);
                 let data = make_pattern(len, 7, 3);
                 assert_eq!(h.server.endpoint.write(core, &data), Ok(len));
                 let now = h.now;
@@ -3978,6 +3982,7 @@ fn a_return_of_a_whole_flight_allocates_no_more_than_the_room() {
                 assert!(h.charged() <= LIMIT, "{len} {chunk} {step}");
                 h.server.assert_charge_balanced();
                 h.server.endpoint.set_embedding_charge(0);
+                h.server_stats.hold_chunks.set(false);
                 // The data still arrives, and nobody has ended the connection.
                 let mut got = Vec::new();
                 for _ in 0..500 {

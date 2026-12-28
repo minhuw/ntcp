@@ -121,6 +121,10 @@ impl TxSource {
     fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> {
         match self { Self::Heap(s) => s.allocate(), Self::Custom(s) => s.allocate() }
     }
+
+    fn take_returned(&mut self) -> usize {
+        match self { Self::Heap(s) => s.take_returned(), Self::Custom(s) => s.take_returned() }
+    }
 }
 
 struct TxStore {
@@ -195,6 +199,12 @@ impl TxPool {
     pub fn chunk_size(&self) -> usize { self.store.source.chunk_size() }
     #[inline]
     pub(crate) fn live(&self) -> usize { self.store.arena.live() }
+
+    /// Takes the chunks out of the count that the device has given back by now.
+    pub(crate) fn collect_returned(&mut self) {
+        let bytes = self.store.source.take_returned();
+        self.store.arena.give_back(bytes);
+    }
     #[cfg(test)]
     pub(crate) fn chunk_bytes(&self) -> usize { self.store.arena.chunk_bytes() }
 
@@ -425,7 +435,7 @@ impl TxPool {
     pub(crate) fn shrink(&mut self) -> usize {
         let before = self.storage_bytes();
         self.release_idle_tail();
-        if self.store.arena.live() == 0 {
+        if self.store.arena.live() == 0 && self.store.arena.held() == 0 {
             self.store.arena = ChunkArena::new();
         } else {
             self.store.arena.shrink();
@@ -465,6 +475,7 @@ mod tests {
     struct LimitedSource(usize, usize);
     impl TxChunkSource for LimitedSource {
         fn chunk_size(&self) -> usize { self.0 }
+        fn take_returned(&mut self) -> usize { 0 }
         fn allocate(&mut self) -> Option<TxChunk> {
             self.1 = self.1.checked_sub(1)?;
             TxChunk::try_heap(self.0)

@@ -1159,7 +1159,7 @@ static void external_free(void *address, void *opaque) {
 // mbuf increments refcnt before rte_pktmbuf_attach_extbuf (which does not touch
 // shinfo->refcnt in DPDK 26.03) and rte_pktmbuf_free/__rte_pktmbuf_free_extbuf
 // decrements it. Whichever of TxChunk drop or the last mbuf free hits 0 calls
-// recycle_cb(chunk, recycler).
+// recycle_cb(chunk, recycler, by_device).
 struct ntcp_dpdk_chunk {
     struct rte_mbuf_ext_shared_info shared;
     uint64_t data_iova;
@@ -1172,12 +1172,12 @@ struct ntcp_dpdk_chunk {
 _Static_assert(offsetof(struct ntcp_dpdk_chunk, data) % RTE_CACHE_LINE_SIZE == 0,
                "chunk data must be cache-line aligned");
 
-static void chunk_recycle(struct ntcp_dpdk_chunk *c) {
+static void chunk_recycle(struct ntcp_dpdk_chunk *c, int by_device) {
     if (c->out) {
         tx_out_put(c->out);
         c->out = NULL;
     }
-    c->recycle_cb(c, c->recycler);
+    c->recycle_cb(c, c->recycler, by_device);
 }
 
 static void chunk_ext_free_cb(void *address, void *opaque) {
@@ -1186,7 +1186,8 @@ static void chunk_ext_free_cb(void *address, void *opaque) {
     // Acquire barrier pairs with acq_rel decrements from other threads in case
     // rte_mbuf_ext_refcnt_update took its relaxed fast path on refcnt == 1.
     rte_atomic_thread_fence(rte_memory_order_acquire);
-    chunk_recycle(c);
+    // The owner has gone before, or its reference would be left.
+    chunk_recycle(c, 1);
 }
 
 void *ntcp_dpdk_chunk_alloc(size_t capacity, void *recycler,
@@ -1222,12 +1223,13 @@ void ntcp_dpdk_chunk_reset(void *chunk, void *recycler, uint8_t **data_out) {
     *data_out = c->data;
 }
 
-void ntcp_dpdk_chunk_release(void *chunk) {
+// The owner's reference. Not 0 if mbufs still have others.
+int ntcp_dpdk_chunk_release(void *chunk) {
     struct ntcp_dpdk_chunk *c = chunk;
-    if (rte_mbuf_ext_refcnt_update(&c->shared, -1) == 0) {
-        rte_atomic_thread_fence(rte_memory_order_acquire);
-        chunk_recycle(c);
-    }
+    if (rte_mbuf_ext_refcnt_update(&c->shared, -1) != 0) return 1;
+    rte_atomic_thread_fence(rte_memory_order_acquire);
+    chunk_recycle(c, 0);
+    return 0;
 }
 
 void ntcp_dpdk_chunk_free(void *chunk) {

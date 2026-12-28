@@ -1,7 +1,7 @@
 use ntcp_io::{TxChunk, TxChunkSource, TxChunkVtable};
 use std::{
     cell::UnsafeCell,
-    ffi::c_void,
+    ffi::{c_int, c_void},
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence},
 };
@@ -32,7 +32,7 @@ const _: () = {
     assert!(CHUNK_RECYCLER_CAP.is_power_of_two());
 };
 
-type ChunkFreeFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type ChunkFreeFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int);
 
 unsafe extern "C" {
     fn ntcp_dpdk_chunk_alloc(
@@ -42,7 +42,7 @@ unsafe extern "C" {
         data_out: *mut *mut u8,
     ) -> *mut c_void;
     fn ntcp_dpdk_chunk_reset(chunk: *mut c_void, recycler: *mut c_void, data_out: *mut *mut u8);
-    fn ntcp_dpdk_chunk_release(chunk: *mut c_void);
+    fn ntcp_dpdk_chunk_release(chunk: *mut c_void) -> c_int;
     fn ntcp_dpdk_chunk_free(chunk: *mut c_void);
     #[cfg(all(test, feature = "test-pmd"))]
     fn ntcp_dpdk_chunk_refcnt(chunk: *const c_void) -> u16;
@@ -56,10 +56,10 @@ pub(crate) static DPDK_CHUNK_VTABLE: TxChunkVtable = TxChunkVtable {
 
 // SAFETY (caller): `context` is a live `struct ntcp_dpdk_chunk *` built by
 // `DpdkChunkSource::allocate`, whose owner reference is given up once here.
-unsafe fn release_dpdk_chunk(context: *mut (), _token: usize) {
+unsafe fn release_dpdk_chunk(context: *mut (), _token: usize) -> bool {
     // SAFETY: decrements the chunk's embedded extbuf refcnt; if no NIC mbuf
     // still references it, invokes `chunk_recycle_cb` on this thread.
-    unsafe { ntcp_dpdk_chunk_release(context.cast()) };
+    unsafe { ntcp_dpdk_chunk_release(context.cast()) != 0 }
 }
 
 struct RecyclerSlot {
@@ -77,6 +77,8 @@ struct ChunkRecycler {
     tail: AtomicUsize,
     closed: AtomicBool,
     refs: AtomicUsize,
+    // Octets for `TxChunkSource::take_returned`. Each source has a recycler of its own.
+    returned: AtomicUsize,
     slots: Box<[RecyclerSlot; CHUNK_RECYCLER_CAP]>,
 }
 
@@ -103,6 +105,7 @@ impl ChunkRecycler {
             tail: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             refs: AtomicUsize::new(1),
+            returned: AtomicUsize::new(0),
             slots,
         });
         NonNull::from(Box::leak(boxed))
@@ -193,8 +196,9 @@ impl ChunkRecycler {
 
 // Invoked from C on any thread (either `DPDK_CHUNK_VTABLE::release` or
 // `rte_pktmbuf_free` during NIC TX reclaim) once `chunk->shared.refcnt` hits 0.
+// `by_device`: the last reference was an mbuf's, so its owner still counts the chunk.
 // Must never unwind across C FFI.
-unsafe extern "C" fn chunk_recycle_cb(chunk: *mut c_void, recycler_raw: *mut c_void) {
+unsafe extern "C" fn chunk_recycle_cb(chunk: *mut c_void, recycler_raw: *mut c_void, by_device: c_int) {
     let recycler_ptr = recycler_raw.cast::<ChunkRecycler>();
     // SAFETY: each live chunk owns one reference in `recycler.refs` minted in
     // `DpdkChunkSource::allocate`, keeping `recycler` live until `release_ref`.
@@ -213,6 +217,10 @@ unsafe extern "C" fn chunk_recycle_cb(chunk: *mut c_void, recycler_raw: *mut c_v
         if !recycled {
             // SAFETY: refcnt reached 0 and the chunk was not placed in the ring.
             unsafe { free_dpdk_chunk(chunk) };
+        }
+        // Only now, so that the count doesn't fall before the memory is back.
+        if by_device != 0 {
+            recycler.returned.fetch_add(recycler.chunk_size, Ordering::Release);
         }
     }
     // SAFETY: transfers this chunk's single reference to `recycler`.
@@ -261,6 +269,11 @@ impl TxChunkSource for DpdkChunkSource {
     fn chunk_size(&self) -> usize {
         // SAFETY: `self.recycler` is live while `self` exists.
         unsafe { self.recycler.as_ref().chunk_size }
+    }
+
+    fn take_returned(&mut self) -> usize {
+        // SAFETY: `self.recycler` is live while `self` exists.
+        unsafe { self.recycler.as_ref() }.returned.swap(0, Ordering::Acquire)
     }
 
     fn allocate(&mut self) -> Option<TxChunk> {

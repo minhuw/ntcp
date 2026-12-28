@@ -1764,6 +1764,7 @@ impl<P: PacketIo> Network<P> {
                 self.link_watch = LinkWatch::start(now, self.tx_submitted);
             }
         }
+        self.endpoint.collect_returned_chunks();
         self.collect_core_events_for_drive::<FAST_PATH>();
         if FAST_PATH && self.fast_path_has_handoff_pending() {
             core::hint::cold_path();

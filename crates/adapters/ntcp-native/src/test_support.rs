@@ -426,6 +426,7 @@ pub(crate) struct TestChunkPool {
     pub(crate) live: AtomicUsize,
     pub(crate) allocs: AtomicUsize,
     pub(crate) refusals: AtomicUsize,
+    returned: AtomicUsize,
 }
 
 thread_local! {
@@ -441,6 +442,7 @@ impl TestChunkPool {
             live: AtomicUsize::new(0),
             allocs: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
+            returned: AtomicUsize::new(0),
         })
     }
     pub(crate) fn live(&self) -> usize { self.live.load(Ordering::Acquire) }
@@ -455,7 +457,7 @@ impl TestChunkPool {
         self.allocs.fetch_add(1, Ordering::Relaxed);
         let mut mem = std::mem::ManuallyDrop::new(Vec::<u8>::with_capacity(self.chunk_size));
         let (ptr, cap) = (mem.as_mut_ptr(), mem.capacity());
-        let ctx = Box::into_raw(Box::new(TestChunkCtx { pool: self.clone(), buf: ptr, cap }));
+        let ctx = Box::into_raw(Box::new(TestChunkCtx { pool: self.clone(), buf: ptr, cap, refs: AtomicUsize::new(1) }));
         if let Some(elsewhere) = AS_A_CHUNK_GOES.take() { elsewhere(); }
         // SAFETY: valid buffer owned by `TestChunkCtx` until `release_test_chunk`.
         Some(unsafe {
@@ -474,23 +476,74 @@ struct TestChunkCtx {
     pool: Arc<TestChunkPool>,
     buf: *mut u8,
     cap: usize,
+    refs: AtomicUsize,
+}
+
+impl TestChunkCtx {
+    /// Gives one reference back, and with the last one the memory. False if there are others.
+    #[allow(unsafe_code)]
+    unsafe fn release(ctx: *mut Self) -> bool {
+        // SAFETY: `ctx` came from `Box::into_raw` in `try_alloc_chunk` and lives until its last reference.
+        if unsafe { &*ctx }.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return false;
+        }
+        // SAFETY: the last reference; `buf` came from `Vec::with_capacity(cap)` via `ManuallyDrop`.
+        let ctx = unsafe { Box::from_raw(ctx) };
+        drop(unsafe { Vec::from_raw_parts(ctx.buf, 0, ctx.cap) });
+        ctx.pool.live.fetch_sub(1, Ordering::Release);
+        true
+    }
+}
+
+/// A reference of the device to a chunk that it is sending.
+pub(crate) struct DeviceChunk(*mut TestChunkCtx, Arc<TestChunkPool>);
+
+impl DeviceChunk {
+    #[allow(unsafe_code)]
+    fn new(chunk: &TxChunk) -> Self {
+        assert!(core::ptr::eq(chunk.vtable(), &TEST_CHUNK_VTABLE));
+        let ctx = chunk.context().cast::<TestChunkCtx>();
+        // SAFETY: `chunk` is alive, and has a reference.
+        let live = unsafe { &*ctx };
+        live.refs.fetch_add(1, Ordering::AcqRel);
+        Self(ctx, live.pool.clone())
+    }
+}
+
+impl Drop for DeviceChunk {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the reference that `new` took.
+        if unsafe { TestChunkCtx::release(self.0) } {
+            self.1.returned.fetch_add(self.1.chunk_size, Ordering::Release);
+        }
+    }
 }
 
 pub(crate) static TEST_CHUNK_VTABLE: TxChunkVtable = TxChunkVtable { release: release_test_chunk };
 
 #[allow(unsafe_code)]
-unsafe fn release_test_chunk(context: *mut (), _token: usize) {
-    // SAFETY: created by `TestChunkPool::try_alloc_chunk` via `Box::into_raw`.
-    let ctx = unsafe { Box::from_raw(context.cast::<TestChunkCtx>()) };
-    // SAFETY: `buf` came from `Vec::with_capacity(cap)` via `ManuallyDrop`.
-    drop(unsafe { Vec::from_raw_parts(ctx.buf, 0, ctx.cap) });
-    ctx.pool.live.fetch_sub(1, Ordering::Release);
+unsafe fn release_test_chunk(context: *mut (), _token: usize) -> bool {
+    // SAFETY: the owner's reference, from `TestChunkPool::try_alloc_chunk`.
+    !unsafe { TestChunkCtx::release(context.cast()) }
 }
+
+pub(crate) fn source_of(pool: &Arc<TestChunkPool>) -> Box<dyn TxChunkSource> { Box::new(TestChunkSource(pool.clone())) }
 
 struct TestChunkSource(Arc<TestChunkPool>);
 impl TxChunkSource for TestChunkSource {
     fn allocate(&mut self) -> Option<TxChunk> { self.0.try_alloc_chunk() }
     fn chunk_size(&self) -> usize { self.0.chunk_size }
+    fn take_returned(&mut self) -> usize { self.0.returned.swap(0, Ordering::Acquire) }
+}
+
+impl<P: PacketIo> Network<P> {
+    /// For the end of a test: once the device has sent everything, no chunk counts as held by it.
+    pub(crate) fn check_chunks_returned(&mut self) {
+        if std::thread::panicking() || self.io.reclaim_transmit(usize::MAX).is_err() { return; }
+        self.endpoint.collect_returned_chunks();
+        assert_eq!(self.endpoint.tx_store().arena().held(), 0, "octets of chunks that never came back");
+    }
 }
 
 #[derive(Default)]
@@ -503,6 +556,11 @@ pub(crate) struct TestIoStats {
     pub(crate) fail_promote_slot: Cell<Option<u32>>,
     pub(crate) fail_after_receives: Cell<Option<usize>>,
     pub(crate) fail_reclaim: Cell<bool>,
+    /// The device keeps the chunks that it sends until this is over and it's asked to reclaim.
+    pub(crate) hold_chunks: Cell<bool>,
+    /// If not 0, the device that keeps its chunks looks at what it has sent only when it gets a burst, and marks the
+    /// end of a burst for that only once so many packets have gone since the last mark. mlx5 under DPDK: 32.
+    pub(crate) later_burst: Cell<usize>,
     pub(crate) fail_transmit: Cell<bool>,
     /// What happens elsewhere while the device fails.
     pub(crate) as_it_fails: Cell<Option<Box<dyn FnOnce()>>>,
@@ -595,6 +653,9 @@ pub(crate) struct TestIo {
     pub(crate) in_place_max_inline: Option<usize>,
     pub(crate) chunk_pool: Option<Arc<TestChunkPool>>,
     pub(crate) reclaimable_chunks: Vec<TxChunk>,
+    pub(crate) device_chunks: Vec<DeviceChunk>,
+    /// How many of `device_chunks` lie before the last mark, and the packets since then.
+    pub(crate) marked: (usize, usize),
     pub(crate) verify_wire: bool,
     flow_marks: Vec<MockFlowRule>,
     next_flow_handle: u64,
@@ -625,6 +686,8 @@ impl TestIo {
             in_place_max_inline: None,
             chunk_pool: None,
             reclaimable_chunks: Vec::new(),
+            device_chunks: Vec::new(),
+            marked: (0, 0),
             verify_wire: false,
             flow_marks: Vec::new(),
             next_flow_handle: 1,
@@ -699,6 +762,16 @@ fn stamped_packet(len: usize, stamp: Option<u32>) -> ReceivedPacket {
 
 fn inc(cell: &Cell<usize>, n: usize) { cell.set(cell.get() + n); }
 
+impl TestIo {
+    fn burst(&mut self, packets: usize) {
+        let every = self.stats.later_burst.get();
+        if every == 0 || packets == 0 { return; }
+        self.device_chunks.drain(..self.marked.0);
+        self.marked = (0, self.marked.1 + packets);
+        if self.marked.1 >= every { self.marked = (self.device_chunks.len(), 0); }
+    }
+}
+
 impl PacketIo for TestIo {
     fn layer(&self) -> PacketLayer { self.layer }
     fn max_packet_len(&self) -> Option<usize> {
@@ -721,6 +794,7 @@ impl PacketIo for TestIo {
             drop(self.reclaimable_chunks.pop());
         }
         inc(&self.stats.reclaimed_chunks, n);
+        if !self.stats.hold_chunks.get() { self.device_chunks.clear(); }
         Ok(n)
     }
     fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
@@ -778,6 +852,7 @@ impl PacketIo for TestIo {
             }
         }
         self.outgoing.borrow_mut().push_back(frame);
+        self.burst(1);
         Ok(TxOutcome::Submitted)
     }
     fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
@@ -804,6 +879,7 @@ impl PacketIo for TestIo {
         inc(&self.stats.tso_calls, 1);
         inc(&self.stats.tso_segments, segs.len());
         self.outgoing.borrow_mut().extend(segs);
+        self.burst(1);
         Ok(TxOutcome::Submitted)
     }
     fn transmit_packet(
@@ -849,6 +925,8 @@ impl PacketIo for TestIo {
                         assert!(cs.chunk().len() < pool.chunk_size);
                     }
                     foreign = true;
+                } else if self.stats.hold_chunks.get() {
+                    self.device_chunks.push(DeviceChunk::new(cs.chunk()));
                 }
                 has_chunk = true;
             }
@@ -894,6 +972,7 @@ impl PacketIo for TestIo {
     fn flush_transmit(&mut self) -> io::Result<usize> {
         let n = self.stats.pkt_flush_cap.get().min(self.pkt_tx_stage.len());
         self.outgoing.borrow_mut().extend(self.pkt_tx_stage.drain(..n));
+        self.burst(n);
         Ok(self.pkt_tx_stage.len())
     }
     fn fast_path_burst_supported(&self) -> bool { self.burst_supported }
@@ -1059,6 +1138,7 @@ impl PacketIo for TestIo {
         inc(&self.stats.tx_flush_calls, 1);
         let n = self.stats.fast_flush_cap.get().min(self.tx_stage.len());
         self.outgoing.borrow_mut().extend(self.tx_stage.drain(..n));
+        self.burst(n);
         Ok(self.tx_stage.len())
     }
     fn install_fast_path_flow_mark(

@@ -15,7 +15,7 @@ use std::{
     ptr::{self, NonNull},
     slice,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
 };
@@ -284,27 +284,59 @@ impl<M: SlabMemory> FixedRxSlab<M> {
 // 2. Pre-Registered TX Chunk Slab (`TxChunkSlab<M>`)
 // ============================================================================
 
+struct TxChunkState {
+    refs: AtomicU32,
+    // The number of the source that gave the chunk out, or 0 for a copy of the driver's own, which nobody counts.
+    source: AtomicU32,
+}
+
 struct TxChunkSlabInner<M: SlabMemory> {
     core: SlabCore<M>,
-    chunk_refs: Box<[AtomicU32]>,
+    chunks: Box<[TxChunkState]>,
+    // Octets for `TxChunkSource::take_returned`, one number per source, in the order they were made. The numbers of
+    // earlier sources stay, as the device can still hold their chunks.
+    returned: Mutex<Vec<Arc<AtomicUsize>>>,
     vtable: &'static TxChunkVtable,
 }
 
 impl<M: SlabMemory> TxChunkSlabInner<M> {
+    /// Takes a free chunk for the source with this number, with one reference.
     #[inline]
-    fn release_chunk_ref(&self, chunk_idx: u32) {
-        let prev = self.chunk_refs[chunk_idx as usize].fetch_sub(1, Ordering::AcqRel);
+    fn take_chunk(&self, source: u32) -> Option<u32> {
+        let chunk_idx = self.core.free_slots.try_pop()?;
+        let chunk = &self.chunks[chunk_idx as usize];
+        chunk.source.store(source, Ordering::Relaxed);
+        let prev = chunk.refs.swap(1, Ordering::Release);
+        debug_assert_eq!(prev, 0, "popped TxChunk {chunk_idx} had nonzero refs");
+        Some(chunk_idx)
+    }
+
+    /// The number of the chunk's source if this was the last reference, and the chunk is free now.
+    #[inline]
+    fn release_chunk_ref(&self, chunk_idx: u32) -> Option<u32> {
+        let chunk = &self.chunks[chunk_idx as usize];
+        let prev = chunk.refs.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev >= 1, "TxChunkSlab chunk {chunk_idx} ref underflow");
-        if prev == 1 {
-            self.core.release(chunk_idx, "TxChunkSlab");
+        if prev != 1 {
+            return None;
         }
+        let source = chunk.source.load(Ordering::Relaxed);
+        self.core.release(chunk_idx, "TxChunkSlab");
+        Some(source)
+    }
+
+    /// The device had a chunk last whose source still counts it.
+    #[cold]
+    fn tell(&self, source: u32) {
+        let returned = self.returned.lock().unwrap_or_else(PoisonError::into_inner);
+        returned[source as usize - 1].fetch_add(self.core.slot_size, Ordering::Release);
     }
 }
 
 // SAFETY: `context` is a live `Arc<TxChunkSlabInner<M>>` raw pointer.
-unsafe fn release_tx_chunk<M: SlabMemory>(context: *mut (), token: usize) {
+unsafe fn release_tx_chunk<M: SlabMemory>(context: *mut (), token: usize) -> bool {
     let inner = unsafe { Arc::from_raw(context.cast::<TxChunkSlabInner<M>>()) };
-    inner.release_chunk_ref(token as u32);
+    inner.release_chunk_ref(token as u32).is_none()
 }
 
 /// Type-safe static [`TxChunkVtable`] for a [`TxChunkSlab<M>`].
@@ -346,7 +378,10 @@ impl<M: SlabMemory> fmt::Debug for TxChunkDmaRef<M> {
 
 impl<M: SlabMemory> Drop for TxChunkDmaRef<M> {
     fn drop(&mut self) {
-        self.inner.release_chunk_ref(self.chunk_idx);
+        // The last one of a `TxChunk`: its owner went before, and still counts it. Told only after the chunk is free.
+        if let Some(source) = self.inner.release_chunk_ref(self.chunk_idx) && source != 0 {
+            self.inner.tell(source);
+        }
     }
 }
 
@@ -384,11 +419,12 @@ impl<M: SlabMemory> TxChunkSlab<M> {
         vtable: &'static TxChunkSlabVtable<M>,
     ) -> io::Result<Self> {
         let core = SlabCore::new(memory, chunk_count, chunk_size, "TxChunkSlab")?;
-        let chunk_refs = (0..chunk_count).map(|_| AtomicU32::new(0)).collect();
+        let chunks = (0..chunk_count).map(|_| TxChunkState { refs: AtomicU32::new(0), source: AtomicU32::new(0) }).collect();
         Ok(Self {
             inner: Arc::new(TxChunkSlabInner {
                 core,
-                chunk_refs,
+                chunks,
+                returned: Mutex::default(),
                 vtable: &vtable.raw,
             }),
         })
@@ -398,9 +434,40 @@ impl<M: SlabMemory> TxChunkSlab<M> {
     #[inline] pub fn chunk_size(&self) -> usize { self.inner.core.slot_size }
     #[inline] pub fn chunk_count(&self) -> u32 { self.inner.core.slot_count }
     #[inline] pub fn free_count(&self) -> usize { self.inner.core.free_slots.approx_len() }
-    #[inline] pub fn chunk_refcnt(&self, id: u32) -> u32 { self.inner.chunk_refs[id as usize].load(Ordering::Acquire) }
+    #[inline] pub fn chunk_refcnt(&self, id: u32) -> u32 { self.inner.chunks[id as usize].refs.load(Ordering::Acquire) }
     #[inline] pub fn dma_addr_for_chunk(&self, id: u32, offset: usize) -> Option<u64> { self.inner.core.dma_addr_at(id, offset) }
-    pub fn source(&self) -> TxChunkSlabSource<M> { TxChunkSlabSource { slab: self.clone() } }
+    /// A source for one owner of chunks. It gets back what the device had last of its own chunks only.
+    pub fn source(&self) -> TxChunkSlabSource<M> {
+        let returned = Arc::new(AtomicUsize::new(0));
+        let mut all = self.inner.returned.lock().unwrap_or_else(PoisonError::into_inner);
+        all.push(Arc::clone(&returned));
+        let number = u32::try_from(all.len()).expect("fewer than 2^32 sources");
+        drop(all);
+        TxChunkSlabSource { slab: self.clone(), number, returned }
+    }
+
+    /// A chunk for a copy of the driver's own, which no source counts.
+    #[inline]
+    pub fn allocate(&self) -> Option<TxChunk> { self.allocate_for(0) }
+
+    fn allocate_for(&self, source: u32) -> Option<TxChunk> {
+        let inner = &self.inner;
+        let chunk_idx = inner.take_chunk(source)?;
+        let Some(data) = NonNull::new(inner.core.slot_mut_ptr(chunk_idx)) else {
+            inner.release_chunk_ref(chunk_idx);
+            return None;
+        };
+        let ctx = Arc::into_raw(Arc::clone(inner)).cast_mut().cast();
+        Some(unsafe {
+            TxChunk::from_raw_parts(
+                data,
+                inner.core.slot_size as u32,
+                inner.vtable,
+                ctx,
+                chunk_idx as usize,
+            )
+        })
+    }
 
     #[inline]
     pub fn validate_chunk_slice(&self, chunk: &TxChunk, offset: usize, len: usize) -> Option<(u32, u64)> {
@@ -427,7 +494,8 @@ impl<M: SlabMemory> TxChunkSlab<M> {
         len: usize,
     ) -> Option<(u64, TxChunkDmaRef<M>)> {
         let (chunk_idx, dma_addr) = self.validate_chunk_slice(chunk, offset, len)?;
-        self.inner.chunk_refs[chunk_idx as usize]
+        self.inner.chunks[chunk_idx as usize]
+            .refs
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 debug_assert!(cur >= 1, "live TxChunk must have refcnt >= 1");
                 (cur != 0).then(|| cur.checked_add(1)).flatten()
@@ -450,13 +518,11 @@ impl<M: SlabMemory> TxChunkSlab<M> {
         if total == 0 || total > self.inner.core.slot_size {
             return None;
         }
-        let chunk_idx = self.inner.core.free_slots.try_pop()?;
+        let chunk_idx = self.inner.take_chunk(0)?;
         let Some(dma_addr) = self.inner.core.dma_addr_at(chunk_idx, 0) else {
-            self.inner.core.release(chunk_idx, "TxChunkSlab");
+            self.inner.release_chunk_ref(chunk_idx);
             return None;
         };
-        let prev = self.inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
-        debug_assert_eq!(prev, 0, "popped TxChunk {chunk_idx} had nonzero refs");
         let base = self.inner.core.slot_mut_ptr(chunk_idx);
         let mut off = 0usize;
         for s in slices {
@@ -478,6 +544,8 @@ impl<M: SlabMemory> TxChunkSlab<M> {
 /// [`TxChunkSource`] backed by a [`TxChunkSlab<M>`].
 pub struct TxChunkSlabSource<M: SlabMemory> {
     slab: TxChunkSlab<M>,
+    number: u32,
+    returned: Arc<AtomicUsize>,
 }
 
 impl<M: SlabMemory> TxChunkSource for TxChunkSlabSource<M> {
@@ -485,25 +553,12 @@ impl<M: SlabMemory> TxChunkSource for TxChunkSlabSource<M> {
         self.slab.chunk_size()
     }
 
+    fn take_returned(&mut self) -> usize {
+        self.returned.swap(0, Ordering::Acquire)
+    }
+
     fn allocate(&mut self) -> Option<TxChunk> {
-        let inner = &self.slab.inner;
-        let chunk_idx = inner.core.free_slots.try_pop()?;
-        let Some(data) = NonNull::new(inner.core.slot_mut_ptr(chunk_idx)) else {
-            inner.core.release(chunk_idx, "TxChunkSlab");
-            return None;
-        };
-        let prev = inner.chunk_refs[chunk_idx as usize].swap(1, Ordering::Release);
-        debug_assert_eq!(prev, 0, "popped TxChunk {chunk_idx} had nonzero refs");
-        let ctx = Arc::into_raw(Arc::clone(inner)).cast_mut().cast();
-        Some(unsafe {
-            TxChunk::from_raw_parts(
-                data,
-                inner.core.slot_size as u32,
-                inner.vtable,
-                ctx,
-                chunk_idx as usize,
-            )
-        })
+        self.slab.allocate_for(self.number)
     }
 }
 
@@ -697,12 +752,72 @@ mod tests {
         let mut chunk = src_a.allocate().unwrap();
         chunk.append(&[0x55; 32]);
         let id = chunk.token() as u32;
-        slab_a.inner.chunk_refs[id as usize].store(u32::MAX, Ordering::Relaxed);
+        slab_a.inner.chunks[id as usize].refs.store(u32::MAX, Ordering::Relaxed);
         assert!(slab_a.retain_chunk_slice(&chunk, 0, 16).is_none());
         assert_eq!(slab_a.chunk_refcnt(id), u32::MAX);
-        slab_a.inner.chunk_refs[id as usize].store(1, Ordering::Relaxed);
+        slab_a.inner.chunks[id as usize].refs.store(1, Ordering::Relaxed);
         drop(chunk);
         assert_eq!(slab_a.free_count(), 2);
+    }
+
+    /// A chunk that the device had last is told to its source once, after it is free. One that the owner had last isn't,
+    /// nor is a copy, which no owner ever had.
+    #[test]
+    fn a_chunk_comes_back_once_if_the_device_had_it_last() {
+        let mem = AlignedRegion::allocate(2 * 1024, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(mem, 2, 1024, &TEST_CHUNK_VTABLE).unwrap();
+        let mut source = slab.source();
+        let mut filled = || {
+            let mut chunk = source.allocate().unwrap();
+            chunk.append(&[7; 128]);
+            chunk
+        };
+        let (held, sent) = (filled(), filled());
+        let refs = [0, 64].map(|at| slab.retain_chunk_slice(&held, at, 64).unwrap().1);
+        let early = slab.retain_chunk_slice(&sent, 0, 64).unwrap().1;
+        drop(early);
+        assert!(!sent.release() && held.release());
+        assert_eq!((source.take_returned(), slab.free_count()), (0, 1));
+        let [first, last] = refs;
+        drop(first);
+        assert_eq!((source.take_returned(), slab.free_count()), (0, 1));
+        std::thread::spawn(move || drop(last)).join().unwrap();
+        assert_eq!((slab.free_count(), source.take_returned(), source.take_returned()), (2, 1024, 0));
+
+        drop(slab.copy_slices_in(&[b"copy"]).unwrap());
+        assert_eq!((slab.free_count(), source.take_returned()), (2, 0));
+    }
+
+    /// Two sources of one slab, the first one with a chunk in the device: whether it is still there or gone, the second
+    /// one gets nothing of that, and each gets its own.
+    #[test]
+    fn a_chunk_comes_back_to_the_source_that_gave_it() {
+        for gone in [false, true] {
+            let mem = AlignedRegion::allocate(4 * 1024, HugepagePolicy::RegularOnly).unwrap();
+            let slab = TxChunkSlab::from_memory(mem, 4, 1024, &TEST_CHUNK_VTABLE).unwrap();
+            let in_device = |source: &mut dyn TxChunkSource| {
+                let mut chunk = source.allocate().unwrap();
+                chunk.append(&[7; 64]);
+                let reference = slab.retain_chunk_slice(&chunk, 0, 64).unwrap().1;
+                assert!(chunk.release());
+                reference
+            };
+            let mut first = Some(slab.source());
+            let of_first = in_device(first.as_mut().unwrap());
+            if gone { first = None; }
+            let mut second = slab.source();
+            let of_second = in_device(&mut second);
+            drop(of_first);
+            assert_eq!((second.take_returned(), first.as_mut().map_or(1024, |f| f.take_returned())), (0, 1024));
+            drop(of_second);
+            assert_eq!((second.take_returned(), first.as_mut().map_or(0, |f| f.take_returned())), (1024, 0));
+            // The chunk goes from one source to the other, and to a copy.
+            let again = in_device(&mut second);
+            drop(again);
+            assert_eq!((slab.free_count(), second.take_returned()), (4, 1024));
+            for _ in 0..4 { drop(slab.copy_slices_in(&[b"copy"]).unwrap()); drop(slab.allocate().unwrap()); }
+            assert_eq!(second.take_returned(), 0);
+        }
     }
 
     #[test]

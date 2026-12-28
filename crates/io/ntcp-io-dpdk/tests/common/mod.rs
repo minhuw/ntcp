@@ -140,6 +140,7 @@ struct CountedChunks {
 
 impl TxChunkSource for CountedChunks {
     fn chunk_size(&self) -> usize { self.source.chunk_size() }
+    fn take_returned(&mut self) -> usize { self.source.take_returned() }
     fn allocate(&mut self) -> Option<TxChunk> {
         self.taken.fetch_add(1, Ordering::Relaxed);
         self.source.allocate()

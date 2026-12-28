@@ -391,7 +391,7 @@ impl<B: BarAccess> Iavf<B> {
             return Err(TxSubmitError::InvalidInput);
         }
         self.tx.check_room_to_copy(total, 0)?;
-        let Some(mut chunk) = self.tx_chunks.source().allocate() else {
+        let Some(mut chunk) = self.tx_chunks.allocate() else {
             self.tx.stats.tx_nombuf += 1;
             return Err(TxSubmitError::RingFull);
         };

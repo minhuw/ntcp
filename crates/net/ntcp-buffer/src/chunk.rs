@@ -23,7 +23,11 @@ pub struct TxChunkVtable {
     /// share. It may run on any thread (`TxChunk` is `Send`) and after the
     /// source that allocated the chunk is gone; it must be bounded,
     /// nonblocking and nonpanicking.
-    pub release: unsafe fn(context: *mut (), token: usize),
+    ///
+    /// True if the device still holds the memory. Then the backend adds the
+    /// chunk's capacity once to what the source's `take_returned` gives, after
+    /// the device has let go of its last reference and the memory is back.
+    pub release: unsafe fn(context: *mut (), token: usize) -> bool,
 }
 
 /// A fixed-size block of transmit memory that copying writes fill and
@@ -56,8 +60,9 @@ static HEAP: TxChunkVtable = TxChunkVtable {
 
 // SAFETY (caller): context and token are a `Vec<u8>`'s pointer and
 // capacity, given up by `TxChunk::try_heap`.
-unsafe fn release_heap(context: *mut (), token: usize) {
+unsafe fn release_heap(context: *mut (), token: usize) -> bool {
     drop(unsafe { Vec::from_raw_parts(context.cast::<u8>(), 0, token) });
+    false
 }
 
 impl TxChunk {
@@ -200,12 +205,19 @@ impl TxChunk {
     pub fn token(&self) -> usize {
         self.token
     }
+
+    /// Drops the chunk. True if the device still holds its memory.
+    pub fn release(self) -> bool {
+        let chunk = ManuallyDrop::new(self);
+        // SAFETY: from_raw_parts' contract; `chunk` isn't dropped.
+        unsafe { (chunk.vtable.release)(chunk.context, chunk.token) }
+    }
 }
 
 impl Drop for TxChunk {
     fn drop(&mut self) {
         // SAFETY: from_raw_parts' contract; Drop runs once.
-        unsafe { (self.vtable.release)(self.context, self.token) }
+        unsafe { (self.vtable.release)(self.context, self.token) };
     }
 }
 
@@ -298,6 +310,10 @@ pub trait TxChunkSource: Send {
     fn allocate_for_write(&mut self, _bytes: usize) -> Option<TxChunk> {
         self.allocate()
     }
+    /// Octets of this source's chunks that the device has given back since the
+    /// last call, of those it still held when their owner released them. A
+    /// source around another one passes on what that one gives.
+    fn take_returned(&mut self) -> usize;
 }
 
 /// Bounded per-source LIFO capacity for recycled heap transmit chunks.
@@ -439,7 +455,7 @@ static RECYCLED_HEAP: TxChunkVtable = TxChunkVtable {
 // SAFETY (caller): `context` is a `NonNull<HeapRecycler>` pointer carrying one
 // retained reference, and `token` is a `Vec<u8>` buffer pointer with exact
 // capacity `recycler.chunk_size` (0 initialized length).
-unsafe fn release_recycled_heap(context: *mut (), token: usize) {
+unsafe fn release_recycled_heap(context: *mut (), token: usize) -> bool {
     let recycler = unsafe { NonNull::new_unchecked(context.cast::<HeapRecycler>()) };
     let ptr = token as *mut u8;
     // SAFETY: `recycler` is valid until `release_ref` below.
@@ -449,6 +465,7 @@ unsafe fn release_recycled_heap(context: *mut (), token: usize) {
         unsafe { drop(Vec::from_raw_parts(ptr, 0, chunk_size)) };
     }
     unsafe { HeapRecycler::release_ref(recycler) };
+    false
 }
 
 /// Heap chunks: the source for every backend that copies on transmit.
@@ -518,6 +535,7 @@ impl TxChunkSource for HeapChunkSource {
     fn chunk_size(&self) -> usize {
         self.chunk_size
     }
+    fn take_returned(&mut self) -> usize { 0 }
     fn allocate(&mut self) -> Option<TxChunk> {
         if self.chunk_size == 0 {
             return TxChunk::try_heap(0);

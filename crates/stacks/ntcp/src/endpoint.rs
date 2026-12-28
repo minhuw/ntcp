@@ -4503,6 +4503,17 @@ impl Endpoint {
         self.settle_tx_pool_charge();
     }
 
+    /// For an adapter that lends chunks to a device, after each reclaim: what the device has given back of the chunks
+    /// that it still held when their connections let go of them leaves the count.
+    #[inline]
+    pub fn collect_returned_chunks(&mut self) {
+        if self.tx_pool.arena().held() != 0 {
+            core::hint::cold_path();
+            self.tx_pool.collect_returned();
+            self.maybe_shrink_and_settle_tx_pool_slow();
+        }
+    }
+
     fn recycle_connection(&mut self, mut connection: Box<Connection>) {
         connection.release_send_chunks(&mut self.tx_pool);
         self.shrink_tx_pool_if_needed();
@@ -10538,6 +10549,7 @@ impl Endpoint {
         source: Box<dyn ntcp_buffer::TxChunkSource>,
     ) -> Result<(), EndpointError> {
         if self.tx_pool.live() != 0
+            || self.tx_pool.arena().held() != 0
             || self.slots.iter().any(Option::is_some)
             || self.reservations.iter().any(|s| s.current.is_some())
         {
@@ -16001,6 +16013,7 @@ mod deferred_timer_model_tests {
         struct CountingSource(usize, alloc::sync::Arc<AtomicUsize>);
         impl ntcp_buffer::TxChunkSource for CountingSource {
             fn chunk_size(&self) -> usize { self.0 }
+            fn take_returned(&mut self) -> usize { 0 }
             fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> {
                 self.1.fetch_add(1, Ordering::SeqCst);
                 ntcp_buffer::TxChunk::try_heap(self.0)

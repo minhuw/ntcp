@@ -174,11 +174,11 @@ void ntcp_dpdk_tx_out_leave(void *out);
 int ntcp_dpdk_shared_check(uint16_t port, uint16_t queue, void *pool, int later_burst,
                            uint16_t *limit, int *stage);
 
-typedef void (*ntcp_chunk_free_fn)(void *chunk, void *recycler);
+typedef void (*ntcp_chunk_free_fn)(void *chunk, void *recycler, int by_device);
 void *ntcp_dpdk_chunk_alloc(size_t capacity, void *recycler,
                             ntcp_chunk_free_fn recycle_cb, uint8_t **data_out);
 void ntcp_dpdk_chunk_reset(void *chunk, void *recycler, uint8_t **data_out);
-void ntcp_dpdk_chunk_release(void *chunk);
+int ntcp_dpdk_chunk_release(void *chunk);
 void ntcp_dpdk_chunk_free(void *chunk);
 uint16_t ntcp_dpdk_chunk_refcnt(const void *chunk);
 

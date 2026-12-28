@@ -22,6 +22,8 @@ mod fixed_stores_tests;
 #[cfg(test)]
 mod handle_tests;
 #[cfg(test)]
+mod held_chunks_tests;
+#[cfg(test)]
 mod stateright_acks;
 #[cfg(test)]
 mod stateright_flows;
@@ -797,6 +799,8 @@ impl<P: PacketIo> Drop for Network<P> {
         // What this member holds goes before others can use its room.
         self.fast_path = None;
         self.endpoint.free_buffers();
+        #[cfg(test)]
+        self.check_chunks_returned();
         if self.endpoint.leave_buffer_memory()
             && let Some(flows) = &self.flows
         {

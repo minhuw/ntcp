@@ -87,6 +87,7 @@ pub struct ChunkArena {
     free: u32,
     live: u32,
     chunk_bytes: usize,
+    held: usize,
     #[cfg(debug_assertions)]
     id: u32,
 }
@@ -148,6 +149,7 @@ impl ChunkArena {
             free: NIL,
             live: 0,
             chunk_bytes: 0,
+            held: 0,
             #[cfg(debug_assertions)]
             id: ARENAS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         }
@@ -159,9 +161,19 @@ impl ChunkArena {
         self.live as usize
     }
 
-    /// Capacity retained by all live chunks, including unused tails.
+    /// Capacity retained by all live chunks, including unused tails, and by those of `held`.
     #[inline]
     pub fn chunk_bytes(&self) -> usize { self.chunk_bytes }
+
+    /// Capacity of the chunks that `release_drop` let go of while the device still held them.
+    #[inline]
+    pub fn held(&self) -> usize { self.held }
+
+    /// The device has given back `bytes` of `held`.
+    pub fn give_back(&mut self, bytes: usize) {
+        self.held = self.held.checked_sub(bytes).expect("a chunk came back that nobody let go of");
+        self.chunk_bytes -= bytes;
+    }
 
     #[inline]
     pub fn page_count(&self) -> usize {
@@ -452,7 +464,7 @@ impl ChunkArena {
 
     /// Gives `handle`'s reference back and drops the chunk if it was the last
     /// reference, returning the freed chunk's capacity (or `0` if references
-    /// remain). Keeps the common decrement path free of `TxChunk` drop glue
+    /// remain, here or in the device). Keeps the common decrement path free of `TxChunk` drop glue
     /// and 40-byte `Option<TxChunk>` return copies.
     #[inline]
     pub fn release_drop(&mut self, handle: ChunkRef) -> usize {
@@ -483,7 +495,13 @@ impl ChunkArena {
     #[inline(never)]
     fn release_last(&mut self, index: u32) -> usize {
         let chunk = self.take_last(index);
-        chunk.capacity()
+        let capacity = chunk.capacity();
+        if chunk.release() {
+            self.held += capacity;
+            self.chunk_bytes += capacity;
+            return 0;
+        }
+        capacity
     }
 
     fn take_last(&mut self, index: u32) -> TxChunk {

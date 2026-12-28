@@ -387,19 +387,15 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
 
         chunk_and_transmit_packet_ring_test(&mut io);
         later_burst_ring_test(&mut io);
+        held_chunk_ring_test(&mut io);
         segmented_network(io);
         assert_eq!(ntcp_test_available(), 1023);
         dpdk_chunk_source_network(new_io());
         assert_eq!((ntcp_test_available(), chunk::live_dpdk_chunks()), (1023, 0));
-        let charges: Vec<_> = [false, true]
-            .into_iter()
-            .map(|hold| {
-                let c = later_burst_network(new_io(), hold);
-                assert_eq!((ntcp_test_available(), chunk::live_dpdk_chunks()), (1023, 0));
-                c
-            })
-            .collect();
-        assert_eq!(charges[0], charges[1]);
+        for hold in [false, true] {
+            later_burst_network(new_io(), hold);
+            assert_eq!((ntcp_test_available(), chunk::live_dpdk_chunks()), (1023, 0));
+        }
         for offload in [true, false] {
             checksummed_network(new_io(), offload);
             assert_eq!(ntcp_test_available(), 1023);
@@ -1983,7 +1979,39 @@ unsafe fn later_burst_ring_test(io: &mut Dpdk) {
     assert_eq!((unsafe { ntcp_test_available() }, chunk::live_dpdk_chunks()), (1023, 0));
 }
 
-unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
+/// A chunk that mbufs had last is told to its source once, after its memory is back. One that its owner had last isn't.
+unsafe fn held_chunk_ring_test(io: &mut Dpdk) {
+    io.shared_limit = Some(8);
+    let [mut src, mut other] = [(); 2].map(|()| chunk::DpdkChunkSource::new(chunk::DEFAULT_DPDK_CHUNK_SIZE));
+    let mut send = |src: &mut chunk::DpdkChunkSource| {
+        let mut chunk = src.allocate().unwrap();
+        chunk.append(&[0x5a; 1200]);
+        let frames = [0..600, 600..1200].map(|part| unsafe {
+            submit_and_dequeue(io, &[0x24; 54], &[TxPart::Chunk(ChunkSlice::new(&chunk, part).unwrap())], TransmitRequest::default())
+        });
+        (chunk, frames)
+    };
+    let (held, [first, last]) = send(&mut src);
+    let (sent, frames) = send(&mut other);
+    drop(frames);
+    assert!(held.release() && !sent.release());
+    assert_eq!((src.take_returned(), src.cached_count(), other.take_returned(), other.cached_count()), (0, 0, 0, 1));
+    drop(first);
+    assert_eq!((src.take_returned(), src.cached_count()), (0, 0));
+    drop(last);
+    assert_eq!((src.cached_count(), src.take_returned(), src.take_returned(), other.take_returned()), (1, src.chunk_size(), 0, 0));
+
+    // The source is gone before the device lets go: the memory goes back all the same.
+    let (held, frames) = send(&mut src);
+    assert!(held.release());
+    drop((src, other));
+    assert_eq!(chunk::live_dpdk_chunks(), 1);
+    drop(frames);
+    io.shared_limit = None;
+    assert_eq!((io.tx_out(), chunk::live_dpdk_chunks(), unsafe { ntcp_test_available() }), (0, 0, 1023));
+}
+
+unsafe fn later_burst_network(mut io: Dpdk, hold: bool) {
     io.shared_limit = Some(8);
     io.tx_release = TxRelease::LaterBurst;
     let mut ca = net_cfg("10.75.0.1", 1, None, false);
@@ -2006,8 +2034,8 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
         while let Some(tx) = unsafe { TestTx::dequeue() } {
             net.incoming.borrow_mut().push_back(tx.read());
             if let Some(h) = keep.as_mut() {
-                let ext = tx.has_ext();
-                h.push((tx.into_raw(), ext));
+                // Only what carries a chunk. Copies would use up the pool of mbufs.
+                if tx.has_ext() { h.push((tx.into_raw(), true)); }
             }
         }
         drive_step(&mut net.b, now, budget);
@@ -2020,6 +2048,7 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     }
     let server = server.unwrap();
     exchange(&mut net, 200_000, None);
+    let ca_idle = net.a.stack_counters().buffer_bytes;
 
     let acked = |net: &NetPair| {
         let info = net.a.transport_info(net.client).unwrap();
@@ -2052,8 +2081,10 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
     }
     assert_eq!(received, data);
     assert!(refused > 0 && net.a.backend().tx_external() > 0);
-    let charge = net.a.stack_counters().buffer_bytes;
     if hold {
+        // The device has let go of nothing, so all of its chunks still count.
+        let held_bytes = chunk::live_dpdk_chunks() * chunk::DEFAULT_DPDK_CHUNK_SIZE;
+        assert!(held_bytes != 0 && net.a.stack_counters().buffer_bytes >= ca_idle + held_bytes);
         assert!(resumed > 0 && held.iter().any(|&(_, ext)| ext));
         let live = chunk::live_dpdk_chunks();
         assert!(live > 0);
@@ -2068,9 +2099,10 @@ unsafe fn later_burst_network(mut io: Dpdk, hold: bool) -> usize {
             if written == more.len() && acked(&net) { break; }
         }
         assert_eq!(chunk::live_dpdk_chunks(), live);
+        // It has given them back.
+        assert!(net.a.stack_counters().buffer_bytes < ca_idle + held_bytes);
     }
     for step in 0..4 { exchange(&mut net, 60_000_000 + step, None); }
-    charge
 }
 
 unsafe fn promote_rx_slot_direct_and_fallback_matrix(mut io: Dpdk) {
