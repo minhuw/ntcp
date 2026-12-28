@@ -10387,7 +10387,7 @@ impl Endpoint {
     ) -> Result<(), EndpointError> {
         // Nothing that is only taken in advance has to fit.
         self.settle_tx_pool_charge();
-        self.budget.begin_share(shared, owner, self.now)?;
+        self.budget.begin_share(shared, owner, self.now, self.arena_table_reserve())?;
         self.budget.count_fixed(self.fixed_bytes);
         if !self.memory_waiters.is_empty() {
             self.budget.set_waiting(true);
@@ -15045,6 +15045,74 @@ mod memory_wait_tests {
         }
         std::eprintln!("seeds {seeds}: {refused} writes refused, {full} times full");
         assert!(refused != 0 && full != 0);
+    }
+
+    #[test]
+    fn rejoining_with_a_burst_needs_room_for_its_promise() {
+        const HIGH: usize = 4096;
+        for owners in [1, 2] {
+            let group = crate::SharedBufferMemory::new(owners, crate::BufferMemory::resolve(HIGH, None, None), 0).unwrap();
+            let cfg = EndpointConfig { max_buffer_bytes: 2 * HIGH, ..config() };
+            let mut ep = crate::test_support::make_endpoint(cfg, 1, 0);
+            ep.share_buffer_memory(&group, 0).unwrap();
+            ep.set_embedding_charge(HIGH - 1);
+            assert!(ep.fast_path_promise(1) && ep.leave_buffer_memory());
+            ep.set_embedding_charge(HIGH);
+            assert_eq!(ep.share_buffer_memory(&group, 0), Err(Error::NoMemory.into()));
+            assert_eq!((ep.buffer_bytes(), ep.fast_path_promised(), group.buffer_bytes()), (HIGH, 1, 0));
+            let rest = ep.take(HIGH - 1).unwrap();
+            assert!(ep.take(1).is_none());
+            ep.settle(rest, 0, 0);
+
+            ep.set_embedding_charge(HIGH - 1);
+            ep.share_buffer_memory(&group, 0).unwrap();
+            assert_eq!(group.buffer_bytes(), if owners == 1 { HIGH - 1 } else { HIGH });
+            assert!(ep.take(1).is_none());
+            ep.fast_path_end_burst(0, 1);
+            assert_eq!((ep.buffer_bytes(), group.buffer_bytes(), ep.buffer_room()), (HIGH, HIGH, 0));
+            ep.assert_charge_balanced(1, false);
+            drop(ep);
+            assert_eq!(group.buffer_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn joining_with_only_a_promise_checks_it_even_when_nothing_is_published() {
+        let group = crate::SharedBufferMemory::new(1, crate::BufferMemory::resolve(4096, None, None), 0).unwrap();
+        let mut ep = crate::test_support::make_endpoint(config(), 1, 0);
+        assert!(ep.fast_path_promise(4097));
+        assert_eq!(ep.begin_sharing_buffer_memory(&group, 0), Err(Error::NoMemory.into()));
+        assert_eq!((ep.fast_path_promised(), group.buffer_bytes()), (4097, 0));
+        ep.fast_path_set_promise(4096);
+        ep.share_buffer_memory(&group, 0).unwrap();
+        assert_eq!((ep.buffer_room(), group.buffer_bytes()), (0, 0));
+        ep.free_buffers();
+        let mut leaving = ep.take_buffer_share().unwrap();
+        drop(ep);
+        assert!(leaving.leave().is_none());
+        assert_eq!(group.buffer_bytes(), 0);
+    }
+
+    #[test]
+    fn joining_with_a_grown_arena_claims_room_to_double_its_table() {
+        let mut ep = crate::test_support::make_endpoint(config(), 1, 0);
+        let taken = ep.take_rest(true);
+        let mut held = Vec::new();
+        while ep.arena_table_reserve() == 0 {
+            held.push(ep.tx_pool.arena_mut().insert(ntcp_buffer::TxChunk::heap(8)));
+        }
+        for chunk in held { ep.tx_pool.arena_mut().release_drop(chunk); }
+        ep.settle(taken, 0, 0);
+        let high = ep.buffer_bytes() + ep.arena_table_reserve();
+        let group = crate::SharedBufferMemory::new(2, crate::BufferMemory::resolve(high, None, None), 0).unwrap();
+        ep.set_embedding_charge(1);
+        assert_eq!(ep.share_buffer_memory(&group, 0), Err(Error::NoMemory.into()));
+        ep.set_embedding_charge(0);
+        ep.share_buffer_memory(&group, 0).unwrap();
+        assert_eq!((ep.buffer_share(), group.buffer_bytes(), ep.buffer_room()), (high, high, 0));
+        assert!(ep.take(1).is_none());
+        drop(ep);
+        assert_eq!(group.buffer_bytes(), 0);
     }
 
     #[test]

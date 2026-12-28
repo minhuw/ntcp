@@ -422,6 +422,7 @@ impl Budget {
         shared: &SharedBufferMemory,
         owner: usize,
         now: Instant,
+        table_reserve: usize,
     ) -> Result<(), crate::Error> {
         let group = &shared.group;
         if self.share.is_some() || !group.owners.get(owner).is_some_and(Owner::take) {
@@ -430,12 +431,22 @@ impl Budget {
         group.collect_left();
         // A sole owner has the whole limit, unless the device of the one before it still holds chunks.
         let owns_share = group.owners.len() > 1 || group.allocated.load(Ordering::Relaxed) != 0;
-        let held = if owns_share { self.allocated().checked_add(self.reserved) } else { Some(self.charged) };
-        let claimed = group.claim(|free| held.filter(|&n| n <= free).unwrap_or(0));
-        if Some(claimed) != held {
-            group.owners[owner].state.store(Owner::FREE, Ordering::Release);
-            return Err(crate::Error::NoMemory);
-        }
+        let used = self.charged.checked_add(self.promised_bytes());
+        let claim = if owns_share {
+            // A share also protects the room set aside for first segments and arena growth.
+            used.and_then(|n| n.checked_add(self.reserved)).and_then(|n| n.checked_add(table_reserve))
+        } else {
+            // The burst must fit even if nothing is charged yet. A sole owner publishes its
+            // charge when the burst settles and keeps the reserves out of ordinary room locally.
+            used.filter(|&n| n <= group.limits.high).map(|_| self.charged)
+        };
+        let claimed = match claim {
+            Some(n) if group.claim(|free| if n <= free { n } else { 0 }) == n => n,
+            _ => {
+                group.owners[owner].state.store(Owner::FREE, Ordering::Release);
+                return Err(crate::Error::NoMemory);
+            }
+        };
         group.sockets.fetch_add(self.sockets as usize, Ordering::Relaxed);
         self.owns_share = owns_share;
         self.share = Some(Share {
@@ -1013,7 +1024,7 @@ mod tests {
     // A budget exercised on its own has no stores to build or give back.
     impl Budget {
         fn share(&mut self, shared: &SharedBufferMemory, owner: usize, now: Instant) -> Result<(), crate::Error> {
-            self.begin_share(shared, owner, now)?;
+            self.begin_share(shared, owner, now, 0)?;
             self.finish_share();
             Ok(())
         }
