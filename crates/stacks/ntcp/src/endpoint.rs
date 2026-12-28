@@ -7183,13 +7183,15 @@ impl Endpoint {
             let frame_charge = frame_size as u64
                 + crate::rx_queue::RX_ENTRY_TRUESIZE as u64
                 + slot.connection.receive_charged_overhead_bound() as u64;
+            let request = usize::try_from(frame_charge);
             let (room, low) = if !pressure
-                && Self::take_low_in(&mut self.budget, &self.config, table, frame_charge as usize)
+                && let Ok(bytes) = request
+                && Self::take_low_in(&mut self.budget, &self.config, table, bytes)
             {
-                taken = Taken(frame_charge as usize);
+                taken = Taken(bytes);
                 (usize::MAX, true)
             } else {
-                self.want_rest(frame_charge as usize);
+                self.want_rest(request.unwrap_or(usize::MAX));
                 let slot = self.slots[index].as_ref().unwrap();
                 let (mut room, low) = Self::receive_budget_slow(
                     &self.budget, &self.config, self.fixed_bytes, &slot.connection, pressure, frame_size, table,

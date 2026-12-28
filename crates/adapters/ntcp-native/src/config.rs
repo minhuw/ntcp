@@ -112,8 +112,8 @@ impl NetworkConfig {
     }
     /// Octets for data that a network on `io` has for itself, however few its connections hold: places for
     /// packets that wait, buffers for the one packet it is working on, the fast path's own stores, empty chunks
-    /// for reuse, and reassembly. The network counts them at startup, even though it allocates reassembly
-    /// buffers only as fragments arrive and keeps chunks only after use.
+    /// for reuse, and reassembly. The host allocates both datagram buffers at startup. The count also
+    /// covers storage allocated as fragments arrive and chunks kept after use.
     pub(crate) fn fixed_stores(&self, io: &impl PacketIo) -> Option<usize> {
         self.stores_with_chunks(io, io.tx_chunk_source().kept_bytes())
     }

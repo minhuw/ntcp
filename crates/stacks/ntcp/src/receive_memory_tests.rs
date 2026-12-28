@@ -847,3 +847,26 @@ fn a_growing_ring_of_frames_stays_within_the_limit() {
     }
     assert!(grown >= 8, "the ring grew only {grown} times");
 }
+
+/// The quick estimate is larger than all the room left. The exact check still admits a frame
+/// with room for a new ring, including when it closes a gap before many out-of-order frames.
+#[test]
+fn the_exact_check_admits_a_frame_that_grows_the_ring_at_the_limit() {
+    for behind in [0, 97] {
+        for group in [false, true] {
+            let (mut a, mut b, client, server) = pair(1 << 20, true);
+            let peer = RawPeer::new(&mut a, client);
+            let send = |b: &mut Endpoint, n| peer.send(b, n * 64, 64, 64, true);
+            for n in (0..64).chain(65..65 + behind) { send(&mut b, n); }
+            let c = &b.slot(server).unwrap().connection;
+            let places = c.receive_queue().inorder_cap();
+            let room = 2_304 + RX_ENTRY_TRUESIZE + c.receive_max_insert_overhead();
+            assert!(c.receive_charged_overhead_bound() > room + b.reserve_bytes());
+            let _other = leave_room(&mut b, room, group);
+            send(&mut b, 64);
+            assert_eq!(b.readable_bytes(server), Ok((65 + behind) * 64));
+            assert!(b.slot(server).unwrap().connection.receive_queue().inorder_cap() > places);
+            b.assert_charge_balanced(0, false);
+        }
+    }
+}

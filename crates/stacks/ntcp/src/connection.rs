@@ -10544,10 +10544,12 @@ impl Connection {
 
     #[inline(always)]
     pub(crate) fn receive_charged_overhead_bound(&self) -> usize {
-        // Doubling needs two rings' worth of new space. The current charge covers one, plus the out-of-order
-        // entries whose frames a gap-filling segment may also move into the new ring.
-        let ring = self.receive.inorder_cap() * core::mem::size_of::<crate::RxFrame>();
-        let bound = self.receive_charged + ring + RxQueue::OFO_ROOT_OVERHEAD;
+        // The charge covers the ring and the out-of-order entries a gap can promote. Count it
+        // twice for a new ring beside the old one, without consulting the queue on every segment.
+        // A receive window holds fewer than 2^30 octets, at most one u32-sized frame per octet.
+        // Twice that storage, the lists and another frame fit in u64. Saturate on narrower targets.
+        let bound = 2 * self.receive_charged as u64 + RxQueue::OFO_ROOT_OVERHEAD as u64;
+        let bound = usize::try_from(bound).unwrap_or(usize::MAX);
         debug_assert!(self.receive_max_insert_overhead() <= bound);
         bound
     }
