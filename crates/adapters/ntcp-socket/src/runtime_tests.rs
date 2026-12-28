@@ -180,7 +180,7 @@ fn clock_routes_tfo_control_and_tcp_info_prefix() {
     a.test_origin = origin;
     let fd = new(&mut a, SOCK_NONBLOCK); a.test_clock_failure = true;
     assert_eq!((a.clock(), a.execute(fd, Op::Connect("10.73.0.3:8080".parse().unwrap())).err()), (Err(EIO), Some(EIO)));
-    let rt = Runtime::spawn(|| { let mut a = owner(2); a.test_clock_failure = true; Ok(a) }).unwrap();
+    let rt = Runtime::spawn(|| { let mut a = owner(2); a.enable_egress(1, None)?; a.test_clock_failure = true; Ok(a) }).unwrap();
     assert_eq!(rt.call(0, Op::New(SOCK_NONBLOCK)).err(), Some(EIO));
     let mut cfg = SocketConfig::new("test", Ipv4Addr::new(10, 73, 0, 2), 128 << 20).tcp; cfg.connection.timestamps = true;
     let mut a = owner_with_config(2, cfg); let start = a.clock().unwrap(); a.test_now = Some(start);
@@ -207,7 +207,8 @@ fn clock_routes_tfo_control_and_tcp_info_prefix() {
     assert_eq!(o.execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1)).unwrap_err(), EOPNOTSUPP);
     o.execute(0, Op::SetFastOpenClientEnabled(true)).unwrap(); assert_eq!(o.execute(id, Op::Set(IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1)).unwrap().value, 0);
 
-    let (mut a, _, c, _, _) = pair(); let full = a.execute(c, Op::Transport(1)).unwrap().bytes; assert_eq!(full.len(), 280);
+    let (mut a, _, c, _, _) = pair(); a.test_now = Some(a.now());
+    let full = a.execute(c, Op::Transport(1)).unwrap().bytes; assert_eq!(full.len(), 280);
     for req in [0, 1, 192, 280, 512] { assert_eq!(a.execute(c, Op::TransportPrefix(1, req)).unwrap().bytes, full[..req.min(280)]); }
     a.execute(c, Op::Flags(F_SETFL, 0)).unwrap(); let (reply, _) = mpsc::sync_channel(1);
     for _ in 0..a.request_limit() { let mut r = Request { id: c, op: Op::Wait(Box::new(Op::Read(1)), None), reply: reply.clone(), deadline: None, send: None, closing: None, waiter: None }; assert!(!a.service(&mut r)); a.pending.push_back(r); }
