@@ -188,11 +188,22 @@ impl SharedBufferMemory {
         (taken == bytes).then_some(taken)
     }
 
-    /// Takes room for what the group itself holds for good, beside its owners. False if there is less.
+    /// Takes room for what the group itself holds for good, beside its owners. Zero always succeeds.
+    /// Returns false if there is too little room or a sole owner's slot is busy, even during entry.
+    /// In a group for one, take this room before joining or use [`crate::Endpoint::charge_fixed`]
+    /// for stores that belong to the owner.
     pub fn take_fixed(&self, bytes: usize) -> bool {
+        if bytes == 0 { return true; }
+        // An owner joining an empty group of one can use the whole limit without asking again.
+        // Hold its slot until the claim is visible to the next owner that takes it.
+        let sole = (self.group.owners.len() == 1).then(|| &self.group.owners[0]);
+        if let Some(owner) = sole && !owner.take() { return false; }
         let taken = self.group.claim(|free| if bytes <= free { bytes } else { 0 }) == bytes;
         if taken {
             self.group.count_fixed(bytes);
+        }
+        if let Some(owner) = sole {
+            owner.state.store(Owner::FREE, Ordering::Release);
         }
         taken
     }
@@ -1242,6 +1253,74 @@ mod tests {
             assert_eq!(advance(), (high - 1_000 - 5_000 - stores) / 8 / 2);
             drop(other);
             assert_eq!(advance(), 0);
+        }
+    }
+
+    #[test]
+    fn a_sole_owner_keeps_the_limit_from_entry_until_departure() {
+        for high in [30, usize::MAX] {
+            let group = SharedBufferMemory::new(1, BufferMemory::resolve(high, None, None), 0).unwrap();
+            let mut member = crate::test_support::make_endpoint(Default::default(), 3, 0);
+            member.begin_sharing_buffer_memory(&group, 0).unwrap();
+            assert!(group.take_fixed(0) && !group.take_fixed(1));
+            assert!(member.charge_fixed(1));
+            member.finish_sharing_buffer_memory();
+            assert!(group.take_fixed(0) && !group.take_fixed(1));
+            member.set_embedding_charge(high - 1);
+            assert_eq!((member.buffer_bytes(), group.buffer_bytes()), (high, high));
+            drop(member);
+            assert_eq!(group.buffer_bytes(), 0);
+
+            // Both a departure and a failed claim leave the slot available.
+            assert!(group.take_fixed(1));
+            assert!(!group.take_fixed(high));
+            let mut next = crate::test_support::make_endpoint(Default::default(), 4, 0);
+            next.share_buffer_memory(&group, 0).unwrap();
+            assert_eq!(next.buffer_room(), high - 1);
+            assert!(next.take(high).is_none());
+        }
+    }
+
+    #[test]
+    fn several_owners_can_still_share_room_with_a_later_fixed_store() {
+        let group = SharedBufferMemory::new(2, BufferMemory::resolve(30, None, None), 0).unwrap();
+        let mut a = owner_of(&group, 0, 0);
+        let mut b = owner_of(&group, 1, 0);
+        assert!(group.take_fixed(1));
+        assert!(a.take(20, 30) && !b.take(10, 30) && b.take(9, 30));
+        assert_eq!(group.buffer_bytes(), 30);
+    }
+
+    #[test]
+    fn a_fixed_claim_racing_sole_admission_cannot_take_the_same_room() {
+        let limits = BufferMemory::resolve(30, None, None);
+        for _ in 0..128 {
+            let group = SharedBufferMemory::new(1, limits, 0).unwrap();
+            let mut member = Budget::new();
+            let start = Barrier::new(2);
+            let (joined, fixed) = thread::scope(|scope| {
+                let claim = scope.spawn(|| {
+                    start.wait();
+                    group.take_fixed(1)
+                });
+                start.wait();
+                let joined = member.share(&group, 0, 1);
+                (joined, claim.join().unwrap())
+            });
+            if joined == Err(crate::Error::InvalidArgument) {
+                // The claim held the slot. It has finished, so entry can now succeed.
+                assert!(fixed);
+                member.share(&group, 0, 2).unwrap();
+            } else {
+                joined.unwrap();
+            }
+            assert_eq!(member.take(30, 30), !fixed);
+            if fixed { assert!(member.take(29, 30)); }
+            let taken = 30 - usize::from(fixed);
+            member.settle(taken, (0, taken), 3, |_| limits);
+            assert_eq!(group.buffer_bytes(), 30);
+            assert!(member.leave_group(4));
+            assert_eq!(group.buffer_bytes(), usize::from(fixed));
         }
     }
 
