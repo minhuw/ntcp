@@ -3641,7 +3641,10 @@ impl Endpoint {
             let memory = self.memory();
             let allocated = self.budget.allocated();
             let extra = needed - self.tx_pool_charged;
-            if extra > memory.high.saturating_sub(allocated) { return None; }
+            if extra > memory.high.saturating_sub(allocated) {
+                self.memory_refused();
+                return None;
+            }
             let step = crate::SharedBufferMemory::DEFAULT_BATCH.min(memory.pressure.saturating_sub(allocated));
             self.budget.raise(extra.max(step), self.now, memory);
             self.tx_pool_charged += extra.max(step);
@@ -4046,12 +4049,28 @@ impl Endpoint {
         let result = self.construct_connection(
             tuple, iss, syn, options, locks, rx_ranges, timestamps, receive_authority,
         );
-        self.memory_refused_opens += u64::from(result.as_ref().err() == Some(&Error::NoMemory));
+        if result.as_ref().err() == Some(&Error::NoMemory) { self.open_refused(); }
         result
     }
 
+    #[cold]
+    fn open_refused(&mut self) {
+        self.memory_refused_opens += 1;
+        self.memory_refused();
+    }
+
+    /// As in Linux (`__sk_mem_raise_allocated`), a refusal is pressure, also if no charge got to the threshold.
+    /// A group keeps to its threshold.
+    #[cold]
+    fn memory_refused(&mut self) {
+        if !self.budget.is_shared_counts() {
+            let memory = self.memory();
+            self.budget.attempted(usize::MAX, self.now, memory);
+        }
+    }
+
     pub(crate) fn admit_open(&mut self, admission: Result<(), EndpointError>) -> Result<(), EndpointError> {
-        self.memory_refused_opens += u64::from(admission == Err(Error::NoMemory.into()));
+        if admission == Err(Error::NoMemory.into()) { self.open_refused(); }
         admission
     }
 
@@ -7037,7 +7056,7 @@ impl Endpoint {
                 }
                 if refusal != PassiveRefusal::Invalid {
                     self.count_listen_drop(refusal == PassiveRefusal::AcceptQueue);
-                    self.memory_refused_opens += u64::from(refusal == PassiveRefusal::Memory);
+                    if refusal == PassiveRefusal::Memory { self.open_refused(); }
                 }
                 self.drop_segment(refusal.reason(), tuple, segment);
                 return Ok(InputDisposition::Dropped);
@@ -7160,7 +7179,7 @@ impl Endpoint {
             let reason = match err {
                 EndpointError::LimitReached => DropReason::TcpConnectionLimit,
                 EndpointError::Connection(Error::NoMemory) => {
-                    self.memory_refused_opens += 1;
+                    self.open_refused();
                     DropReason::MemoryRefused
                 }
                 _ => DropReason::NotSpecified,
@@ -7180,7 +7199,7 @@ impl Endpoint {
                 .is_err()
         {
             self.count_listen_drop(false);
-            self.memory_refused_opens += 1;
+            self.open_refused();
             self.drop_segment(DropReason::MemoryRefused, scoped, ack);
             return Ok(InputDisposition::Dropped);
         }
@@ -7221,7 +7240,7 @@ impl Endpoint {
         ) {
             Ok(c) => c,
             Err(Error::NoMemory) => {
-                self.memory_refused_opens += 1;
+                self.open_refused();
                 self.count_listen_drop(false);
                 self.drop_segment(DropReason::MemoryRefused, scoped, ack);
                 return Ok(InputDisposition::Dropped);
@@ -7639,7 +7658,7 @@ impl Endpoint {
             Some(PassiveRefusal::TimeWait) => return Ok(None),
             Some(refusal) => {
                 self.count_listen_drop(refusal == PassiveRefusal::AcceptQueue);
-                self.memory_refused_opens += u64::from(refusal == PassiveRefusal::Memory);
+                if refusal == PassiveRefusal::Memory { self.open_refused(); }
                 self.drop_segment(refusal.reason(), scoped, syn);
                 return Ok(Some(InputDisposition::Dropped));
             }
@@ -13413,6 +13432,24 @@ mod memory_wait_tests {
         assert_eq!(a.write(id, &long_data()), Ok(8));
         assert_eq!((a.buffer_bytes(), a.tx_pool_bytes()), (one_segment_lists() + page + 8, page + 8));
         assert_eq!(a.write(id, b"x"), Err(Error::WouldBlock.into()));
+    }
+
+    /// That an open or a chunk is refused is pressure, although no charge has passed the threshold.
+    #[test]
+    fn a_refused_open_or_chunk_is_pressure() {
+        for open in [false, true] {
+            let (mut a, mut b, l) = endpoints();
+            connect(&mut a, &mut b, l, 40000);
+            let held = a.buffer_bytes();
+            a.config.max_buffer_bytes = if open { held + 1 } else { 2 * held };
+            assert!(!a.memory_pressure());
+            if open {
+                assert_eq!(a.connect(0, local(40001), REMOTE), Err(Error::NoMemory.into()));
+            } else {
+                assert!(a.fast_path_tx_chunk(held + 1).is_none());
+            }
+            assert!(a.memory_pressure());
+        }
     }
 
     #[test]

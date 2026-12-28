@@ -234,6 +234,11 @@ impl Budget {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_shared_counts(&self) -> bool {
+        self.shared_counts
+    }
+
     pub(crate) fn share(
         &mut self,
         shared: &SharedBufferMemory,
