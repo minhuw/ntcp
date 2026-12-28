@@ -3836,6 +3836,12 @@ impl Endpoint {
         Self::want_in(&mut self.budget, &self.config, &self.tx_pool, self.tx_pool_charged, bytes, false);
     }
 
+    /// [`Self::want`] for work that gets along with less: it also takes what is left if that isn't enough.
+    #[inline]
+    fn want_rest(&mut self, bytes: usize) {
+        Self::want_in(&mut self.budget, &self.config, &self.tx_pool, self.tx_pool_charged, bytes, true);
+    }
+
     #[inline]
     fn want_in(
         budget: &mut crate::memory::Budget,
@@ -6355,6 +6361,7 @@ impl Endpoint {
             next = self.occupied.next_of(index);
             if self.slots[index].is_none() { continue; }
             // A copy is made before what it's made of goes. With no other room there is the reserve's one chunk.
+            self.want_rest(self.slots[index].as_ref().unwrap().connection.receive_charged_overhead_bound());
             let room = self.room(true);
             let taken = self.take_rest(true);
             let slot = self.slots[index].as_mut().unwrap();
@@ -7101,7 +7108,7 @@ impl Endpoint {
                 taken = Taken(frame_charge as usize);
                 (usize::MAX, true)
             } else {
-                self.want(frame_charge as usize);
+                self.want_rest(frame_charge as usize);
                 let slot = self.slots[index].as_ref().unwrap();
                 let (mut room, low) = Self::receive_budget_slow(
                     &self.budget, &self.config, &slot.connection, pressure, frame_size, table,
@@ -10221,7 +10228,7 @@ impl Endpoint {
     /// know beforehand it uses [`Self::take`] and [`Self::settle_embedding`].
     pub fn set_embedding_charge(&mut self, bytes: usize) {
         let more = bytes.saturating_sub(self.embedding_charge);
-        Self::want_in(&mut self.budget, &self.config, &self.tx_pool, self.tx_pool_charged, more, true);
+        self.want_rest(more);
         let most = self.embedding_charge.saturating_add(self.room(false));
         let taken = self.take(more);
         let taken = taken.unwrap_or_else(|| self.take_rest(false));

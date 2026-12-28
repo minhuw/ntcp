@@ -346,7 +346,6 @@ impl Budget {
             waiting: false,
         });
         self.count_reserve(0);
-        self.look();
         self.pressure_since = if owns_share {
             0
         } else {
@@ -374,8 +373,12 @@ impl Budget {
         let s = self.share.as_mut().unwrap();
         let count = s.group.allocated.load(Ordering::Relaxed);
         debug_assert!(count <= s.limits.high, "{count} octets shared at a limit of {}", s.limits.high);
-        let others = s.group.reserved.load(Ordering::Relaxed).saturating_sub(self.reserved);
-        s.slack = s.limits.high - count + others;
+        let reserved = s.group.reserved.load(Ordering::Relaxed);
+        s.slack = s.limits.high - count + reserved.saturating_sub(self.reserved);
+        // As for an owner alone, the reserves can leave less room than there is to the thresholds.
+        let ordinary = s.limits.high.saturating_sub(reserved);
+        s.limits.low = s.group.limits.low.min(ordinary);
+        s.limits.pressure = s.group.limits.pressure.min(ordinary);
         s.short = s.group.pressure_since.load(Ordering::Relaxed) != 0;
     }
 
@@ -450,9 +453,10 @@ impl Budget {
     }
 
     /// Tells the group that this owner sets another amount aside than `before`.
-    fn count_reserve(&self, before: usize) {
+    fn count_reserve(&mut self, before: usize) {
         if let Some(s) = &self.share && self.owns_share {
             s.group.reserved.fetch_add(self.reserved.wrapping_sub(before), Ordering::Relaxed);
+            self.look();
         }
     }
 

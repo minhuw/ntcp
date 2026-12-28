@@ -449,3 +449,42 @@ fn the_marks_of_acknowledged_data_leave_no_charge() {
         a.assert_charge_balanced(0, false);
     }
 }
+
+/// The list of marks counts towards the limit of a group before it grows. If the group has no room for that, marks are
+/// missing, but no data, and nothing is charged that wasn't taken.
+#[test]
+fn the_marks_of_a_member_stay_below_the_limit_of_its_group() {
+    let mut charges = Vec::new();
+    for room in [0, 40, 64, 4_096] {
+        let ((mut a, mut b, id, sid, tuple), (header, mss)) = (pair(true), hdr_mss(true));
+        let data: Vec<u8> = (0..10 * mss).map(|i| (i % 251) as u8).collect();
+        assert_eq!(a.write(id, &data), Ok(data.len()));
+        let sent: Vec<_> = (0..10).map(|_| {
+            let (p, bytes, tok) = reserve(&mut a, 10, id, false).unwrap();
+            assert!(a.accept_transmit(10, tok).unwrap());
+            (p, bytes)
+        }).collect();
+        let before = a.buffer_bytes();
+        let high = before + a.reserve_bytes() + room;
+        let group = crate::SharedBufferMemory::new(2, crate::BufferMemory { low: high - 1, pressure: high, high }, 0).unwrap();
+        a.share_buffer_memory(&group, 0).unwrap();
+        for k in [0, 2, 4, 6, 8] {
+            let (p, bytes) = &sent[k];
+            assert!(a.pmtu_feedback(11 + k as u64, tuple, seg_info(p, bytes).0.0, 1500, header, 1400).unwrap());
+            a.assert_charge_balanced(0, false);
+            assert!(group.buffer_bytes() <= high);
+        }
+        charges.push(a.buffer_bytes() - before);
+        for (p, bytes) in &sent {
+            b.input(30, p.ip, bytes).unwrap();
+            for (tx, ack) in drain_endpoint(&mut b, 30) { a.input(30, tx.ip, &ack).unwrap(); }
+        }
+        a.assert_charge_balanced(0, false);
+        assert_eq!(a.send_progress(id).unwrap().acknowledged, data.len() as u64);
+        let mut got = vec![0; data.len()];
+        assert!(b.read(sid, &mut got) == Ok(data.len()) && got == data);
+        a.take_memory_returned();
+        assert!(a.buffer_bytes() <= before && group.buffer_bytes() == a.buffer_bytes() + a.reserve_bytes(), "room {room}: {} of {before}", a.buffer_bytes());
+    }
+    assert_eq!(charges, [0, 0, 64, 64]);
+}

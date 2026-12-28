@@ -521,8 +521,9 @@ fn a_collapse_allocates_nothing_beyond_the_limit() {
 fn a_connection_that_closes_makes_room_for_another_after_traffic() {
     const N: usize = 8;
     const CLOSES: usize = 3;
-    for (small, way) in [false, true].into_iter().flat_map(|small| (0..4).map(move |way| (small, way))) {
-        let case = std::format!("small {small}, way {way}");
+    let cases = [(false, false), (true, false), (false, true), (true, true)];
+    for (small, group, way) in cases.into_iter().flat_map(|(small, group)| (0..4).map(move |way| (small, group, way))) {
+        let case = std::format!("small {small}, group {group}, way {way}");
         // Whether connection `k` takes in and sends in a round.
         let does = |k: usize, round: u8| match way {
             0 => (true, true),
@@ -541,7 +542,7 @@ fn a_connection_that_closes_makes_room_for_another_after_traffic() {
             exchange(&mut a, &mut b, 0);
             (c, b.accept(listener).unwrap())
         }).collect();
-        b.config.max_buffer_bytes = b.buffer_bytes() + b.reserve_bytes();
+        let _other = leave_room(&mut b, 0, group);
         assert_eq!(b.buffer_room(), 0);
         let (mut now, mut waiting, mut out) = (0, None, [0; 1460]);
         for round in 0..6u8 {
@@ -574,11 +575,66 @@ fn a_connection_that_closes_makes_room_for_another_after_traffic() {
         b.release(s).unwrap();
         while a.state(waiting.unwrap()) != Ok(State::Established) {
             now = [a.next_deadline(), b.next_deadline()].into_iter().flatten().min().expect("a timer").max(now + 1);
-            assert!(now < 2_000_000, "{case}: {} octets of {}, and {} set aside", b.buffer_bytes(), b.config.max_buffer_bytes, b.reserve_bytes());
+            assert!(now < 2_000_000, "{case}: {} octets, {} set aside, and {} free", b.buffer_bytes(), b.reserve_bytes(), b.buffer_room());
             a.on_timeout(now, 64).unwrap();
             b.on_timeout(now, 64).unwrap();
             exchange(&mut a, &mut b, now);
         }
         assert!(b.accept(listener).is_ok() && b.memory_counters().memory_refused_opens == 1, "{case}");
     }
+}
+
+/// Leaves `room` octets below the limit of `b`. In a `group` another member holds all the rest for good, and the room
+/// belongs to nobody yet.
+fn leave_room(b: &mut Endpoint, room: usize, group: bool) -> Option<Endpoint> {
+    const OTHER: usize = 100_000;
+    let held = b.buffer_bytes() + b.reserve_bytes();
+    if !group { b.config.max_buffer_bytes = held + room; return None; }
+    let high = held + room + OTHER;
+    let memory = crate::SharedBufferMemory::new(2, crate::BufferMemory { low: high - 1, pressure: high, high }, 0).unwrap();
+    let mut other = crate::test_support::make_endpoint(cfg(65_536, true), 9, 0);
+    b.share_buffer_memory(&memory, 0).unwrap();
+    other.share_buffer_memory(&memory, 1).unwrap();
+    other.set_embedding_charge(OTHER);
+    assert_eq!((memory.buffer_bytes(), b.buffer_share()), (high - room, held));
+    Some(other)
+}
+
+/// A member of a group takes in the segment that fills a hole, and copies device frames together, whenever a Network
+/// alone with as much room does. The room that it asks for is an upper bound, and less than that is enough for much.
+#[test]
+fn a_member_uses_what_room_the_group_has_left_as_if_it_was_alone() {
+    let mut unlike = Vec::new();
+    for room in [0, 1_000, 2_000, 3_000, 5_000, 10_000, 20_000, 40_000, 60_000, 160_000] {
+        for held in [1, 4, 16, 40] {
+            let [alone, member] = [false, true].map(|group| {
+                let (mut a, mut b, client, server) = pair(262_144, true);
+                let peer = RawPeer::new(&mut a, client);
+                for k in 1..=held { peer.send(&mut b, k * 1460, 1460, 1460, false); }
+                let _other = leave_room(&mut b, room, group);
+                peer.send(&mut b, 0, 1460, 1460, false);
+                b.assert_charge_balanced(0, false);
+                b.readable_bytes(server).unwrap()
+            });
+            assert!(alone == 1460 * (held + 1) || room < 5_000, "{alone} readable of {held} held with room for {room}");
+            if alone != member { unlike.push(std::format!("{held} segments held, room {room}: {member} octets to read, alone {alone}")); }
+        }
+        let [alone, member] = [false, true].map(|group| {
+            const RUN: usize = 40 * 1460;
+            let (mut a, mut b, client, _) = pair(262_144, true);
+            let peer = RawPeer::new(&mut a, client);
+            let mut bytes = std::vec![0; 60 + RUN];
+            let n = wire::encode(peer.ip, peer.header, &[], &std::vec![7; RUN], &mut bytes).unwrap(); bytes.truncate(n);
+            let meta = crate::RxPacketMetadata { tcp_segment_size: core::num::NonZeroU16::new(1460), ..Default::default() };
+            b.input_frame(0, peer.ip, 0, Default::default(), device_frame(bytes), meta).unwrap();
+            drain_endpoint(&mut b, 0);
+            let _other = leave_room(&mut b, room, group);
+            let freed = b.collapse_device_frames(usize::MAX);
+            b.assert_charge_balanced(0, false);
+            freed
+        });
+        assert_eq!(alone, usize::from(room >= 60_000));
+        if alone != member { unlike.push(std::format!("a run in one frame, room {room}: {member} frames given back, alone {alone}")); }
+    }
+    assert!(unlike.is_empty(), "{unlike:#?}");
 }
