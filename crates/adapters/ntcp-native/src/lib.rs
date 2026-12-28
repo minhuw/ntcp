@@ -1367,7 +1367,7 @@ impl<P: PacketIo> Network<P> {
         let (adapter_charged, burst_active) = match self.fast_path.as_ref() {
             Some(fp) => {
                 let active = fp.active_rx_burst_len != 0 || fp.active_fast_rx_count != 0;
-                let mut sum = fp.unread_returned;
+                let mut sum = fp.unread_returned + fp.handoff_payload_scratch.capacity();
                 for q in &fp.pending_fast_rx {
                     if !active {
                         assert_eq!(q.charged, q.memory(), "adapter unread queue charge drift");
@@ -2206,7 +2206,7 @@ impl<P: PacketIo> Network<P> {
         if offered <= FAST_PATH_RETX_SLOT_BYTES
             && self.has_fast_path_write_work()
             && id.instance == self.instance
-            && let Some(joined) = self.fast_path.as_deref_mut().unwrap().take_joined_write(bufs)
+            && let Some(joined) = self.fast_path.as_deref_mut().unwrap().take_joined_write(&mut self.endpoint, bufs)
         {
             debug_assert!(id.slot < (1usize << (usize::BITS - 1)));
             let slot_and_push = id.slot | (usize::from(push_short) << (usize::BITS - 1));

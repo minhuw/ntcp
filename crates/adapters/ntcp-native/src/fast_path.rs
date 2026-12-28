@@ -27,7 +27,7 @@ use crate::fast_path_core::{
     complete_tcp_checksum_from_pseudo, complete_tcp_checksum_from_pseudo_parts, copy_small_slice,
     ipv4_header_checksum_20b, prefetch_t0, promoted_tcp_is_pure_ack, raw_eth_ipv4_tcp_demux_key,
     raw_ipv4_icmp_quoted_tcp_demux_key, raw_ipv4_tcp_demux_key, sync_core_slot_to_cold_with_chunks,
-    ticks_from_us,
+    free_scratch, scratch_with_room, take_if_room, ticks_from_us,
 };
 pub use crate::fast_path_core::{
     FAST_PATH_RETX_MAX_SLOTS as FAST_PATH_RETX_SLOTS, FAST_PATH_RETX_SLOT_BYTES,
@@ -1244,9 +1244,9 @@ pub(crate) struct FastPathState {
     pub(crate) unsent_departures_seen: u64,
     /// Total queued bytes across all `conn_unsent_tx` queues (for O(1) `BufferMemory` rule).
     pub(crate) unsent_tx_total_bytes: usize,
-    /// Reusable lazily-allocated scratch buffer for materializing multi-span chunk
-    /// flights during cold handoff (zero bytes allocated on scalar / single-span paths)
-    /// and for joining the slices of a small `write_turn_vectored`.
+    /// Joins the slices of a small `write_turn_vectored`, which keeps it, and during a
+    /// cold handoff the flights that lie in several chunks, which gives it back. Its whole
+    /// capacity is charged.
     pub(crate) handoff_payload_scratch: Vec<u8>,
     /// Connections whose cold handoff (`fast_path_inject_flights` or
     /// `fast_path_inject_unread_rx_batch`) failed due to memory pressure and must be
@@ -1312,10 +1312,9 @@ pub(crate) struct FastPathState {
     pub(crate) pending_tx_bufs: Box<[[u8; FAST_PATH_PENDING_TX_BUF_BYTES]]>,
     pub(crate) conn_send_cap: Vec<u32>,
     pub(crate) pending_imm_acks: VecDeque<u32>,
-    /// Persistent lazily-allocated scratch buffers reused across
-    /// `try_graduate_with_cold_flights` calls (zero per-call `malloc`/`memset`/`free`).
+    /// Persistent lazily-allocated scratch buffer reused across
+    /// `try_graduate_with_cold_flights` calls.
     pub(crate) extract_flights_scratch: Vec<FastPathExtractedFlight>,
-    pub(crate) extract_payload_scratch: Vec<u8>,
     /// Cached backend fixed RX frame truesize (`0` = use payload length).
     pub(crate) rx_frame_truesize: u32,
     /// The most that one received segment can add to the charge of unread data.
@@ -1428,7 +1427,6 @@ impl FastPathState {
             conn_send_cap: try_vec_clone(max_connections, default_send_cap)?,
             pending_imm_acks: VecDeque::new(),
             extract_flights_scratch: Vec::new(),
-            extract_payload_scratch: Vec::new(),
             rx_frame_truesize,
             rx_frame_charge,
             stats: FastPathStats::default(),
@@ -1442,10 +1440,14 @@ impl FastPathState {
     /// Takes `handoff_payload_scratch` with the bytes of `bufs`, at most
     /// `FAST_PATH_RETX_SLOT_BYTES`, in it; the caller puts it back. `None` without memory.
     #[inline]
-    pub(crate) fn take_joined_write(&mut self, bufs: &[io::IoSlice<'_>]) -> Option<Vec<u8>> {
+    pub(crate) fn take_joined_write(&mut self, endpoint: &mut ntcp::Endpoint, bufs: &[io::IoSlice<'_>]) -> Option<Vec<u8>> {
         let mut joined = std::mem::take(&mut self.handoff_payload_scratch);
         joined.clear();
-        joined.try_reserve_exact(FAST_PATH_RETX_SLOT_BYTES).ok()?;
+        if joined.capacity() < FAST_PATH_RETX_SLOT_BYTES
+            && !scratch_with_room(endpoint, &mut joined, FAST_PATH_RETX_SLOT_BYTES, take_if_room)
+        {
+            return None;
+        }
         for buf in bufs {
             joined.extend_from_slice(buf);
         }
@@ -3417,6 +3419,13 @@ impl<P: PacketIo> Network<P> {
     #[cold]
     #[inline(never)]
     fn send_from_parked(&mut self, core_slot: u32, timeout: bool) -> Result<()> {
+        let mut frame = Vec::new();
+        let sent = self.send_from_parked_in(&mut frame, core_slot, timeout);
+        free_scratch(&mut self.endpoint, &mut frame);
+        sent
+    }
+
+    fn send_from_parked_in(&mut self, frame: &mut Vec<u8>, core_slot: u32, timeout: bool) -> Result<()> {
         let idx = core_slot as usize;
         let Some(hot) = self.endpoint.fast_path_slot_hot(core_slot).copied() else {
             return Ok(());
@@ -3435,40 +3444,42 @@ impl<P: PacketIo> Network<P> {
         let tcp_len = if (hot.hot_flags & ntcp::FAST_PATH_FLAG_TIMESTAMPS) != 0 { 32 } else { 20 };
         let headers = FAST_PATH_ETH_IPV4_LEN + tcp_len;
         let fast_path = self.fast_path.as_deref_mut().unwrap();
-        let mut frame = std::mem::take(&mut fast_path.handoff_payload_scratch);
-        frame.clear();
+        let fifo = fast_path.conn_tx_fifo[idx];
+        let first = fast_path
+            .retx_ring
+            .as_ref()
+            .filter(|_| hot.has_flight() && !fifo.is_empty())
+            .map(|ring| ring.flight_slice(fifo.head))
+            .filter(|flight| flight.seq_start == hot.snd_una);
+        let bytes = match &first {
+            Some(flight) => Some(flight.payload.len()),
+            None if hot.has_flight() => fast_path.chunk_retx.first_segment_bytes(core_slot, hot.snd_una),
+            None => Some(0),
+        };
+        let Some(bytes) = bytes else {
+            return Ok(());
+        };
+        // Parked, it has no first segment in the stack, so the reserve for one is free for this copy.
+        if !scratch_with_room(&mut self.endpoint, frame, (headers + bytes).max(60), ntcp::Endpoint::take_first) {
+            return Ok(());
+        }
         frame.resize(headers, 0);
-        if hot.has_flight() {
-            let fifo = fast_path.conn_tx_fifo[idx];
-            let first = fast_path
-                .retx_ring
-                .as_ref()
-                .filter(|_| !fifo.is_empty())
-                .map(|ring| ring.flight_slice(fifo.head))
-                .filter(|flight| flight.seq_start == hot.snd_una);
-            if let Some(flight) = first {
-                frame.extend_from_slice(flight.payload);
-            } else if !fast_path
-                .chunk_retx
-                .copy_first_segment(core_slot, hot.snd_una, self.endpoint.tx_store(), &mut frame)
-            {
-                fast_path.handoff_payload_scratch = frame;
-                return Ok(());
-            }
+        if let Some(flight) = first {
+            frame.extend_from_slice(flight.payload);
+        } else if bytes != 0 {
+            fast_path.chunk_retx.copy_first_segment(core_slot, hot.snd_una, self.endpoint.tx_store(), frame);
         }
         let len = (frame.len() - headers) as u16;
         // The stack works on a report that the path takes less, once it has the connection.
         if len != 0 && fast_path.handoff.has_pending_ptb(core_slot) {
-            fast_path.handoff_payload_scratch = frame;
             return Ok(());
         }
         let mut tcp = [0u8; 32];
         let fits = self.endpoint.fast_path_parked_header(core_slot, len, &mut tcp);
         let Some(prefix) = self.host.fast_path_egress_table().filter(|_| fits).and_then(|table| table.get(neigh_id)) else {
-            self.fast_path.as_deref_mut().unwrap().handoff_payload_scratch = frame;
             return Ok(());
         };
-        write_eth_ipv4_hdr(&mut frame, prefix, hot.ipv4_dst, (20 + tcp_len) as u16 + len, false);
+        write_eth_ipv4_hdr(frame, prefix, hot.ipv4_dst, (20 + tcp_len) as u16 + len, false);
         frame[FAST_PATH_ETH_IPV4_LEN..headers].copy_from_slice(&tcp[..tcp_len]);
         let (head, payload) = frame.split_at_mut(headers);
         complete_tcp_checksum_from_pseudo(&mut head[FAST_PATH_ETH_IPV4_LEN..], payload);
@@ -3476,10 +3487,7 @@ impl<P: PacketIo> Network<P> {
             frame.resize(60, 0);
         }
         self.flush_fast_path_staged_only()?;
-        let sent = self.io.transmit(&frame);
-        frame.clear();
-        self.fast_path.as_deref_mut().unwrap().handoff_payload_scratch = frame;
-        match sent {
+        match self.io.transmit(frame) {
             Ok(TxOutcome::Submitted) => {
                 self.endpoint.fast_path_parked_sent(core_slot, len, timeout);
                 count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, 1);
@@ -4637,28 +4645,19 @@ impl<P: PacketIo> Network<P> {
             .send_progress(core)
             .map_or(0, |p| p.queued_end.saturating_sub(p.acknowledged) as usize);
         let max_payload_cap = flight_cap.saturating_mul(usize::from(max_flight_payload));
-        let payload_cap = unacked_bytes
-            .max(FAST_PATH_RETX_SLOT_BYTES)
-            .min(max_payload_cap);
-        let (mut out_flights, mut payload_buf) = {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            (
-                std::mem::take(&mut fast_path.extract_flights_scratch),
-                std::mem::take(&mut fast_path.extract_payload_scratch),
-            )
-        };
+        let payload_cap = unacked_bytes.min(max_payload_cap);
+        let mut out_flights = std::mem::take(&mut self.fast_path.as_deref_mut().unwrap().extract_flights_scratch);
+        let mut payload_buf = Vec::new();
         let grow_scratch = |v_len: usize, cap: usize| cap.saturating_sub(v_len);
         let flights_ok = out_flights
             .try_reserve_exact(grow_scratch(out_flights.len(), flight_cap))
             .is_ok();
         let payload_ok = flights_ok
-            && payload_buf
-                .try_reserve_exact(grow_scratch(payload_buf.len(), payload_cap))
-                .is_ok();
+            && scratch_with_room(&mut self.endpoint, &mut payload_buf, payload_cap, ntcp::Endpoint::take_spare);
+        // The buffer is charged by now, so the claim asks for the room beside it.
         if !payload_ok || allow_chunks && !self.endpoint.fast_path_claim_return(core) {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.extract_flights_scratch = out_flights;
-            fast_path.extract_payload_scratch = payload_buf;
+            free_scratch(&mut self.endpoint, &mut payload_buf);
+            self.fast_path.as_deref_mut().unwrap().extract_flights_scratch = out_flights;
             self.disarm_unused_egress_if_inactive(core, idx);
             self.endpoint.fast_path_record_graduate_reject(
                 core,
@@ -4669,9 +4668,7 @@ impl<P: PacketIo> Network<P> {
         if out_flights.len() < flight_cap {
             out_flights.resize(flight_cap, FastPathExtractedFlight::default());
         }
-        if payload_buf.len() < payload_cap {
-            payload_buf.resize(payload_cap, 0u8);
-        }
+        payload_buf.resize(payload_cap, 0u8);
 
         let count_opt = self.endpoint.fast_path_graduate_with_cold_flights(
             core,
@@ -4853,11 +4850,8 @@ impl<P: PacketIo> Network<P> {
                 }
             }
         }
-        {
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.extract_flights_scratch = out_flights;
-            fast_path.extract_payload_scratch = payload_buf;
-        }
+        free_scratch(&mut self.endpoint, &mut payload_buf);
+        self.fast_path.as_deref_mut().unwrap().extract_flights_scratch = out_flights;
         if graduated {
             self.set_fast_path_active(true);
             self.maybe_install_fast_path_flow_mark(core, core_slot);

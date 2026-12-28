@@ -3808,6 +3808,13 @@ impl Endpoint {
         self.take_up_to(bytes, false)
     }
 
+    /// [`Self::take`] for a step that can wait or be left out: it takes nothing that the others would feel as pressure.
+    #[cold]
+    pub fn take_spare(&mut self, bytes: usize) -> Option<Taken> {
+        let spare = self.ordinary_memory().pressure.saturating_sub(self.budget.allocated());
+        if bytes <= spare { self.take(bytes) } else { None }
+    }
+
     /// [`Self::take`] that may use the reserves: for the first segment that a connection has queued or
     /// unread, and for one copy that is made before its source goes.
     #[inline]

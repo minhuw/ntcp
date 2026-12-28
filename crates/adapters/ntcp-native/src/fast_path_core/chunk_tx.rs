@@ -907,21 +907,22 @@ impl ChunkRetxTable {
         }
     }
 
-    /// Appends the first segment that `core_slot` has in flight here to `out`, which has room for it, if
-    /// it starts at `seq`.
-    pub(crate) fn copy_first_segment(&self, core_slot: u32, seq: u32, store: &TxStore, out: &mut Vec<u8>) -> bool {
-        let Some(node) = self
+    /// The octets of the first segment that `core_slot` has in flight here, if it starts at `seq`.
+    pub(crate) fn first_segment_bytes(&self, core_slot: u32, seq: u32) -> Option<usize> {
+        let node = self
             .conn_fifos
             .get(core_slot as usize)
             .and_then(|fifo| self.nodes.get(fifo.head as usize))
-            .filter(|node| node.seq_start == seq)
-        else {
+            .filter(|node| node.seq_start == seq)?;
+        Some(if node.seg_mss == 0 { node.payload_len as usize } else { usize::from(node.seg_mss).min(node.payload_len as usize) })
+    }
+
+    /// Appends the segment of `first_segment_bytes` to `out`, which has room for it.
+    pub(crate) fn copy_first_segment(&self, core_slot: u32, seq: u32, store: &TxStore, out: &mut Vec<u8>) -> bool {
+        let Some(mut left) = self.first_segment_bytes(core_slot, seq) else {
             return false;
         };
-        let mut left = if node.seg_mss == 0 { node.payload_len as usize } else { usize::from(node.seg_mss).min(node.payload_len as usize) };
-        if out.try_reserve(left).is_err() {
-            return false;
-        }
+        let node = &self.nodes[self.conn_fifos[core_slot as usize].head as usize];
         for span in node.spans.as_slice() {
             let bytes = span.bytes(store);
             let take = left.min(bytes.len());
@@ -931,6 +932,12 @@ impl ChunkRetxTable {
         left == 0
     }
 
+    /// Octets of those of `nodes` that lie in more than one chunk, which `prepare_handoff_scratch` joins.
+    pub(crate) fn joined_bytes(&self, nodes: &[u32]) -> usize {
+        let nodes = nodes.iter().map(|&idx| &self.nodes[idx as usize]);
+        nodes.filter(|n| n.spans.span_count() > 1).map(|n| n.payload_len as usize).sum()
+    }
+
     pub(crate) fn prepare_handoff_scratch(
         &self,
         nodes: &[u32],
@@ -938,13 +945,7 @@ impl ChunkRetxTable {
         scratch: &mut Vec<u8>,
     ) -> Result<Vec<(usize, usize)>, AllocError> {
         scratch.clear();
-        let total_multi: usize = nodes
-            .iter()
-            .filter_map(|&idx| {
-                let n = &self.nodes[idx as usize];
-                (n.spans.span_count() > 1).then_some(n.payload_len as usize)
-            })
-            .sum();
+        let total_multi = self.joined_bytes(nodes);
         if total_multi > scratch.capacity() {
             scratch.try_reserve(total_multi - scratch.len()).map_err(|_| AllocError::OutOfMemory)?;
         }
@@ -1170,6 +1171,40 @@ fn sort_flights(flights: &mut [FastPathFlightSlice<'_>], snd_una: u32) {
     flights.sort_unstable_by_key(|f| f.seq_start.wrapping_sub(snd_una));
 }
 
+/// Empties `scratch` and makes room in it for `bytes`, which `take` takes from the limit first. It counts with its
+/// whole capacity. False without memory, and then it holds none.
+#[cold]
+#[inline(never)]
+pub(crate) fn scratch_with_room(
+    endpoint: &mut Endpoint,
+    scratch: &mut Vec<u8>,
+    bytes: usize,
+    take: impl FnOnce(&mut Endpoint, usize) -> Option<ntcp::Taken>,
+) -> bool {
+    scratch.clear();
+    if bytes <= scratch.capacity() {
+        return true;
+    }
+    free_scratch(endpoint, scratch);
+    let Some(taken) = take(endpoint, bytes) else { return false };
+    let done = scratch.try_reserve_exact(bytes).is_ok();
+    endpoint.settle(taken, 0, scratch.capacity());
+    done
+}
+
+/// Gives the memory of `scratch` back, and its room.
+pub(crate) fn free_scratch(endpoint: &mut Endpoint, scratch: &mut Vec<u8>) {
+    let old = std::mem::take(scratch).capacity();
+    if old != 0 {
+        endpoint.settle(ntcp::Taken::default(), old, 0);
+    }
+}
+
+/// For what is tried again later: a refusal that isn't asked for is no pressure on the others.
+pub(crate) fn take_if_room(endpoint: &mut Endpoint, bytes: usize) -> Option<ntcp::Taken> {
+    if bytes <= endpoint.buffer_room() { endpoint.take(bytes) } else { None }
+}
+
 /// Hands the flights of `core_slot` to the general path. Unless it had no memory for them, or this
 /// function had none, the adapter's records are gone afterwards.
 #[cold]
@@ -1220,6 +1255,11 @@ fn inject_conn_tx_to_cold(
     };
     let mut chunk_nodes = Vec::new();
     chunk_retx.collect_conn_nodes(core_slot, &mut chunk_nodes);
+    let joined = chunk_retx.joined_bytes(&chunk_nodes);
+    if !scratch_with_room(endpoint, handoff_scratch, joined, take_if_room) {
+        endpoint.fast_path_park_without_memory(core_slot);
+        return NoMemory;
+    }
     let Ok(scratch_ranges) = chunk_retx.prepare_handoff_scratch(&chunk_nodes, endpoint.tx_store(), handoff_scratch) else {
         return NoMemory;
     };
@@ -1243,7 +1283,6 @@ fn inject_conn_tx_to_cold(
     }
     let outcome = endpoint.fast_path_inject_flights(core_slot, &flights);
     drop(flights);
-    handoff_scratch.clear();
     if outcome == NoMemory {
         return outcome;
     }
@@ -1306,7 +1345,9 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
         || chunk_retx.conn_has_flights(core_slot)
         || endpoint.fast_path_slot_hot(core_slot).is_some_and(HotFastPathConn::has_flight);
     if has_tx {
-        match inject_conn_tx_to_cold(endpoint, retx_ring, fifo, chunk_retx, handoff_scratch, core_slot) {
+        let outcome = inject_conn_tx_to_cold(endpoint, retx_ring, fifo, chunk_retx, handoff_scratch, core_slot);
+        free_scratch(endpoint, handoff_scratch);
+        match outcome {
             FastPathInjectOutcome::NoMemory => {
                 handoff.mark_pending(core_slot, false, false);
                 return HandoffOutcome::Blocked;
@@ -1663,10 +1704,11 @@ mod tests {
             fp.chunk_retx.collect_conn_nodes(cs, &mut nodes);
             assert!(nodes.len() >= 2 && fp.retx_ring.live_count() == 0);
             let last = *nodes.last().unwrap();
-            let ranges = fp.chunk_retx.prepare_handoff_scratch(&nodes, h.server.endpoint.tx_store(), &mut fp.handoff_payload_scratch).unwrap();
+            let mut scratch = Vec::new();
+            let ranges = fp.chunk_retx.prepare_handoff_scratch(&nodes, h.server.endpoint.tx_store(), &mut scratch).unwrap();
             #[allow(unsafe_code)]
             // SAFETY: the endpoint has the store, and outlives `f`.
-            let f = unsafe { fp.chunk_retx.flight_slice(last, h.server.endpoint.tx_store(), &fp.handoff_payload_scratch, *ranges.last().unwrap()) };
+            let f = unsafe { fp.chunk_retx.flight_slice(last, h.server.endpoint.tx_store(), &scratch, *ranges.last().unwrap()) };
             assert_eq!(f.payload, reply);
             let ring = fp.retx_ring.get_or_init().unwrap();
             ring.alloc_slot_for_conn(&mut fp.conn_tx_fifo[cs as usize], cs, f.tx_instant, f.seq_start, f.seq_end, f.payload);

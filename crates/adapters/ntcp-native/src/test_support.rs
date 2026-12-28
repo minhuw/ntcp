@@ -1712,6 +1712,7 @@ pub(crate) mod refuse {
         static ARMED: Cell<Option<fn(usize) -> bool>> = const { Cell::new(None) };
         static REFUSED: Cell<usize> = const { Cell::new(0) };
         static KEPT: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
     }
 
     /// Whoever asks without end gets the block at last, so that its test fails instead of going on for ever.
@@ -1728,7 +1729,7 @@ pub(crate) mod refuse {
     /// Buffers for data are the blocks of alignment 1.
     fn count(layout: Layout, more: isize) {
         if layout.align() == 1 {
-            let _ = KEPT.try_with(|kept| kept.set(kept.get() + more));
+            let _ = KEPT.try_with(|kept| { kept.set(kept.get() + more); PEAK.set(PEAK.get().max(kept.get())); });
         }
     }
 
@@ -1737,6 +1738,14 @@ pub(crate) mod refuse {
         let before = KEPT.get();
         let value = call();
         (value, KEPT.get() - before)
+    }
+
+    /// How many octets more there were at most during `call`.
+    pub(crate) fn peak<T>(call: impl FnOnce() -> T) -> (T, isize) {
+        let before = KEPT.get();
+        PEAK.set(before);
+        let value = call();
+        (value, PEAK.get() - before)
     }
 
     struct Allocator;
@@ -1749,7 +1758,9 @@ pub(crate) mod refuse {
             if refused(layout.size()) { std::ptr::null_mut() } else { unsafe { System.alloc(layout) } }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            count(layout, size as isize - layout.size() as isize);
+            // While the block moves, both are there.
+            count(layout, size as isize);
+            count(layout, -(layout.size() as isize));
             if refused(size) { std::ptr::null_mut() } else { unsafe { System.realloc(ptr, layout, size) } }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {

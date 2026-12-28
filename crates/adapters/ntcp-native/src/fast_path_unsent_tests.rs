@@ -3764,3 +3764,247 @@ fn a_refused_staged_copy_leaves_once_and_in_order() {
     }
     assert!(refused > 50, "{refused}");
 }
+
+/// Octets of the flights of `slot` that a hand-over has to join, because they lie in several chunks.
+fn to_join(h: &FastPathHarness, slot: u32) -> usize {
+    let (chunks, mut nodes) = (&h.server.fast_path.as_ref().unwrap().chunk_retx, Vec::new());
+    chunks.collect_conn_nodes(slot, &mut nodes);
+    chunks.joined_bytes(&nodes)
+}
+
+fn joining_buffer(h: &FastPathHarness) -> usize { h.server.fast_path.as_ref().unwrap().handoff_payload_scratch.capacity() }
+
+/// A hand-over joins each flight that lies in several chunks, in a buffer that counts. With one octet too little for it
+/// and for what the stack takes nothing is allocated, and the connection is parked as after any refusal. The ACKs of
+/// its peer make the flights fewer, so it goes through although the room stays as it is.
+#[test]
+fn a_hand_over_asks_for_the_buffer_that_joins_its_flights() {
+    let data = make_pattern(14_000, 7, 3);
+    let (mut h, pairs, _) = pairs_with_chunks(1, 8_200, 4_096, |_| {}, |cfg| {
+        (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL));
+    });
+    let (s, slot) = (h.s, core_slot(&h, h.s));
+    send(&mut h, s, &data);
+    let join = to_join(&h, slot);
+    assert!(join > 4_096 && unsent(&h, s) == 0, "{join}");
+    leave_room(&mut h, join - 1);
+    let (charged, now) = (h.charged(), h.now);
+    let (done, kept) = refuse::kept(|| h.server.sync_conn_fast_state_to_cold_at(slot, now).unwrap());
+    assert!(!done && kept == 0 && h.charged() == charged && !h.server.endpoint.memory_pressure());
+    assert!(!fast_ok(&h, s) && h.server.endpoint.fast_path_slot_sync_pending(slot) && hand_over_waits(&h, s));
+    arrive_without_memory(&mut h, &pairs, &data, vec![], 200);
+    assert!(!hand_over_waits(&h, s) && joining_buffer(&h) == 0);
+
+    // With room for both it goes through at once, and gives the buffer back.
+    let (mut h, pairs, _) = pairs_with_chunks(1, 8_201, 4_096, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = FULL);
+    let (s, slot, now) = (h.s, core_slot(&h, h.s), h.now);
+    send(&mut h, s, &data);
+    assert!(to_join(&h, slot) == join && h.server.sync_conn_fast_state_to_cold_at(slot, now).unwrap());
+    assert_eq!(joining_buffer(&h), 0);
+    h.server.assert_charge_balanced();
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// The return to the fast path takes all that is unacknowledged through a buffer. It is left out if that buffer would
+/// bring pressure on the others, and the connection goes on in the stack.
+#[test]
+fn a_return_to_the_fast_path_takes_only_what_nobody_misses() {
+    const PRESSURE: usize = FULL / 2;
+    let (mut h, pairs, _) = pairs_with_chunks(1, 8_202, 4_096, |_| {}, |cfg| {
+        (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes, cfg.tcp.buffer_low_bytes) = (FULL, Some(PRESSURE), Some(PRESSURE / 2));
+    });
+    let (s, core) = (h.s, h.server_core());
+    let _ = h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, s));
+    let data = make_pattern(2_900, 7, 3);
+    assert_eq!(h.server.endpoint.write(core, &data), Ok(data.len()));
+    let now = h.now;
+    h.server.drive_step(now, BUDGET);
+    let unacked = h.server.transport_info(s).unwrap().unacked as usize;
+    assert!(!fast_ok(&h, s) && unacked != 0);
+    let spare = |h: &mut FastPathHarness, octets: usize| {
+        h.server.endpoint.set_embedding_charge(0);
+        let left = h.server.endpoint.buffer_room() + h.server.buffer_reserve_bytes() - (FULL - PRESSURE);
+        h.server.endpoint.set_embedding_charge(left - octets);
+    };
+    let before = returns(&h);
+    for (octets, comes) in [(data.len() - 1, false), (data.len(), true)] {
+        spare(&mut h, octets);
+        let charged = h.charged();
+        h.server.maybe_graduate_fast_path(core);
+        assert_eq!((returns(&h) - before, fast_ok(&h, s)), (u64::from(comes), comes), "{octets} octets to spare");
+        // The buffer is gone again. What is left is the chunk that the flights lie in now.
+        assert_eq!(h.charged() - charged, if comes { 4_096 } else { 0 });
+        assert!(comes || h.server.stack_counters().memory_pressures == 0);
+        h.server.assert_charge_balanced();
+    }
+    h.server.endpoint.set_embedding_charge(0);
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// A small write in pieces is joined in a buffer of one segment, which stays and counts. Without room for it the write
+/// goes the general way, where at a full limit a part of it may be taken, as of any write.
+#[test]
+fn a_write_in_pieces_asks_once_for_the_buffer_that_joins_it() {
+    let (mut h, pairs) = pairs(1, 8_203, |_| {}, |cfg| (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (FULL, Some(FULL)));
+    let (s, segment) = (h.s, FAST_PATH_RETX_SLOT_BYTES);
+    let write = |h: &mut FastPathHarness| {
+        let now = h.now;
+        let slices = [std::io::IoSlice::new(b"in "), std::io::IoSlice::new(b"pieces")];
+        let taken = h.server.write_turn_vectored(s, &slices, true, || now).unwrap().0;
+        h.server.assert_charge_balanced();
+        taken
+    };
+    leave_room(&mut h, segment - 1);
+    let first = write(&mut h);
+    assert!((3..=9).contains(&first) && joining_buffer(&h) == 0, "{first}");
+    h.server.endpoint.set_embedding_charge(0);
+    for _ in 0..2 {
+        assert_eq!((write(&mut h), joining_buffer(&h)), (9, segment));
+    }
+    let data = [&b"in pieces"[..first], b"in piecesin pieces"].concat();
+    finish(&mut h, &pairs, &data, vec![]);
+}
+
+/// Flights in many chunks, frames that get lost, and a budget that stays full: everybody goes on all the same.
+#[test]
+fn nobody_stands_still_for_want_of_a_buffer_that_joins_flights() {
+    for seed in 0..12u16 {
+        let (n, len) = (1 + usize::from(seed % 3), [14_000, 30_000, 60_000, 90_000][usize::from(seed / 3)]);
+        let data = make_pattern(len, 7, 3);
+        let (mut h, pairs, _) = pairs_with_chunks(n, 8_210 + seed, 4_096, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = 2 * FULL);
+        for &(_, s) in &pairs { send(&mut h, s, &data); }
+        assert!(pairs.iter().any(|&(_, s)| to_join(&h, core_slot(&h, s)) != 0));
+        h.server.endpoint.set_embedding_charge(2 * FULL);
+        h.server.endpoint.fast_path_invalidate_all();
+        // Every third frame of what is under way is lost.
+        let mut k = 0;
+        h.to_client.borrow_mut().retain(|_| { k += 1; k % 3 != usize::from(seed) % 3 });
+        arrive_without_memory(&mut h, &pairs, &data, vec![], 5_000);
+        assert_eq!(joining_buffer(&h), 0);
+    }
+}
+
+/// The most that is really allocated at any moment inside a hand-over, against the room there was.
+#[test]
+fn a_hand_over_allocates_no_more_than_the_room() {
+    const LIMIT: usize = 1 << 20;
+    let (mut worst, mut done, mut refused) = (isize::MIN, 0, 0);
+    for len in [14_000, 60_000, 200_000] {
+        for chunk in [4_096, 16_384] {
+            for step in 0..45 {
+                let mut h = FastPathHarness::builder().connect(false).port(8_510)
+                    .server_tso(Some(default_bulk_tso_caps(true))).server_chunks(chunk, 4_096)
+                    .build_with(
+                        |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
+                        |cfg| {
+                            (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (262_144, 0);
+                            (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes, cfg.tcp.buffer_low_bytes) = (LIMIT, Some(LIMIT), Some(LIMIT - 1));
+                        },
+                    );
+                let (c, s) = h.connect_n(1, true)[0];
+                let (mut left, mut got) = (400_000, 0);
+                while got < 400_000 {
+                    if left != 0 && let Ok(w) = h.server.try_write(s, &vec![0; left], WriteOptions::default()) { left -= w.accepted; }
+                    h.step(1_000);
+                    got += read_all_len(&mut h.client, c).len();
+                }
+                for _ in 0..3 { h.step(1_000); }
+                h.server.write_whole(s, &make_pattern(len, 7, 3), WriteOptions::default());
+                let now = h.now;
+                h.server.push_step(s, now);
+                let room = step * len / 20;
+                h.server.endpoint.set_embedding_charge(0);
+                let all = h.server.endpoint.buffer_room();
+                h.server.endpoint.set_embedding_charge(all - room.min(all));
+                let free = (LIMIT - h.charged()) as isize;
+                let ((), out) = refuse::peak(|| { let _ = h.server.sync_conn_fast_state_to_cold_at(core_slot(&h, s), now).unwrap(); });
+                let left = !h.server.endpoint.fast_path_slot_hot(core_slot(&h, s)).is_some_and(|hot| hot.fast_ok()) && !h.server.is_fast_path_handoff_pending(core_slot(&h, s));
+                if left { done += 1 } else { refused += 1 }
+                worst = worst.max(out - free);
+                assert!(h.charged() <= LIMIT);
+                h.server.assert_charge_balanced();
+                h.server.endpoint.set_embedding_charge(0);
+            }
+        }
+    }
+    assert!(worst <= 0, "{worst} octets beyond the room");
+    assert!(done > 10 && refused > 10, "done {done}, refused {refused}");
+}
+
+/// The same for a return that copies all that is unacknowledged and takes chunks for it.
+#[test]
+fn a_return_of_a_whole_flight_allocates_no_more_than_the_room() {
+    const LIMIT: usize = 1 << 20;
+    let (mut worst, mut done, mut refused, mut ended) = (isize::MIN, 0, 0, 0);
+    for len in [2_900, 14_000, 40_000, 80_000] {
+        for chunk in [4_096, 16_384] {
+            if chunk == 4_096 && len > 14_000 { continue; }
+            for step in 0..60 {
+                let mut h = FastPathHarness::builder().connect(false).port(8_540)
+                    .server_tso(Some(default_bulk_tso_caps(true))).server_chunks(chunk, 4_096)
+                    .build_with(
+                        |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
+                        |cfg| {
+                            (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (262_144, 0);
+                            (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes, cfg.tcp.buffer_low_bytes) = (LIMIT, Some(LIMIT), Some(LIMIT - 1));
+                        },
+                    );
+                let (c, s) = h.connect_n(1, true)[0];
+                let (mut left, mut got) = (400_000, 0);
+                while got < 400_000 {
+                    if left != 0 && let Ok(w) = h.server.try_write(s, &vec![0; left], WriteOptions::default()) { left -= w.accepted; }
+                    h.step(1_000);
+                    got += read_all_len(&mut h.client, c).len();
+                }
+                for _ in 0..3 { h.step(1_000); }
+                let core = h.server.connections[s.slot()].value.as_ref().unwrap().core;
+                let _ = h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, s));
+                let data = make_pattern(len, 7, 3);
+                assert_eq!(h.server.endpoint.write(core, &data), Ok(len));
+                let now = h.now;
+                h.server.drive_step(now, BUDGET);
+                let fast = |h: &FastPathHarness| h.server.endpoint.fast_path_slot_hot(core_slot(h, s)).is_some_and(|hot| hot.fast_ok());
+                assert!(!fast(&h));
+                let room = step * len / 15;
+                h.server.endpoint.set_embedding_charge(0);
+                let all = h.server.endpoint.buffer_room();
+                h.server.endpoint.set_embedding_charge(all - room.min(all));
+                let free = (LIMIT - h.charged()) as isize;
+                let ((), out) = refuse::peak(|| { h.server.connections[s.slot()].value.as_mut().unwrap().write_waiting = None; h.server.maybe_graduate_fast_path(core); });
+                if fast(&h) { done += 1 } else {
+                    refused += 1;
+                }
+                worst = worst.max(out - free);
+                assert!(h.charged() <= LIMIT, "{len} {chunk} {step}");
+                h.server.assert_charge_balanced();
+                h.server.endpoint.set_embedding_charge(0);
+                // The data still arrives, and nobody has ended the connection.
+                let mut got = Vec::new();
+                for _ in 0..500 {
+                    h.step(1_000);
+                    got.extend(read_all_len(&mut h.client, c));
+                    if got.len() == len { break; }
+                }
+                ended += usize::from(got != data);
+            }
+        }
+    }
+    assert!(worst <= 0 && ended == 0, "{worst} octets beyond the room, {ended} without all data");
+    assert!(done > 10 && refused > 10, "done {done}, refused {refused}");
+}
+
+/// A buffer that is too small goes before the larger one comes, so a step has room for as much as its buffer had.
+#[test]
+fn a_larger_buffer_comes_only_after_the_smaller_one_has_gone() {
+    let mut h = FastPathHarness::builder().connect(false).port(8_541).build();
+    let endpoint = &mut h.server.endpoint;
+    let mut buffer = Vec::new();
+    assert!(crate::fast_path_core::scratch_with_room(endpoint, &mut buffer, 1_000, ntcp::Endpoint::take));
+    let rest = endpoint.buffer_room() - 500;
+    let taken = endpoint.take(rest).unwrap();
+    endpoint.settle(taken, 0, rest);
+    let (there, peak) = refuse::peak(|| crate::fast_path_core::scratch_with_room(endpoint, &mut buffer, 1_460, ntcp::Endpoint::take));
+    assert_eq!((there, buffer.capacity(), peak, endpoint.buffer_room()), (true, 1_460, 460, 40));
+    crate::fast_path_core::free_scratch(endpoint, &mut buffer);
+    endpoint.settle(ntcp::Taken::default(), rest, 0);
+}

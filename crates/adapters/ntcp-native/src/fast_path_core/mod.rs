@@ -7,7 +7,8 @@ pub(crate) mod rings;
 
 pub(crate) use chunk_tx::{
     ChunkAllocError, ChunkRetxTable, ChunkUnsentQueue, HandoffOutcome,
-    HandoffTracker, MAX_FAST_PATH_TX_PARTS, PendingIcmpPtb, sync_core_slot_to_cold_with_chunks,
+    HandoffTracker, MAX_FAST_PATH_TX_PARTS, PendingIcmpPtb, free_scratch, scratch_with_room,
+    sync_core_slot_to_cold_with_chunks, take_if_room,
 };
 pub(crate) use rings::{ConnTxFifo, LazyFastPathDelayedAckRing, LazyFastPathRetxRing};
 pub use rings::{FAST_PATH_RETX_MAX_SLOTS, FAST_PATH_RETX_SLOT_BYTES};

@@ -2868,6 +2868,13 @@ impl Endpoint {
             && self.tx_pool.growth_bytes(self.hot_fast_path[slot as usize].flight_bytes() as usize) > self.buffer_room()
     }
 
+    /// Parks `slot` as `fast_path_inject_flights` does if it finds no memory: there is none to gather the flights for it.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_park_without_memory(&mut self, slot: u32) {
+        self.fast_path_park_slot_sync_pending(slot as usize, FastPathExitReason::MemoryPressure);
+    }
+
     #[cold]
     #[inline(never)]
     pub fn fast_path_inject_flights(&mut self, slot: u32, flights: &[FastPathFlightSlice<'_>]) -> FastPathInjectOutcome {
