@@ -4002,8 +4002,16 @@ impl Endpoint {
     }
 
     /// The difference between the pool charge and live storage is the network's unused remainder.
+    /// Charge room for a chunk and any arena growth. On allocation failure, undo the charge
+    /// with [`Self::fast_path_tx_revert`]. As with [`Self::tx_store_mut`], the store stays installed.
+    ///
+    /// ```compile_fail,E0596
+    /// fn exchange(a: &mut ntcp::Endpoint, b: &mut ntcp::Endpoint) {
+    ///     core::mem::swap(&mut *a.fast_path_tx_chunk(4096).unwrap(), &mut *b.fast_path_tx_chunk(4096).unwrap());
+    /// }
+    /// ```
     #[inline]
-    pub fn fast_path_tx_chunk(&mut self, capacity: usize) -> Option<&mut TxPool> {
+    pub fn fast_path_tx_chunk(&mut self, capacity: usize) -> Option<crate::TxStoreMut<'_>> {
         let growth = capacity.saturating_add(self.tx_pool.arena().growth_bytes());
         let reserve_delta = self.tx_pool.arena().next_table_doubling_reserve_delta();
         let needed = self.tx_pool.storage_bytes().saturating_add(growth);
@@ -4031,7 +4039,7 @@ impl Endpoint {
                 self.tx_pool_charged += bytes;
             }
         }
-        Some(&mut self.tx_pool)
+        Some(self.tx_store_mut())
     }
 
     /// Current charge held for the transmit pool, to hand back to [`Self::fast_path_tx_revert`] if
@@ -10652,8 +10660,10 @@ impl Endpoint {
         })
     }
 
-    /// Installs a source before opening connections. Its allowance for empty chunks counts as
-    /// fixed storage until the source goes. On refusal the previous source stays installed.
+    /// Installs a source before opening connections. The provider pays for the candidate's cache
+    /// until the endpoint accepts it. On refusal the previous source stays installed. On success
+    /// the old cache is freed before the endpoint takes responsibility for the new one, whose
+    /// allowance for empty chunks counts as fixed storage until the source goes.
     pub fn enable_tx_chunk_source(
         &mut self,
         source: Box<dyn ntcp_buffer::TxChunkSource>,
@@ -15108,7 +15118,7 @@ mod memory_wait_tests {
         let mut ep = crate::test_support::make_endpoint(cfg, 1, 0);
         ep.share_buffer_memory(&group, 0).unwrap();
         ep.enable_tx_chunk_source(Box::new(slab.source())).unwrap();
-        let pool = ep.fast_path_tx_chunk(SIZE).unwrap();
+        let mut pool = ep.fast_path_tx_chunk(SIZE).unwrap();
         let mut chunk = pool.allocate().unwrap();
         chunk.append(&[1]);
         let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();
@@ -16240,10 +16250,10 @@ mod deferred_timer_model_tests {
         // While the fast path has a chunk, the arena must stay.
         let chunk = a.tx_store_mut().allocate().unwrap();
         let before = a.buffer_bytes();
-        let held = a.fast_path_tx_chunk(chunk.capacity()).unwrap().arena_mut().try_insert(chunk).ok().unwrap();
+        let held = a.fast_path_tx_chunk(chunk.capacity()).unwrap().try_insert(chunk).ok().unwrap();
         assert_eq!(a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))), Err(Error::InvalidState.into()));
         assert_eq!(a.buffer_bytes() - before, 4096 + a.tx_store().arena().storage_bytes());
-        assert_eq!(a.tx_store_mut().arena_mut().release_drop(held), 4096);
+        assert_eq!(a.tx_store_mut().release_drop(held), 4096);
         a.enable_tx_chunk_source(Box::new(CountingSource(4096, allocs.clone()))).unwrap();
         allocs.store(0, Ordering::SeqCst);
         let l = b.listen(addr4(2, 8080), 8).unwrap();

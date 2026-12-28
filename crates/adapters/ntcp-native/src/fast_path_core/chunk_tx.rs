@@ -7,7 +7,7 @@ use super::rings::{
 };
 use super::{AllocError, PendingFastRx};
 use ntcp::{
-    Endpoint, FAST_PATH_NONE_U16, FastPathFlightSlice, FastPathInjectOutcome, HotFastPathConn, Instant, TxStore,
+    Endpoint, FAST_PATH_NONE_U16, FastPathFlightSlice, FastPathInjectOutcome, HotFastPathConn, Instant, TxStore, TxStoreMut,
 };
 use ntcp_buffer::{ChunkRef, ChunkSlice, TxChunk, TxPart};
 use std::{collections::VecDeque, io};
@@ -53,18 +53,6 @@ impl ChunkSpan {
     }
 }
 
-/// Another reference to a chunk of the fast path.
-#[inline(always)]
-fn dup_ref(store: &mut TxStore, handle: &ChunkRef) -> ChunkRef {
-    store.arena_mut().dup(handle)
-}
-
-/// Gives a reference to a chunk of the fast path back.
-#[inline]
-fn release_ref(store: &mut TxStore, handle: ChunkRef) {
-    store.arena_mut().release_drop(handle);
-}
-
 impl ChunkUnsentQueue {
     pub(crate) fn ensure(
         endpoint: &mut Endpoint,
@@ -77,7 +65,7 @@ impl ChunkUnsentQueue {
             return Err(ChunkAllocError::Exhausted);
         }
         let prev = endpoint.fast_path_tx_charged();
-        let store = endpoint.fast_path_tx_chunk(cap).ok_or(ChunkAllocError::OutOfMemory)?;
+        let mut store = endpoint.fast_path_tx_chunk(cap).ok_or(ChunkAllocError::OutOfMemory)?;
         let chunk = match store.allocate() {
             Some(c) => c,
             None => {
@@ -85,11 +73,11 @@ impl ChunkUnsentQueue {
                     endpoint.fast_path_tx_revert(prev);
                     ChunkAllocError::Io(err)
                 })?;
-                let store = endpoint.tx_store_mut();
+                let mut store = endpoint.tx_store_mut();
                 match store.allocate() {
                     Some(c) => c,
                     None => {
-                        store.fast_path_refusals = store.fast_path_refusals.saturating_add(1);
+                        store.record_refusal();
                         endpoint.fast_path_tx_revert(prev);
                         return Err(ChunkAllocError::Exhausted);
                     }
@@ -126,7 +114,7 @@ impl ChunkUnsentQueue {
                 endpoint.fast_path_tx_released();
                 return Err(err);
             }
-            let store = endpoint.tx_store_mut();
+            let mut store = endpoint.tx_store_mut();
             let taken = data.len().min(store.tail_remaining());
             if let Some(back) = spans.back_mut() && store.tail_continues(&back.chunk, back.offset + back.len) {
                 store.append_to_tail_no_dup(&data[..taken]);
@@ -166,7 +154,7 @@ impl ChunkUnsentQueue {
         };
         let taken = chunk.append(data);
         debug_assert_eq!(taken, data.len());
-        let handle = match endpoint.tx_store_mut().arena_mut().try_insert(chunk) {
+        let handle = match endpoint.tx_store_mut().try_insert(chunk) {
             Ok(h) => h,
             Err(c) => {
                 drop(c);
@@ -200,14 +188,14 @@ impl ChunkUnsentQueue {
 }
 
 fn rollback_vec_deque(
-    store: &mut TxStore,
+    mut store: TxStoreMut<'_>,
     spans: &mut VecDeque<ChunkSpan>,
     orig_len: usize,
     orig_back_len: Option<u32>,
 ) {
     while spans.len() > orig_len {
         if let Some(span) = spans.pop_back() {
-            release_ref(store, span.chunk);
+            store.release_drop(span.chunk);
         }
     }
     if let Some(len) = orig_back_len && let Some(back) = spans.back_mut() {
@@ -267,9 +255,9 @@ impl ChunkUnsentQueue {
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self, store: &mut TxStore) {
+    pub(crate) fn clear(&mut self, mut store: TxStoreMut<'_>) {
         while let Some(span) = self.spans.pop_front() {
-            release_ref(store, span.chunk);
+            store.release_drop(span.chunk);
         }
         self.total_bytes = 0;
     }
@@ -442,7 +430,7 @@ impl ChunkUnsentQueue {
         self.copy_prefix_into(endpoint.tx_store(), &mut tmp);
         let mut compacted = VecDeque::new();
         Self::append_into_vec_deque(endpoint, &mut compacted, &tmp, reclaim)?;
-        let store = endpoint.tx_store_mut();
+        let mut store = endpoint.tx_store_mut();
         if compacted.len() > MAX_FAST_PATH_TX_PARTS || self.spans.try_reserve(compacted.len()).is_err() {
             let err = if compacted.len() > MAX_FAST_PATH_TX_PARTS {
                 ChunkAllocError::Exhausted
@@ -450,7 +438,7 @@ impl ChunkUnsentQueue {
                 ChunkAllocError::OutOfMemory
             };
             while let Some(span) = compacted.pop_front() {
-                release_ref(store, span.chunk);
+                store.release_drop(span.chunk);
             }
             return Err(err);
         }
@@ -463,7 +451,7 @@ impl ChunkUnsentQueue {
         Ok(())
     }
 
-    pub(crate) fn take_prefix_flight_spans(&mut self, store: &mut TxStore, len: usize) -> FlightSpans {
+    pub(crate) fn take_prefix_flight_spans(&mut self, mut store: TxStoreMut<'_>, len: usize) -> FlightSpans {
         debug_assert!(len > 0 && len <= self.total_bytes);
         let mut remaining = len;
         let mut out = FlightSpans::Empty;
@@ -475,28 +463,28 @@ impl ChunkUnsentQueue {
             } else {
                 let front = self.spans.front_mut().unwrap();
                 let offset = front.offset;
-                let dup = dup_ref(store, &front.chunk);
+                let dup = store.dup(&front.chunk);
                 front.offset += remaining as u32;
                 front.len -= remaining as u32;
                 let take = remaining as u32;
                 remaining = 0;
                 ChunkSpan { chunk: dup, offset, len: take }
             };
-            out.push_coalesced(store, span);
+            out.push_coalesced(store.reborrow(), span);
         }
         self.total_bytes -= len;
         out
     }
 
     #[inline]
-    pub(crate) fn consume_prefix(&mut self, store: &mut TxStore, len: usize) {
+    pub(crate) fn consume_prefix(&mut self, mut store: TxStoreMut<'_>, len: usize) {
         debug_assert!(len <= self.total_bytes);
         let mut remaining = len;
         while remaining > 0 {
             let front_len = self.spans.front().expect("non-empty spans").len as usize;
             if front_len <= remaining {
                 let span = self.spans.pop_front().unwrap();
-                release_ref(store, span.chunk);
+                store.release_drop(span.chunk);
                 remaining -= front_len;
             } else {
                 let front = self.spans.front_mut().unwrap();
@@ -519,7 +507,7 @@ pub(crate) enum FlightSpans {
 
 impl FlightSpans {
     pub(crate) fn try_from_vec_deque(
-        store: &mut TxStore,
+        mut store: TxStoreMut<'_>,
         mut dq: VecDeque<ChunkSpan>,
     ) -> Result<Self, ChunkAllocError> {
         match dq.len() {
@@ -530,7 +518,7 @@ impl FlightSpans {
                 let mut v = Vec::new();
                 if v.try_reserve_exact(len).is_err() {
                     while let Some(span) = dq.pop_front() {
-                        release_ref(store, span.chunk);
+                        store.release_drop(span.chunk);
                     }
                     return Err(ChunkAllocError::OutOfMemory);
                 }
@@ -550,7 +538,7 @@ impl FlightSpans {
     }
     #[inline(always)] pub(crate) fn span_count(&self) -> usize { self.as_slice().len() }
 
-    fn push_coalesced(&mut self, store: &mut TxStore, span: ChunkSpan) {
+    fn push_coalesced(&mut self, mut store: TxStoreMut<'_>, span: ChunkSpan) {
         let can_merge = |last: &ChunkSpan, s: &ChunkSpan| {
             store.arena().same_chunk(&last.chunk, &s.chunk) && last.offset + last.len == s.offset
         };
@@ -558,7 +546,7 @@ impl FlightSpans {
             Self::Empty => *self = Self::One(span),
             Self::One(s0) if can_merge(s0, &span) => {
                 s0.len += span.len;
-                release_ref(store, span.chunk);
+                store.release_drop(span.chunk);
             }
             Self::One(_) => {
                 let Self::One(s0) = core::mem::replace(self, Self::Empty) else { unreachable!() };
@@ -566,7 +554,7 @@ impl FlightSpans {
             }
             Self::Two([_, s1]) if can_merge(s1, &span) => {
                 s1.len += span.len;
-                release_ref(store, span.chunk);
+                store.release_drop(span.chunk);
             }
             Self::Two(_) => {
                 let Self::Two([s0, s1]) = core::mem::replace(self, Self::Empty) else { unreachable!() };
@@ -575,7 +563,7 @@ impl FlightSpans {
             Self::Many(v) => {
                 if let Some(last) = v.last_mut() && can_merge(last, &span) {
                     last.len += span.len;
-                    release_ref(store, span.chunk);
+                    store.release_drop(span.chunk);
                 } else {
                     v.push(span);
                 }
@@ -584,19 +572,19 @@ impl FlightSpans {
     }
 
     #[inline]
-    pub(crate) fn release_all(&mut self, store: &mut TxStore) {
+    pub(crate) fn release_all(&mut self, mut store: TxStoreMut<'_>) {
         match core::mem::replace(self, Self::Empty) {
             Self::Empty => {}
-            Self::One(s) => release_ref(store, s.chunk),
+            Self::One(s) => { store.release_drop(s.chunk); }
             Self::Two([s0, s1]) => {
-                release_ref(store, s0.chunk);
-                release_ref(store, s1.chunk);
+                store.release_drop(s0.chunk);
+                store.release_drop(s1.chunk);
             }
-            Self::Many(v) => v.into_iter().for_each(|s| release_ref(store, s.chunk)),
+            Self::Many(v) => v.into_iter().for_each(|s| { store.release_drop(s.chunk); }),
         }
     }
 
-    pub(crate) fn trim_front(&mut self, store: &mut TxStore, mut bytes: usize) {
+    pub(crate) fn trim_front(&mut self, mut store: TxStoreMut<'_>, mut bytes: usize) {
         if bytes == 0 {
             return;
         }
@@ -615,7 +603,7 @@ impl FlightSpans {
                     *self = Self::Two([s0, s1]);
                 } else {
                     bytes -= s0.len as usize;
-                    release_ref(store, s0.chunk);
+                    store.release_drop(s0.chunk);
                     debug_assert!(bytes < s1.len as usize);
                     s1.offset += bytes as u32;
                     s1.len -= bytes as u32;
@@ -628,7 +616,7 @@ impl FlightSpans {
                 for mut span in &mut iter {
                     let slen = span.len as usize;
                     if bytes >= slen {
-                        release_ref(store, span.chunk);
+                        store.release_drop(span.chunk);
                         bytes -= slen;
                     } else {
                         span.offset += bytes as u32;
@@ -795,7 +783,7 @@ impl ChunkRetxTable {
     }
 
     #[inline]
-    fn retire_node(&mut self, idx: u32, store: &mut TxStore) -> usize {
+    fn retire_node(&mut self, idx: u32, store: TxStoreMut<'_>) -> usize {
         let node = &mut self.nodes[idx as usize];
         if !node.live {
             return 0;
@@ -816,7 +804,7 @@ impl ChunkRetxTable {
         core_slot: u32,
         acked_to: u32,
         in_flight_segs: u16,
-        store: &mut TxStore,
+        mut store: TxStoreMut<'_>,
     ) -> bool {
         let cidx = core_slot as usize;
         let Some(fifo_copy) = self.conn_fifos.get(cidx).copied() else {
@@ -836,7 +824,7 @@ impl ChunkRetxTable {
                 (n.seq_start, n.seq_end, n.next_in_conn)
             };
             if (acked_to.wrapping_sub(seq_end) as i32) >= 0 {
-                bytes_rem = bytes_rem.saturating_sub(self.retire_node(cur, store));
+                bytes_rem = bytes_rem.saturating_sub(self.retire_node(cur, store.reborrow()));
                 cur = next;
             } else {
                 let partial = acked_to.wrapping_sub(seq_start) as i32;
@@ -871,7 +859,7 @@ impl ChunkRetxTable {
         }
     }
 
-    pub(crate) fn commit_detach_conn_fifo(&mut self, core_slot: u32, store: &mut TxStore) {
+    pub(crate) fn commit_detach_conn_fifo(&mut self, core_slot: u32, mut store: TxStoreMut<'_>) {
         let Some(fifo) = self.conn_fifos.get_mut(core_slot as usize) else {
             return;
         };
@@ -879,16 +867,16 @@ impl ChunkRetxTable {
         *fifo = ChunkConnFifo::default();
         while cur != CHUNK_NODE_NONE {
             let next = self.nodes[cur as usize].next_in_conn;
-            let _ = self.retire_node(cur, store);
+            let _ = self.retire_node(cur, store.reborrow());
             cur = next;
         }
     }
 
-    pub(crate) fn clear_all(&mut self, store: &mut TxStore) {
+    pub(crate) fn clear_all(&mut self, mut store: TxStoreMut<'_>) {
         let mut cur = self.age.age_head;
         while cur != CHUNK_NODE_NONE {
             let next = self.nodes[cur as usize].age_next;
-            let _ = self.retire_node(cur, store);
+            let _ = self.retire_node(cur, store.reborrow());
             cur = next;
         }
         self.conn_fifos.fill(ChunkConnFifo::default());
@@ -1561,7 +1549,7 @@ mod tests {
         assert_eq!((spans.len(), spans[0].len, lim_pool.tx_store().arena().live()), (1, 20, live_before));
         assert_eq!(spans[0].bytes(lim_pool.tx_store()), &[0xAA; 20]);
         while let Some(s) = spans.pop_front() {
-            release_ref(lim_pool.tx_store_mut(), s.chunk);
+            lim_pool.tx_store_mut().release_drop(s.chunk);
         }
         lim_pool.tx_store_mut().release_idle_tail();
         assert_eq!(lim_pool.tx_store().arena().live(), 0);

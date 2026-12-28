@@ -3277,8 +3277,27 @@ impl Endpoint {
     #[inline(always)]
     pub fn tx_store(&self) -> &crate::TxStore { &self.tx_pool }
 
+    /// Work with the transmit chunks while the store and arena stay with their endpoint.
+    ///
+    /// ```compile_fail,E0594
+    /// fn replace(ep: &mut ntcp::Endpoint, source: Box<dyn ntcp::TxChunkSource>) {
+    ///     *ep.tx_store_mut() = ntcp::TxStore::new(source);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0596
+    /// fn exchange(a: &mut ntcp::Endpoint, b: &mut ntcp::Endpoint) {
+    ///     core::mem::swap(&mut *a.tx_store_mut(), &mut *b.tx_store_mut());
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0596
+    /// fn exchange_arenas(a: &mut ntcp::Endpoint, b: &mut ntcp::Endpoint) {
+    ///     core::mem::swap(a.tx_store_mut().arena_mut(), b.tx_store_mut().arena_mut());
+    /// }
+    /// ```
     #[inline(always)]
-    pub fn tx_store_mut(&mut self) -> &mut crate::TxStore { &mut self.tx_pool }
+    pub fn tx_store_mut(&mut self) -> crate::TxStoreMut<'_> { crate::TxStoreMut(&mut self.tx_pool) }
 
     /// Connections share the chunk that is filled last. If a hand-over leaves room in it, those that
     /// wait for memory have to hear of that: nobody gave it back, which is what they wait for.

@@ -1029,7 +1029,7 @@ mod tests {
         let mut ep = crate::test_support::make_endpoint(config, 1, 0);
         let mut live = 0;
         crate::allocation_tests::counting(&mut live, || {
-            let pool = ep.fast_path_tx_chunk(size).unwrap();
+            let mut pool = ep.fast_path_tx_chunk(size).unwrap();
             let chunk = pool.allocate().unwrap();
             assert!(pool.open_tail(chunk));
         });
@@ -1065,6 +1065,48 @@ mod tests {
         }
         drop(ep);
         assert_eq!((group.buffer_bytes(), group.group.fixed.load(Ordering::Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn replacement_frees_the_old_cache_before_transferring_its_allowance() {
+        use ntcp_buffer::{HeapChunkSource, TxChunk, TxChunkSource};
+
+        fn warm(size: usize) -> HeapChunkSource {
+            let mut source = HeapChunkSource::new(size);
+            let count = source.kept_bytes() / size;
+            drop((0..count).map(|_| source.allocate().unwrap()).collect::<Vec<_>>());
+            source
+        }
+
+        // Fields drop in declaration order. Read the fixed charge just after the heap freed its cache.
+        struct AfterCache(SharedBufferMemory, Arc<AtomicUsize>);
+        impl Drop for AfterCache {
+            fn drop(&mut self) {
+                self.1.store(self.0.group.fixed.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+        struct Source { heap: HeapChunkSource, _after: AfterCache }
+        impl TxChunkSource for Source {
+            fn chunk_size(&self) -> usize { self.heap.chunk_size() }
+            fn allocate(&mut self) -> Option<TxChunk> { self.heap.allocate() }
+            fn kept_bytes(&self) -> usize { self.heap.kept_bytes() }
+            fn take_returned(&mut self) -> usize { self.heap.take_returned() }
+        }
+
+        let heap = warm(256);
+        let high = heap.kept_bytes();
+        let group = SharedBufferMemory::new(2, BufferMemory::resolve(high, None, None), 0).unwrap();
+        let mut ep = crate::test_support::make_endpoint(Default::default(), 1, 0);
+        ep.share_buffer_memory(&group, 0).unwrap();
+        let at_drop = Arc::new(AtomicUsize::new(0));
+        let old = Source { heap, _after: AfterCache(group.clone(), at_drop.clone()) };
+        ep.enable_tx_chunk_source(Box::new(old)).unwrap();
+        assert_eq!(ep.enable_tx_chunk_source(Box::new(warm(257))), Err(crate::Error::NoMemory.into()));
+        assert_eq!((at_drop.load(Ordering::Relaxed), ep.buffer_bytes()), (0, high));
+        ep.enable_tx_chunk_source(Box::new(warm(128))).unwrap();
+        assert_eq!(at_drop.load(Ordering::Relaxed), high);
+        assert_eq!((group.group.fixed.load(Ordering::Relaxed), ep.buffer_bytes()), (high / 2, high / 2));
+        ep.assert_charge_balanced(0, false);
     }
 
     #[test]
@@ -1117,7 +1159,7 @@ mod tests {
             let mut ep = crate::test_support::make_endpoint(Default::default(), 1, 0);
             ep.share_buffer_memory(&group, 0).unwrap();
             ep.enable_tx_chunk_source(Box::new(Source(slab.source(), Box::new([0; SIZE])))).unwrap();
-            let pool = ep.fast_path_tx_chunk(SIZE).unwrap();
+            let mut pool = ep.fast_path_tx_chunk(SIZE).unwrap();
             let mut chunk = pool.allocate().unwrap();
             chunk.append(&[1]);
             let (_, dma) = slab.retain_chunk_slice(&chunk, 0, 1).unwrap();

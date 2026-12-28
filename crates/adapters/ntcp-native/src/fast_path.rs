@@ -10,7 +10,7 @@ use ntcp::{
     CallerTimebase, FAST_PATH_FLAG_ACK_PENDING, FAST_PATH_MAX_PIPE_FLIGHT, FAST_PATH_NONE_U16,
     FastPathDemuxKey, FastPathExitReason, FastPathExtractedFlight, FastPathGraduateRejectReason,
     FastPathInjectOutcome, FastPathPipeRxOutcome, FastPathPipeTxWithOutcome,
-    FastPathRxFallbackReason, FastPathTcpHdr, FastPathTxFallbackReason, TxStore,
+    FastPathRxFallbackReason, FastPathTcpHdr, FastPathTxFallbackReason, TxStoreMut,
 };
 use ntcp_host::{
     EgressPrefix, FAST_PATH_ETH_IPV4_LEN, FastPathRxL2L3, emit_tx_eth_ipv4_34b,
@@ -1875,9 +1875,9 @@ impl FastPathState {
     }
 
     /// Release every `ChunkRef` in `conn_unsent_tx` and `chunk_retx`.
-    pub(crate) fn release_all_chunks(&mut self, store: &mut TxStore) {
+    pub(crate) fn release_all_chunks(&mut self, mut store: TxStoreMut<'_>) {
         for q in &mut self.conn_unsent_tx {
-            q.clear(store);
+            q.clear(store.reborrow());
         }
         self.conn_unsent_tx.clear();
         while let Some(core_slot) = self.unsent_tx_conns.first() {
@@ -1885,7 +1885,7 @@ impl FastPathState {
         }
         self.unsent_tx_waiting = 0;
         self.unsent_tx_total_bytes = 0;
-        self.chunk_retx.clear_all(store);
+        self.chunk_retx.clear_all(store.reborrow());
         for f in &mut self.conn_fast_path_flags {
             *f &= !(FAST_PATH_CONN_HAS_UNSENT | FAST_PATH_CONN_HAS_CHUNK_RETX);
         }
@@ -13116,10 +13116,10 @@ mod tests {
                 expected.extend_from_slice(&msg);
                 assert_eq!(h.server.try_write(h.s, &msg, WriteOptions::default()).unwrap().accepted, 17);
             }
-            let store = h.server.endpoint.fast_path_tx_chunk(4096).unwrap();
+            let mut store = h.server.endpoint.fast_path_tx_chunk(4096).unwrap();
             assert!(store.open_tail(ntcp_io::TxChunk::heap(4096)));
             let (pad, _) = store.append_to_tail_and_dup(b"p");
-            store.arena_mut().release_drop(pad);
+            store.release_drop(pad);
             let base = h.server.endpoint.buffer_bytes();
             let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base / 2, base, base);
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
@@ -13210,10 +13210,10 @@ mod tests {
             assert_eq!(h.server.try_write(h.s, &tail, WriteOptions::default()).unwrap().accepted, tail.len());
 
             if !refuse_flight_sync {
-                let store = h.server.endpoint.fast_path_tx_chunk(chunk_sz).unwrap();
+                let mut store = h.server.endpoint.fast_path_tx_chunk(chunk_sz).unwrap();
                 assert!(store.open_tail(ntcp_io::TxChunk::heap(chunk_sz)));
                 let (pad, _) = store.append_to_tail_and_dup(&vec![0; chunk_sz - 1_023]);
-                store.arena_mut().release_drop(pad);
+                store.release_drop(pad);
             }
             let base = h.server.endpoint.buffer_bytes();
             let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base / 2, base, base + chunk.len() + tail.len());

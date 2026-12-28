@@ -486,6 +486,50 @@ impl Drop for TxPool {
     }
 }
 
+/// Fast-path access to the chunks of an endpoint. The adapter charges growth with
+/// [`crate::Endpoint::fast_path_tx_chunk`] and reports releases with [`crate::Endpoint::fast_path_tx_released`].
+/// Only [`crate::Endpoint::enable_tx_chunk_source`] can replace the installed source.
+#[repr(transparent)]
+pub struct TxStoreMut<'a>(pub(crate) &'a mut TxPool);
+
+impl core::ops::Deref for TxStoreMut<'_> {
+    type Target = TxPool;
+    #[inline]
+    fn deref(&self) -> &TxPool { self.0 }
+}
+
+impl TxStoreMut<'_> {
+    /// Lend the view to a helper and keep using it afterwards.
+    #[inline]
+    pub fn reborrow(&mut self) -> TxStoreMut<'_> { TxStoreMut(self.0) }
+    #[inline]
+    pub fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { self.0.allocate() }
+    #[inline]
+    pub fn record_refusal(&mut self) {
+        self.0.fast_path_refusals = self.0.fast_path_refusals.saturating_add(1);
+    }
+    #[inline]
+    pub fn open_tail(&mut self, chunk: ntcp_buffer::TxChunk) -> bool { self.0.open_tail(chunk) }
+    #[inline]
+    pub fn release_idle_tail(&mut self) -> bool { self.0.release_idle_tail() }
+    #[inline]
+    pub fn append_to_tail_and_dup(&mut self, bytes: &[u8]) -> (ChunkRef, u32) {
+        self.0.append_to_tail_and_dup(bytes)
+    }
+    #[inline]
+    pub fn append_to_tail_no_dup(&mut self, bytes: &[u8]) -> (u32, usize) {
+        self.0.append_to_tail_no_dup(bytes)
+    }
+    #[inline]
+    pub fn try_insert(&mut self, chunk: ntcp_buffer::TxChunk) -> Result<ChunkRef, ntcp_buffer::TxChunk> {
+        self.0.arena_mut().try_insert(chunk)
+    }
+    #[inline]
+    pub fn dup(&mut self, handle: &ChunkRef) -> ChunkRef { self.0.dup(handle) }
+    #[inline]
+    pub fn release_drop(&mut self, handle: ChunkRef) -> usize { self.0.arena_mut().release_drop(handle) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

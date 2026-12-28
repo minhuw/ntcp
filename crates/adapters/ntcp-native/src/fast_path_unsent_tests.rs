@@ -507,10 +507,10 @@ fn an_ack_that_was_set_aside_completes_the_handoff() {
         h.server.write_whole(s, part, WriteOptions::default());
     }
     // The fast path can have released the warmup tail. Leave exactly one flight of room.
-    let store = h.server.endpoint.fast_path_tx_chunk(4096).unwrap();
+    let mut store = h.server.endpoint.fast_path_tx_chunk(4096).unwrap();
     assert!(store.open_tail(ntcp_io::TxChunk::heap(4096)));
     let (pad, _) = store.append_to_tail_and_dup(b"p");
-    store.arena_mut().release_drop(pad);
+    store.release_drop(pad);
     let base = h.server.endpoint.buffer_bytes();
     let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base / 2, base, base + rest.len());
     h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
@@ -1572,11 +1572,11 @@ fn a_device_error_shows_when_a_write_asks_for_a_chunk() {
             }
             drain_all_events(&mut h.server);
             // Use the last space in the shared tail so this return has to ask the device.
-            let pool = h.server.endpoint.tx_store_mut();
+            let mut pool = h.server.endpoint.tx_store_mut();
             let left = pool.tail_remaining();
             if left != 0 {
                 let (span, _) = pool.append_to_tail_and_dup(&vec![0; left]);
-                pool.arena_mut().release_drop(span);
+                pool.release_drop(span);
             }
             h.server_stats.fail_reclaim.set(true);
             let written = write(&mut h, s, &data[..len]);
@@ -1631,11 +1631,11 @@ fn a_device_error_shows_whoever_brings_a_connection_back() {
         h.client.push_step(pairs[1].0, now);
 
         // Use the last space in the shared tail so this return has to ask the device.
-        let pool = h.server.endpoint.tx_store_mut();
+        let mut pool = h.server.endpoint.tx_store_mut();
         let left = pool.tail_remaining();
         if left != 0 {
             let (span, _) = pool.append_to_tail_and_dup(&vec![0; left]);
-            pool.arena_mut().release_drop(span);
+            pool.release_drop(span);
         }
         h.server_stats.fail_reclaim.set(true);
         let answer = come_back(&mut h, s);
@@ -1951,10 +1951,10 @@ fn what_waits_for_a_hand_over_without_memory() {
 
 fn fill_tail(h: &mut FastPathHarness) {
     // No room for a copy of the flight in the shared tail.
-    let store = h.server.endpoint.tx_store_mut();
+    let mut store = h.server.endpoint.tx_store_mut();
     if store.tail_remaining() != 0 {
         let (pad, _) = store.append_to_tail_and_dup(&vec![0; store.tail_remaining()]);
-        store.arena_mut().release_drop(pad);
+        store.release_drop(pad);
     }
 }
 
@@ -2357,7 +2357,7 @@ fn a_sender_without_memory_takes_no_write() {
             assert!(tries[0] != 0 && (memory || alone || tries[1] != 0) && got == data, "{case}: tries {tries:?}, {} arrived", got.len());
             let state = h.client.transport_info(c).unwrap().state;
             assert_eq!(state, if shut { ntcp::State::CloseWait } else { ntcp::State::Established }, "{case}");
-            if let Some(stays) = stays { h.server.endpoint.tx_store_mut().arena_mut().release_drop(stays); }
+            if let Some(stays) = stays { h.server.endpoint.tx_store_mut().release_drop(stays); }
         }
     }
 }
