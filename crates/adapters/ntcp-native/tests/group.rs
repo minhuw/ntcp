@@ -857,13 +857,13 @@ fn buffer_budget_and_memory_cap_for_tcp_init_mem() {
         let mut c = plain.clone();
         c.tcp.max_buffer_bytes = cap;
         let mut net = Network::new(c, Wire::ip(Queue::default(), Queue::default()), [1; 32], 0).unwrap();
-        ((0..9).take_while(|_| net.connect(peer).is_ok()).count(), net.connect(peer).unwrap_err(), net.stack_counters())
+        ((0..9).take_while(|_| net.connect(peer).is_ok()).count(), net.connect(peer).unwrap_err(), net.stack_counters(), net.buffer_reserve_bytes())
     };
-    let (n, err, c) = admitted(budget);
-    assert!(n == 3 && matches!(err, Error::NoMemory) && c.memory_refused_opens == 2 && c.buffer_bytes == budget && c.memory_pressure);
-    let (n, err, _) = admitted(budget - 1);
+    let (n, err, c, reserve) = admitted(budget);
+    assert!(n == 3 && matches!(err, Error::NoMemory) && c.memory_refused_opens == 2 && c.buffer_bytes + reserve == budget && c.memory_pressure);
+    let (n, err, _, _) = admitted(budget - 1);
     assert!(n == 2 && matches!(err, Error::NoMemory));
-    let (n, err, c) = admitted(usize::MAX);
+    let (n, err, c, _) = admitted(usize::MAX);
     assert!(n == 8 && matches!(err, Error::Capacity) && c.memory_refused_opens == 0 && !c.memory_pressure);
 
     const GIB: usize = 1 << 30;

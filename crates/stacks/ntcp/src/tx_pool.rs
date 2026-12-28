@@ -128,13 +128,21 @@ struct TxStore {
     source: TxSource,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PrepareState {
+    #[default]
+    Idle,
+    Preparing,
+    Promised,
+}
+
 // Filled prefix `0..chunk.len()` is frozen forever (DMA may still reference it); writes only append.
 pub struct TxPool {
     store: TxStore,
     tail: Option<ChunkRef>,
     tail_remaining: u32,
     takes_over: bool,
-    pub(crate) preparing: bool,
+    pub(crate) prepare: PrepareState,
     pub(crate) refusals: u32,
     /// Requests by the fast path that still found no chunk after reclaim.
     pub fast_path_refusals: u32,
@@ -158,7 +166,7 @@ impl TxPool {
             tail: None,
             tail_remaining: 0,
             takes_over: false,
-            preparing: false,
+            prepare: PrepareState::Idle,
             refusals: 0,
             fast_path_refusals: 0,
         }
@@ -250,7 +258,10 @@ impl TxPool {
         let arena_cost = if deficit == 0 {
             0
         } else if free_slots == 0 && deficit <= ARENA_PAGE_SLOTS {
-            self.store.arena.growth_bytes()
+            self.store
+                .arena
+                .growth_bytes()
+                .saturating_add(self.store.arena.next_table_doubling_reserve_delta())
         } else {
             let pages = deficit.div_ceil(ARENA_PAGE_SLOTS);
             let single = ChunkArena::new().growth_bytes();
@@ -258,7 +269,7 @@ impl TxPool {
             let rest = pages.saturating_sub(1).saturating_mul(single);
             let total_pages = self.store.arena.page_count().saturating_add(pages);
             let table = if total_pages > 4 {
-                total_pages.checked_next_power_of_two().map_or(usize::MAX, |c| c.saturating_mul(32))
+                total_pages.checked_next_power_of_two().map_or(usize::MAX, |c| c.saturating_mul(64))
             } else {
                 0
             };

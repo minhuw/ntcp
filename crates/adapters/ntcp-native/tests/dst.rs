@@ -1100,7 +1100,7 @@ fn simlink_backpressure_small_chunks_and_oom_handoff() {
             // even if its rings grow frame by frame here and in one step in the probe,
             // while leaving too little room for c1's whole handoff.
             let filler = vec![0xAAu8; 32 * 1024];
-            let (base_bytes, held_bytes) = {
+            let (base_bytes, held_bytes, reserve_bytes) = {
                 let mut probe = SimCluster::new(
                     PROFILE,
                     seed,
@@ -1159,10 +1159,14 @@ fn simlink_backpressure_small_chunks_and_oom_handoff() {
                             && cl.client.net.next_deadline().is_none()
                     }
                 });
-                (base, probe.client.net.stack_counters().buffer_bytes)
+                (
+                    base,
+                    probe.client.net.stack_counters().buffer_bytes,
+                    probe.client.net.buffer_reserve_bytes(),
+                )
             };
 
-            let cap = held_bytes + 1448;
+            let cap = held_bytes + reserve_bytes + 1448;
             c_cfg.tcp.max_buffer_bytes = cap;
             c_cfg.tcp.buffer_pressure_bytes = Some(cap);
             c_cfg.tcp.buffer_low_bytes = Some(base_bytes.min(cap - 2).max(1));

@@ -194,15 +194,15 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
 
     // 2. Writable waiter wakes once peer ACKs bulk sender.
     let data = pattern(1 << 16);
-    let run_waiter = |cap| -> usize {
+    let run_waiter = |cap| -> (usize, usize) {
         let mut s = MemSetup::open(cap, None, 2);
         let (bulk, waiter) = (s.accepted[0], s.accepted[1]);
         s.server.set_send_buffer(waiter, 131072).unwrap();
         let mut sent = 0;
         while let Ok(r) = s.server.try_write(bulk, &data[sent..], WriteOptions::default()) { sent += r.accepted; s.drive_server(FLUSH, 20_000); }
-        let charge = s.server.stack_counters().buffer_bytes;
+        let (charge, reserve) = (s.server.stack_counters().buffer_bytes, s.server.buffer_reserve_bytes());
         assert!(sent > 0 && s.server.stack_counters().memory_throttled_writes == 0);
-        if cap.is_none() { return charge; }
+        if cap.is_none() { return (charge, reserve); }
         s.drive_server(BUDGET64, 20_000);
         let taken = write_ok(&mut s.server, waiter, &data);
         assert!(taken > 0 && taken < data.len() && s.server.stack_counters().memory_throttled_writes == 1);
@@ -216,22 +216,22 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
             if woken && recv == sent { break; }
         }
         assert!(recv == sent && woken && write_ok(&mut s.server, waiter, &data[taken..]) > 0);
-        charge
+        (charge, reserve)
     };
-    let charge = run_waiter(None);
+    let (charge, reserve) = run_waiter(None);
     // Three 16 KiB chunks and their lists, with less than one more segment left.
-    assert_eq!(run_waiter(Some(charge + (3 * 16 + 9) * 1024)), charge);
+    assert_eq!(run_waiter(Some(charge + reserve + (3 * 16 + 9) * 1024)).0, charge);
 
     // 3. Refused writer gets no Writable until holder frees enough receive memory.
     let req = pattern(32768);
-    let run_hold = |cap| -> usize {
+    let run_hold = |cap| -> (usize, usize) {
         let mut s = MemSetup::open(cap, None, 2);
         let (holder, waiter) = (s.accepted[0], s.accepted[1]);
         assert_eq!(write_ok(&mut s.client, s.dialers[0], &req), req.len());
         for _ in 0..64 { s.drive_client(BUDGET64, 20_000); s.drive_server(BUDGET64, 20_000); }
-        let charge = s.server.stack_counters().buffer_bytes;
+        let (charge, reserve) = (s.server.stack_counters().buffer_bytes, s.server.buffer_reserve_bytes());
         assert_eq!(s.server.stack_counters().memory_throttled_writes, 0);
-        if cap.is_none() { return charge; }
+        if cap.is_none() { return (charge, reserve); }
         // Keep the first segment in flight so only the holder's read makes room.
         s.server_ctrl.lock().lose_all = true;
         assert_eq!(write_ok(&mut s.server, waiter, b"x"), 1);
@@ -242,10 +242,10 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
         let mut woken = 0;
         for _ in 0..64 { woken += count_event(&s.drive_server(BUDGET64, 20_000), Event::Writable(waiter)); s.drive_client(BUDGET64, 20_000); }
         assert_eq!((woken, write_ok(&mut s.server, waiter, &req[..1000]), s.server.stack_counters().memory_throttled_writes), (1, 1000, 1));
-        charge
+        (charge, reserve)
     };
-    let charge = run_hold(None);
-    assert_eq!(run_hold(Some(charge + 1000)), charge);
+    let (charge, reserve) = run_hold(None);
+    assert_eq!(run_hold(Some(charge + reserve + 1000)).0, charge);
 }
 
 /// A caller that sleeps until `next_deadline` reads after its drain, and that gives a writer of another
@@ -254,7 +254,7 @@ fn memory_throttled_writers_recover_and_wake_only_when_returned_memory_fits() {
 #[test]
 fn a_read_after_the_drain_is_due_when_it_lets_a_writer_go_on() {
     let data = pattern(32_768);
-    let run = |cap: Option<usize>, stamps: bool, own: bool| -> usize {
+    let run = |cap: Option<usize>, stamps: bool, own: bool| -> (usize, usize) {
         let mut s = MemSetup::open(cap, None, 2);
         let (reader, writer) = (s.accepted[0], s.accepted[usize::from(!own)]);
         // So much that the read owes the peer no window update, which would be due by itself.
@@ -262,8 +262,8 @@ fn a_read_after_the_drain_is_due_when_it_lets_a_writer_go_on() {
         for _ in 0..8 { s.drive_server(BUDGET64, 20_000); s.drive_client(BUDGET64, 20_000); }
         assert_eq!(write_ok(&mut s.client, s.dialers[0], &data), data.len());
         for _ in 0..64 { s.drive_client(BUDGET64, 20_000); s.drive_server(BUDGET64, 20_000); }
-        let charge = s.server.stack_counters().buffer_bytes;
-        if cap.is_none() { return charge; }
+        let (charge, reserve) = (s.server.stack_counters().buffer_bytes, s.server.buffer_reserve_bytes());
+        if cap.is_none() { return (charge, reserve); }
         // Lose one segment so its ACK cannot wake the writer before the read.
         s.server_ctrl.lock().drop_next_data = true;
         assert_eq!(write_ok(&mut s.server, writer, b"x"), 1);
@@ -282,11 +282,11 @@ fn a_read_after_the_drain_is_due_when_it_lets_a_writer_go_on() {
         assert_eq!(s.server.next_deadline(), Some(resend));
         assert_eq!(drain_events(&mut s.server), [Event::Writable(writer)]);
         assert!(write_ok(&mut s.server, writer, &data) > 0);
-        charge
+        (charge, reserve)
     };
-    let charge = run(None, false, false);
+    let (charge, reserve) = run(None, false, false);
     for (stamps, own) in [(false, false), (true, false), (false, true), (true, true)] {
-        assert_eq!(run(Some(charge + 1_000), stamps, own), charge);
+        assert_eq!(run(Some(charge + reserve + 1_000), stamps, own).0, charge);
     }
 }
 
@@ -294,7 +294,7 @@ fn a_read_after_the_drain_is_due_when_it_lets_a_writer_go_on() {
 #[test]
 fn a_writer_whose_frame_waits_for_the_device_hears_of_returned_memory() {
     let data = pattern(32_768);
-    let run = |cap: Option<usize>| -> usize {
+    let run = |cap: Option<usize>| -> (usize, usize) {
         let mut s = MemSetup::open(cap, None, 2);
         let (reader, writer) = (s.accepted[0], s.accepted[1]);
         s.server.set_receive_buffer(reader, 1 << 20).unwrap();
@@ -304,18 +304,18 @@ fn a_writer_whose_frame_waits_for_the_device_hears_of_returned_memory() {
         s.server_ctrl.set_blocked(true);
         write_ok(&mut s.server, writer, b"held");
         s.drive_server(BUDGET64, 20_000);
-        let charge = s.server.stack_counters().buffer_bytes;
-        if cap.is_none() { return charge; }
+        let (charge, reserve) = (s.server.stack_counters().buffer_bytes, s.server.buffer_reserve_bytes());
+        if cap.is_none() { return (charge, reserve); }
         while s.server.try_write(writer, &data, WriteOptions::default()).is_ok() {}
         assert!(s.server.stack_counters().memory_throttled_writes != 0 && drain_events(&mut s.server).is_empty());
 
         assert_eq!(read_all(&mut s.server, reader).len(), data.len());
         assert_eq!(drain_events(&mut s.server), [Event::Writable(writer)]);
         assert!(write_ok(&mut s.server, writer, &data) > 0);
-        charge
+        (charge, reserve)
     };
-    let charge = run(None);
-    assert_eq!(run(Some(charge + 1_000)), charge);
+    let (charge, reserve) = run(None);
+    assert_eq!(run(Some(charge + reserve + 1_000)).0, charge);
 }
 
 // 3. Aborts free send storage immediately while TX is blocked and send RSTs later.

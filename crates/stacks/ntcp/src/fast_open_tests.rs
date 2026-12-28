@@ -425,11 +425,14 @@ fn fast_open_allocation_budget_and_explicit_capacities() {
         }
     }
     let conn = crate::connection::Connection::open_bytes(536).unwrap();
-    for budget in [conn + charge - 1, conn + charge] {
+    let mut probe_cfg = EndpointConfig::default();
+    probe_cfg.connection.mss = 536;
+    let reserve = EndpointConfig::network_reserve() + probe_cfg.connection_reserve(0);
+    for budget in [conn + charge + reserve - 1, conn + charge + reserve] {
         let mut cfg = EndpointConfig { max_buffer_bytes: budget, ..Default::default() };
         (cfg.connection.send_capacity, cfg.connection.receive_capacity, cfg.connection.mss) = (64, 257, 536);
         let mut a = make_endpoint(cfg, 1, 0); a.enable_fast_open().unwrap();
-        assert_eq!(connect_caps(&mut a, 0, local, remote, b"miss", 64, 257).is_ok(), budget == conn + charge);
+        assert_eq!(connect_caps(&mut a, 0, local, remote, b"miss", 64, 257).is_ok(), budget == conn + charge + reserve);
     }
     let mut ok = false;
     for f in 0..32 {

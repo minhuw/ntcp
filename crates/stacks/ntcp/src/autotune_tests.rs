@@ -260,7 +260,8 @@ fn drs_bulk_small_requests_locks_pressure_cap_and_listener_inheritance() {
     assert_eq!(receive_sizes(bulk_receiver(true), 2 << 20, |b, s, sz| if sz == 65536 { b.set_receive_buffer(s, 65536).unwrap(); }).0, [65536]);
 
     let open = Connection::open_bytes(usize::from(config().connection.mss)).unwrap();
-    let mut b = make_endpoint(EndpointConfig { max_buffer_bytes: open + 1000, buffer_pressure_bytes: Some(500), buffer_low_bytes: Some(100), ..config() }, 2, 0);
+    let reserve = EndpointConfig::network_reserve() + config().connection_reserve(0);
+    let mut b = make_endpoint(EndpointConfig { max_buffer_bytes: open + reserve + 1000, buffer_pressure_bytes: Some(500), buffer_low_bytes: Some(100), ..config() }, 2, 0);
     let base = b.buffer_bytes();
     b.set_embedding_charge(600); assert!(b.buffer_bytes() == base + 600 && b.memory_pressure());
     b.set_embedding_charge(1001); assert!(b.buffer_bytes() == base + 1001 && b.connect(0, addr4(1, 40000), addr4(2, 8080)).unwrap_err() == EndpointError::Connection(Error::NoMemory));
@@ -283,7 +284,7 @@ fn drs_bulk_small_requests_locks_pressure_cap_and_listener_inheritance() {
     let (mut phase, mut cap) = (0, 0);
     let (_, link) = receive_sizes(bulk_receiver(true), 6 << 20, |b, s, _| {
         assert!(b.slot(s).unwrap().connection.receive_charge_settled());
-        if phase == 0 && receive_state(b, s).1 > 65536 { phase = 1; cap = b.buffer_bytes(); b.config.max_buffer_bytes = cap; }
+        if phase == 0 && receive_state(b, s).1 > 65536 { phase = 1; cap = b.buffer_bytes() + b.reserve_bytes(); b.config.max_buffer_bytes = cap; }
     });
     let mc = link.b.memory_counters();
     assert!(phase == 1 && link.b.buffer_bytes() <= cap && link.b.memory_refused_growths == 0 && mc.prune_called != 0 && link.b.drop_counts()[crate::DropReason::ProtoMem] == mc.rcv_queue_drops + mc.ofo_drops);

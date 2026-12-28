@@ -1343,7 +1343,6 @@ pub(crate) struct ConnectionCold {
     pub(crate) fast_path_full_until: u64,
     send_wait_bytes: u16,
     send_wait_entries: Option<bool>,
-    pub(crate) forced_prepare_at: u64,
     send_min: usize,
     send_max: usize,
     receive_min: usize,
@@ -2207,7 +2206,7 @@ impl Connection {
                 #[cfg(feature = "arrival-log")]
                 pruned_from: None,
                 fast_path_full_until: 0,
-                send_wait_bytes: 0, send_wait_entries: None, forced_prepare_at: u64::MAX,
+                send_wait_bytes: 0, send_wait_entries: None,
                 send_min: send_sizes.min, send_max: send_sizes.max,
                 receive_min: receive_sizes.min, receive_max: receive_sizes.max,
                 rcvq_space: 0, rcvq_seq: 0,
@@ -2657,6 +2656,18 @@ impl Connection {
 
     pub(crate) fn open_bytes(_mss: usize) -> Option<usize> {
         Rack::storage_bytes(SPARE)?.checked_add(Scoreboard::allocation_bytes(0)?)
+    }
+
+    pub(crate) fn send_reserve(mss: u16) -> usize {
+        let entries = SPARE + 1;
+        let rack = Rack::storage_bytes(entries).expect("const rack reserve");
+        let sack = Scoreboard::allocation_bytes(entries).expect("const sack reserve");
+        debug_assert!(rack <= 192 && sack <= 48);
+        usize::from(mss)
+            + ntcp_buffer::ChunkArena::SLOT_RESERVE_BYTES
+            + crate::buffer::FIRST_SEGMENT_ENTRY_BYTES
+            + rack
+            + sack
     }
 
     #[inline(always)]
@@ -9248,7 +9259,7 @@ impl Connection {
     /// Price the same first segment for a refused write and for the waiter. A shared write
     /// needs only lists. A copy takes the open tail first, or one exact block and its arena slot.
     fn one_segment(&self, pool: &TxPool, bytes: usize, kind: SendWriteKind) -> (usize, usize, Option<usize>, usize) {
-        let mut bytes = bytes.min(self.mss);
+        let mut bytes = bytes.min(self.mss).min(usize::from(self.config.mss));
         let (chunk, extra) = match kind {
             SendWriteKind::Copy if pool.tail_remaining() == 0 => (pool.arena().growth_bytes().saturating_add(bytes), 1),
             SendWriteKind::Copy => {
@@ -9268,18 +9279,44 @@ impl Connection {
     }
 
     #[cold]
-    pub(crate) fn grow_one_segment(&mut self, pool: &mut TxPool, accepted: usize, kind: SendWriteKind, room: usize) -> usize {
+    pub(crate) fn grow_one_segment(
+        &mut self,
+        pool: &mut TxPool,
+        accepted: usize,
+        kind: SendWriteKind,
+        ordinary_room: usize,
+        reserve_room: usize,
+    ) -> usize {
         let (bytes, chunk, entries, ledger) = self.one_segment(pool, accepted, kind);
-        let forced = pool.preparing && self.first_segment()
-            && self.storage_growth_cost(entries, ledger, ledger, chunk).is_some_and(|cost| cost > room);
-        if forced && self.cold.forced_prepare_at == self.acknowledged { return 0; }
-        let room = if self.first_segment() { usize::MAX } else { room };
+        let first = self.first_segment();
+        if pool.prepare == crate::tx_pool::PrepareState::Preparing
+            && first
+            && self
+                .storage_growth_cost(entries, ledger, ledger, chunk)
+                .is_some_and(|cost| cost > ordinary_room)
+        {
+            let Some(full_cost) = self.storage_growth_cost(entries, ledger, ledger, chunk) else {
+                return 0;
+            };
+            if full_cost > reserve_room
+                || self
+                    .grow_ledgers_and_entries(entries, ledger, ledger, 0, reserve_room)
+                    .is_err()
+            {
+                return 0;
+            }
+            pool.prepare = crate::tx_pool::PrepareState::Promised;
+            if bytes == accepted {
+                self.memory_released();
+            }
+            return bytes;
+        }
+        let room = if first { reserve_room } else { ordinary_room };
         if self.grow_ledgers_and_entries(entries, ledger, ledger, chunk, room).is_err()
             || chunk != 0 && !pool.open_exact(bytes)
         {
             return 0;
         }
-        if forced { self.cold.forced_prepare_at = self.acknowledged; }
         if bytes == accepted { self.memory_released(); }
         bytes
     }

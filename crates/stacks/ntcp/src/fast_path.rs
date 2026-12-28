@@ -3316,6 +3316,15 @@ impl Endpoint {
     /// acknowledged: room was asked for with [`Self::fast_path_promise`] before that.
     pub fn fast_path_charge_unread(&mut self, old: usize, new: usize) { self.recharge(old, new); }
 
+    /// Same as [`Self::fast_path_charge_unread`], shrinking the active burst promise by `promised`
+    /// first so settling a burst segment mid-burst never double-counts it.
+    pub fn fast_path_charge_unread_from_promise(&mut self, old: usize, new: usize, promised: usize) {
+        if promised != 0 {
+            self.fast_path_shrink_promise(promised);
+        }
+        self.recharge(old, new);
+    }
+
     /// Appends `frames`, which the adapter holds unread and has charged `charged` octets for, to the
     /// unread data of `slot`. Their charge goes along. It comes before
     /// the flights and the sync, which need the queue to reach the fast `rcv_nxt`; the connection

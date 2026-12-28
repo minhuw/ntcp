@@ -60,13 +60,35 @@ pub struct NetworkConfig {
 }
 
 impl NetworkConfig {
+    pub(crate) fn rx_frame_charge(&self, io: &impl PacketIo) -> usize {
+        let rx_truesize = io.rx_frame_truesize().unwrap_or(0) as usize;
+        let mss = self.tcp.connection.advertised_mss.unwrap_or(self.tcp.connection.mss);
+        let max_frame = rx_truesize
+            .max(self.mtu as usize + self.link.offset())
+            .max(usize::from(mss) + 86)
+            .max(crate::fast_path::SMALL_RX_BYTES);
+        max_frame + ntcp::FAST_PATH_RX_ENTRY_TRUESIZE
+    }
+
     /// Minimum `tcp.max_buffer_bytes` required to open `connections` connections on `io`,
-    /// covering output reservations, per-connection open charges, and ICMP queue slots.
+    /// covering output reservations, per-connection open charges, first-segment reserves,
+    /// and ICMP queue slots. A group that shares its memory sets no reserves aside yet, so there they
+    /// are room for everybody.
     pub fn buffer_budget(&self, connections: usize, io: &impl PacketIo) -> Option<usize> {
         let reservations = self.tcp.max_connections.checked_add(1)?;
+        let reserve = if connections == 0 {
+            0
+        } else {
+            EndpointConfig::network_reserve().checked_add(
+                self.tcp
+                    .connection_reserve(self.rx_frame_charge(io))
+                    .checked_mul(connections)?,
+            )?
+        };
         self.tcp
             .connection_charge(self.tx_timestamp_phases, self.rx_timestamp_ranges)?
             .checked_mul(connections)?
+            .checked_add(reserve)?
             .checked_add(self.tcp.output_reservations_charge(
                 reservations,
                 self.reservation_packet_bytes(),

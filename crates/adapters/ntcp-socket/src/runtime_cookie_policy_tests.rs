@@ -133,13 +133,15 @@ fn automatic_rotation_exhaustion_and_entropy_failures_preserve_live_flows() {
                 let id = listen_tfo(&mut o, 8080, 16, 16);
                 let (cookie, live) = native_exchange(&mut o, id, 40000, None, false);
                 assert!(cookie.is_some());
-                // Give both runs the same exact first segment lists, then fill the budget.
-                o.endpoint.set_embedding_charge(budget - o.endpoint.buffer_bytes());
+                // Give both runs the same exact first segment lists, then fill the ordinary budget.
+                let room = o.endpoint.buffer_room();
+                o.endpoint.set_embedding_charge(room);
                 o.endpoint.write_shared(live, ntcp_io::Payload::from_vec(vec![1]), false, false, None).unwrap();
                 o.endpoint.set_embedding_charge(0);
                 (o, live)
             };
-            let budget = open(usize::MAX / 4).0.endpoint.buffer_bytes();
+            let probe = open(usize::MAX / 4).0;
+            let budget = probe.endpoint.buffer_bytes() + probe.endpoint.reserve_bytes();
             let (mut o, live) = open(budget);
             let usage = o.endpoint.fast_open_key_registry_usage();
             (o.test_now = Some(100), assert_eq!((o.rotate_fast_open_keys(100), o.fast_open_keys.as_ref().unwrap().last_error, o.fast_open_keys.as_ref().unwrap().next_rotation), (Err(ENOMEM), Some(ENOMEM), 200)));

@@ -67,6 +67,14 @@ struct Page {
 
 const PAGE_BYTES: usize = size_of::<[Entry; PAGE]>();
 
+const _: () = {
+    if size_of::<usize>() == 8 {
+        assert!(size_of::<Entry>() == 56);
+        assert!(PAGE_BYTES == 3584);
+        assert!(size_of::<Page>() == 16);
+    }
+};
+
 /// One owner's transmit chunks, each with the count of `ChunkRef`s held on
 /// it: a slab of pages of 64 entries, allocated as needed, with one LIFO
 /// free list, so a released slot is the next one reused while its page is
@@ -93,6 +101,46 @@ impl Default for ChunkArena {
 }
 
 impl ChunkArena {
+    /// Bytes of one arena page (`64` entries).
+    pub const PAGE_BYTES: usize = PAGE_BYTES;
+    /// Bytes of the arena's first page plus an 8-entry page table (covers 0..=256 live chunks).
+    pub const FIRST_PAGE_BYTES: usize = PAGE_BYTES + 8 * (size_of::<Page>() + size_of::<u32>());
+    /// Per-connection reserve: one arena slot plus amortized page-table doubling.
+    pub const SLOT_RESERVE_BYTES: usize =
+        (PAGE_BYTES + 2 * (size_of::<Page>() + size_of::<u32>())).div_ceil(PAGE);
+
+    /// Extra bytes above `FIRST_PAGE_BYTES` needed when the arena next doubles its page table.
+    #[inline]
+    pub fn table_doubling_reserve(&self) -> usize {
+        let cap = self.pages.capacity();
+        if cap <= 4 {
+            0
+        } else {
+            Self::table_bytes(cap + 1).saturating_sub(8 * (size_of::<Page>() + size_of::<u32>()))
+        }
+    }
+
+    /// Additional `table_doubling_reserve()` required if the next `try_insert` doubles the page table.
+    #[inline]
+    pub fn next_table_doubling_reserve_delta(&self) -> usize {
+        if self.free != NIL || !self.empty.is_empty() {
+            return 0;
+        }
+        let slots = self.pages.len();
+        let cap = self.pages.capacity();
+        if slots < 4 || cap > slots {
+            return 0;
+        }
+        let next_cap = Self::table_capacity(slots + 1);
+        let next_res = if next_cap <= 4 {
+            0
+        } else {
+            Self::table_bytes(next_cap + 1)
+                .saturating_sub(8 * (size_of::<Page>() + size_of::<u32>()))
+        };
+        next_res.saturating_sub(self.table_doubling_reserve())
+    }
+
     pub fn new() -> Self {
         Self {
             pages: Vec::new(),

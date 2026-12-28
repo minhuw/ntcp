@@ -1529,7 +1529,8 @@ fn e2e_normal_sender_full_capacity_interior_gso_drop_retransmits_only_single_mss
         }, ..Default::default()
     };
     // Keep the sender at 32 entries. Even before the send list, a replacement with 33 must not fit.
-    let (mut now, mut s, mut r) = (1_000_000u64, make_endpoint(make_cfg(2 * cap32), 0x41, 1_000_000), make_endpoint(make_cfg(16 << 20), 0x42, 1_000_000));
+    let reserve = EndpointConfig::network_reserve() + make_cfg(0).connection_reserve(0);
+    let (mut now, mut s, mut r) = (1_000_000u64, make_endpoint(make_cfg(2 * cap32 + reserve), 0x41, 1_000_000), make_endpoint(make_cfg(16 << 20), 0x42, 1_000_000));
     let l = r.listen(addr4(2, 80), 4).unwrap();
     let cid = s.connect(now, addr4(1, 40000), addr4(2, 80)).unwrap();
     for step in 0..3 { let p = if step == 1 { drain(&mut r, now) } else { drain(&mut s, now) }; now += 5_000; deliver(if step == 1 { &mut s } else { &mut r }, now, &p); }

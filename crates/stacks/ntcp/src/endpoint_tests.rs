@@ -1678,7 +1678,7 @@ fn time_wait_reuse_freshness_pressure_and_refusal_parity() {
         if !exp { assert_time_wait_ack(&out, h); } else { let sa = hdr(&out[0]); assert!(out.len() == 1 && crate::seq::Seq(sa.sequence).serial_cmp(crate::seq::Seq(h.sequence)) == Some(core::cmp::Ordering::Greater) && sa.flags & (wire::SYN | wire::ACK) == wire::SYN | wire::ACK); }
     } }
     for pressure in 0..4 { for payload in [b"".as_slice(), b"data".as_slice()] {
-        let cfg = cfg_with(|c| { c.connection.timestamps = true; if pressure == 0 { c.max_connections = 4; } else if pressure == 1 { c.max_buffer_bytes = connection_charge(c); } });
+        let cfg = cfg_with(|c| { c.connection.timestamps = true; if pressure == 0 { c.max_connections = 4; } else if pressure == 1 { c.max_buffer_bytes = connection_charge(c) + reserve_for(c, 1); } });
         let (mut b, l, old, ip, h, ts) = time_wait_endpoint(cfg);
         match pressure {
             0 => for p in 8081..8084 { b.connect(3_000, core::net::SocketAddr::new(ip.destination, p), addresses().0).unwrap(); }
@@ -1801,7 +1801,7 @@ fn checksum_errors_listen_drops_syn_burst_and_accept_queue_overflow() {
     assert_eq!((feed(&mut b, false), feed(&mut b, true), b.checksum_errors()), (Ok(InputDisposition::Dropped), Ok(InputDisposition::Processed), 1));
 
     for case in 0..3 {
-        let cfg = cfg_with(|c| if case == 1 { c.max_connections = 2; } else if case == 2 { c.max_buffer_bytes = connection_charge(c); });
+        let cfg = cfg_with(|c| if case == 1 { c.max_connections = 2; } else if case == 2 { c.max_buffer_bytes = connection_charge(c) + reserve_for(c, 1); });
         let (mut a, mut b) = (ep(config(), 1), ep(cfg, 2)); let l = b.listen(remote, [0, 2, 4][case]).unwrap();
         if case == 1 { a.connect(0, port_addr(local, 40002), remote).unwrap(); pump(&mut a, &mut b, 0); b.accept(l).unwrap(); }
         let (first, second) = (a.connect(0, local, remote).unwrap(), a.connect(0, port_addr(local, 40001), remote).unwrap());
@@ -2026,6 +2026,9 @@ fn syn_data_charge(len: usize) -> usize {
     let mut d = alloc::collections::VecDeque::<ntcp_buffer::RxFrame>::new(); d.try_reserve(1).unwrap(); len + d.capacity() * core::mem::size_of::<ntcp_buffer::RxFrame>()
 }
 fn connection_charge(_cfg: &EndpointConfig) -> usize { open_ledgers() }
+fn reserve_for(cfg: &EndpointConfig, n: usize) -> usize {
+    if n == 0 { 0 } else { EndpointConfig::network_reserve() + n * cfg.connection_reserve(0) }
+}
 fn first_write_charge(cfg: &EndpointConfig, live: usize) -> usize {
     let (pool, send) = (crate::tx_pool::TxPool::heap_default(), crate::buffer::SendBuffer::unallocated(cfg.connection.send_capacity));
     pool.growth_bytes(live) + send.entry_growth_bytes(send.needed_entries_for_copy(&pool, live)).unwrap() + ledgers(ledger_target(live.div_ceil(usize::from(cfg.connection.mss)))) - open_ledgers()
@@ -2037,7 +2040,7 @@ fn preallocate_failed_constructors_open_charges_and_tw_reopen_charge() {
     let (local, remote) = addresses(); assert_eq!(EndpointConfig::default().preallocate_connections, 0);
     let mut cfg = cfg_with(|c| c.preallocate_connections = c.max_connections + 1);
     assert!(matches!(Endpoint::new(cfg.clone(), [1; 32], 0, test_policy), Err(EndpointError::LimitReached)));
-    (cfg.preallocate_connections, cfg.max_buffer_bytes) = (2, 2 * connection_charge(&cfg) - 1);
+    (cfg.preallocate_connections, cfg.max_buffer_bytes) = (2, 2 * connection_charge(&cfg) + reserve_for(&cfg, 2) - 1);
     assert!(matches!(Endpoint::new(cfg.clone(), [1; 32], 0, test_policy), Err(EndpointError::LimitReached)));
     cfg.max_buffer_bytes += 1; assert_eq!(ep(cfg, 1).buffer_bytes(), 0);
     assert!(matches!(Endpoint::new(cfg_with(|c| { c.max_connections = usize::MAX / 2; c.preallocate_connections = c.max_connections; c.max_buffer_bytes = usize::MAX; }), [1; 32], 0, test_policy), Err(EndpointError::LimitReached)));
@@ -2054,7 +2057,7 @@ fn preallocate_failed_constructors_open_charges_and_tw_reopen_charge() {
 
     let mut cfg = cfg_with(|c| c.preallocate_connections = 1);
     let (charge, written, tw) = (connection_charge(&cfg), first_write_charge(&cfg, 9), cfg.connection.time_wait_us);
-    cfg.max_buffer_bytes = 2 * charge + written + open_ledgers();
+    cfg.max_buffer_bytes = 2 * charge + written + open_ledgers() + reserve_for(&cfg, 3);
     let (mut a, mut b) = (ep(cfg.clone(), 1), ep(cfg.clone(), 2)); let l = b.listen(remote, 4).unwrap(); assert_eq!((a.buffer_bytes(), b.buffer_bytes()), (0, 0));
     let first = a.connect(0, local, remote).unwrap(); assert_eq!((a.buffer_bytes(), a.connect(0, local, remote)), (charge, Err(EndpointError::AddressInUse)));
     let second = a.connect(0, port_addr(local, local.port() + 1), remote).unwrap(); assert_eq!(a.buffer_bytes(), 2 * charge);
@@ -2080,7 +2083,7 @@ fn preallocate_failed_constructors_open_charges_and_tw_reopen_charge() {
     let exp_a = if a.tx_pool_bytes() == 0 { charge + crate::buffer::SendBuffer::unallocated(cfg.connection.send_capacity).entry_growth_bytes(1).unwrap() + ledgers(ledger_target(1)) - open_ledgers() } else { charge + first_write_charge(&cfg, 3) };
     assert_eq!((a.buffer_bytes(), b.buffer_bytes()), (exp_a, charge + held.min(crate::connection::RECEIVE_FORWARD)));
 
-    let ((mut b, _, old, ip, h, _), tuple) = (time_wait_endpoint(cfg_with(|c| { c.preallocate_connections = 2; c.max_buffer_bytes = 2 * charge; })), srv_tuple());
+    let ((mut b, _, old, ip, h, _), tuple) = (time_wait_endpoint(cfg_with(|c| { c.preallocate_connections = 2; c.max_buffer_bytes = 2 * charge + reserve_for(c, 2); })), srv_tuple());
     b.release(old).unwrap(); assert!(!b.connection_exists(old) && b.buffer_bytes() == 0); let seq = h.acknowledgment.wrapping_add(100);
     in_ok(&mut b, 4_000, ip, &tw_segment(ip, h, seq, 0, wire::SYN, None)); let child = b.connection_id(tuple).unwrap();
     assert!(child != old && b.time_wait_connections() == 0 && b.buffer_bytes() == charge);
@@ -2184,7 +2187,7 @@ fn sent_reset_reaches_listener_drops_old_segments_and_frees_tuple_slots_and_stor
     } }
 
     for slots in [1, 2] { for bs in [0, 1, 2] {
-        let (mut a, mut b) = (ep(cfg_with(|c| { c.max_connections = slots; c.max_buffer_bytes = bs * connection_charge(c); }), 1), ep(config(), 2));
+        let (mut a, mut b) = (ep(cfg_with(|c| { c.max_connections = slots; c.max_buffer_bytes = bs * connection_charge(c) + reserve_for(c, bs); }), 1), ep(config(), 2));
         let l = b.listen(remote, 2).unwrap(); if bs == 0 { assert_eq!(a.connect(0, local, remote), Err(Error::NoMemory.into())); continue; }
         let id = a.connect(0, local, remote).unwrap(); pump(&mut a, &mut b, 0); b.accept(l).unwrap();
         a.abort(id).unwrap(); a.release(id).unwrap(); assert_eq!(a.buffer_bytes(), 0); let other = port_addr(local, local.port() + 1);
@@ -2528,7 +2531,7 @@ fn buffer_quotas_inheritance_cork_lowat_admission_pmtud_and_autocork() {
     a.release(client).unwrap(); assert!(a.connection_exists(client) && a.buffer_bytes() == a.tx_pool_bytes());
     packets(&mut a, 0); assert!(!a.connection_exists(client) && a.buffer_bytes() == 0);
 
-    let charge = connection_charge(&config()); let mut lim = ep(cfg_with(|c| { c.preallocate_connections = 1; c.max_buffer_bytes = charge; }), 1);
+    let charge = connection_charge(&config()); let mut lim = ep(cfg_with(|c| { c.preallocate_connections = 1; c.max_buffer_bytes = charge + reserve_for(c, 1); }), 1);
     for alloc in 0..3 { assert_eq!((crate::allocation_tests::fail_after(alloc, || lim.connect(0, local, remote)), lim.buffer_bytes(), lim.connection_id(cli_tuple())), (Err(Error::NoMemory.into()), 0, None)); }
     for rx in [32, 1024] { let id = lim.connect_with_buffer_capacities(0, local, remote, 32, rx).unwrap(); assert_eq!((lim.buffer_capacities(id), lim.buffer_bytes()), (Ok((32, rx)), charge)); abort_rel(&mut lim, id, 0); assert_eq!(lim.buffer_bytes(), 0); }
     let big = cfg_with(|c| { c.preallocate_connections = 1; c.max_buffer_bytes = 1 << 20; });

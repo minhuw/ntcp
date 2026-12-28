@@ -206,32 +206,82 @@ struct Share {
     waiting: bool,
 }
 
+pub(crate) const COLLAPSE_CHUNK_BYTES: usize = 4096;
+pub(crate) const NETWORK_RESERVE: usize =
+    ntcp_buffer::ChunkArena::FIRST_PAGE_BYTES + COLLAPSE_CHUNK_BYTES;
+
 pub(crate) struct Budget {
     charged: usize,
-    sockets: usize,
-    shared_counts: bool,
+    reserved: usize,
+    sockets: u32,
+    socket_reserve: u32,
     /// Room this owner sets aside until it charges the unread data at the end of the burst.
     /// Other owners of a shared budget can still take that room. The promises can therefore
     /// overshoot the limit by at most one burst per owner.
     promised: u32,
-    pressure_since: Option<Instant>,
+    shared_counts: bool,
+    pressure_since: u64,
     pressures: u64,
     pressure_ticks: u64,
     share: Option<Share>,
 }
 
+const _: () = {
+    if core::mem::size_of::<usize>() == 8 {
+        assert!(core::mem::size_of::<Budget>() == 120);
+        assert!(NETWORK_RESERVE == 7840);
+    }
+};
+
 impl Budget {
     pub(crate) fn new() -> Self {
         Self {
             charged: 0,
+            reserved: 0,
             sockets: 0,
-            shared_counts: false,
+            socket_reserve: 0,
             promised: 0,
-            pressure_since: None,
+            shared_counts: false,
+            pressure_since: 0,
             pressures: 0,
             pressure_ticks: 0,
             share: None,
         }
+    }
+
+    pub(crate) fn set_socket_reserve(&mut self, bytes: usize) {
+        assert_eq!(self.sockets, 0, "a reserve changes only before connections open");
+        self.socket_reserve = u32::try_from(bytes).expect("socket reserve fits in u32");
+    }
+
+    #[inline]
+    pub(crate) fn reserve_for(&self, sockets: usize) -> usize {
+        if sockets == 0 || self.socket_reserve == 0 {
+            0
+        } else {
+            NETWORK_RESERVE.saturating_add(sockets.saturating_mul(self.socket_reserve as usize))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reserved(&self) -> usize {
+        if self.shared_counts { 0 } else { self.reserved }
+    }
+
+    #[inline]
+    pub(crate) fn open_reserve_delta(&self) -> usize {
+        if self.shared_counts { 0 } else { self.next_reserve() }
+    }
+
+    fn next_reserve(&self) -> usize {
+        if self.reserved == 0 { self.reserve_for(1) } else { self.socket_reserve as usize }
+    }
+
+    /// The connection takes and sends no more data. This comes once for each, at the latest before
+    /// [`Self::close_socket`].
+    pub(crate) fn end_reserve(&mut self) {
+        self.reserved -= self.socket_reserve as usize;
+        if self.reserved == NETWORK_RESERVE { self.reserved = 0; }
     }
 
     #[inline]
@@ -261,7 +311,7 @@ impl Budget {
             group.memory()
         };
         group.allocated.fetch_add(self.charged, Ordering::Relaxed);
-        group.sockets.fetch_add(self.sockets, Ordering::Relaxed);
+        group.sockets.fetch_add(self.sockets as usize, Ordering::Relaxed);
         self.shared_counts = group.owners.len() > 1;
         self.share = Some(Share {
             group: group.clone(),
@@ -274,11 +324,11 @@ impl Budget {
             waiting: false,
         });
         self.pressure_since = if self.shared_counts {
-            None
+            0
         } else {
-            group.pressure_since.load(Ordering::Relaxed).checked_sub(1)
+            group.pressure_since.load(Ordering::Relaxed)
         };
-        let memory = self.memory(own);
+        let memory = self.ordinary_memory(own);
         self.raise(0, now, memory);
         Ok(())
     }
@@ -295,12 +345,31 @@ impl Budget {
         }
     }
 
+    #[inline]
+    pub(crate) fn ordinary_memory(&self, own: BufferMemory) -> BufferMemory {
+        let m = self.memory(own);
+        if self.shared_counts {
+            return m;
+        }
+        let high = m.high.saturating_sub(self.reserved);
+        BufferMemory {
+            low: m.low.min(high),
+            pressure: m.pressure.min(high),
+            high,
+        }
+    }
+
     pub(crate) fn high(&self, own: usize) -> usize {
         match &self.share {
             Some(s) if s.changing_limits => s.group.high.load(Ordering::Relaxed),
             Some(s) => s.limits.high,
             None => own,
         }
+    }
+
+    #[inline]
+    pub(crate) fn ordinary_high(&self, own: usize) -> usize {
+        self.high(own).saturating_sub(self.reserved())
     }
 
     pub(crate) fn allocated(&self) -> usize {
@@ -313,12 +382,27 @@ impl Budget {
     }
 
     #[inline]
-    pub(crate) fn local_low_room(&self, own_low: impl FnOnce() -> usize) -> usize {
+    pub(crate) fn charged_plus(&self, promise: usize) -> usize {
+        if !self.shared_counts {
+            return self.charged.saturating_add(promise);
+        }
+        let s = self.share.as_ref().unwrap();
+        s.group
+            .allocated
+            .load(Ordering::Relaxed)
+            .saturating_add_signed(s.reserve)
+            .saturating_add(promise)
+    }
+
+    #[inline]
+    pub(crate) fn local_low_room(&self, own: impl FnOnce() -> BufferMemory) -> usize {
         if self.shared_counts {
             return 0;
         }
-        let low = self.share.as_ref().map_or_else(own_low, |s| s.limits.low);
-        low.saturating_sub(self.charged + self.promised as usize)
+        let m = self.share.as_ref().map_or_else(own, |s| s.limits);
+        m.low
+            .min(m.high.saturating_sub(self.reserved))
+            .saturating_sub(self.charged + self.promised as usize)
     }
 
     #[inline]
@@ -327,17 +411,28 @@ impl Budget {
         self.promised = bytes as u32;
     }
 
+    #[inline]
+    pub(crate) fn shrink_promise(&mut self, bytes: usize) {
+        let drop = bytes.min(self.promised as usize) as u32;
+        self.promised -= drop;
+    }
+
+    #[inline]
+    pub(crate) fn promised_bytes(&self) -> usize {
+        self.promised as usize
+    }
+
     pub(crate) fn sockets(&self) -> usize {
         if self.shared_counts {
             self.share.as_ref().unwrap().group.sockets.load(Ordering::Relaxed)
         } else {
-            self.sockets
+            self.sockets as usize
         }
     }
 
     #[cfg(debug_assertions)]
     pub(crate) fn sockets_local(&self) -> usize {
-        self.sockets
+        self.sockets as usize
     }
 
     #[cfg(debug_assertions)]
@@ -347,6 +442,7 @@ impl Budget {
 
     pub(crate) fn open_socket(&mut self) {
         self.sockets += 1;
+        self.reserved += self.next_reserve();
         if let Some(s) = &self.share {
             s.group.sockets.fetch_add(1, Ordering::Relaxed);
         }
@@ -363,7 +459,7 @@ impl Budget {
         if self.shared_counts {
             self.share.as_ref().unwrap().group.pressure_since.load(Ordering::Relaxed) != 0
         } else {
-            self.pressure_since.is_some()
+            self.pressure_since != 0
         }
     }
 
@@ -379,7 +475,7 @@ impl Budget {
         let allocated = self.allocated();
         if allocated > memory.pressure {
             self.enter(now);
-        } else if (self.shared_counts || self.pressure_since.is_some()) && allocated <= memory.low {
+        } else if (self.shared_counts || self.pressure_since != 0) && allocated <= memory.low {
             self.leave(now);
         }
     }
@@ -395,12 +491,18 @@ impl Budget {
                 s.returned = true;
             }
         }
-        if !self.shared_counts && self.pressure_since.is_none() {
+        if !self.shared_counts && self.pressure_since == 0 {
             return;
         }
         let low = match &self.share {
             Some(s) if s.changing_limits => s.group.low.load(Ordering::Relaxed),
-            Some(s) => s.limits.low,
+            Some(s) => {
+                if self.shared_counts {
+                    s.limits.low
+                } else {
+                    s.limits.low.min(s.limits.high.saturating_sub(self.reserved))
+                }
+            }
             None => own_low,
         };
         if self.allocated() <= low {
@@ -417,26 +519,29 @@ impl Budget {
     fn enter(&mut self, now: Instant) {
         if let Some(s) = &self.share {
             if !self.shared_counts {
-                if self.pressure_since.is_some() {
+                if self.pressure_since != 0 {
                     return;
                 }
-                self.pressure_since = Some(now);
+                self.pressure_since = now.saturating_add(1);
             }
             s.group.enter(now);
-        } else if self.pressure_since.is_none() {
-            self.pressure_since = Some(now);
+        } else if self.pressure_since == 0 {
+            self.pressure_since = now.saturating_add(1);
             self.pressures += 1;
         }
     }
 
     fn leave(&mut self, now: Instant) {
         if let Some(s) = &mut self.share {
-            if !self.shared_counts && self.pressure_since.take().is_none() {
+            if !self.shared_counts && core::mem::take(&mut self.pressure_since) == 0 {
                 return;
             }
             s.returned |= s.group.leave(now);
-        } else if let Some(since) = self.pressure_since.take() {
-            self.pressure_ticks += now.saturating_sub(since);
+        } else {
+            let since = core::mem::take(&mut self.pressure_since);
+            if since != 0 {
+                self.pressure_ticks += now.saturating_sub(since - 1);
+            }
         }
     }
 
@@ -447,7 +552,7 @@ impl Budget {
                 s.group.pressure_ticks.load(Ordering::Relaxed),
                 s.group.pressure_since.load(Ordering::Relaxed).checked_sub(1),
             ),
-            None => (self.pressures, self.pressure_ticks, self.pressure_since),
+            None => (self.pressures, self.pressure_ticks, self.pressure_since.checked_sub(1)),
         };
         (pressures, ticks + since.map_or(0, |s| now.saturating_sub(s)))
     }
@@ -496,9 +601,9 @@ impl Budget {
         let group = &s.group;
         let published = self.charged.checked_add_signed(-s.reserve).unwrap();
         group.allocated.fetch_sub(published, Ordering::Relaxed);
-        group.sockets.fetch_sub(self.sockets, Ordering::Relaxed);
+        group.sockets.fetch_sub(self.sockets as usize, Ordering::Relaxed);
         self.shared_counts = false;
-        self.pressure_since = None;
+        self.pressure_since = 0;
         if group.summed {
             group.low.fetch_sub(s.limits.low, Ordering::Relaxed);
             group.pressure.fetch_sub(s.limits.pressure, Ordering::Relaxed);
@@ -589,7 +694,7 @@ mod tests {
                                 }
                             }
                             barrier.wait();
-                            state.lock().unwrap()[tid] = (b.charged(), b.share.as_ref().unwrap().reserve, b.sockets);
+                            state.lock().unwrap()[tid] = (b.charged(), b.share.as_ref().unwrap().reserve, b.sockets as usize);
                             barrier.wait();
                             if tid == 0 {
                                 let st = *state.lock().unwrap();

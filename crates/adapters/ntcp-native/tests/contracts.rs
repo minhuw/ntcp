@@ -444,7 +444,7 @@ fn an_accepted_request_is_due_also_after_a_connection_left_the_fast_path() {
 /// until the network itself tries again. That is at once if a read gives memory back.
 #[test]
 fn a_blocked_way_off_the_fast_path_makes_unread_data_due_no_second_time() {
-    let run = |cap: Option<usize>| -> usize {
+    let run = |cap: Option<usize>| -> (usize, usize) {
         let mut pair = FastPair::with(|c| if let Some(cap) = cap {
             (c.tcp.max_buffer_bytes, c.tcp.buffer_pressure_bytes, c.tcp.buffer_low_bytes) = (cap, Some(cap), Some(cap - 1));
         });
@@ -457,8 +457,8 @@ fn a_blocked_way_off_the_fast_path_makes_unread_data_due_no_second_time() {
         pair.client.push_step(pair.c, pair.now);
         for _ in 0..400 { pair.step(); }
         assert!(drain_events(&mut pair.server).contains(&Event::Readable(pair.s)));
-        let held = pair.server.stack_counters().buffer_bytes;
-        if cap.is_none() { return held; }
+        let (held, reserve) = (pair.server.stack_counters().buffer_bytes, pair.server.buffer_reserve_bytes());
+        if cap.is_none() { return (held, reserve); }
 
         for _ in 0..2 { assert_eq!(write_ok(&mut pair.server, pair.s, &[2; 1_448]), 1_448); }
         assert!(matches!(pair.server.set_nodelay(pair.s, true), Err(Error::NoMemory)));
@@ -472,11 +472,11 @@ fn a_blocked_way_off_the_fast_path_makes_unread_data_due_no_second_time() {
         assert_sleeps(&pair.server, pair.now, "its own data takes no memory of the stack");
         assert_eq!(read_all(&mut pair.server, holder).len(), 32_768);
         assert_eq!(pair.server.next_deadline(), Some(pair.now));
-        held
+        (held, reserve)
     };
-    let held = run(None);
+    let (held, reserve) = run(None);
     // Room for a burst, which asks for the most its segments may take, but not for a chunk.
-    assert_eq!(run(Some(held + 2_048)), held);
+    assert_eq!(run(Some(held + reserve + 2_048)).0, held);
 }
 
 /// A write is refused for want of room for its timestamps, and `drain_timestamps` makes room. That is due whatever

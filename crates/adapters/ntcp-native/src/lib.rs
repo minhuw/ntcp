@@ -989,7 +989,9 @@ impl<P: PacketIo> Network<P> {
             }
             _ => Self::fixed_link(&mut host, &config, receive)?,
         };
+        let rx_frame_charge = config.rx_frame_charge(&io);
         let mut endpoint = Endpoint::for_local_address(config.tcp.clone(), secret, now, local)?;
+        endpoint.set_rx_frame_reserve(rx_frame_charge);
         host.attach(&mut endpoint)?;
         endpoint.enable_tx_chunk_source(io.tx_chunk_source())?;
         if let Some(member) = &flows {
@@ -1091,6 +1093,7 @@ impl<P: PacketIo> Network<P> {
                 config.tcp.max_connections,
                 &config.tcp.connection,
                 rx_frame_truesize,
+                u32::try_from(rx_frame_charge).map_err(|_| Error::Capacity)?,
             )?))
         } else {
             None
@@ -1251,6 +1254,12 @@ impl<P: PacketIo> Network<P> {
     pub fn now(&self) -> Instant {
         self.now
     }
+    /// Buffer memory currently set aside inside `tcp.max_buffer_bytes` for open connections'
+    /// first-segment reserves.
+    pub fn buffer_reserve_bytes(&self) -> usize {
+        self.endpoint.reserve_bytes()
+    }
+
     /// Stack counters without querying `PacketIo::device_counters` (prefer on worker threads).
     pub fn stack_counters(&self) -> Counters {
         let loss = self.endpoint.loss_counters();

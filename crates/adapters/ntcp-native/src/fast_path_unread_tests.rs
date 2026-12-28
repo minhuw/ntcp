@@ -2466,10 +2466,10 @@ fn pair_with_a_full_budget(connections: usize, port: u16) -> (FastPathHarness, V
 
 const LIMIT: usize = 1 << 20;
 
-/// Leaves room for `octets` in the server's budget.
+/// Leaves room for `octets` in the server's ordinary budget (below reserves).
 fn leave_room(h: &mut FastPathHarness, octets: usize) {
     h.server.endpoint.set_embedding_charge(0);
-    let room = LIMIT - h.server.endpoint.buffer_bytes();
+    let room = h.server.endpoint.buffer_room();
     h.server.endpoint.set_embedding_charge(room - octets);
     assert_eq!(h.server.endpoint.buffer_room(), octets);
 }
@@ -2508,7 +2508,7 @@ fn a_burst_at_the_limit_loses_nothing_that_was_acknowledged() {
                 h.server.drive_step(now, BUDGET);
                 h.client.drive_step(now, BUDGET);
                 let charged = h.server.endpoint.buffer_bytes();
-                assert!(charged <= LIMIT + EACH, "room for {room}: {} beyond", charged - LIMIT);
+                assert!(charged <= LIMIT, "room for {room}: {} beyond", charged - LIMIT);
                 let (stack, adapter) = unread_in(&h);
                 assert!(acknowledged(&h) - before <= (stack + adapter) as u64, "room for {room}");
                 assert!(stack + adapter >= fit.clamp(1, 8) * 300, "room for {room}: {stack} + {adapter}");
@@ -2595,10 +2595,12 @@ fn a_small_unread_request_moves_at_a_full_limit() {
     let (core, data) = (h.server_core(), make_pattern(256, 7, 3));
     unread_request(&mut h, &data);
     let limit = fill_the_budget(&mut h);
+    let before = h.server.endpoint.buffer_bytes();
     assert!(h.server.sync_fast_path_conn_to_cold(core));
     assert_eq!(unread_in(&h), (data.len(), 0));
-    // The octets, 64 for the frame, and the first four places of the queue at 24 each.
-    assert_eq!(h.server.endpoint.buffer_bytes(), limit + 256 + 64 + 4 * 24);
+    // The octets, 64 for the frame, and the first four places of the queue at 24 each, paid from the reserve.
+    assert_eq!(h.server.endpoint.buffer_bytes(), before + 256 + 64 + 4 * 24);
+    assert!(h.server.endpoint.buffer_bytes() <= limit);
     assert_eq!(h.read_server_str(), data);
 }
 
@@ -2623,13 +2625,253 @@ fn a_reply_passes_a_small_unread_request_at_a_full_limit() {
     assert_eq!(h.read_server_str(), request);
 }
 
-/// Leaves no room in the server's budget, not even what a drive gives back. Gives the limit.
+/// Leaves no ordinary room in the server's budget, keeping only reserves. Gives the limit.
 fn fill_the_budget(h: &mut FastPathHarness) -> usize {
     let now = h.tick(10);
     h.server.drive_step(now, BUDGET);
     let limit = h.server.config.tcp.max_buffer_bytes;
     h.server.endpoint.set_embedding_charge(0);
-    h.server.endpoint.set_embedding_charge(limit - h.server.endpoint.buffer_bytes());
-    assert_eq!(h.server.endpoint.buffer_bytes(), limit);
+    let room = h.server.endpoint.buffer_room();
+    h.server.endpoint.set_embedding_charge(room);
+    assert_eq!(h.server.endpoint.buffer_room(), 0);
     limit
+}
+
+#[test]
+fn three_hundred_connections_at_full_limit_send_and_receive_one_segment() {
+    const N: usize = 300;
+    const LIMIT_300: usize = 2 << 20;
+    const PAYLOAD_LEN: usize = 1_448;
+    for (idx, pressure_eq_limit) in [false, true].into_iter().enumerate() {
+        let mut h = FastPathHarness::builder()
+            .port(8_160 + idx as u16)
+            .server_rx_truesize(FRAME)
+            .build_with(
+                |cfg| {
+                    cfg.tcp.max_connections = N + 8;
+                    cfg.tcp.max_buffer_bytes = 32 << 20;
+                },
+                |cfg| {
+                    cfg.tcp.max_connections = N + 8;
+                    cfg.tcp.max_buffer_bytes = LIMIT_300;
+                    if pressure_eq_limit {
+                        cfg.tcp.buffer_low_bytes = Some(LIMIT_300 - 1);
+                        cfg.tcp.buffer_pressure_bytes = Some(LIMIT_300);
+                    }
+                },
+            );
+        let mut pairs = Vec::with_capacity(N);
+        pairs.push((h.c, h.s));
+        while pairs.len() < N {
+            let batch = (N - pairs.len()).min(32);
+            let mut clients = Vec::with_capacity(batch);
+            for _ in 0..batch {
+                clients.push(h.client.connect(h.peer_addr).unwrap());
+            }
+            let mut accepted = Vec::with_capacity(batch);
+            for _ in 0..200 {
+                let now = h.tick(1_000);
+                h.client.drive_step(now, BUDGET);
+                h.server.drive_step(now, BUDGET);
+                while let Ok(s) = h.server.accept(h.listener) {
+                    accepted.push(s);
+                }
+                if accepted.len() == batch {
+                    break;
+                }
+            }
+            assert_eq!(accepted.len(), batch, "pressure_eq_limit={pressure_eq_limit}: accept stalled");
+            for (&c, &s) in clients.iter().zip(&accepted) {
+                h.client.set_nodelay(c, true).unwrap();
+                h.server.set_nodelay(s, true).unwrap();
+                pairs.push((c, s));
+            }
+            drain_all_events(&mut h.client);
+            drain_all_events(&mut h.server);
+        }
+        // Finish all handshake ACKs so every connection is idle and Established.
+        for _ in 0..10 {
+            let now = h.tick(1_000);
+            h.client.drive_step(now, BUDGET);
+            h.server.drive_step(now, BUDGET);
+        }
+        // Fill all ordinary room on the server so buffer_room() == 0.
+        let room = h.server.endpoint.buffer_room();
+        h.server.endpoint.set_embedding_charge(h.server.icmp_charge + room);
+        assert_eq!(h.server.endpoint.buffer_room(), 0);
+
+        // All 300 connections simultaneously receive one segment and send one segment.
+        let c2s = make_pattern(PAYLOAD_LEN, 11, 3);
+        let s2c = make_pattern(PAYLOAD_LEN, 17, 5);
+        for &(c, _) in &pairs {
+            let w = h.client.try_write(c, &c2s, crate::WriteOptions::default()).unwrap();
+            assert_eq!(w.accepted, PAYLOAD_LEN);
+        }
+        let mut s_written = vec![0usize; N];
+        for (k, &(_, s)) in pairs.iter().enumerate() {
+            let w = h.server.try_write(s, &s2c, crate::WriteOptions::default()).unwrap();
+            assert!(w.accepted > 0, "pressure_eq_limit={pressure_eq_limit}: conn {k} stalled on first send");
+            s_written[k] = w.accepted;
+            let charged = h.server.endpoint.buffer_bytes();
+            assert!(
+                charged <= LIMIT_300,
+                "pressure_eq_limit={pressure_eq_limit}: after write {k}, charged {charged} > limit {LIMIT_300}"
+            );
+        }
+        // Pump traffic while holding all 300 segments simultaneously in server RX before reading,
+        // and verify charged never exceeds LIMIT_300 at any step!
+        let mut s_got = vec![Vec::new(); N];
+        let mut c_got = vec![Vec::new(); N];
+        for step in 0..80 {
+            let now = h.tick(1_000);
+            h.client.drive_step(now, BUDGET);
+            h.server.drive_step(now, BUDGET);
+            let charged = h.server.endpoint.buffer_bytes();
+            assert!(
+                charged <= LIMIT_300,
+                "pressure_eq_limit={pressure_eq_limit}: step {step}, charged {charged} > limit {LIMIT_300}"
+            );
+            // After all 300 connections have had a chance to hold 1 RX + 1 TX at once (step >= 10),
+            // start draining reads on both sides and finishing any remaining bytes.
+            if step >= 10 {
+                for (k, &(c, s)) in pairs.iter().enumerate() {
+                    c_got[k].extend(read_all_len(&mut h.client, c));
+                    s_got[k].extend(read_all_len(&mut h.server, s));
+                    if s_written[k] < PAYLOAD_LEN
+                        && let Ok(w) = h.server.try_write(s, &s2c[s_written[k]..], crate::WriteOptions::default())
+                    {
+                        s_written[k] += w.accepted;
+                    }
+                }
+            }
+            if c_got.iter().all(|v| v.len() == PAYLOAD_LEN) && s_got.iter().all(|v| v.len() == PAYLOAD_LEN) {
+                break;
+            }
+        }
+        for k in 0..N {
+            assert_eq!(c_got[k], s2c, "pressure_eq_limit={pressure_eq_limit}: client {k} missing server data");
+            assert_eq!(s_got[k], c2s, "pressure_eq_limit={pressure_eq_limit}: server {k} missing client data");
+        }
+    }
+}
+
+#[test]
+fn open_refused_when_reserve_does_not_fit_and_close_returns_reserve() {
+    const CAP_CONNS: usize = 4;
+    let (exact_limit, per_conn_reserve) = {
+        let probe = FastPathHarness::builder()
+            .port(8_162)
+            .connect(false)
+            .server_rx_truesize(FRAME)
+            .build_with(
+                |cfg| cfg.tcp.max_connections = CAP_CONNS + 4,
+                |cfg| cfg.tcp.max_connections = CAP_CONNS + 4,
+            );
+        (
+            probe.server.config.buffer_budget(CAP_CONNS, &probe.server.io).unwrap(),
+            probe.server.config.tcp.connection_reserve(probe.server.config.rx_frame_charge(&probe.server.io)),
+        )
+    };
+    let mut h = FastPathHarness::builder()
+        .port(8_163)
+        .connect(false)
+        .server_rx_truesize(FRAME)
+        .build_with(
+            |cfg| {
+                cfg.tcp.max_connections = CAP_CONNS + 4;
+                cfg.tcp.max_buffer_bytes = 8 << 20;
+            },
+            |cfg| {
+                cfg.tcp.max_connections = CAP_CONNS + 4;
+                cfg.tcp.max_buffer_bytes = exact_limit;
+            },
+        );
+    assert_eq!(h.server.buffer_reserve_bytes(), 0);
+
+    // Open CAP_CONNS connections: all fit with their reserves.
+    let mut pairs = Vec::new();
+    for _ in 0..CAP_CONNS {
+        let c = h.client.connect(h.peer_addr).unwrap();
+        let mut s = None;
+        for _ in 0..20 {
+            let now = h.tick(1_000);
+            h.client.drive_step(now, BUDGET);
+            h.server.drive_step(now, BUDGET);
+            if let Ok(id) = h.server.accept(h.listener) {
+                s = Some(id);
+                break;
+            }
+        }
+        pairs.push((c, s.expect("accepted")));
+    }
+    assert_eq!(
+        h.server.buffer_reserve_bytes(),
+        ntcp::EndpointConfig::network_reserve() + CAP_CONNS * per_conn_reserve
+    );
+    assert_eq!(h.server.endpoint.buffer_room(), 0);
+    assert_eq!(h.server.stack_counters().memory_refused_opens, 0);
+
+    // One more open (active connect AND passive SYN) is refused and counted in memory_refused_opens.
+    let peer_on_client = std::net::SocketAddr::new(h.client.config.local_address, 9999);
+    assert!(matches!(h.server.connect(peer_on_client), Err(crate::Error::NoMemory)));
+    assert_eq!(h.server.stack_counters().memory_refused_opens, 1);
+
+    let extra_c = h.client.connect(h.peer_addr).unwrap();
+    let now = h.tick(1_000);
+    h.client.drive_step(now, BUDGET);
+    h.server.drive_step(now, BUDGET);
+    assert_eq!(h.server.stack_counters().memory_refused_opens, 2);
+    h.client.abort(extra_c).unwrap();
+    let now = h.tick(1_000);
+    h.client.drive_step(now, BUDGET);
+    h.server.drive_step(now, BUDGET);
+
+    // Closing and reclaiming one connection returns its reserve so a fresh connection fits.
+    let (c0, s0) = pairs.remove(0);
+    h.client.abort(c0).unwrap();
+    h.server.abort(s0).unwrap();
+    for _ in 0..10 {
+        let now = h.tick(1_000);
+        h.client.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+        drain_all_events(&mut h.client);
+        drain_all_events(&mut h.server);
+    }
+    assert_eq!(
+        h.server.buffer_reserve_bytes(),
+        ntcp::EndpointConfig::network_reserve() + (CAP_CONNS - 1) * per_conn_reserve,
+        "abort/reclaim must return the closed connection's reserve"
+    );
+
+    let c_new = h.client.connect(h.peer_addr).unwrap();
+    let mut s_new = None;
+    for _ in 0..20 {
+        let now = h.tick(1_000);
+        h.client.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+        if let Ok(id) = h.server.accept(h.listener) {
+            s_new = Some(id);
+            break;
+        }
+    }
+    let s_new = s_new.expect("reopened connection must fit after reserve is returned");
+    pairs.push((c_new, s_new));
+    assert_eq!(
+        h.server.buffer_reserve_bytes(),
+        ntcp::EndpointConfig::network_reserve() + CAP_CONNS * per_conn_reserve
+    );
+
+    // Closing all connections returns NETWORK_RESERVE too.
+    for (c, s) in pairs {
+        h.client.abort(c).unwrap();
+        h.server.abort(s).unwrap();
+    }
+    for _ in 0..10 {
+        let now = h.tick(1_000);
+        h.client.drive_step(now, BUDGET);
+        h.server.drive_step(now, BUDGET);
+        drain_all_events(&mut h.client);
+        drain_all_events(&mut h.server);
+    }
+    assert_eq!(h.server.buffer_reserve_bytes(), 0);
 }

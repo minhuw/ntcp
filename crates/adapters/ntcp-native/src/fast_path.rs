@@ -1350,6 +1350,7 @@ impl FastPathState {
         max_connections: usize,
         conn_cfg: &ntcp::ConnectionConfig,
         rx_frame_truesize: u32,
+        rx_frame_charge: u32,
     ) -> Result<Self> {
         let tx_ipv4_offload = conn_cfg.tcp_checksum_offload;
         // 12 MB: allocated and written here, because at the first send it stops the thread for milliseconds.
@@ -1423,11 +1424,7 @@ impl FastPathState {
             extract_flights_scratch: Vec::new(),
             extract_payload_scratch: Vec::new(),
             rx_frame_truesize,
-            // Without a fixed size a frame holds the segment as it came. A small payload may open a chunk.
-            rx_frame_charge: rx_frame_truesize
-                .max(u32::from(conn_cfg.advertised_mss.unwrap_or(conn_cfg.mss)) + FAST_PATH_ETH_IPV4_LEN as u32 + 32)
-                .max(SMALL_RX_BYTES as u32)
-                + ntcp::FAST_PATH_RX_ENTRY_TRUESIZE as u32,
+            rx_frame_charge,
             stats: FastPathStats::default(),
             clock_cache: FastPathClockCache::new(),
             cold_write_result: None,
@@ -2215,6 +2212,7 @@ impl FastPathState {
         }
         let _ = self.pending_fast_rx[conn_slot].clear();
         self.pending_fast_rx[conn_slot].ack_waits = false;
+        self.pending_fast_rx[conn_slot].burst_promised = 0;
         self.unread_returned += core::mem::take(&mut self.pending_fast_rx[conn_slot].charged);
         self.clear_long_read(conn_slot);
         if was_active {
@@ -5200,10 +5198,15 @@ impl<P: PacketIo> Network<P> {
     /// end, once for all of its connections; this is for what is read, and for the rest of a frame.
     #[inline]
     fn settle_unread(&mut self, conn_slot: usize) {
-        let queue = &mut self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot];
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        let each = fast_path.rx_frame_charge as usize;
+        let queue = &mut fast_path.pending_fast_rx[conn_slot];
         let memory = queue.memory();
         if memory != queue.charged {
-            self.endpoint.fast_path_charge_unread(core::mem::replace(&mut queue.charged, memory), memory);
+            let promised = core::mem::take(&mut queue.burst_promised) as usize * each;
+            let old = core::mem::replace(&mut queue.charged, memory);
+            self.endpoint
+                .fast_path_charge_unread_from_promise(old, memory, promised);
         }
     }
 
@@ -5518,6 +5521,8 @@ impl<P: PacketIo> Network<P> {
         if !fast_path.materialize_small_rx_front(conn_slot) {
             return Ok(false);
         }
+        self.settle_unread(conn_slot);
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
         let mut frames = fast_path.pending_fast_rx[conn_slot].drain_to_options();
         let charged = core::mem::take(&mut fast_path.pending_fast_rx[conn_slot].charged);
         let outcome = self.endpoint.fast_path_inject_unread_rx_batch(core_slot, &mut frames, charged, now);
@@ -5612,8 +5617,9 @@ impl<P: PacketIo> Network<P> {
 
         // One look for the whole burst. Only if it doesn't fit, each segment with data asks, before it
         // is accepted: what is acknowledged is never dropped.
-        let mut taken = 0usize;
-        let mut fits = self.promise_unread(received);
+        let each = self.fast_path.as_ref().unwrap().rx_frame_charge as usize;
+        let mut taken_bytes = 0usize;
+        let mut fits = self.endpoint.fast_path_promise(received * each);
         let mut staged_idx: usize = usize::MAX;
         let mut staged_key = FastPathDemuxKey::default();
         let mut staged_core_slot: Option<u32> = None;
@@ -5756,16 +5762,23 @@ impl<P: PacketIo> Network<P> {
                                     && fp.conn_pending_rx_segs(conn_slot)
                                         >= usize::from(FAST_PATH_MAX_PIPE_FLIGHT)
                             };
-                            let queue_full = queue_full
-                                && match self.append_unread_to_stack(core_slot, conn_slot, now) {
-                                    Ok(stays) => !stays,
+                            let queue_full = if queue_full {
+                                self.endpoint.fast_path_set_promise(taken_bytes);
+                                let stays = match self.append_unread_to_stack(core_slot, conn_slot, now) {
+                                    Ok(stays) => stays,
                                     Err(err) => return (i, Err(err)),
                                 };
+                                taken_bytes = self.endpoint.fast_path_promised();
+                                fits = self.endpoint.fast_path_promise(taken_bytes + (received - i) * each);
+                                !stays
+                            } else {
+                                false
+                            };
                             if queue_full
-                                || !fits && self.no_room_for_data(conn_slot, l2l3.tcp_bytes, taken)
+                                || !fits && self.no_room_for_data(conn_slot, l2l3.tcp_bytes, taken_bytes)
                             {
                                 core::hint::cold_path();
-                                self.promise_unread(taken);
+                                self.endpoint.fast_path_set_promise(taken_bytes);
                                 let reason = if queue_full {
                                     FastPathRxFallbackReason::RxQueueDepthLimit
                                 } else {
@@ -5777,12 +5790,15 @@ impl<P: PacketIo> Network<P> {
                                     Ok(skip) => skip,
                                     Err(err) => return (i, Err(err)),
                                 };
+                                taken_bytes = self.endpoint.fast_path_promised();
                                 if skip {
                                     staged_idx = usize::MAX;
                                     empty_reader_slot =
                                         self.empty_reader.map_or(usize::MAX, |id| id.slot);
                                     i += 1;
-                                    fits = self.promise_unread(taken + received - i);
+                                    fits = self
+                                        .endpoint
+                                        .fast_path_promise(taken_bytes + (received - i) * each);
                                     continue;
                                 }
                             } else {
@@ -5824,19 +5840,22 @@ impl<P: PacketIo> Network<P> {
                                     }
                                     FastPathPipeRxOutcome::SlowPath(reason) => {
                                         core::hint::cold_path();
-                                        self.promise_unread(taken);
+                                        self.endpoint.fast_path_set_promise(taken_bytes);
                                         let skip = match self
                                             .handle_rx_fast_fallback_cold(core_slot, reason, now, &slots[i])
                                         {
                                             Ok(skip) => skip,
                                             Err(err) => return (i, Err(err)),
                                         };
+                                        taken_bytes = self.endpoint.fast_path_promised();
                                         if skip {
                                             staged_idx = usize::MAX;
                                             empty_reader_slot =
                                                 self.empty_reader.map_or(usize::MAX, |id| id.slot);
                                             i += 1;
-                                            fits = self.promise_unread(taken + received - i);
+                                            fits = self
+                                                .endpoint
+                                                .fast_path_promise(taken_bytes + (received - i) * each);
                                             continue;
                                         }
                                         None
@@ -5910,7 +5929,7 @@ impl<P: PacketIo> Network<P> {
                                             payload_len,
                                             need_immediate_ack,
                                         );
-                                        taken += 1;
+                                        taken_bytes += each;
                                         if let Some(conn) = self.connections[conn_slot].value.as_mut()
                                         {
                                             conn.pending_events |= READABLE;
@@ -5937,41 +5956,41 @@ impl<P: PacketIo> Network<P> {
                 self.fast_path.as_deref_mut().unwrap().stats.rx_native_non_fast += 1;
             }
             // The stack asks for its own segments, and may take the room the rest of the burst had.
-            self.promise_unread(taken);
+            self.endpoint.fast_path_set_promise(taken_bytes);
             let consumed = match self.drive_fast_path_slow_from_burst_inner(slots, i, now) {
                 Ok(consumed) => consumed,
                 Err(err) => return (i, Err(err)),
             };
+            taken_bytes = self.endpoint.fast_path_promised();
             empty_reader_slot = self.empty_reader.map_or(usize::MAX, |id| id.slot);
             i += consumed;
-            fits = self.promise_unread(taken + received - i);
+            fits = self
+                .endpoint
+                .fast_path_promise(taken_bytes + (received - i) * each);
         }
-        self.promise_unread(taken);
+        self.endpoint.fast_path_set_promise(taken_bytes);
         (i, Ok(()))
     }
 
-    /// Keeps room in the budget for the data of `segments` segments of the burst, until its end charges
-    /// what is still unread by then. False if there isn't that much.
-    #[inline(always)]
-    fn promise_unread(&mut self, segments: usize) -> bool {
-        let each = self.fast_path.as_ref().unwrap().rx_frame_charge as usize;
-        self.endpoint.fast_path_promise(segments * each)
-    }
-
-    /// Whether the budget is too full for the data in `tcp`, beside the `taken` segments the burst has
-    /// brought so far. A connection with nothing unread gets one segment even then, as on the general
-    /// path and in Linux (`tcp_data_queue`): without it, its application would have nothing to read,
-    /// and nothing would ever free the memory it waits for.
+    /// Whether the budget is too full for the data in `tcp`, beside the `taken_bytes` the burst has
+    /// promised so far. A connection with nothing unread gets one segment from its reserve, as on the
+    /// general path and in Linux (`tcp_data_queue`): without it, its application would have nothing to
+    /// read, and nothing would ever free the memory it waits for.
     #[cold]
     #[inline(never)]
-    fn no_room_for_data(&mut self, conn_slot: usize, tcp: &[u8], taken: usize) -> bool {
-        if tcp.len() <= usize::from(tcp[12] >> 4) * 4
-            || self.promise_unread(taken + 1)
-            || !self.has_pending_fast_rx_slot(conn_slot)
+    fn no_room_for_data(&mut self, conn_slot: usize, tcp: &[u8], taken_bytes: usize) -> bool {
+        if tcp.len() <= usize::from(tcp[12] >> 4) * 4 {
+            return false;
+        }
+        let each = self.fast_path.as_ref().unwrap().rx_frame_charge as usize;
+        if self.endpoint.fast_path_promise(taken_bytes + each) {
+            return false;
+        }
+        if !self.has_pending_fast_rx_slot(conn_slot)
+            && self.endpoint.fast_path_promise_first(taken_bytes + each)
         {
             return false;
         }
-        self.promise_unread(taken);
         true
     }
 
@@ -6288,6 +6307,7 @@ impl<P: PacketIo> Network<P> {
             ok
         };
         if copied_tail {
+            self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot].burst_promised += 1;
             self.maybe_release_empty_fast_path_rx_burst();
             self.settle_unread(conn_slot);
             return true;
@@ -6299,10 +6319,9 @@ impl<P: PacketIo> Network<P> {
         if let Some(frame) = tail
             && !frame.is_empty()
         {
-            self.fast_path
-                .as_deref_mut()
-                .unwrap()
-                .push_pending_fast_rx_frame(conn_slot, frame);
+            let fp = self.fast_path.as_deref_mut().unwrap();
+            fp.pending_fast_rx[conn_slot].burst_promised += 1;
+            fp.push_pending_fast_rx_frame(conn_slot, frame);
             self.settle_unread(conn_slot);
             return true;
         }
@@ -8072,6 +8091,7 @@ impl<P: PacketIo> Network<P> {
             if fast_path.try_copybreak_small_rx(conn_slot, src, slot.payload_len, true)
                 || fast_path.append_small_rx(conn_slot, src)
             {
+                fast_path.pending_fast_rx[conn_slot].burst_promised += 1;
                 self.maybe_release_empty_fast_path_rx_burst();
                 return Ok(());
             }
@@ -8091,10 +8111,9 @@ impl<P: PacketIo> Network<P> {
         // `#263` §3.3: release active RX burst mbufs AFTER `promote_rx_slot` and
         // any `slot.payload_ptr` copy finish.
         self.maybe_release_empty_fast_path_rx_burst();
-        self.fast_path
-            .as_deref_mut()
-            .unwrap()
-            .push_pending_fast_rx_frame(conn_slot, frame);
+        let fp = self.fast_path.as_deref_mut().unwrap();
+        fp.pending_fast_rx[conn_slot].burst_promised += 1;
+        fp.push_pending_fast_rx_frame(conn_slot, frame);
         Ok(())
     }
 
@@ -8110,6 +8129,7 @@ impl<P: PacketIo> Network<P> {
             if self.fast_path.as_ref().unwrap().fast_rx_slots[conn_slot].is_active() {
                 self.move_active_fast_rx_to_pending(conn_slot)?;
             }
+            self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot].burst_promised = 0;
             if self.fast_path.as_ref().unwrap().conn_has_pending_rx(conn_slot) {
                 let queue = &mut self.fast_path.as_deref_mut().unwrap().pending_fast_rx[conn_slot];
                 let new = queue.memory();
@@ -8248,7 +8268,7 @@ impl<P: PacketIo> Network<P> {
                 .as_deref_mut()
                 .unwrap()
                 .take_and_reset_active_rx_burst();
-            self.promise_unread(0);
+            self.endpoint.fast_path_set_promise(0);
             if release_len != 0 {
                 self.io.release_rx_burst(release_len);
             }

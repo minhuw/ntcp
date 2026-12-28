@@ -443,10 +443,10 @@ fn a_parked_sender_without_memory_is_looked_for_once() {
         send(&mut h, s, &data);
     }
     let (parked, other) = (core_slot(&h, pairs[0].1), pairs[1].1);
-    // The new charge replaces the one for ICMP.
-    let charged = h.server.endpoint.buffer_bytes() - h.server.icmp_charge;
-    h.server.endpoint.set_embedding_charge(MEMORY - charged);
-    assert_eq!((h.server.endpoint.buffer_bytes(), h.server.endpoint.memory_pressure()), (MEMORY, false));
+    // Fill ordinary room without entering pressure (pressure == ordinary_high).
+    let room = h.server.endpoint.buffer_room();
+    h.server.endpoint.set_embedding_charge(h.server.icmp_charge + room);
+    assert_eq!((h.server.endpoint.buffer_room(), h.server.endpoint.memory_pressure()), (0, false));
     assert!(h.server.endpoint.fast_path_invalidate_slot(parked).is_none());
     assert_eq!((turns(&h), h.server.next_deadline()), ((0, 2), Some(h.now)));
     for _ in 0..3 {
@@ -2092,6 +2092,7 @@ fn a_sender_without_memory_hears_a_reset() {
 fn a_sender_without_memory_learns_a_longer_round_trip() {
     let data = make_pattern(100_000, 7, 3);
     let (mut h, _) = senders_without_memory(1, &data, 7_928, false, |_| {});
+    leave_room(&mut h, 0);
     let mut ways: [std::collections::VecDeque<(u64, Vec<u8>)>; 2] = Default::default();
     let mut got = Vec::new();
     for ms in 0..30_000 {
@@ -2104,6 +2105,9 @@ fn a_sender_without_memory_learns_a_longer_round_trip() {
         h.client.drive_step(now, BUDGET);
         got.extend(read_all_len(&mut h.client, h.c));
         h.server.drive_step(now, BUDGET);
+        if h.server.endpoint.buffer_room() != 0 {
+            leave_room(&mut h, 0);
+        }
         if got.len() == data.len() { break; }
     }
     assert!(got == data, "{}", got.len());
@@ -2319,11 +2323,11 @@ fn tries(h: &FastPathHarness) -> u64 { h.server.fast_path.as_ref().unwrap().hand
 /// Whether some connection is to be tried again for a reason of its own.
 fn news(h: &FastPathHarness) -> bool { h.server.fast_path.as_ref().unwrap().handoff.has_news() }
 
-/// Leaves `room` octets in the budget, beside what the server itself has charged.
+/// Leaves `room` octets in the ordinary budget (below reserves), beside what the server itself has charged.
 fn leave_room(h: &mut FastPathHarness, room: usize) {
     h.server.endpoint.set_embedding_charge(0);
-    let charged = h.server.endpoint.buffer_bytes();
-    h.server.endpoint.set_embedding_charge(FULL - charged - room);
+    let avail = h.server.endpoint.buffer_room();
+    h.server.endpoint.set_embedding_charge(avail - room);
     assert_eq!(h.server.endpoint.buffer_room(), room);
 }
 
@@ -2639,7 +2643,9 @@ fn a_refused_hand_over_goes_through_as_the_send_buffer_empties() {
     let (mut h, pairs, _) = pairs_with_chunks(1, 8_065, 65_536, |_| {}, server);
     let (s, core, slot) = (h.s, h.server_core(), core_slot(&h, h.s));
     send(&mut h, s, &data);
-    h.server.endpoint.set_embedding_charge(2 * FULL - h.server.endpoint.buffer_bytes() - 68_000);
+    h.server.endpoint.set_embedding_charge(0);
+    let avail = h.server.endpoint.buffer_room();
+    h.server.endpoint.set_embedding_charge(avail - 68_000 - h.server.icmp_charge);
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
     h.server.endpoint.set_embedding_charge(0);
     let now = h.tick(100);
@@ -3313,7 +3319,8 @@ fn fast_budget_ack_wakes_a_stack_writer_in_the_same_drive() {
         }
     }
     while !drain_all_events(&mut h.server).is_empty() {}
-    h.server.endpoint.set_embedding_charge(FULL - h.server.endpoint.buffer_bytes());
+    let room = h.server.endpoint.buffer_room();
+    h.server.endpoint.set_embedding_charge(room);
     allow(&pool, 4_096);
     assert!(fast_ok(&h, sender) && !fast_ok(&h, writer));
     assert!(!drain_all_events(&mut h.server).contains(&Event::Writable(writer)));
@@ -3345,7 +3352,7 @@ fn fast_budget_return_keeps_the_original_flights_when_full() {
     h.server.maybe_graduate_fast_path(core);
     assert_eq!(returns(&h), before);
     assert!(!fast_ok(&h, s) && h.server.transport_info(s).unwrap().state == ntcp::State::Established);
-    assert_eq!(h.server.endpoint.buffer_bytes(), FULL);
+    assert_eq!((h.server.endpoint.buffer_room(), h.server.endpoint.buffer_bytes() + h.server.buffer_reserve_bytes()), (0, FULL));
     h.server.endpoint.set_embedding_charge(0);
     finish(&mut h, &pairs, &data, vec![]);
 }
@@ -3366,11 +3373,11 @@ fn fast_budget_pending_slot_survives_a_full_handoff() {
     leave_room(&mut h, 0);
     assert!(!h.server.sync_fast_path_conn_to_cold(core));
     assert!(h.server.fast_path.as_ref().unwrap().has_tx_slot(slot));
-    assert_eq!(h.server.endpoint.buffer_bytes(), FULL);
+    assert_eq!((h.server.endpoint.buffer_room(), h.server.endpoint.buffer_bytes() + h.server.buffer_reserve_bytes()), (0, FULL));
     let now = h.now;
     h.server.drive_step(now, BUDGET);
     assert!(matches!(h.server.try_write(s, b"z", WriteOptions::default()), Err(Error::WouldBlock(_))));
-    assert_eq!(h.server.endpoint.buffer_bytes(), FULL);
+    assert_eq!((h.server.endpoint.buffer_room(), h.server.endpoint.buffer_bytes() + h.server.buffer_reserve_bytes()), (0, FULL));
     h.server.endpoint.set_embedding_charge(0);
     finish(&mut h, &pairs, &data, vec![]);
 }

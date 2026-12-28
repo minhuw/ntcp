@@ -862,7 +862,9 @@ fn shared_memory_lan(extra: usize, memory: Option<ntcp::BufferMemory>) -> (Lan, 
     let members = (0..2).map(|k| Station::build(PacketLayer::Ethernet, |w| {
         let mut c = eth_arp_config(ADDRESS, PORT_MAC, None);
         c.tcp.max_connections = 24;
-        c.tcp.max_buffer_bytes = c.buffer_budget(1, &w).unwrap() + extra;
+        // A group sets no reserves aside, so they'd be more room.
+        let reserves = ntcp::EndpointConfig::network_reserve() + c.tcp.connection_reserve(0);
+        c.tcp.max_buffer_bytes = c.buffer_budget(1, &w).unwrap() - reserves + extra;
         Network::with_shared_flows(c, w, SECRET, 0, Some(&table), &flows, k)
     }).unwrap()).collect();
     let mut lan = Lan::new(members, Dispatch::Queue0, Some(flows.clone()));

@@ -511,7 +511,7 @@ mod tests {
 
         let local = Ipv4Addr::new(10, 73, 0, 2);
         let mut cfg = EndpointConfig {
-            max_buffer_bytes: tx_only_bytes,
+            max_buffer_bytes: tx_only_bytes + owner.endpoint.reserve_bytes(),
             ..EndpointConfig::default()
         };
         cfg.connection.send_capacity = 65536;

@@ -58,7 +58,7 @@ fn endpoint_drop_reasons_wire_policy_state_time_wait_egress_and_feed() {
     let mut b = ep(ts_cfg(), 2); b.listen(remote, 0).unwrap(); assert_eq!((syns(&mut b, 2), b.listen_drops()), (vec![D::TcpSynQueueOverflow], 1));
     let (mut a, mut b) = (ep(ts_cfg(), 1), ep(ts_cfg(), 2)); b.listen(remote, 0).unwrap(); a.connect(0, local, remote).unwrap(); pump(&mut a, &mut b, 0);
     assert_eq!((syns(&mut b, 1), b.listen_overflows(), b.listen_drops()), (vec![D::TcpListenOverflow], 1, 1));
-    for (c, bl, exp) in [(cfg_with(|c| { c.connection.timestamps = true; c.max_connections = 1; }), 1, D::TcpConnectionLimit), (cfg_with(|c| { c.connection.timestamps = true; c.max_buffer_bytes = connection_charge(c); }), 4, D::MemoryRefused)] {
+    for (c, bl, exp) in [(cfg_with(|c| { c.connection.timestamps = true; c.max_connections = 1; }), 1, D::TcpConnectionLimit), (cfg_with(|c| { c.connection.timestamps = true; c.max_buffer_bytes = connection_charge(c) + reserve_for(c, 1); }), 4, D::MemoryRefused)] {
         let mut b = ep(c, 2); b.listen(remote, bl).unwrap(); assert_eq!(syns(&mut b, 2), [exp]);
     }
 

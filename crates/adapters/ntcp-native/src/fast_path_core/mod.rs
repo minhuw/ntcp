@@ -336,6 +336,8 @@ pub(crate) struct PendingFastRx {
     /// An ACK for several small segments waits for the application to read them. The read that takes
     /// the last octet asks for it.
     pub(crate) ack_waits: bool,
+    /// Active-burst segments promoted into this queue whose room is still held in the burst promise.
+    pub(crate) burst_promised: u16,
 }
 
 impl PendingFastRx {

@@ -22,6 +22,14 @@ const FLAG_CONTIGUOUS_SHARED: u8 = 1 << 2;
 
 pub(crate) const SEND_ENTRY_RESERVE: usize = 8;
 pub(crate) const ENTRY_SPLIT_SPARE: usize = 2;
+pub(crate) const FIRST_SEGMENT_ENTRY_BYTES: usize = SEND_ENTRY_RESERVE * size_of::<TxSeg>();
+
+const _: () = {
+    if size_of::<usize>() == 8 {
+        assert!(size_of::<TxSeg>() == 56);
+        assert!(FIRST_SEGMENT_ENTRY_BYTES == 448);
+    }
+};
 
 #[derive(Debug)]
 enum TxSegData {
