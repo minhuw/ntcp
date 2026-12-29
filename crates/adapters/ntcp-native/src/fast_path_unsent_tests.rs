@@ -3979,6 +3979,40 @@ fn a_return_goes_on_after_another_member_took_the_rest_of_the_room() {
     }
 }
 
+/// With only data in flight, shutdown can hand it over and return without another drive.
+fn shutdown_with_only_flights(port: u16, chunks: bool) {
+    let (mut h, pairs, pool) = pairs_with_chunks(1, port, 8_192, |_| {}, |_| {});
+    let (s, slot) = (h.s, core_slot(&h, h.s));
+    let data = make_pattern(if chunks { 8_192 } else { 1_000 }, 7, 3);
+    send(&mut h, s, &data);
+    let fast = h.server.fast_path.as_ref().unwrap();
+    assert_eq!((!fast.conn_tx_fifo[slot as usize].is_empty(), fast.conn_has_chunk_retx(slot)), (!chunks, chunks));
+    assert!(unsent(&h, s) == 0 && !fast.has_tx_slot(slot));
+
+    let base = h.server.endpoint.buffer_bytes();
+    let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base, base + 64_000, base + 64_000);
+    h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+    h.server.shutdown_write(s).unwrap();
+    assert!(!fast_ok(&h, s) && !hand_over_waits(&h, s));
+    let held = h.server.endpoint.buffer_bytes() + h.server.endpoint.reserve_bytes();
+    let share = h.server.endpoint.buffer_share();
+    assert!((held..=held + 1).contains(&share), "{share} claimed for {held} held");
+
+    finish(&mut h, &pairs, &data, vec![]);
+    drop(h);
+    assert_eq!(pool.live(), 0);
+}
+
+#[test]
+fn shutdown_returns_unused_room_for_ring_flights() {
+    shutdown_with_only_flights(8_154, false);
+}
+
+#[test]
+fn shutdown_returns_unused_room_for_chunk_flights() {
+    shutdown_with_only_flights(8_155, true);
+}
+
 /// As a connection leaves the fast path with octets that were never sent, another member takes all the room there is.
 /// They all go along. Before, the stack had the connection by then, and they followed a segment at a time.
 #[test]

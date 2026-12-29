@@ -4005,6 +4005,8 @@ impl<P: PacketIo> Network<P> {
             self.record_handoff_blocked(now);
             return Ok((false, promoted_in_sync));
         }
+        // A call such as shutdown_write can return without another drive.
+        self.wake_members_for_memory();
         if let Some(fast_path) = self.fast_path.as_deref_mut() {
             fast_path.clear_fast_write_waiting(core_slot);
         }
