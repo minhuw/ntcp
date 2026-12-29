@@ -463,9 +463,13 @@ fn early_pruned_for_device_frames() {
         std::ptr::NonNull::from(bytes).cast(), len as u32, 2048, &DEVICE, std::ptr::null_mut(), 0,
     ) };
     let server = &mut log.h.server;
+    // TestIo has no frame budget. Model an empty two-frame pool so the driver can retain this one frame.
+    let budget = (server.frame_threshold, server.frame_target, server.frame_slack);
+    (server.frame_threshold, server.frame_target, server.frame_slack) = (Some(1), 1, 1);
     server.arrival.set_stamp(Some(1));
-    server.deliver_promoted_frame(server.now(), &ReceivedPacket { len, ..Default::default() }, &mut Some(frame), 0).unwrap();
+    server.deliver_promoted_frame(server.now(), &ReceivedPacket { len, ..Default::default() }, frame, 0).unwrap();
     assert_eq!(server.endpoint.prune_device_frames(1), 1);
+    (server.frame_threshold, server.frame_target, server.frame_slack) = budget;
     log.h.server_stats.next_stamp.set(Some(2));
     log.stamp = 2;
     pruned(log, first, early);
