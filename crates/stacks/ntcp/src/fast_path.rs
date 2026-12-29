@@ -5366,6 +5366,58 @@ mod tests {
     }
 
     #[test]
+    fn ring_handover_stays_within_the_small_heap_chunk_budget() {
+        use crate::{connection::SendWriteKind, test_support::{addr4, exchange_endpoints, make_endpoint}};
+        let mut cli = make_endpoint(fp_cfg(true, false), 1, 0);
+        let mut srv = make_endpoint(fp_cfg(true, false), 2, 0);
+        srv.enable_tx_chunk_source(alloc::boxed::Box::new(ntcp_buffer::HeapChunkSource::new(1024))).unwrap();
+        let fixed = srv.buffer_bytes();
+        let listener = srv.listen(addr4(2, SERVER_PORT), 1).unwrap();
+        cli.connect(0, addr4(1, CLIENT_PORT), addr4(2, SERVER_PORT)).unwrap();
+        exchange_endpoints(&mut cli, &mut srv, 0);
+        let id = srv.accept(listener).unwrap();
+        let slot = id.index() as u32;
+        srv.fast_path_set_egress(id, 1, 1480);
+
+        // Together the two ring payloads need three heap units. Rounding each separately takes four.
+        let data = test_support::Rng::new(1).bytes(2 * 1100);
+        let flights = [&data[..1100], &data[1100..]].map(|payload| {
+            let sent = srv.fast_path_tx_reply_pipelined(slot, 0, 0, payload.len() as u16, 0, 0, &mut [0; 32]);
+            let FastPathPipeTxOutcome::Fast { seq_start, seq_end, .. } = sent else { panic!("{sent:?}") };
+            flight(seq_start, seq_end, 0, payload, 0)
+        });
+        let conn = &srv.slots[id.index()].as_ref().unwrap().connection;
+        let room = conn.send_growth_cost_in(&srv.tx_pool, data.len(), SendWriteKind::Copy).unwrap();
+        let pressure = srv.buffer_room() - room;
+        srv.set_embedding_charge(pressure + 1);
+        assert_eq!(srv.buffer_room(), room - 1);
+        let before = srv.buffer_bytes();
+        assert_eq!(srv.fast_path_inject_flights(slot, &flights), NoMemory);
+        assert!(srv.fast_path_slot_sync_pending(slot));
+        assert_eq!((srv.buffer_bytes(), srv.tx_pool_live(), srv.transport_info(id).unwrap().send_used), (before, 0, 0));
+
+        srv.set_embedding_charge(pressure);
+        assert_eq!(srv.buffer_room(), room);
+        let before = srv.buffer_bytes();
+        assert_eq!(srv.fast_path_inject_flights(slot, &flights), Done);
+        let charged = srv.buffer_bytes() - before;
+        assert!(charged <= room, "charged {charged} with {room} bytes available");
+        srv.assert_charge_balanced(0, false);
+        srv.set_embedding_charge(0);
+        let conn = &srv.slots[id.index()].as_ref().unwrap().connection;
+        let info = srv.transport_info(id).unwrap();
+        assert_eq!((info.send_used, info.unacked), (data.len(), 2));
+        let mut parts = crate::tx_pool::TxPartsBuf::new();
+        assert_eq!(conn.send_tx_parts(srv.tx_store().arena(), 0, data.len(), &mut parts), data.len());
+        assert!(parts.as_slice().iter().flat_map(|p| p.bytes()).eq(data.iter()));
+
+        srv.abort(id).unwrap();
+        srv.release(id).unwrap();
+        drain_tx(&mut srv, 0);
+        assert_eq!((srv.tx_pool_live(), srv.tx_pool_bytes(), srv.buffer_bytes()), (0, 0, fixed));
+    }
+
+    #[test]
     fn p0_atomic_fast_flight_handoff_failure_and_retry_1_flight() {
         let mut fx = Fx::cubic(true, 262_144);
         fx.t += 10_000;

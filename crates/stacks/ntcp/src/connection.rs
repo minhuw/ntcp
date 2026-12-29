@@ -23840,10 +23840,18 @@ impl Connection {
         {
             return Err(NoMemory { old_charge, new_charge: old_charge });
         }
+        // Admission rounds the total once. Only the last copy may round up a
+        // private extent, since earlier copies must share their unused tail.
+        let unit = pool.chunk_size().max(1);
+        let mut left = total_bytes;
         for f in flights {
-            if self.send.append_sent(pool, f.payload) != f.payload.len() {
-                self.send.truncate(pool, 0);
-                return Err(NoMemory { old_charge, new_charge: self.buffer_charge() });
+            left -= f.payload.len();
+            let limit = if left == 0 { usize::MAX } else { unit };
+            for part in f.payload.chunks(limit) {
+                if self.send.append_sent(pool, part) != part.len() {
+                    self.send.truncate(pool, 0);
+                    return Err(NoMemory { old_charge, new_charge: self.buffer_charge() });
+                }
             }
         }
         Ok((old_charge, self.buffer_charge()))
