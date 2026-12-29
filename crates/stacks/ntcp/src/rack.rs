@@ -958,7 +958,8 @@ impl Rack {
             || r.original_retransmitted() || r.loss_response_pending()
             || !r.departure_committed() || !r.timestamp_eligible()
             || r.ptb() != Ptb::None
-            || r.successful_retries != 0
+            // A fast flight carries the first in-window retry, never a retry history.
+            || !r.originally_in_window() || r.successful_retries != 0
             || r.stats_flags & (PACKET_DELIVERED | PACKET_INCLUDES_FIN | SYN_PAYLOAD | DIAGNOSTIC_RETRY | DIAGNOSTIC_LOST) != 0
             || r.start != r.original_wire_start || r.end != r.original_wire_end
             || r.start != r.transmission_start || r.end != r.transmission_end
@@ -1007,7 +1008,7 @@ impl Rack {
             return false;
         }
         if let Some(s) = self.single() {
-            return s.start == snd_una && s.end == snd_nxt && s.sent >= self.sample_floor
+            return s.originally_in_window && s.start == snd_una && s.end == snd_nxt && s.sent >= self.sample_floor
                 && clean_flight_seg_mss(s.is_super(), s.gso_size, flight_bytes, eff_mss, max_payload_per_flight, allow_gso).is_some();
         }
         let len = self.intervals.len();
@@ -1048,7 +1049,7 @@ impl Rack {
             return None;
         }
         if let Some(s) = self.single() {
-            if s.start != snd_una || s.end != snd_nxt || s.sent < self.sample_floor {
+            if !s.originally_in_window || s.start != snd_una || s.end != snd_nxt || s.sent < self.sample_floor {
                 return None;
             }
             let seg_mss = clean_flight_seg_mss(s.is_super(), s.gso_size, flight_bytes, eff_mss, max_payload_per_flight, allow_gso)?;

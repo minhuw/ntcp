@@ -1406,7 +1406,11 @@ unsafe fn checksummed_network(mut io: Dpdk, offload: bool) {
 }
 
 unsafe fn burst_network(io: Dpdk) {
-    let mut net = NetPair::new(io, net_cfg("10.76.0.1", 1, None, true), net_cfg("10.76.0.2", 2, None, true), "10.76.0.2", 9000, (1, 2), false);
+    let mut ca = net_cfg("10.76.0.1", 1, None, true);
+    // Exercise ordinary TX batching. The fast path flushes after eight packets.
+    ca.rx_timestamp_ranges = 1;
+    let mut net = NetPair::new(io, ca, net_cfg("10.76.0.2", 2, None, true), "10.76.0.2", 9000, (1, 2), false);
+    assert!(!net.a.fast_path_supported());
     let budget = WorkBudget::new(64, 64, 64, 64);
     let mut frame = vec![0; MAX_PACKET_LEN];
     let incoming = Rc::clone(&net.incoming);
@@ -1423,7 +1427,7 @@ unsafe fn burst_network(io: Dpdk) {
     };
     let (mut now, mut server) = (0u64, None);
     for _ in 0..20 {
-        now += 50_000_000;
+        now += 1_000;
         drive_step(&mut net.a, now, budget);
         take_seqs(true);
         drive_step(&mut net.b, now, budget);
@@ -1442,7 +1446,7 @@ unsafe fn burst_network(io: Dpdk) {
     assert_eq!((net.a.backend().tx_staged(), unsafe { ntcp_test_tx_count() } as usize), (0, report.transmitted));
     assert_eq!(bursts(&net.a), (before + 1, packets + report.transmitted as u64));
     for _ in 0..4 {
-        now += 50_000_000;
+        now += 1_000;
         take_seqs(true);
         drive_step(&mut net.b, now, budget);
         net.pump_b_to_a(true);
@@ -1472,7 +1476,7 @@ unsafe fn burst_network(io: Dpdk) {
     let empty = net.a.backend().tx_queue_stats().empty_flushes;
     assert_eq!(net.a.drive(now, budget).unwrap().transmitted, 0);
     assert_eq!((net.a.backend().tx_queue_stats().empty_flushes, bursts(&net.a).0), (empty + 1, before + 1 + drives as u64));
-    net.drain_residual(30_000_000_000, budget, false);
+    net.drain_residual(30_000_000, budget, false);
 }
 
 unsafe fn pool_exhausted_network(io: Dpdk) {

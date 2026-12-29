@@ -932,7 +932,7 @@
       "reason": "Connection::capped_tlp_deadline caps now + PTO at the unarmed RTO deadline via .min(rto); verified at tie and oversized-margin cases across microsecond and nanosecond timebases by connection_pto_margin_tests::pto_margin_ack_loss_and_rto_cap_wire.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-7.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::fn capped_tlp_deadline(&self, packets: u32, rto: Instant) -> Instant {",
+        "crates/stacks/ntcp/src/connection.rs::fn capped_tlp_deadline(&self, packets: u32, start: Instant, rto: Instant) -> Instant {",
         "crates/stacks/ntcp/src/connection_pto_margin_tests.rs::fn pto_margin_ack_loss_and_rto_cap_wire() {"
       ]
     },
@@ -944,7 +944,7 @@
       "reason": "Connection::single_tlp_interval, tlp_fallback_interval, and capped_tlp_deadline implement TLP PTO duration selection (with the multi-packet scheduling margin scoped by the existing §7.2 exceptions); verified by connection_tests::tlp_opt_in_rto_floor_validation_fresh_rtt_and_capped_pto.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-7.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::fn capped_tlp_deadline(&self, packets: u32, rto: Instant) -> Instant {",
+        "crates/stacks/ntcp/src/connection.rs::fn capped_tlp_deadline(&self, packets: u32, start: Instant, rto: Instant) -> Instant {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn tlp_opt_in_rto_floor_validation_fresh_rtt_and_capped_pto() {"
       ]
     },
@@ -956,7 +956,7 @@
       "reason": "Connection::single_tlp_interval, tlp_fallback_interval, and capped_tlp_deadline implement TLP_calc_PTO() (1 s without SRTT, FlightSize==1 peer_max_ack_delay inflation, RTO cap; the configurable multi-packet scheduling margin on `PTO = 2 * SRTT` is scoped by the separate §7.2 exception); verified by connection_tests::tlp_opt_in_rto_floor_validation_fresh_rtt_and_capped_pto and connection_pto_margin_tests.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-7.2",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::fn capped_tlp_deadline(&self, packets: u32, rto: Instant) -> Instant {",
+        "crates/stacks/ntcp/src/connection.rs::fn capped_tlp_deadline(&self, packets: u32, start: Instant, rto: Instant) -> Instant {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn tlp_opt_in_rto_floor_validation_fresh_rtt_and_capped_pto() {"
       ]
     },

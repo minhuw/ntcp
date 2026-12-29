@@ -92,6 +92,419 @@ fn selected_loss_timer_transition_matrix_and_independent_ack() {
 }
 
 #[test]
+fn advancing_zero_window_ack_cancels_selected_persist_before_departure() {
+    for send_persist in [false, true] {
+        let (mut a, _) = tlp_baseline_pair(0);
+        let head = a.snd_una.wrapping_add(1_000);
+        send_n(&mut a, 100_000, 1, 3_000, 3);
+        ack_una(&mut a, 110_000, 0);
+        assert_eq!(a.loss_timer, Some((LossTimer::Rto, 400_000)));
+        let now = fire_loss(&mut a);
+        assert!(a.probe_pending && a.loss_timer.is_none());
+
+        // RX retires the first packet between timeout selection and the output poll.
+        ack_a(&mut a, now, head, 0);
+        assert_eq!((a.snd_una, a.snd_wnd, a.probe_pending), (head, 0, false));
+        no_tx(&mut a, now);
+        let rto = a.rto();
+        let pto = 2 * a.rtt.srtt().unwrap();
+        assert!(pto < rto);
+        assert_eq!(a.loss_timer, Some((LossTimer::Rto, now + rto)));
+        assert_eq!(a.tlp_deadline, Some(now + pto));
+        if !send_persist {
+            // No persist left, so the advancing ACK's own PTO may resume.
+            ack_una(&mut a, now + 5_000, 8_000);
+            assert_eq!(a.loss_timer, Some((LossTimer::Pto, now + pto)));
+            continue;
+        }
+
+        // This time a duplicate ACK leaves the newly selected persist intact.
+        let due = fire_loss(&mut a);
+        ack_una(&mut a, due, 0);
+        assert!(a.probe_pending);
+        let probe = tx(&mut a, due);
+        assert_eq!((probe.seq(), probe.len()), (head.0, 1));
+        let reopen = due + 5_000;
+        ack_una(&mut a, reopen, 8_000);
+        assert_eq!((a.probe_pending, a.tlp_deadline), (false, None));
+        assert_eq!(a.loss_timer, Some((LossTimer::Rto, reopen + rto)));
+        assert_eq!(a.next_deadline(), Some(reopen + rto));
+        a.timeout(reopen + rto).unwrap();
+        assert_eq!(tx(&mut a, reopen + rto).seq(), head.0);
+        assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (0, 1));
+    }
+}
+
+#[test]
+fn a_missed_earlier_pto_yields_to_the_head_timeout() {
+    // Sending the tail at 250 ms caps its PTO at the head's original RTO.
+    let rto = 400_000;
+    for (tail_at, pto, now, probe) in [
+        (100_000, 300_000, rto - 1, true),
+        (100_000, 300_000, rto, false),
+        (100_000, 300_000, rto + 1, false),
+        (199_999, rto - 1, rto, false),
+        (200_000, rto, rto, true),
+        (250_000, rto, rto, true),
+        (250_000, rto, rto + 1, true),
+    ] {
+        let (mut a, _) = tlp_baseline_pair(0);
+        let head = send_w(&mut a, 100_000, &[1; 1_000]);
+        let tail = send_w(&mut a, tail_at, &[2; 1_000]);
+        assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto)));
+        assert_eq!(a.rto_deadline, Some(rto));
+
+        a.timeout(now).unwrap();
+        let first = tx(&mut a, now);
+        let (expected, counts) = if probe {
+            (tail, (1, 0))
+        } else {
+            (head, (0, 1))
+        };
+        assert_eq!(first.seq(), expected.seq());
+        assert_eq!(first.p, expected.p);
+        assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), counts);
+    }
+}
+
+fn send_tlp_head(probed: bool, peer_delay: u64) -> (Connection, Pkt) {
+    let (mut a, _) = tlp_pair_with_peer_delay(0, peer_delay);
+    let head = send_w(&mut a, 100_000, &[1; 1_000]);
+    if probed {
+        a.timeout(300_000).unwrap();
+        let probe = tx(&mut a, 300_000);
+        assert_eq!(probe.seq(), head.seq());
+        assert_eq!(probe.p, head.p);
+    }
+    (a, head)
+}
+
+#[test]
+fn fresh_output_cannot_replace_a_due_head_rto_with_a_pto() {
+    for (prior_probe, rto, peer_delay) in [
+        (false, 400_000, 0),
+        (true, 600_000, 0),
+        // The peer's delayed ACK allowance caps the single-packet PTO at the RTO.
+        (false, 400_000, 499_999),
+    ] {
+        for now in [rto, rto + 50_000] {
+            let (mut a, head) = send_tlp_head(prior_probe, peer_delay);
+            assert_eq!(a.rto_deadline, Some(rto));
+            if peer_delay != 0 {
+                assert_eq!(a.tlp_deadline, Some(rto));
+                assert_eq!(a.loss_timer, Some((LossTimer::Pto, rto)));
+            }
+            // Poll fresh output before servicing the timer at the same instant.
+            let tail = send_w(&mut a, now, &[2; 1_000]);
+            assert_eq!((tail.seq(), &tail.p[..]), (head.seq() + 1_000, &[2; 1_000][..]));
+            assert_eq!((a.tlp_deadline, a.loss_timer), (None, Some((LossTimer::Rto, rto))));
+            a.timeout(now).unwrap();
+            assert!(a.retx_pending && !a.tlp_pending);
+            let first = tx(&mut a, now);
+            assert_eq!(first.seq(), head.seq());
+            assert_eq!(first.p, head.p);
+            assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (u64::from(prior_probe), 1));
+        }
+    }
+}
+
+#[test]
+fn discarded_fresh_offer_preserves_the_due_head_timeout() {
+    use crate::test_support::{deliver_packets, drain_endpoint, exchange_endpoints, make_endpoint, poll_packet};
+    let connection = ConnectionConfig { sack: true, rack: true, prr: true, tlp: true,
+        peer_max_ack_delay_us: 0, rto_min_us: 200_000, ..config(65_536, 1000) };
+    let cfg = crate::EndpointConfig { max_connections: 2, connection, ..Default::default() };
+    let (mut a, mut b) = (make_endpoint(cfg.clone(), 1, 0), make_endpoint(cfg, 2, 0));
+    let listener = b.listen(tuple().remote, 1).unwrap();
+    let id = a.connect(0, tuple().local, tuple().remote).unwrap();
+    deliver_packets(&mut b, 50_000, &drain_endpoint(&mut a, 0));
+    exchange_endpoints(&mut b, &mut a, 100_000);
+    b.accept(listener).unwrap();
+    a.enable_output_reservations().unwrap();
+    a.write(id, &[1; 1000]).unwrap();
+    let (ip, raw) = poll_packet(&mut a, 100_000, true).unwrap();
+    let head = Pkt::from(ip, raw);
+    let now = 100_000 + a.transport_info(id).unwrap().rto_us;
+    assert_eq!((a.next_deadline(), now), (Some(300_000), 400_000));
+
+    // Decline fresh data before servicing timers, then discard its retry without accepting it.
+    a.write(id, &[2; 1000]).unwrap();
+    let mut out = [0; 2048];
+    let crate::FreshPoll::Reserved { attempt, .. } = a.offer_fresh_transmit(now, id, &mut out, 0, true, |_| None).unwrap()
+        else { panic!("expected a reserved offer") };
+    assert!(a.reject_unsubmitted(attempt).unwrap());
+    let (poll, retry) = a.poll_reserved_transmit_for(now, id, &mut out, 1).unwrap();
+    let tail = wire::parse(ip, &out[..poll.packet.unwrap().len]).unwrap();
+    assert_eq!((tail.header.sequence, tail.payload), (head.seq().wrapping_add(1000), &[2; 1000][..]));
+    assert!(a.discard_unsubmitted(now, retry.unwrap(), None, crate::DropReason::NeighQueueFull).unwrap());
+    assert_eq!(a.next_deadline(), Some(now));
+    a.on_timeout(now, 16).unwrap();
+    assert_eq!((a.loss_counters().timeouts, a.transport_info(id).unwrap().rto_backoff), (1, 1));
+
+    // Local retry may hold output even though the timeout already counted.
+    let (ip, raw) = poll_packet(&mut a, now, true).or_else(|| {
+        let retry_at = a.next_deadline().unwrap();
+        a.on_timeout(retry_at, 16).unwrap();
+        poll_packet(&mut a, retry_at, true)
+    }).unwrap();
+    let first = Pkt::from(ip, raw);
+    assert_eq!((first.seq(), first.p), (head.seq(), head.p));
+    let c = a.loss_counters();
+    assert_eq!((c.loss_probes, c.timeouts, c.retransmitted_segments), (0, 1, 1));
+}
+
+#[test]
+fn delayed_departure_or_discard_cannot_restart_a_dormant_probe() {
+    // Exercise the connection's departure callback directly. Endpoint serializes
+    // input against a reservation, as checked separately below.
+    for discard in [false, true] {
+        for close in [110_000, 301_000] {
+            let (mut a, _) = tlp_baseline_pair(0);
+            send_n(&mut a, 100_000, 1, 2_000, 2);
+            a.write(&[3; 1_000]).unwrap();
+            a.transmit_selected(101_000, &mut [0; 2048], true)
+                .unwrap()
+                .unwrap();
+            let mut d = a.last_departure.unwrap();
+            assert!(d.tlp && d.fresh_data);
+            let (pto, rto) = (301_000, 400_000);
+            assert_eq!((a.tlp_deadline, a.rto_deadline), (Some(pto), Some(rto)));
+            ack_una(&mut a, close, 0);
+            let dormant = (close < pto).then_some(pto);
+            assert_eq!((a.snd_wnd, a.tlp_deadline), (0, dormant));
+            if discard {
+                a.with_local_tx(|c, pool| {
+                    c.accept_synthetically_discarded_output_in(
+                        pool,
+                        close + 10,
+                        &mut d,
+                        0,
+                        1_000,
+                        true,
+                    )
+                });
+            } else {
+                a.accept_reserved_output(close + 10, &mut d, 0, 1_000, true)
+                    .unwrap();
+            }
+            assert_eq!(
+                (a.tlp_deadline, a.loss_timer),
+                (dormant, Some((LossTimer::Rto, rto)))
+            );
+            ack_una(&mut a, close + 20, 8_000);
+            let due = dormant.unwrap_or(rto);
+            assert_eq!(a.next_deadline(), Some(due));
+            a.timeout(due).unwrap();
+            let retry = tx(&mut a, due);
+            assert_eq!(retry.p, [if dormant.is_some() { 3 } else { 1 }; 1_000]);
+        }
+    }
+}
+
+#[test]
+fn fast_path_cannot_export_an_unproven_original() {
+    use crate::{FastPathExtractedFlight, FastPathGraduateRejectReason};
+
+    for count in [1, 3] {
+        let cfg = ConnectionConfig {
+            ecn: false,
+            timestamps: false,
+            rto_min_us: 200_000,
+            ..config(65_536, 1_000)
+        };
+        let (mut a, _) = pair(cfg, u32::MAX - 1_500);
+        send_n(&mut a, 100_000, 1, 1_000 * count, count);
+        assert!(a.scaling);
+        let mut out = [FastPathExtractedFlight::default(); 3];
+        let extract = |a: &Connection, out: &mut [_]| {
+            a.rack.extract_clean_original_flights(
+                a.snd_una, a.snd_nxt, 1_000, 1_000, false, 3_000, out,
+            )
+        };
+        assert_eq!(
+            a.fast_path_check_with_flights(100_001, 3, 1_000, 3_000),
+            Ok(())
+        );
+        assert_eq!(extract(&a, &mut out), Some(count));
+        // The adapter cannot carry a missing first-retry allowance. Test a
+        // single original and the interior of a flight across sequence wrap.
+        if count == 1 {
+            a.rack.clear_for_fast_path();
+            assert!(
+                a.rack
+                    .record_submitted_original(a.snd_una, a.snd_nxt, 100_000, false)
+            );
+        } else {
+            a.rack
+                .commit_original_window(s_add(a.snd_una, 1_000), s_add(a.snd_una, 2_000), false);
+        }
+        assert_eq!(
+            a.fast_path_check_with_flights(100_001, 3, 1_000, 3_000),
+            Err(FastPathGraduateRejectReason::SendOrFlightIneligible)
+        );
+        assert_eq!(extract(&a, &mut out), None);
+    }
+}
+
+#[test]
+fn reserved_fresh_data_defers_zero_window_ack_until_accept_or_discard() {
+    use crate::test_support::{make_endpoint, poll_packet};
+    use crate::{DropReason, EndpointError, InputDisposition};
+
+    for discard in [false, true] {
+        for (arrival, release) in [(101_000, 101_000), (103_199, 103_200), (110_000, 115_000)] {
+            for progress in [0, 1_000u32] {
+                for early in [true, false] {
+                    let connection = ConnectionConfig {
+                        sack: true,
+                        rack: true,
+                        prr: true,
+                        tlp: true,
+                        tlp_timer_margin_us: 2_000,
+                        rto_min_us: 200_000,
+                        ..config(65_536, 1_000)
+                    };
+                    let cfg = crate::EndpointConfig {
+                        max_connections: 2,
+                        connection,
+                        ..Default::default()
+                    };
+                    let (mut a, mut b) =
+                        (make_endpoint(cfg.clone(), 1, 0), make_endpoint(cfg, 2, 0));
+                    let listener = b.listen(tuple().remote, 1).unwrap();
+                    let id = a.connect(0, tuple().local, tuple().remote).unwrap();
+                    let (local, syn) = poll_packet(&mut a, 0, false).unwrap();
+                    b.input(50, local, &syn).unwrap();
+                    let (peer, syn_ack) = poll_packet(&mut b, 50, false).unwrap();
+                    a.input(100, peer, &syn_ack).unwrap();
+                    let (local, ack) = poll_packet(&mut a, 100, false).unwrap();
+                    b.input(100, local, &ack).unwrap();
+                    b.accept(listener).unwrap();
+                    a.enable_output_reservations().unwrap();
+                    let base = a.send_progress(id).unwrap().unacknowledged_sequence;
+                    for i in 0..2 {
+                        assert_eq!(a.write(id, &[i + 1; 1_000]), Ok(1_000));
+                        let (ip, raw) = poll_packet(&mut a, 100_000, true).unwrap();
+                        let packet = Pkt::from(ip, raw);
+                        assert_eq!(
+                            (packet.seq(), packet.len()),
+                            (base.wrapping_add(u32::from(i) * 1_000), 1_000)
+                        );
+                    }
+                    assert_eq!(a.next_deadline(), Some(102_200));
+                    assert_eq!(a.write(id, &[3; 1_000]), Ok(1_000));
+                    let mut out = [0; 2_048];
+                    let (poll, attempt) = a
+                        .poll_reserved_transmit_for(101_000, id, &mut out, 1)
+                        .unwrap();
+                    let attempt = attempt.unwrap();
+                    let tail = wire::parse(local, &out[..poll.packet.unwrap().len]).unwrap();
+                    assert_eq!(
+                        (tail.header.sequence, tail.payload),
+                        (base.wrapping_add(2_000), &[3; 1_000][..])
+                    );
+                    let update = |window| {
+                        let mut raw = [0; 20];
+                        let h = hdr_b(
+                            tail.header.acknowledgment,
+                            base.wrapping_add(progress),
+                            ACK,
+                            window,
+                        );
+                        wire::encode(peer, h, &[], &[], &mut raw).unwrap();
+                        raw
+                    };
+                    let closed = update(0);
+                    let held = a.input(arrival, peer, &closed);
+                    assert_eq!(held, Err(EndpointError::OutputReserved));
+                    assert!(a.is_output_reserved(id));
+                    assert_eq!((a.acknowledged(id), a.next_deadline()), (Ok(0), None));
+                    a.advance_clock(101_000).unwrap(); // The refused input did not advance the clock.
+                    let reason = DropReason::NeighQueueFull;
+                    if discard {
+                        assert!(
+                            a.discard_unsubmitted(release, attempt, None, reason)
+                                .unwrap()
+                        );
+                    } else {
+                        assert!(a.accept_transmit(release, attempt).unwrap());
+                    }
+                    assert!(!a.is_output_reserved(id));
+                    assert_eq!(a.drop_counts().get(reason), u64::from(discard));
+                    let departed = a.next_deadline().unwrap();
+                    assert_eq!((a.acknowledged(id), departed), (Ok(0), release + 2_200));
+
+                    // Only replay after release can close the window or advance SND.UNA.
+                    let replay = release + 1;
+                    assert_eq!(
+                        a.input(replay, peer, &closed),
+                        Ok(InputDisposition::Processed)
+                    );
+                    let info = a.transport_info(id).unwrap();
+                    assert_eq!(a.acknowledged(id), Ok(u64::from(progress)));
+                    assert_eq!(info.unacked, 3 - progress / 1_000);
+                    let (pto, rto) = if progress == 0 {
+                        (departed, 300_100)
+                    } else {
+                        (
+                            replay + 2 * info.rtt_us.unwrap() + 2_000,
+                            replay + info.rto_us,
+                        )
+                    };
+                    assert_eq!(a.next_deadline(), Some(rto));
+                    let reopen = if early { pto - 1 } else { pto + 1 };
+                    assert_eq!(
+                        a.input(reopen, peer, &update(8_000)),
+                        Ok(InputDisposition::Processed)
+                    );
+                    let deadline = a.next_deadline().unwrap();
+                    assert_eq!(deadline, if early { pto } else { rto });
+                    assert!(poll_packet(&mut a, reopen, true).is_none());
+                    a.on_timeout(deadline, 16).unwrap();
+                    let (ip, raw) = poll_packet(&mut a, deadline, true).unwrap();
+                    let first = Pkt::from(ip, raw);
+                    let offset = first.seq().wrapping_sub(base);
+                    assert_eq!(offset, if early { 2_000 } else { progress });
+                    assert_eq!(first.p, [1 + (offset / 1_000) as u8; 1_000]);
+                    let c = a.loss_counters();
+                    assert_eq!(
+                        (c.loss_probes, c.timeouts),
+                        (u64::from(early), u64::from(!early))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_missed_pto_with_a_probe_still_in_flight_yields_to_the_head_timeout() {
+    for now in [599_999, 600_000, 600_001] {
+        let (mut a, head) = send_tlp_head(true, 0);
+        // Fresh data arms another PTO, but the first probe is still outstanding.
+        let tail = send_w(&mut a, 310_000, &[2; 1_000]);
+        assert_eq!(tail.seq(), head.seq() + 1_000);
+        assert_eq!(a.loss_timer, Some((LossTimer::Pto, 510_000)));
+        assert_eq!(a.rto_deadline, Some(600_000));
+        assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (1, 0));
+
+        a.timeout(now).unwrap();
+        if now < 600_000 {
+            assert!(!a.retx_pending && !a.tlp_pending);
+            assert_eq!(a.loss_timer, Some((LossTimer::Rto, 899_999)));
+            no_tx(&mut a, now);
+            assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (1, 0));
+            continue;
+        }
+        assert!(a.retx_pending && !a.tlp_pending, "{:?}", a.loss_timer);
+        let first = tx(&mut a, now);
+        assert_eq!(first.seq(), head.seq());
+        assert_eq!(first.p, head.p);
+        assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (1, 1));
+    }
+}
+
+#[test]
 //= https://www.rfc-editor.org/rfc/rfc8985#section-7.2
 //= type=test
 //# Second, when there is no SRTT estimate available, the PTO SHOULD be 1
@@ -107,18 +520,31 @@ fn selected_loss_timer_transition_matrix_and_independent_ack() {
 //# probe was sent, the sender MUST re-arm the RTO timer, not the PTO
 //# timer, if the FlightSize is not zero.
 fn pto_arming_is_independent_of_expiry_gates_and_restores_rto() {
-    for gate in 0..4 {
+    for (gate, delay) in (0..4).flat_map(|gate| [(gate, 0), (gate, 99_999), (gate, 1_000_000)]) {
         let (mut a, _) = tlp_baseline_pair(0);
         if gate == 0 { a.rtt = RttEstimator::new(1_000_000); a.tlp_fresh_rtt = false; }
-        send_n(&mut a, 100_000, 1, 1000, 1);
+        let head = send_w(&mut a, 100_000, &[1; 1_000]);
         if gate == 1 { a.tlp_fresh_rtt = false; }
         if gate == 2 { a.tlp_end = Some((a.snd_una, a.snd_nxt, true)); }
         let expiry = a.tlp_deadline.unwrap(); assert_eq!(expiry, if gate == 0 { 1_100_000 } else { 300_000 });
         if gate == 3 { a.snd_wnd = 0; }
-        let (now, rto) = (expiry + 1_000_000, a.rto());
+        let (now, rto) = (expiry + delay, a.rto());
+        assert_eq!(a.rto_deadline, Some(if gate == 0 { 1_100_000 } else { 400_000 }));
         a.timeout(now).unwrap();
-        assert!(!a.tlp_pending && !a.retx_pending && (a.rto(), a.loss_timer) == (rto, Some((LossTimer::Rto, now + rto))));
-        no_tx(&mut a, now);
+        assert!(!a.tlp_pending && a.tlp_deadline.is_none());
+        // The unsampled PTO ties the RTO, even when serviced late.
+        if now < 400_000 || gate == 0 {
+            assert!(!a.retx_pending && !a.probe_pending);
+            assert_eq!((a.rto(), a.loss_timer), (rto, Some((LossTimer::Rto, now + rto))));
+            no_tx(&mut a, now);
+            continue;
+        }
+        let persist = gate == 3;
+        assert_eq!((a.retx_pending, a.probe_pending), (!persist, persist));
+        let first = tx(&mut a, now);
+        assert_eq!(first.seq(), head.seq());
+        assert_eq!(first.p, if persist { &head.p[..1] } else { &head.p[..] });
+        assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (0, u64::from(!persist)));
     }
     let (mut a, _) = tlp_baseline_pair(0);
     a.tlp_end = Some((a.snd_una, s_add(a.snd_una, 1), true));
@@ -13230,7 +13656,7 @@ fn fast_path_gso_ptb_repairs_only_quoted_wire_segment_and_short_tail() {
         a.fast_path_stage_flights(&mut pool, usize::MAX, &flights, true)
             .unwrap();
         a.local_tx = Some(pool);
-        a.fast_path_commit_staged_fast_flights(&flights, false, 40);
+        a.fast_path_commit_staged_fast_flights(&flights, false, 40, Default::default());
 
         // Quoted segment 1 (1500B IPv4 = 20B IP + 32B TCP + 1448B payload) MUST resolve exact [0, 1448).
         assert_eq!(
@@ -13292,7 +13718,7 @@ fn fast_path_gso_ptb_repairs_only_quoted_wire_segment_and_short_tail() {
         a.fast_path_stage_flights(&mut pool, usize::MAX, &flights, true)
             .unwrap();
         a.local_tx = Some(pool);
-        a.fast_path_commit_staged_fast_flights(&flights, false, 40);
+        a.fast_path_commit_staged_fast_flights(&flights, false, 40, Default::default());
 
         let tail_start = seq1.wrapping_add(2 * 1448);
         let tail_end = tail_start.wrapping_add(500);

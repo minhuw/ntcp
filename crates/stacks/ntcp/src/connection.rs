@@ -3665,9 +3665,11 @@ impl Connection {
             && self.rack.valid()
     }
 
+    // With data in flight, a zero window leaves the PTO dormant. A pure
+    // window update can resume it only before its original deadline.
     fn tlp_arm_packets<const STREAM: bool>(&self) -> Option<u32> {
         if !(self.config.tlp
-            && (STREAM || self.flight() != 0 && self.snd_wnd != 0)
+            && (STREAM || self.flight() != 0 && (self.snd_wnd != 0 || self.data_flight() != 0))
             && self.consecutive_timeouts == 0
             && (STREAM || !self.retx_pending)
             && self.rack.deadline.is_none()
@@ -3686,7 +3688,7 @@ impl Connection {
     }
 
     fn tlp_eligible(&self) -> bool {
-        self.tlp_arm_packets::<false>().is_some()
+        self.snd_wnd != 0 && self.tlp_arm_packets::<false>().is_some()
     }
 
     //= https://www.rfc-editor.org/rfc/rfc8985#section-8
@@ -3716,7 +3718,7 @@ impl Connection {
         self.loss_timer = if let Some(deadline) = self.rack.deadline {
             self.tlp_deadline = None;
             Some((LossTimer::Rack, deadline))
-        } else if let Some(deadline) = self.tlp_deadline {
+        } else if self.snd_wnd != 0 && let Some(deadline) = self.tlp_deadline {
             Some((LossTimer::Pto, deadline))
         } else if let Some(deadline) = self.persist_deadline {
             Some((LossTimer::Zwp, deadline))
@@ -3821,11 +3823,11 @@ impl Connection {
         Self::tlp_fallback_interval(&self.config, self.rtt.srtt(), packets)
     }
 
-    fn capped_tlp_deadline(&self, packets: u32, rto: Instant) -> Instant {
+    fn capped_tlp_deadline(&self, packets: u32, start: Instant, rto: Instant) -> Instant {
         let pto = self
             .single_tlp_interval(packets)
             .unwrap_or_else(|| self.other_tlp_interval(packets));
-        self.now.saturating_add(pto).min(rto)
+        start.saturating_add(pto).min(rto)
     }
 
     fn arm_tlp(&mut self, packets: Option<u32>) {
@@ -3833,7 +3835,7 @@ impl Connection {
         if let Some(data_packets) = packets {
             self.tlp_deadline = self.rto_deadline.map(|rto| {
                 let packets = self.tlp_flight_packets(data_packets);
-                self.capped_tlp_deadline(packets, rto)
+                self.capped_tlp_deadline(packets, self.now, rto)
             });
         }
     }
@@ -5844,6 +5846,7 @@ impl Connection {
             d.shrink = false;
         }
         if d.persist && (sequence || finished) {
+            self.tlp_deadline = None;
             if self.snd_wnd == 0 {
                 if d.unanswered {
                     self.persist_unanswered_since = Some(now);
@@ -5875,7 +5878,8 @@ impl Connection {
         if sequence && d.tlp {
             if self.rto_deadline.is_some_and(|deadline| deadline <= now) {
                 self.tlp_deadline = None;
-            } else if !same_probe || self.rto_deadline != selected_rto {
+            } else if (!same_probe || self.rto_deadline != selected_rto) && self.snd_wnd != 0 {
+                // A delayed departure or local discard cannot start a dormant probe.
                 self.arm_tlp(self.tlp_arm_packets::<false>());
             }
         }
@@ -8297,6 +8301,17 @@ impl Connection {
         self.arm_work_with_probe(false);
     }
 
+    fn arm_after_output(&mut self, restart_probe: bool) {
+        // Fresh output cannot turn an already due head RTO into a tied PTO.
+        if restart_probe && due(self.rto_deadline, self.now) {
+            self.tlp_deadline = None;
+            self.arm_work();
+        } else {
+            // Only advancing ACKs can restart a probe while the window is closed.
+            self.arm_work_with_probe(restart_probe && self.snd_wnd != 0);
+        }
+    }
+
     fn arm_work_with_probe(&mut self, restart_probe: bool) {
         self.resolve_probe_response();
         let flight = self.flight();
@@ -8332,7 +8347,10 @@ impl Connection {
         if probe_packets.is_none() {
             self.tlp_deadline = None;
             self.tlp_pending = false;
+        } else if self.snd_wnd == 0 {
+            self.tlp_pending = false;
         }
+        let from_zero = self.persist_interval != 0;
         let pending = queued != 0
             || flight != 0
             || self.shutdown && self.cold.fin_sequence.is_none();
@@ -8386,8 +8404,12 @@ impl Connection {
             self.keepalive_deadline = None;
             self.keepalive_pending = false;
         }
-        if restart_probe {
+        if restart_probe && probe_packets.is_some() && !self.probe_pending {
             self.arm_tlp(probe_packets);
+        } else if (from_zero || self.snd_wnd == 0)
+            && (due(self.tlp_deadline, self.now) || due(self.rto_deadline, self.now))
+        {
+            self.tlp_deadline = None;
         }
         self.select_loss_timer();
         if self.state == State::Established && pending && self.snd_wnd != 0 {
@@ -8449,7 +8471,7 @@ impl Connection {
             && rto > self.now
             && let Some(packets) = self.tlp_arm_packets::<true>()
         {
-            let at = self.capped_tlp_deadline(packets, rto);
+            let at = self.capped_tlp_deadline(packets, self.now, rto);
             self.tlp_deadline = Some(at);
             self.loss_timer = Some((LossTimer::Pto, at));
         } else {
@@ -15235,6 +15257,8 @@ impl Connection {
         let rto = self.rto();
         if self.snd_wnd == 0 {
             if !ack.after(self.wl2) { return; }
+            // Progress cancels a probe selected for the previous head but not yet sent.
+            self.probe_pending = false;
             self.persist_interval = rto;
         }
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
@@ -17673,7 +17697,7 @@ impl Connection {
             departure.tcp_header_len,
         );
         self.cold.reserved_ledger = self.rack.departure_selection();
-        self.arm_work_with_probe(true);
+        self.arm_after_output(true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -21464,6 +21488,7 @@ impl Connection {
         }
         if probe && !urgent_probe {
             self.probe_pending = false;
+            self.tlp_deadline = None;
             if !reserve {
                 self.persist_unanswered_since.get_or_insert(now);
             }
@@ -21528,7 +21553,7 @@ impl Connection {
             );
         }
         if !staged {
-            self.arm_work_with_probe((fresh_data || new_fin) && !tlp);
+            self.arm_after_output((fresh_data || new_fin) && !tlp);
         }
         if !OFFERED && count != 0 && !syn && !keepalive {
             if let Some(pacing) = self.config.pacing {
@@ -22005,7 +22030,7 @@ impl Connection {
             self.cold.pacing_deadline = None;
         }
         self.clear_retransmit_burst();
-        let expired_loss = self
+        let mut expired_loss = self
             .loss_timer
             .filter(|&(_, deadline)| now >= deadline)
             .map(|(timer, _)| timer);
@@ -22058,6 +22083,15 @@ impl Connection {
         if due(self.ecn_pause, now) {
             self.ecn_pause = None;
         }
+        // A missed earlier PTO yields to the due head RTO before probe
+        // eligibility is checked. A tied PTO still gets its normal attempt.
+        if let (Some((LossTimer::Pto, pto)), Some(rto)) = (self.loss_timer, self.rto_deadline)
+            && pto < rto && rto <= now
+        {
+            self.tlp_deadline = None;
+            self.tlp_pending = false;
+            expired_loss = Some(LossTimer::Rto);
+        }
         if expired_loss == Some(LossTimer::Rack) {
             let fresh_episode = self.prr.is_none() && self.sack_recovery.is_none();
             self.detect_rack();
@@ -22103,6 +22137,7 @@ impl Connection {
             if self.end_orphan() {
                 return Ok(());
             }
+            self.tlp_deadline = None;
             self.rto_deadline = None;
             self.probe_pending = true;
             if self.persist_interval == 0 {
@@ -22649,7 +22684,8 @@ impl Connection {
         };
         let now_us = timebase.us_from_ticks(now);
         let last_sent_us = timebase.us_from_ticks(self.last_sent);
-        let rto_us = timebase.us_from_ticks(self.rto());
+        let rto = self.rto();
+        let rto_us = timebase.us_from_ticks(rto);
         if self.config.rto_min_us > u64::from(u16::MAX) * 16
             || now_us.saturating_sub(last_sent_us) >= (1u64 << 31)
             || rto_us > u64::from(u16::MAX) * 16
@@ -22707,6 +22743,14 @@ impl Connection {
                 || self.persist_deadline.is_some()
                 || !self.rack.valid()
                 || (flight_bytes == 0 && self.rack.len() != 0)
+                // Keep a shrunken flight with the stack until it fits again.
+                || flight_bytes > self.snd_wnd
+                // Graduation infers ACK progress from the head timeout. After a parked
+                // reopen that could move a live probe or revive a discarded one.
+                || (flight_bytes != 0 && self.rto_deadline.is_none_or(|deadline| {
+                    let progress = deadline.saturating_sub(rto);
+                    self.tlp_deadline != self.fast_path_tlp_deadline(self.last_sent.max(progress), deadline)
+                }))
             {
                 return Err(R::SendOrFlightIneligible);
             }
@@ -23864,6 +23908,7 @@ impl Connection {
         flights: &[crate::FastPathFlightSlice<'_>],
         cc_already_recorded: bool,
         last_ack_progress: Instant,
+        parked: crate::fast_path::ParkedTimer,
     ) {
         let (first, last) = (
             flights.first().expect("staged flights non-empty"),
@@ -23874,19 +23919,16 @@ impl Connection {
         debug_assert_eq!(self.snd_nxt, Seq(first.seq_start));
         self.send.finish_append(true, false);
         let tcp_hdr_len = if self.timestamps { 32u32 } else { 20u32 };
-        let snd_wnd = self.snd_wnd;
-        let mut rack_flight = 0u32;
+        // Both fresh fast sends and clean imports were in window on their
+        // original transmission, regardless of the window at hand-over.
         self.rack.record_submitted_flights_batch(flights.iter().map(|f| {
-            rack_flight = rack_flight.wrapping_add(f.payload.len() as u32);
-            (
-                Seq(f.seq_start),
-                Seq(f.seq_end),
-                f.gso_size(),
-                f.tx_instant,
-                rack_flight <= snd_wnd,
-                tcp_hdr_len as u8,
-            )
+            (Seq(f.seq_start), Seq(f.seq_end), f.gso_size(), f.tx_instant, true, tcp_hdr_len as u8)
         }));
+        // Only the unacknowledged part of an ordinary resend has spent its
+        // first retry (RFC 7323 §2.4). Persist probes do not spend it.
+        if let Some(end) = parked.retry_end.filter(|end| end.after(self.snd_una)) {
+            self.rack.commit_retry_span(self.snd_una, end);
+        }
         let mut running_flight = 0u32;
         for f in flights {
             let (flen, gso_size) = (f.payload.len() as u32, f.gso_size());
@@ -23939,11 +23981,31 @@ impl Connection {
         self.progress_at = self.progress_at.max(last.tx_instant);
         self.application_progress_at = self.application_progress_at.max(last.tx_instant);
         self.sample = (!self.rack.valid()).then_some((Seq(last.seq_end), last.tx_instant));
-        let rto = first.tx_instant.max(last_ack_progress).saturating_add(self.rto());
-        self.rto_deadline = Some(rto);
+        // Apply Karn's backoff before capping a clean flight's PTO. After a parked
+        // send or pure reopen, keep just the head timeout, even across parked ACKs.
+        self.fast_path_take_backoff(parked.backoff);
+        // Sync can arm persist before the parked backoff is known. Start the
+        // first cold probe interval from the same RTO as the restored flight.
+        if (parked.backoff != 0 || parked.probe_pending) && self.snd_wnd == 0 {
+            self.persist_interval = self.rto();
+        }
+        if parked.probe_pending && self.snd_wnd == 0 {
+            // Selection consumed the head timeout even if the probe could not leave.
+            self.probe_pending = true;
+            self.rto_deadline = None;
+            self.tlp_deadline = None;
+        } else {
+            let head = first.tx_instant.max(last_ack_progress).max(parked.head_at);
+            let cap = head.saturating_add(self.rto());
+            self.rto_deadline = Some(cap);
+            self.tlp_deadline = if !parked.rto_only && last.tx_instant < cap {
+                self.fast_path_tlp_deadline(last.tx_instant.max(last_ack_progress), cap)
+            } else {
+                None
+            };
+        }
         self.send_deadline = None;
-        self.arm_work_with_probe(true);
-        self.fast_path_anchor_tlp_to(last.tx_instant.max(last_ack_progress), rto);
+        self.arm_work();
     }
 
     /// Advance cold `snd_nxt` up to `final_snd_nxt` immediately before `abort()`
@@ -24100,20 +24162,9 @@ impl Connection {
         self.settle_receive_storage(storage)
     }
 
-    fn fast_path_anchor_tlp_to(&mut self, sent_at: Instant, rto: Instant) {
-        if self.tlp_deadline.is_some()
-            && let Some(data_packets) = self.tlp_arm_packets::<false>()
-        {
-            let packets = self.tlp_flight_packets(data_packets);
-            let pto = self
-                .single_tlp_interval(packets)
-                .unwrap_or_else(|| self.other_tlp_interval(packets));
-            self.tlp_deadline = Some(sent_at.saturating_add(pto).min(rto));
-            self.select_loss_timer();
-            if self.state == State::Established && self.snd_wnd != 0 {
-                self.send_deadline = Some(self.active_send_deadline());
-            }
-        }
+    fn fast_path_tlp_deadline(&self, sent_at: Instant, rto: Instant) -> Option<Instant> {
+        let packets = self.tlp_arm_packets::<false>()?;
+        Some(self.capped_tlp_deadline(packets, sent_at, rto))
     }
 
     /// When a parked connection ends, as `user_deadline` and `application_deadline` have it on the general
@@ -24143,7 +24194,7 @@ impl Connection {
 
     /// What the timeouts of a parked connection leave behind: the RTO stays backed off until something is
     /// timed that was sent once.
-    pub(crate) fn fast_path_take_backoff(&mut self, times: u8) {
+    fn fast_path_take_backoff(&mut self, times: u8) {
         for _ in 0..times { self.rtt.backoff(); }
         self.karn_pending |= times != 0;
     }
@@ -24165,18 +24216,13 @@ impl Connection {
     pub(crate) fn fast_path_arm_timeout_recovery(&mut self, now: Instant) {
         let _ = self.update_time(now);
         if self.flight() != 0 {
-            if self.rto_deadline.is_none() && !self.retx_pending {
+            if self.rto_deadline.is_none() && !self.retx_pending && !self.probe_pending {
                 self.rto_deadline = Some(self.last_sent.saturating_add(self.rto()));
             }
-            let had_tlp = self.tlp_deadline.is_some()
-                || self.tlp_pending
-                || self.cold.tlp_end.is_some()
-                || self.cold.tlp_flight.is_some();
+            // Hand-over already decided whether a PTO survives. A latched
+            // timeout is neither a new send nor ACK progress.
             self.send_deadline = None;
-            self.arm_work_with_probe(!had_tlp);
-            if !had_tlp && let Some(rto) = self.rto_deadline {
-                self.fast_path_anchor_tlp_to(self.last_sent, rto);
-            }
+            self.arm_work();
         } else if self.ack_deadline.is_some_and(|d| self.now >= d) {
             self.expire_delayed_ack();
             self.arm_work();
@@ -24304,6 +24350,8 @@ impl Connection {
     pub(crate) fn fast_path_test_measured(&self) -> (u16, (u32, u32)) { (self.received_mss.value(self.receive_mss()), self.rcv_scaling) }
     #[cfg(test)]
     pub(crate) fn fast_path_test_loss_deadlines(&self) -> (Option<Instant>, Option<Instant>) { (self.tlp_deadline, self.rto_deadline) }
+    #[cfg(test)]
+    pub(crate) fn fast_path_test_tlp_pending(&self) -> bool { self.tlp_pending }
     #[cfg(test)]
     pub(crate) fn fast_path_test_ack_quick(&self) -> u8 { self.ack_quick }
     #[cfg(test)]

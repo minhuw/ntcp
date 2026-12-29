@@ -201,6 +201,484 @@ fn a_window_update_brings_a_waiting_sender_back() {
     assert_eq!(exits(&h), exits0);
 }
 
+/// Another active connection keeps burst input running when the first leaves the fast path.
+/// Only a still-live probe may follow the outstanding segments back onto it.
+#[test]
+fn a_window_update_cannot_revive_an_expired_probe_on_the_fast_path() {
+    check_reopened_window(2, Reopen::Original);
+}
+
+#[test]
+fn a_smaller_window_keeps_the_full_tail_probe_on_the_general_path() {
+    check_reopened_window(1, Reopen::Smaller);
+}
+
+#[test]
+fn a_smaller_window_keeps_the_full_tail_probe_with_burst_input() {
+    check_reopened_window(2, Reopen::Smaller);
+}
+
+#[test]
+fn a_window_that_exactly_fits_the_flight_allows_a_fast_return() {
+    check_reopened_window(2, Reopen::Exact);
+}
+
+#[test]
+fn a_live_flight_can_return_to_the_fast_path_without_tail_probes() {
+    check_reopened_window(2, Reopen::WithoutTlp);
+}
+
+#[derive(Eq, PartialEq)]
+enum Reopen { Original, Smaller, Exact, WithoutTlp }
+
+fn check_reopened_window(n: usize, window: Reopen) {
+    use crate::test_support::parse_eth_ipv4_tcp;
+
+    let tlp = window != Reopen::WithoutTlp;
+    let offsets: &[i64] = match window {
+        Reopen::Original | Reopen::Smaller => &[-1, 0, 1],
+        Reopen::Exact | Reopen::WithoutTlp => &[-1],
+    };
+    for &offset in offsets {
+        let (mut h, _) = pairs(n, 7_651, |cfg| {
+            // A fixed receive buffer negotiates a scale that can express three MSS exactly.
+            if window == Reopen::Exact { cfg.tcp.connection.receive_capacity_max = 0; }
+        }, |cfg| cfg.tcp.connection.tlp = tlp);
+        let s = h.s;
+        let before = acknowledged(&h, s);
+        let hot = h.server.endpoint.fast_path_slot_hot(h.server_core_slot()).unwrap();
+        let (start, mss) = (hot.snd_nxt, usize::from(hot.mss));
+        let data = make_pattern(4 * mss, 7, 3);
+        send(&mut h, s, &data);
+        let sent = h.server.connection_fast_path_state(s).unwrap();
+        assert!(sent.fast_ok && sent.flight_bytes as usize == data.len());
+        let mut lost = h.to_client.borrow_mut().split_off(1);
+        assert_eq!(lost.len(), 3);
+        let now = h.tick(100);
+        h.client.drive_step(now, BUDGET);
+        assert_eq!(h.to_server.borrow().len(), 1);
+
+        // Close on the client's ACK, then change only its window and checksum.
+        let mut update = h.to_server.borrow_mut().pop_front().unwrap();
+        let client = h.client.connection_info(h.c).unwrap();
+        let ip = ntcp::IpMetadata {
+            source: client.local.ip(),
+            destination: client.peer.ip(),
+        };
+        let set_window = |frame: &mut [u8], window: u16| {
+            let end = 14 + usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+            let tcp = &mut frame[34..end]; // Ethernet and IPv4, with no IP options
+            tcp[14..16].copy_from_slice(&window.to_be_bytes());
+            tcp[16..18].fill(0);
+            let sum = ntcp::wire::checksum(ip, tcp).unwrap();
+            tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+        };
+        let mut closed = update.clone();
+        set_window(&mut closed, 0);
+        h.to_server.borrow_mut().push_back(closed);
+        let at = h.tick(100);
+        h.server.drive_step(at, BUDGET);
+        let off = h.server.connection_fast_path_state(s).unwrap();
+        assert!(!off.fast_ok && h.server.fast_path_active_flows() == n - 1);
+        let info = h.server.transport_info(s).unwrap();
+        assert_eq!(info.unacked, 3);
+        assert_eq!(acknowledged(&h, s), before + mss as u64);
+        let interval =
+            2 * info.rtt_us.unwrap() + h.server.config().tcp.connection.tlp_timer_margin_us;
+        let pto = at + us_to_ticks(&h.server, interval);
+        let rto = at + us_to_ticks(&h.server, info.rto_us);
+        assert!(pto + 1 < rto);
+        assert_eq!(h.server.next_deadline(), Some(rto));
+
+        assert!(info.window_scaling_negotiated && info.send_window_scale > 0);
+        let unit = 1 << info.send_window_scale;
+        let flight = data.len() - mss;
+        if window == Reopen::Exact {
+            assert_eq!(flight % unit, 0);
+            set_window(&mut update, (flight / unit) as u16);
+        } else if window == Reopen::Smaller {
+            let wire = mss.div_ceil(unit);
+            assert!((mss..2 * mss).contains(&(wire * unit)));
+            set_window(&mut update, wire as u16);
+        }
+        // No intervening timer drive, even when the update arrives exactly at the PTO.
+        let open = pto.checked_add_signed(offset).unwrap();
+        let live = tlp && open < pto;
+        let (due, index, expected) = if live { (pto, 2, (1, 0)) } else { (rto, 0, (0, 1)) };
+        let (want, _, payload) = parse_eth_ipv4_tcp(&lost[index]).unwrap();
+        let pos = (index + 1) * mss;
+        assert_eq!((want, payload), (start.wrapping_add(pos as u32), &data[pos..pos + mss]));
+
+        h.to_server.borrow_mut().push_back(update);
+        h.server.drive_step(open, BUDGET);
+        let back = h.server.connection_fast_path_state(s).unwrap();
+        assert_eq!(acknowledged(&h, s), before + mss as u64);
+        let graduate = !tlp || (live && window != Reopen::Smaller);
+        assert_eq!(back.fast_ok, graduate);
+        assert_eq!(back.graduations, sent.graduations + u32::from(graduate));
+        if graduate {
+            let limits = h.server.endpoint.fast_path_tx_limits(h.server_core_slot(), open).unwrap();
+            assert_eq!(limits.flight_bytes as usize, flight);
+            if window == Reopen::Exact {
+                assert_eq!(limits.snd_wnd, limits.flight_bytes);
+            } else {
+                assert!(limits.snd_wnd > limits.flight_bytes);
+            }
+        }
+        // With TLP disabled the fast timer may still wake up, but must send no probe.
+        if !tlp { h.server.drive_step(pto, BUDGET); }
+        assert_eq!(h.server.next_deadline(), Some(due));
+        if !live {
+            h.server.drive_step(rto - 1, BUDGET);
+        }
+        assert!(h.to_client.borrow().is_empty());
+        h.server.drive_step(due, BUDGET);
+        let loss = h.server.endpoint.loss_counters();
+        assert_eq!((loss.loss_probes, loss.timeouts), expected, "open {open}, PTO {pto}");
+        assert_eq!(h.to_client.borrow().len(), 1);
+        let retry = h.to_client.borrow_mut().pop_front().unwrap();
+        let (seq, _, bytes) = parse_eth_ipv4_tcp(&retry).unwrap();
+        assert_eq!((seq, bytes), (want, payload));
+        if tlp {
+            assert_eq!(h.server.fast_path_stats().pto_promotions, u64::from(graduate));
+        }
+        // With no other active connection the update goes directly to the stack.
+        let refused = n == 2 && !graduate;
+        assert_eq!(back.graduate_rejects, off.graduate_rejects + u32::from(refused));
+        if refused {
+            assert_eq!(back.last_graduate_reject, Some(FastPathGraduateRejectReason::SendOrFlightIneligible));
+        }
+
+        // Deliver the two delayed originals before the retry with its newer timestamp.
+        h.server.drive_step(due + 1, BUDGET);
+        assert!(h.to_client.borrow().is_empty());
+        lost.remove(index).unwrap();
+        lost.push_back(retry);
+        h.to_client.borrow_mut().extend(lost);
+        h.now = due + 1;
+        deliver(&mut h);
+        assert_eq!(h.read_client_str(), data);
+        h.server.drive_step(h.now, BUDGET);
+        assert_eq!(acknowledged(&h, s), before + data.len() as u64);
+    }
+}
+
+/// Close on an ACK, reopen with the same ACK or with the entire flight covered, then service the
+/// timer. The window may shrink to one scaled MSS. The first retry still covers the original segment.
+#[test]
+fn reopened_window_timer_matrix() {
+    use crate::test_support::parse_eth_ipv4_tcp;
+    use ntcp::{DropReason, EndpointError, InputDisposition};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Path { Regular, Fast, OpenWhileParked, OpenAfterHandoff, Accept, Discard }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ack { Unchanged, Advancing, FullOnReopen }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Timing {
+        Early, AtPto, AfterPto, MissedPto, AtRto, AfterRto, Tied, TiedLate,
+        Persist, PersistAck, HandoffAfterPto, HandoffAtRto, HandoffAfterTie,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Retry { Head, Tail, Quiet }
+    use Ack::*;
+    use Path::*;
+    use Retry::*;
+    use Timing::*;
+
+    fn run(path: Path, ack: Ack, small: bool, timing: Timing, retry: Retry) {
+        let parked = matches!(path, OpenWhileParked | OpenAfterHandoff);
+        let delayed = matches!(path, Accept | Discard);
+        let tied = matches!(timing, Tied | TiedLate | HandoffAfterTie);
+        let persist = matches!(timing, Persist | PersistAck);
+        let late_handoff = matches!(timing, HandoffAfterPto | HandoffAtRto | HandoffAfterTie);
+        // Without ACK progress a delayed departure can place the PTO exactly on the original RTO.
+        // Also exercise ties produced by the RFC 8985 cap on a longer interval.
+        let exact = tied && delayed && ack == Unchanged;
+        let margin = if tied && !exact { 250_000 } else { 2_000 };
+        let (mut h, _) = pairs(1, 7_653, |_| {}, |cfg| {
+            cfg.tcp.connection.rto_min_us = 200_000;
+            cfg.tcp.connection.tlp_timer_margin_us = margin;
+        });
+        let (s, core, slot) = (h.s, h.server_core(), h.server_core_slot());
+        let client = h.client.connection_info(h.c).unwrap();
+        let ip = ntcp::IpMetadata { source: client.local.ip(), destination: client.peer.ip() };
+        let window = |ack: &[u8], wire: u16| {
+            let mut frame = ack.to_vec();
+            let end = 14 + usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+            let tcp = &mut frame[34..end];
+            tcp[14..16].copy_from_slice(&wire.to_be_bytes());
+            tcp[16..18].fill(0);
+            let sum = ntcp::wire::checksum(ip, tcp).unwrap();
+            tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+            frame
+        };
+        let counts = |h: &FastPathHarness| {
+            let loss = h.server.endpoint.loss_counters();
+            (loss.loss_probes, loss.timeouts, loss.retransmitted_segments)
+        };
+        // Keep a real ACK at SND.UNA for pure window updates.
+        send(&mut h, s, b"a");
+        let now = h.tick(100);
+        h.client.drive_step(now, BUDGET);
+        let mut update = h.to_server.borrow().front().unwrap().clone();
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(h.read_client_str(), b"a");
+        let initial = h.server.send_progress(s).unwrap();
+        let start = initial.next_write_sequence;
+        let mss = usize::from(h.server.endpoint.fast_path_slot_hot(slot).unwrap().mss);
+        let data = make_pattern(4 * mss, 7, 3);
+        let mut first = usize::from(ack != Unchanged);
+        let sent = h.now;
+        let n = if delayed { 3 } else { 4 };
+        if delayed || path == Regular {
+            assert!(h.server.endpoint.fast_path_invalidate_slot(slot).is_some());
+            assert_eq!(h.server.endpoint.write(core, &data[..n * mss]), Ok(n * mss));
+            h.server.drive_step(sent, BUDGET);
+            assert!(!fast_ok(&h, s));
+        } else {
+            send(&mut h, s, &data);
+            assert!(fast_ok(&h, s));
+        }
+        assert_eq!(h.to_client.borrow().len(), n);
+        let mut originals = h.to_client.borrow_mut().split_off(first);
+        let now = h.tick(100);
+        if first != 0 {
+            h.client.drive_step(now, BUDGET);
+            update = h.to_server.borrow_mut().pop_back().unwrap();
+        }
+        assert!(h.to_server.borrow().is_empty());
+        let closed = window(&update, 0);
+        let arrival = h.tick(100);
+        let mut departure = sent;
+        let mut close = arrival;
+        if delayed {
+            // Only the stack can reserve fresh output. Input cannot see the fourth segment until
+            // the device has released it. A discarded fresh segment counts as lost on departure.
+            let info = h.server.transport_info(s).unwrap();
+            let interval = us_to_ticks(&h.server, 2 * info.rtt_us.unwrap() + margin);
+            let head = sent + us_to_ticks(&h.server, info.rto_us);
+            let endpoint = &mut h.server.endpoint;
+            assert_eq!(endpoint.next_deadline(), Some((sent + interval).min(head)));
+            assert_eq!(endpoint.write(core, &data[3 * mss..]), Ok(mss));
+            let mut buf = [0; 2048];
+            let (poll, attempt) = endpoint.poll_reserved_transmit_for(now, core, &mut buf, 1).unwrap();
+            let (packet, attempt) = (poll.packet.unwrap(), attempt.unwrap());
+            let tail = ntcp::wire::parse(packet.ip, &buf[..packet.len]).unwrap();
+            assert_eq!((tail.header.sequence, tail.payload), (start.wrapping_add((3 * mss) as u32), &data[3 * mss..]));
+            assert_eq!(endpoint.input(arrival, ip, &closed[34..]), Err(EndpointError::OutputReserved));
+            assert!(endpoint.is_output_reserved(core));
+            assert_eq!((endpoint.acknowledged(core), endpoint.next_deadline()), (Ok(initial.acknowledged), None));
+            endpoint.advance_clock(now).unwrap();
+            departure = if exact { head - interval } else { h.tick(5_000) };
+            assert!(departure > arrival);
+            let endpoint = &mut h.server.endpoint;
+            let reason = DropReason::NeighQueueFull;
+            if path == Discard {
+                assert!(endpoint.discard_unsubmitted(departure, attempt, None, reason).unwrap());
+            } else {
+                assert!(endpoint.accept_transmit(departure, attempt).unwrap());
+                // The other full-size segments supply the Ethernet and IPv4 envelope.
+                let mut frame = originals.back().unwrap().clone();
+                frame[34..].copy_from_slice(&buf[..packet.len]);
+                originals.push_back(frame);
+            }
+            assert!(!endpoint.is_output_reserved(core));
+            assert_eq!(endpoint.drop_counts().get(reason), u64::from(path == Discard));
+            assert_eq!(endpoint.acknowledged(core), Ok(initial.acknowledged));
+            assert_eq!(endpoint.next_deadline(), Some((departure + interval).min(head)));
+            close = departure + 1;
+            assert_eq!(endpoint.input(close, ip, &closed[34..]), Ok(InputDisposition::Processed));
+            // Collect the events raised outside a drive before checking the adapter's timer.
+            h.server.drive_step(close, BUDGET);
+        } else {
+            if parked { leave_room(&mut h, 2_048); }
+            h.to_server.borrow_mut().push_back(closed);
+            h.server.drive_step(close, BUDGET);
+        }
+        assert_eq!(acknowledged(&h, s), initial.acknowledged + (first * mss) as u64);
+        assert_eq!(hand_over_waits(&h, s), parked);
+        assert_eq!(h.server.endpoint.fast_path_slot_sync_pending(slot), parked);
+        assert!(!fast_ok(&h, s) && h.to_client.borrow().is_empty());
+        let info = h.server.transport_info(s).unwrap();
+        assert_eq!(info.unacked, (4 - first) as u32);
+        let (srtt, rto_interval) = if parked {
+            let hot = h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+            assert_eq!((hot.peer_wnd_wire, hot.flight_bytes() as usize), (0, (4 - first) * mss));
+            let srtt = u64::from(hot.srtt_ticks);
+            (srtt, srtt + us_to_ticks(&h.server, 200_000).max(4 * u64::from(hot.rttvar_ticks)))
+        } else {
+            (us_to_ticks(&h.server, info.rtt_us.unwrap()), us_to_ticks(&h.server, info.rto_us))
+        };
+        let mut head = if first == 0 { sent } else { close };
+        let mut progress = if first == 0 { departure } else { close };
+        if persist {
+            // A parked probe rules out a PTO at handoff, even when its ACK advances.
+            head += rto_interval;
+            // A driver poll would also postpone the next handoff attempt by its retry interval.
+            h.server.endpoint.advance_clock(head - 1).unwrap();
+            assert_eq!(h.server.endpoint.fast_path_parked_timer(slot, false), ntcp::FastPathParkedTimer::Waits);
+            assert!(h.to_client.borrow().is_empty());
+            h.server.drive_step(head, BUDGET);
+            assert_eq!(counts(&h), (0, 0, 1));
+            assert_eq!(h.to_client.borrow().len(), 1);
+            let step = us_to_ticks(&h.server, 100);
+            let probe = h.to_client.borrow_mut().pop_front().unwrap();
+            let (seq, _, bytes) = parse_eth_ipv4_tcp(&probe).unwrap();
+            assert_eq!((seq, bytes), (start.wrapping_add(mss as u32), &data[mss..2 * mss]));
+            close = head + step / 2;
+            if timing == PersistAck {
+                h.to_client.borrow_mut().push_back(probe);
+                h.client.drive_step(head + step / 4, BUDGET);
+                update = h.to_server.borrow_mut().pop_front().unwrap();
+                originals.pop_front().unwrap();
+                first += 1;
+                (progress, head) = (close, close);
+            }
+            h.to_server.borrow_mut().push_back(window(&update, 0));
+            h.server.drive_step(close, BUDGET);
+            assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+            assert_eq!(acknowledged(&h, s), initial.acknowledged + (first * mss) as u64);
+        }
+        let rto = head + rto_interval;
+        let raw = progress + 2 * srtt + us_to_ticks(&h.server, margin);
+        let pto = raw.min(rto);
+        assert_eq!((raw == rto, pto == rto), (exact, tied));
+        assert_eq!(pto <= close, timing == Persist);
+        if path == OpenAfterHandoff {
+            h.server.endpoint.set_embedding_charge(0);
+            h.server.drive_step(close + 1, BUDGET);
+        }
+        if path != OpenWhileParked {
+            assert!(!hand_over_waits(&h, s));
+            assert_eq!(h.server.next_deadline(), Some(rto));
+        }
+        let open = match timing {
+            AtPto => pto,
+            AfterPto => pto + 1,
+            Persist | PersistAck => close + us_to_ticks(&h.server, 100),
+            _ => pto - 2,
+        };
+        assert!(open > close + 1);
+        if ack == FullOnReopen {
+            h.to_client.borrow_mut().append(&mut originals);
+            h.client.drive_step(open - 1, BUDGET);
+            update = h.to_server.borrow_mut().pop_back().unwrap();
+            h.to_server.borrow_mut().clear();
+        }
+        assert!(info.window_scaling_negotiated && info.send_window_scale > 0);
+        let unit = 1 << info.send_window_scale;
+        let wide = usize::from(u16::from_be_bytes([update[48], update[49]]));
+        assert!(wide * unit >= 4 * mss);
+        let wire = if small { mss.div_ceil(unit) } else { wide };
+        if small { assert!((mss..2 * mss).contains(&(wire * unit))); }
+        h.to_server.borrow_mut().push_back(window(&update, wire as u16));
+        h.server.drive_step(open, BUDGET);
+        // Every partial reopen here repeats SND.UNA. While parked that loses the original
+        // PTO, but a clean closed handoff can still preserve it until the window opens.
+        let due = if path == OpenWhileParked || persist || matches!(timing, AtPto | AfterPto) { rto } else { pto };
+        let service = match timing {
+            Early | PersistAck => pto,
+            MissedPto | HandoffAfterPto => pto + 1,
+            AtRto | HandoffAtRto => rto,
+            AfterRto | TiedLate | HandoffAfterTie => rto + 1,
+            _ => due,
+        };
+        if path == OpenWhileParked {
+            if ack != FullOnReopen {
+                assert!(hand_over_waits(&h, s));
+                assert_eq!(h.server.endpoint.fast_path_slot_hot(slot).unwrap().peer_wnd_wire, wire as u16);
+            }
+            h.server.endpoint.set_embedding_charge(0);
+            // Isolate the handoff from timer service, even if the original PTO is already due.
+            let handoff = if late_handoff { service } else { open + 1 };
+            h.server.drive_step(handoff, WorkBudget { timers: 0, ..BUDGET });
+        }
+        assert!(!hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot));
+        let covered = if ack == FullOnReopen { 4 } else { first };
+        assert_eq!(acknowledged(&h, s), initial.acknowledged + (covered * mss) as u64);
+        assert_eq!(h.server.transport_info(s).unwrap().unacked, (4 - covered) as u32);
+        if retry == Quiet {
+            assert_eq!(h.server.next_deadline(), None);
+            h.server.drive_step(rto + 1, BUDGET);
+        } else {
+            assert_eq!(h.server.next_deadline(), Some(due));
+            if service < due {
+                // Poll at the original service time too, including a delayed handoff past PTO.
+                h.server.drive_step(service, BUDGET);
+                assert_eq!(h.server.next_deadline(), Some(due));
+            }
+            if !late_handoff || service < due { h.server.drive_step(due - 1, BUDGET); }
+        }
+        assert!(h.to_client.borrow().is_empty());
+        assert_eq!(counts(&h), (0, 0, u64::from(persist)));
+        if retry != Quiet {
+            let service = service.max(due);
+            h.server.drive_step(service, BUDGET);
+            assert_eq!(counts(&h), (u64::from(retry == Tail), u64::from(retry == Head), 1 + u64::from(persist)));
+            assert_eq!(h.to_client.borrow().len(), 1);
+            let frame = h.to_client.borrow_mut().pop_front().unwrap();
+            let (seq, _, bytes) = parse_eth_ipv4_tcp(&frame).unwrap();
+            let pos = if retry == Tail { 3 * mss } else { first * mss };
+            assert_eq!((seq, bytes.len()), (start.wrapping_add(pos as u32), mss));
+            assert_eq!(bytes, &data[pos..pos + mss]);
+            h.server.drive_step(service + 1, BUDGET);
+            assert!(h.to_client.borrow().is_empty());
+            originals.retain(|f| parse_eth_ipv4_tcp(f).unwrap().0 != seq);
+            originals.push_back(frame);
+            h.to_client.borrow_mut().append(&mut originals);
+            h.now = service + 1;
+            for _ in 0..500 {
+                h.step(1_000);
+                if h.server.transport_info(s).unwrap().unacked == 0 { break; }
+            }
+        }
+        assert_eq!(h.read_client_str(), data);
+        assert_eq!(acknowledged(&h, s), initial.acknowledged + data.len() as u64);
+        let info = h.server.transport_info(s).unwrap();
+        assert_eq!((info.unacked, info.send_used), (0, 0));
+    }
+
+    // A reservation is a regular write. Parked flights are already submitted and have no pending
+    // output token. Each row starts from a fresh pair so a failure can report all affected cases.
+    let mut rows = 0;
+    let mut failures = Vec::new();
+    for path in [Regular, Fast, OpenWhileParked, OpenAfterHandoff, Accept, Discard] {
+        for ack in [Unchanged, Advancing, FullOnReopen] {
+            // A discarded tail cannot be covered until it has actually been retransmitted.
+            if path == Discard && ack == FullOnReopen { continue; }
+            for small in [false, true] {
+                for (timing, expected) in [
+                    (Early, Tail), (AtPto, Head), (AfterPto, Head), (MissedPto, Tail),
+                    (AtRto, Head), (AfterRto, Head), (Tied, Tail), (TiedLate, Tail),
+                    (Persist, Head), (PersistAck, Head),
+                    (HandoffAfterPto, Tail), (HandoffAtRto, Head), (HandoffAfterTie, Tail),
+                ] {
+                    // Only an update received while parked can precede a delayed handoff.
+                    if matches!(timing, HandoffAfterPto | HandoffAtRto | HandoffAfterTie) && path != OpenWhileParked { continue; }
+                    // Only a still-parked connection can send the adapter's whole-segment persist probe.
+                    if matches!(timing, Persist | PersistAck)
+                        && (!matches!(path, OpenWhileParked | OpenAfterHandoff) || ack != Advancing) { continue; }
+                    // Once fully acknowledged there is no flight to shrink or timer left to service.
+                    if ack == FullOnReopen && (small || !matches!(timing, Early | AtPto | AfterPto)) { continue; }
+                    let retry = match (ack, path) {
+                        (FullOnReopen, _) => Quiet,
+                        (_, OpenWhileParked) => Head,
+                        _ => expected,
+                    };
+                    if std::panic::catch_unwind(|| run(path, ack, small, timing, retry)).is_err() {
+                        failures.push((path, ack, small, timing, retry));
+                    }
+                    rows += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 227);
+    assert!(failures.is_empty(), "{} of {rows} rows failed (path, ACK, small window, timing, retry) {failures:?}", failures.len());
+    eprintln!("reopened_window_timer_matrix: {rows} rows passed");
+}
+
 /// A pair whose server has sent 100 octets and a full segment, and holds back a tail of 60 behind
 /// them (RFC 896).
 fn held_back_by_nagle(data: &[u8], port: u16) -> (FastPathHarness, Pairs, usize) {
@@ -4131,17 +4609,29 @@ fn a_larger_buffer_comes_only_after_the_smaller_one_has_gone() {
 /// repeat only brings it again, and its data wait for the second one.
 #[test]
 fn an_ack_from_beyond_a_smaller_window_ends_the_wait_for_memory() {
-    const RTO: u64 = 200_000;
-    for room in [8_000, 12_000, 20_000] {
-        let (mut h, pairs) = pairs(1, 7_650, |_| {}, |_| {});
+    use crate::test_support::parse_eth_ipv4_tcp;
+
+    fn check(room: usize, tlp: bool) -> (u64, u64) {
+        let (mut h, pairs) = pairs(1, 7_650, |cfg| cfg.tcp.connection.tlp = tlp, |_| {});
         let ((c, s), data) = (pairs[0], make_pattern(40_000, 7, 3));
         // Others hold the rest of the memory all along.
         let free = h.server.endpoint.buffer_room();
         h.server.endpoint.set_embedding_charge(free - room);
         let now = h.now;
+        let request = h.client.send_progress(c).unwrap();
         h.client.write_whole(c, &data, WriteOptions::default());
         h.client.push_step(c, now);
-        for _ in 0..4 { h.step(500); }
+        for _ in 0..3 { h.step(500); }
+
+        // The advancing ACK closes the window. Only the head timeout is visible until it reopens.
+        let info = h.client.transport_info(c).unwrap();
+        assert!(info.unacked > 1);
+        let rto = h.now + us_to_ticks(&h.client, info.rto_us);
+        let interval = 2 * info.rtt_us.unwrap() + h.client.config().tcp.connection.tlp_timer_margin_us;
+        let pto = h.now + us_to_ticks(&h.client, interval);
+        assert!(pto < rto);
+        assert_eq!(h.client.next_deadline(), Some(rto));
+        h.step(500);
 
         let begin = h.now;
         let mut got = read_all_len(&mut h.server, s);
@@ -4158,7 +4648,7 @@ fn an_ack_from_beyond_a_smaller_window_ends_the_wait_for_memory() {
         {
             let frames = h.to_server.borrow();
             assert_eq!(frames.len(), 1, "room {room}");
-            let (seq, flags, payload) = crate::test_support::parse_eth_ipv4_tcp(&frames[0]).unwrap();
+            let (seq, flags, payload) = parse_eth_ipv4_tcp(&frames[0]).unwrap();
             assert!(flags & ntcp::wire::ACK != 0 && payload.is_empty());
             let hot = h.server.endpoint.fast_path_slot_hot(core_slot(&h, s)).unwrap();
             let ceiling = u32::from(hot.rcv_wnd_wire) << h.server.transport_info(s).unwrap().receive_window_scale;
@@ -4171,15 +4661,665 @@ fn an_ack_from_beyond_a_smaller_window_ends_the_wait_for_memory() {
         h.server.drive_step(now, BUDGET);
         assert!(h.server.stack_counters().drops[reason] > before, "no blocked hand-over with room for {room} octets");
         assert_eq!(acknowledged(&h, s), acked + 100, "room {room}");
+        assert_eq!(h.client.endpoint.loss_counters().retransmitted_segments, 0);
+
+        // Nothing a tick early. At expiry the probe repeats the tail, the timeout the head.
+        let due = h.client.next_deadline().unwrap();
+        assert!(due > h.now);
+        h.client.drive_step(due - 1, BUDGET);
+        assert!(h.to_server.borrow().is_empty());
+        h.now = due;
+        h.client.drive_step(h.now, BUDGET);
+        {
+            let frames = h.to_server.borrow();
+            assert_eq!(frames.len(), 1);
+            let (seq, _, payload) = parse_eth_ipv4_tcp(&frames[0]).unwrap();
+            assert_eq!(h.client.now(), if tlp { pto } else { rto }, "room {room}, tlp {tlp}");
+            let mss = info.mss as usize;
+            let start = if tlp { (data.len() - 1) / mss * mss } else { got.len() };
+            let expected = &data[start..(start + mss).min(data.len())];
+            assert_eq!(seq, request.next_write_sequence.wrapping_add(start as u32));
+            assert_eq!(payload, expected);
+        }
+        h.server.drive_step(h.now, BUDGET);
+
+        // Keep the 250 ms delivery bound through receipt of the last ACK.
+        let limit = begin + us_to_ticks(&h.server, 250_000);
         got.extend(read_all_len(&mut h.server, s));
-        while got.len() < data.len() && h.now - begin < us_to_ticks(&h.server, 10 * RTO) {
+        while got.len() < data.len() || h.client.transport_info(c).unwrap().unacked != 0 {
             h.step(500);
+            assert!(h.now < limit, "room {room}, tlp {tlp}");
             got.extend(read_all_len(&mut h.server, s));
         }
         assert_eq!(got, data);
-        // What was lost comes again after one RTO, and the rest within a round trip per segment.
-        let us = (h.now - begin) / us_to_ticks(&h.server, 1);
-        assert!(us < RTO + 50_000 && h.client.endpoint.loss_counters().timeouts == 1, "{us} us with room for {room} octets");
         assert_eq!(read_all_len(&mut h.client, c), [7; 100]);
+
+        // Nothing left in either direction, even when another RTO has passed.
+        let quiet = h.tick(info.rto_us);
+        for (net, id) in [(&mut h.client, c), (&mut h.server, s)] {
+            let info = net.transport_info(id).unwrap();
+            assert_eq!((info.unacked, info.send_used, info.receive_used), (0, 0, 0));
+            let report = net.drive(quiet, BUDGET).unwrap();
+            assert_eq!((report.received, report.transmitted), (0, 0));
+        }
+        let loss = h.client.endpoint.loss_counters();
+        let expected = if tlp { (0, 1) } else { (1, 0) };
+        assert_eq!((loss.timeouts, loss.loss_probes), expected, "room {room}, tlp {tlp}");
+        let acks = (h.client.send_progress(c).unwrap().acknowledged, acknowledged(&h, s));
+        assert_eq!(acks, (request.acknowledged + data.len() as u64, acked + 100));
+        acks
     }
+
+    for room in [8_000, 12_000, 20_000] {
+        assert_eq!(check(room, false), check(room, true), "room {room}");
+    }
+}
+
+#[test]
+fn parked_retry_tail_into_a_smaller_window() {
+    check_parked_retry(ParkedRetry::Tail, true);
+}
+
+#[test]
+fn parked_retry_head_after_an_ack_of_the_persist_probe() {
+    check_parked_retry(ParkedRetry::AfterPersist, true);
+}
+
+#[test]
+fn parked_retry_first_head_into_a_smaller_window() {
+    check_parked_retry(ParkedRetry::FirstHead, false);
+}
+
+#[test]
+fn parked_retry_ordinary_resend_cannot_repeat_beyond_the_window() {
+    check_parked_retry(ParkedRetry::RepeatedHead, true);
+    check_parked_retry(ParkedRetry::RepeatedHead, false);
+}
+
+#[test]
+fn parked_retry_head_after_a_smaller_reopen_before_handoff() {
+    check_parked_retry(ParkedRetry::OpenHandoff, true);
+}
+
+#[test]
+fn parked_retry_persist_does_not_spend_the_first_head_retry() {
+    check_parked_retry(ParkedRetry::PersistHead, true);
+    check_parked_retry(ParkedRetry::PersistHead, false);
+    check_parked_retry(ParkedRetry::AdvancedHead, false);
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ParkedRetry {
+    Tail,
+    OpenHandoff,
+    AfterPersist,
+    FirstHead,
+    RepeatedHead,
+    PersistHead,
+    AdvancedHead,
+}
+
+fn check_parked_retry(case: ParkedRetry, tlp: bool) {
+    use crate::test_support::parse_eth_ipv4_tcp;
+    use ParkedRetry::*;
+
+    let tail = case == Tail;
+    let full_segment = matches!(case, Tail | OpenHandoff | AfterPersist);
+    let advance = matches!(case, AfterPersist | AdvancedHead);
+    let parked_send = !matches!(case, Tail | OpenHandoff | FirstHead);
+    let latched = matches!(case, PersistHead | RepeatedHead);
+    let (mut h, _) = pairs(
+        1,
+        7_655,
+        |cfg| {
+            // For the smallest windows, at least one additional unit must lie outside.
+            if !full_segment {
+                cfg.tcp.connection.receive_capacity_max = 0;
+            }
+        },
+        |cfg| cfg.tcp.connection.tlp = tlp,
+    );
+    let (s, slot) = (h.s, h.server_core_slot());
+    let hot = h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+    let (start, mss) = (hot.snd_nxt, usize::from(hot.mss));
+    let data = make_pattern(4 * mss, 7, 3);
+    let acked = acknowledged(&h, s);
+    send(&mut h, s, &data);
+    assert!(fast_ok(&h, s));
+    let mut originals = h.to_client.borrow_mut().split_off(1);
+    assert_eq!(originals.len(), 3);
+    let check = |h: &FastPathHarness, i: usize, n: usize| {
+        let frames = h.to_client.borrow();
+        assert_eq!(frames.len(), 1);
+        let (seq, _, bytes) = parse_eth_ipv4_tcp(&frames[0]).unwrap();
+        let pos = i * mss;
+        assert_eq!((seq, bytes.len()), (start.wrapping_add(pos as u32), n));
+        assert_eq!(bytes, &data[pos..pos + n]);
+    };
+    let counts = |h: &FastPathHarness| {
+        let loss = h.server.endpoint.loss_counters();
+        (loss.loss_probes, loss.timeouts, loss.retransmitted_segments)
+    };
+    let client = h.client.connection_info(h.c).unwrap();
+    let ip = ntcp::IpMetadata {
+        source: client.local.ip(),
+        destination: client.peer.ip(),
+    };
+    let window = |ack: &[u8], wire: u16| {
+        let mut frame = ack.to_vec();
+        let end = 14 + usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+        let tcp = &mut frame[34..end];
+        tcp[14..16].copy_from_slice(&wire.to_be_bytes());
+        tcp[16..18].fill(0);
+        let sum = ntcp::wire::checksum(ip, tcp).unwrap();
+        tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+        frame
+    };
+    let now = h.tick(100);
+    h.client.drive_step(now, BUDGET);
+    let mut ack = h.to_server.borrow_mut().pop_front().unwrap();
+    leave_room(&mut h, 2_048);
+    h.to_server.borrow_mut().push_back(window(&ack, 0));
+    let mut base = h.tick(100);
+    h.server.drive_step(base, BUDGET);
+    let hot = h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+    assert!(hand_over_waits(&h, s) && h.server.endpoint.fast_path_slot_sync_pending(slot));
+    assert_eq!(
+        (hot.peer_wnd_wire, hot.flight_bytes() as usize),
+        (0, 3 * mss)
+    );
+    let shift =
+        (hot.hot_flags & ntcp::FAST_PATH_PEER_SCALE_MASK) >> ntcp::FAST_PATH_PEER_SCALE_SHIFT;
+    let unit = 1 << shift;
+    let wire = if full_segment { mss.div_ceil(unit) } else { 1 };
+    let room = wire * unit;
+    assert!(if full_segment {
+        (mss..2 * mss).contains(&room)
+    } else {
+        2 * room <= mss
+    });
+    let step = us_to_ticks(&h.server, 100);
+    let ordinary = case == RepeatedHead;
+    let cfg = &h.server.config().tcp.connection;
+    let rto = u64::from(hot.srtt_ticks)
+        + us_to_ticks(&h.server, cfg.rto_min_us).max(4 * u64::from(hot.rttvar_ticks));
+    if parked_send {
+        if ordinary {
+            h.to_server.borrow_mut().push_back(window(&ack, 1));
+            h.server.drive_step(base + step, BUDGET);
+        }
+        // Both PTO and RTO promotions use the latch. With TLP disabled the RTO
+        // drive below sets it itself. Only ACK progress can clear it while parked.
+        if latched && tlp {
+            h.server
+                .fast_path
+                .as_deref_mut()
+                .unwrap()
+                .mark_handoff_pending(slot, true, false);
+        }
+        base += rto;
+        h.server.drive_step(base, BUDGET);
+        check(&h, 1, mss);
+        assert_eq!(counts(&h), (0, u64::from(ordinary), 1));
+        if advance {
+            originals.pop_front().unwrap();
+            h.client.drive_step(base + step / 4, BUDGET);
+            ack = h.to_server.borrow_mut().pop_front().unwrap();
+        } else {
+            h.to_client.borrow_mut().clear();
+        }
+        h.to_server.borrow_mut().push_back(window(&ack, 0));
+        h.server.drive_step(base + step / 2, BUDGET);
+        if advance {
+            base += step / 2;
+        }
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+        assert_eq!(
+            h.server
+                .endpoint
+                .fast_path_slot_hot(slot)
+                .unwrap()
+                .peer_wnd_wire,
+            0
+        );
+    }
+    if case == OpenHandoff {
+        h.to_server
+            .borrow_mut()
+            .push_back(window(&ack, wire as u16));
+        h.server.drive_step(base + step / 2, BUDGET);
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+        assert_eq!(
+            h.server
+                .endpoint
+                .fast_path_slot_hot(slot)
+                .unwrap()
+                .peer_wnd_wire,
+            wire as u16
+        );
+    }
+    let pending = |h: &FastPathHarness| {
+        h.server
+            .fast_path
+            .as_ref()
+            .unwrap()
+            .handoff
+            .is_pto_latched(slot)
+    };
+    assert_eq!(pending(&h), latched);
+    h.server.endpoint.set_embedding_charge(0);
+    h.server.drive_step(base + step, BUDGET);
+    assert!(!pending(&h));
+    assert!(!hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot));
+    let info = h.server.transport_info(s).unwrap();
+    let head = 1 + usize::from(advance);
+    assert_eq!(acknowledged(&h, s), acked + (head * mss) as u64);
+    assert!(info.window_scaling_negotiated && info.send_window_scale > 0);
+    assert_eq!(u32::from(info.send_window_scale), shift);
+    let interval_rto = if ordinary { 2 * rto } else { rto };
+    assert_eq!(us_to_ticks(&h.server, info.rto_us), interval_rto);
+    let rto = base + interval_rto;
+    let interval = 2 * info.rtt_us.unwrap() + h.server.config().tcp.connection.tlp_timer_margin_us;
+    let due = if tail {
+        base + us_to_ticks(&h.server, interval)
+    } else {
+        rto
+    };
+    let open = base + 2 * step;
+    assert!(open < due && (!tail || due + step < rto));
+    if case != OpenHandoff {
+        assert_eq!(h.server.next_deadline(), Some(rto));
+        h.to_server
+            .borrow_mut()
+            .push_back(window(&ack, wire as u16));
+        h.server.drive_step(open, BUDGET);
+    }
+    assert!(!fast_ok(&h, s));
+    assert_eq!(h.server.next_deadline(), Some(due));
+    h.server.drive_step(due - 1, BUDGET);
+    assert!(h.to_client.borrow().is_empty());
+    h.server.drive_step(due, BUDGET);
+    check(
+        &h,
+        if tail { 3 } else { head },
+        if ordinary { room } else { mss },
+    );
+    let after = counts(&h);
+    assert_eq!(
+        after,
+        (
+            u64::from(tail),
+            u64::from(ordinary) + u64::from(!tail),
+            1 + u64::from(parked_send)
+        )
+    );
+    let retry = h.to_client.borrow_mut().pop_front().unwrap();
+    if full_segment {
+        // A late probe on the full reopen would move the retransmission timeout again.
+        let deadline = Some(due + if tail { interval_rto } else { 2 * interval_rto });
+        assert_eq!(h.server.next_deadline(), deadline);
+        h.to_server.borrow_mut().push_back(ack);
+        h.server.drive_step(due + step, BUDGET);
+        assert!(h.to_client.borrow().is_empty());
+        assert_eq!(counts(&h), after);
+        assert_eq!(h.server.next_deadline(), deadline);
+    }
+    // The repeated head covers only the window prefix. Its original carries the rest.
+    if ordinary {
+        originals.push_front(retry);
+    } else {
+        originals.remove(if tail { originals.len() - 1 } else { 0 }).unwrap();
+        originals.push_back(retry);
+    }
+    h.to_client.borrow_mut().append(&mut originals);
+    finish_parked_retry(&mut h, due + step, acked, &data);
+}
+
+fn finish_parked_retry(h: &mut FastPathHarness, now: u64, acked: u64, data: &[u8]) {
+    h.now = now;
+    finish(h, &[(h.c, h.s)], data, Vec::new());
+    assert_eq!(acknowledged(h, h.s), acked + data.len() as u64);
+    let info = h.server.transport_info(h.s).unwrap();
+    assert_eq!((info.unacked, info.send_used), (0, 0));
+}
+
+/// A parked send into a closed window restarts the head timeout. It cannot start a tail probe.
+#[test]
+fn parked_window_probe_does_not_renew_a_tail_probe() {
+    check_parked_window(true, false, false);
+}
+
+#[test]
+fn parked_window_probe_does_not_renew_a_tail_probe_after_another_close() {
+    check_parked_window(true, false, true);
+}
+
+#[test]
+fn parked_window_keeps_the_probe_from_an_advancing_ack() {
+    check_parked_window(false, false, false);
+}
+
+#[test]
+fn parked_window_ack_after_persist_restarts_only_the_head_rto() {
+    check_parked_window(true, true, false);
+    check_parked_window(true, true, true);
+}
+
+fn closed_window_ack(h: &FastPathHarness, ack: &[u8]) -> Vec<u8> {
+    let client = h.client.connection_info(h.c).unwrap();
+    let ip = ntcp::IpMetadata { source: client.local.ip(), destination: client.peer.ip() };
+    let mut frame = ack.to_vec();
+    let end = 14 + usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+    let tcp = &mut frame[34..end];
+    tcp[14..18].fill(0); // Zero window and checksum.
+    let sum = ntcp::wire::checksum(ip, tcp).unwrap();
+    tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+    frame
+}
+
+fn check_parked_window(persist: bool, advance: bool, reclose: bool) {
+    use crate::test_support::parse_eth_ipv4_tcp;
+
+    let (mut h, _) = pairs(1, 7_652, |_| {}, |_| {});
+    let (s, slot) = (h.s, h.server_core_slot());
+    let mss = usize::from(h.server.endpoint.fast_path_slot_hot(slot).unwrap().mss);
+    let acked = acknowledged(&h, s);
+    let data = make_pattern(4 * mss, 7, 3);
+    send(&mut h, s, &data);
+    let mut lost = h.to_client.borrow_mut().split_off(1);
+    assert!(fast_ok(&h, s) && lost.len() == 3);
+    let check_frame = |h: &FastPathHarness, i: usize| {
+        let frames = h.to_client.borrow();
+        assert_eq!(frames.len(), 1);
+        let (seq, _, bytes) = parse_eth_ipv4_tcp(&frames[0]).unwrap();
+        let (want, _, payload) = parse_eth_ipv4_tcp(&lost[i]).unwrap();
+        assert_eq!((seq, bytes), (want, payload));
+    };
+    let counts = |h: &FastPathHarness| {
+        let loss = h.server.endpoint.loss_counters();
+        (loss.loss_probes, loss.timeouts, loss.retransmitted_segments)
+    };
+    let now = h.tick(100);
+    h.client.drive_step(now, BUDGET);
+    let mut ack = h.to_server.borrow_mut().pop_front().unwrap();
+    h.to_server.borrow_mut().push_back(closed_window_ack(&h, &ack));
+    leave_room(&mut h, 2_048);
+    let closed = h.tick(100);
+    h.server.drive_step(closed, BUDGET);
+    let hot = h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+    assert!(hand_over_waits(&h, s) && h.server.endpoint.fast_path_slot_sync_pending(slot));
+    assert_eq!((hot.peer_wnd_wire, hot.flight_bytes() as usize), (0, 3 * mss));
+    assert_eq!(acknowledged(&h, s), acked + mss as u64);
+    assert!(h.to_client.borrow().is_empty());
+
+    // The live RTT estimate is still with the adapter. Check it against the stack after hand-over.
+    let cfg = &h.server.config().tcp.connection;
+    let rto = u64::from(hot.srtt_ticks) + us_to_ticks(&h.server, cfg.rto_min_us).max(4 * u64::from(hot.rttvar_ticks));
+    let step = us_to_ticks(&h.server, 100);
+    let mut progress = closed;
+    let mut head = closed;
+    if persist {
+        head += rto;
+        h.server.drive_step(head, BUDGET);
+        assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+        check_frame(&h, 0);
+        assert_eq!(counts(&h), (0, 0, 1));
+        if advance {
+            h.client.drive_step(head + step / 4, BUDGET);
+            ack = h.to_server.borrow_mut().pop_front().unwrap();
+            progress = head + step / 2;
+        } else {
+            h.to_client.borrow_mut().clear();
+        }
+        // The answer forces another refused hand-over, even if it acknowledges nothing new.
+        let before = tries(&h);
+        h.to_server.borrow_mut().push_back(closed_window_ack(&h, &ack));
+        h.server.drive_step(head + step / 2, BUDGET);
+        assert!(tries(&h) > before && h.server.endpoint.fast_path_slot_sync_pending(slot));
+        head = head.max(progress);
+    }
+    let mut handoff = head + step;
+    if reclose {
+        // Reopening and closing again cannot postpone the head beyond its send or ACK.
+        let open = handoff;
+        h.to_server.borrow_mut().push_back(ack.clone());
+        h.server.drive_step(open, BUDGET);
+        assert_ne!(h.server.endpoint.fast_path_slot_hot(slot).unwrap().peer_wnd_wire, 0);
+        h.to_server.borrow_mut().push_back(closed_window_ack(&h, &ack));
+        h.server.drive_step(open + step / 2, BUDGET);
+        handoff = open + step;
+    }
+    let n = if advance { 2 } else { 3 };
+    assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+    assert_eq!(h.server.endpoint.fast_path_slot_hot(slot).unwrap().peer_wnd_wire, 0);
+    h.server.endpoint.set_embedding_charge(0);
+    h.server.drive_step(handoff, BUDGET);
+    assert!(!hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot));
+    let info = h.server.transport_info(s).unwrap();
+    assert_eq!((info.unacked, us_to_ticks(&h.server, info.rto_us)), (n, rto));
+    let rto = head + rto;
+    assert_eq!(h.server.next_deadline(), Some(rto));
+    let interval = 2 * info.rtt_us.unwrap() + h.server.config().tcp.connection.tlp_timer_margin_us;
+    let live = !persist;
+    let pto = head + us_to_ticks(&h.server, interval);
+    let open = handoff + step;
+    assert!(open < pto && pto < rto);
+    let room = usize::from(u16::from_be_bytes([ack[48], ack[49]])) << info.send_window_scale;
+    assert!(room >= n as usize * mss);
+    h.to_server.borrow_mut().push_back(ack);
+    h.server.drive_step(open, BUDGET);
+    assert_eq!(acknowledged(&h, s), acked + (4 - u64::from(n)) * mss as u64);
+    let due = if live { pto } else { rto };
+    assert_eq!(h.server.next_deadline(), Some(due));
+    if !live { h.server.drive_step(pto, BUDGET); }
+    h.server.drive_step(due - 1, BUDGET);
+    assert!(h.to_client.borrow().is_empty());
+    assert_eq!(counts(&h), (0, 0, u64::from(persist)));
+    h.server.drive_step(due, BUDGET);
+    let index = if live { 2 } else { usize::from(advance) };
+    check_frame(&h, index);
+    assert_eq!(counts(&h), (u64::from(live), u64::from(!live), 1 + u64::from(persist)));
+    lost.remove(index).unwrap();
+    if advance { lost.pop_front().unwrap(); }
+    lost.push_back(h.to_client.borrow_mut().pop_front().unwrap());
+    h.to_client.borrow_mut().append(&mut lost);
+    finish_parked_retry(&mut h, due, acked, &data);
+}
+
+#[test]
+fn parked_persist_ns_reopen_after_handoff_keeps_the_probe_rto() {
+    check_parked_persist_reopen(PersistReopen::AfterHandoff);
+}
+
+#[test]
+fn parked_persist_ns_reopen_before_handoff_keeps_the_probe_rto() {
+    check_parked_persist_reopen(PersistReopen::WhileParked);
+}
+
+#[test]
+fn parked_persist_ack_arms_only_the_exact_ack_rto() {
+    check_parked_persist_reopen(PersistReopen::AfterProgress);
+    check_parked_persist_reopen(PersistReopen::LateService);
+}
+
+#[test]
+fn parked_blocked_persist_handoff_restarts_rto_on_pure_reopen() {
+    check_parked_persist_reopen(PersistReopen::BlockedAtCap);
+}
+
+#[test]
+fn parked_blocked_persist_ns_handoff_cancels_the_tied_tail_probe() {
+    check_parked_persist_reopen(PersistReopen::InspectedBeforeCap);
+    check_parked_persist_reopen(PersistReopen::BlockedBeforeCap);
+}
+
+#[derive(PartialEq, Eq)]
+enum PersistReopen {
+    AfterHandoff, WhileParked, AfterProgress, LateService,
+    BlockedAtCap, InspectedBeforeCap, BlockedBeforeCap,
+}
+
+fn check_parked_persist_reopen(case: PersistReopen) {
+    use crate::test_support::parse_eth_ipv4_tcp;
+    use PersistReopen::*;
+
+    let ns = |cfg: &mut NetworkConfig| cfg.tcp.connection.timebase.units_per_second = 1_000_000_000;
+    let (mut h, _) = pairs(1, 7_654, ns, |cfg| {
+        ns(cfg);
+        cfg.tcp.connection.rto_min_us = 200_000;
+    });
+    let (s, slot) = (h.s, h.server_core_slot());
+    let counts = |h: &FastPathHarness| {
+        let loss = h.server.endpoint.loss_counters();
+        (loss.loss_probes, loss.timeouts, loss.retransmitted_segments)
+    };
+
+    // Save a real ACK at SND.UNA. Closing the window must not advance the head timer.
+    send(&mut h, s, b"a");
+    let now = h.tick(100);
+    h.client.drive_step(now, BUDGET);
+    let mut ack = h.to_server.borrow().front().unwrap().clone();
+    h.server.drive_step(now, BUDGET);
+    assert_eq!(h.read_client_str(), b"a");
+    let initial = h.server.send_progress(s).unwrap();
+    let mss = usize::from(h.server.endpoint.fast_path_slot_hot(slot).unwrap().mss);
+    let advance = matches!(case, AfterProgress | LateService);
+    let n = if advance { 2 } else { 1 };
+    let data = make_pattern(n * mss, 7, 3);
+    let whole = h.tick(100);
+    if !advance { h.now += 999; }
+    let sent = h.now;
+    send(&mut h, s, &data);
+    let fp = h.server.fast_path.as_ref().unwrap();
+    let first = fp.conn_tx_fifo[slot as usize].head;
+    assert_eq!(fp.retx_ring.as_ref().unwrap().flight_slice(first).tx_instant, sent);
+    assert!(fast_ok(&h, s));
+    assert_eq!(h.to_client.borrow().len(), n);
+    h.to_client.borrow_mut().clear();
+    leave_room(&mut h, 1_024);
+    h.to_server.borrow_mut().push_back(closed_window_ack(&h, &ack));
+    h.server.drive_step(sent + 100_000, BUDGET);
+    let hot = h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+    assert!(hand_over_waits(&h, s) && h.server.endpoint.fast_path_slot_sync_pending(slot));
+    assert_eq!((hot.peer_wnd_wire, hot.flight_bytes() as usize), (0, data.len()));
+    assert_eq!(acknowledged(&h, s), initial.acknowledged);
+    let cfg = &h.server.config().tcp.connection;
+    let rto = u64::from(hot.srtt_ticks) + us_to_ticks(&h.server, cfg.rto_min_us).max(4 * u64::from(hot.rttvar_ticks));
+    assert!(cfg.tlp && us_to_ticks(&h.server, cfg.peer_max_ack_delay_us) > rto);
+
+    // With one flight the parked timer sees whole microseconds. Its persist probe can
+    // therefore precede the exact single-packet PTO cap in the retransmission ring.
+    assert_eq!(u64::from(hot.last_tx_us) * 1_000, whole);
+    let probe = whole + rto;
+    h.server.endpoint.advance_clock(probe - 1).unwrap();
+    assert_eq!(h.server.endpoint.fast_path_parked_timer(slot, false), ntcp::FastPathParkedTimer::Waits);
+    if matches!(case, BlockedAtCap | InspectedBeforeCap | BlockedBeforeCap) {
+        let cap = sent + rto;
+        assert_eq!(cap - probe, 999);
+        let selected = case != InspectedBeforeCap;
+        if selected {
+            // Only Due reaches the device. Refuse that attempt without recording a parked send.
+            let before = h.server.stack_counters().backend_backpressure;
+            h.server_stats.tx_block_remaining.set(1);
+            h.server.drive_step(if case == BlockedAtCap { cap } else { probe }, BUDGET);
+            assert_eq!(h.server_stats.tx_block_remaining.get(), 0);
+            assert_eq!(h.server.stack_counters().backend_backpressure, before + 1);
+            assert!(hand_over_waits(&h, s) && h.server.endpoint.fast_path_slot_sync_pending(slot));
+            assert_eq!(h.server.endpoint.fast_path_slot_hot(slot).unwrap().peer_wnd_wire, 0);
+            assert!(h.to_client.borrow().is_empty());
+            assert_eq!(counts(&h), (0, 0, 0));
+        }
+        h.server.endpoint.set_embedding_charge(0);
+        let open = if case == BlockedAtCap {
+            // Receive hands the closed slot over immediately before processing this same ACK.
+            h.to_server.borrow_mut().push_back(ack);
+            cap + 100_000
+        } else {
+            // Fit both steps inside the gap, with no cold timer or output service between them.
+            assert!(h.server.sync_conn_fast_state_to_cold_at(slot, probe + 500).unwrap());
+            assert!(!hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot));
+            let end = 14 + usize::from(u16::from_be_bytes([ack[16], ack[17]]));
+            let tcp = ntcp_ip::PlainTcp::parse_header_only(&ack[14..end]).unwrap();
+            let open = probe + 600;
+            assert_eq!(h.server.endpoint.input(open, tcp.ip(), tcp.payload()), Ok(ntcp::InputDisposition::Processed));
+            open
+        };
+        h.server.drive_step(open, BUDGET);
+        assert!(!hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot));
+        assert_eq!(acknowledged(&h, s), initial.acknowledged);
+        assert_eq!(h.server.transport_info(s).unwrap().unacked, 1);
+        // Mere inspection preserves the live tie. Selection cancels it and restarts the head.
+        let due = if selected { open + rto } else { cap };
+        let deadline = h.server.next_deadline();
+        if selected { h.server.drive_step(open.max(cap), BUDGET); }
+        assert_eq!((deadline, counts(&h), h.to_client.borrow().len()), (Some(due), (0, 0, 0), 0));
+        h.server.drive_step(due - 1, BUDGET);
+        assert!(h.to_client.borrow().is_empty());
+        h.server.drive_step(due, BUDGET);
+        assert_eq!(counts(&h), (u64::from(!selected), u64::from(selected), 1));
+        assert_eq!(h.to_client.borrow().len(), 1);
+        return finish_parked_retry(&mut h, due, initial.acknowledged, &data);
+    }
+    h.server.drive_step(probe, BUDGET);
+    assert_eq!(counts(&h), (0, 0, 1));
+    assert_eq!(h.to_client.borrow().len(), 1);
+    {
+        let frames = h.to_client.borrow();
+        let (seq, _, bytes) = parse_eth_ipv4_tcp(&frames[0]).unwrap();
+        assert_eq!((seq, bytes), (initial.next_write_sequence, &data[..mss]));
+    }
+    let (open, due) = if advance {
+        // A sub-microsecond ACK anchors the head exactly, even across a late pure reopen.
+        let at_ack = probe / 1_000 * 1_000 + if case == LateService { 50_000 } else { 50_999 };
+        h.client.drive_step(probe + 25_000, BUDGET);
+        ack = h.to_server.borrow_mut().pop_front().unwrap();
+        h.to_server.borrow_mut().push_back(closed_window_ack(&h, &ack));
+        h.server.drive_step(at_ack, BUDGET);
+        let hot = h.server.endpoint.fast_path_slot_hot(slot).unwrap();
+        assert_eq!((hot.peer_wnd_wire, hot.flight_bytes() as usize), (0, mss));
+        assert_eq!(acknowledged(&h, s), initial.acknowledged + mss as u64);
+        (at_ack + 100_000_000, at_ack + rto)
+    } else {
+        h.to_client.borrow_mut().clear();
+        let open = probe + 500;
+        if case == AfterHandoff {
+            h.server.endpoint.set_embedding_charge(0);
+            h.server.drive_step(open - 100, BUDGET);
+            assert!(!hand_over_waits(&h, s));
+            assert_eq!(h.server.next_deadline(), Some(probe + rto));
+        }
+        (open, probe + rto)
+    };
+    h.to_server.borrow_mut().push_back(ack);
+    h.server.drive_step(open, BUDGET);
+    if case != AfterHandoff {
+        assert!(hand_over_waits(&h, s) && h.server.endpoint.fast_path_slot_sync_pending(slot));
+        assert_ne!(h.server.endpoint.fast_path_slot_hot(slot).unwrap().peer_wnd_wire, 0);
+        h.server.endpoint.set_embedding_charge(0);
+        h.server.drive_step(open + 100, BUDGET);
+    }
+    assert!(!hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot));
+    assert_eq!(h.server.transport_info(s).unwrap().unacked, 1);
+    assert!(h.to_client.borrow().is_empty());
+    let offset = (n - 1) * mss;
+    assert_eq!(acknowledged(&h, s), initial.acknowledged + offset as u64);
+    if !advance {
+        let deadline = h.server.next_deadline();
+        let cap = sent + rto;
+        assert_eq!(cap - probe, 999);
+        h.server.drive_step(cap, BUDGET);
+        assert_eq!((deadline, counts(&h), h.to_client.borrow().len()), (Some(due), (0, 0, 1), 0));
+    }
+    assert_eq!(h.server.next_deadline(), Some(due));
+    h.server.drive_step(due - 1, BUDGET);
+    assert!(h.to_client.borrow().is_empty());
+    let service = if case == LateService { open + rto } else { due };
+    h.server.drive_step(service, BUDGET);
+    assert_eq!(counts(&h), (0, 1, 2));
+    let frames = h.to_client.borrow();
+    assert_eq!(frames.len(), 1);
+    let (seq, _, bytes) = parse_eth_ipv4_tcp(&frames[0]).unwrap();
+    assert_eq!((seq, bytes), (initial.next_write_sequence.wrapping_add(offset as u32), &data[offset..]));
+    drop(frames);
+    finish_parked_retry(&mut h, service, initial.acknowledged, &data);
 }

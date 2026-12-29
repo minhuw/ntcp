@@ -8,8 +8,11 @@ fn sampled(margin_us: u64, peer_delay: u64, units: u64, iss: u32) -> (Connection
     a.input(t.ticks_from_us(100), &wire::parse(ip(b.tuple()), &sa).unwrap()).unwrap(); deliver(&mut a, &mut b, t.ticks_from_us(100));
     assert_eq!(a.rtt.srtt(), Some(t.ticks_from_us(100))); (a, b)
 }
+fn flight_payload() -> [u8; 4_000] {
+    core::array::from_fn(|i| (i % 251) as u8)
+}
 fn flight(a: &mut Connection, b: &mut Connection, drop_tail: bool) {
-    let t = a.config.timebase; a.write(&[42; 4000]).unwrap();
+    let t = a.config.timebase; a.write(&flight_payload()).unwrap();
     for i in 0..4 { let d = packet(a, t.ticks_from_us(200)); if !drop_tail || i != 3 { b.input(t.ticks_from_us(300), &wire::parse(ip(a.tuple()), &d).unwrap()).unwrap(); } }
     assert_eq!(a.flight(), 4000);
 }
@@ -98,5 +101,160 @@ fn pto_margin_preserves_single_short_unsampled_and_oversized_budgets() {
             packet(&mut a, t.ticks_from_us(201));
             assert_eq!(a.tlp_deadline, Some(t.ticks_from_us(401)));
         }
+    }
+}
+
+#[test]
+fn closing_and_reopening_without_ack_progress_keeps_the_original_probe_deadline() {
+    let (mut a, mut b) = sampled(2_000, 0, 1_000_000, 0);
+    flight(&mut a, &mut b, true);
+    let (pto, rto) = (a.tlp_deadline.unwrap(), a.rto_deadline.unwrap());
+    assert!(pto < rto);
+
+    ack_una(&mut a, 300, 0);
+    assert_eq!((a.snd_wnd, a.tlp_deadline), (0, Some(pto)));
+    assert_eq!(a.next_deadline(), Some(rto));
+    no_tx(&mut a, 300);
+    ack_una(&mut a, 400, 8_000);
+    assert_eq!((a.tlp_deadline, a.next_deadline()), (Some(pto), Some(pto)));
+    no_tx(&mut a, 400);
+
+    ack_una(&mut a, pto - 1, 0);
+    a.timeout(pto).unwrap();
+    no_tx(&mut a, pto);
+    assert_eq!(a.next_deadline(), Some(rto));
+}
+
+// Only the ACK of the first two segments gets back. It closes the window at 300 us.
+// The third arrived too, but the fourth was lost. Both RTT samples are 100 us.
+fn closed_by_advancing_ack() -> (Connection, Connection, Instant, Instant) {
+    let margin = 2_000;
+    let (mut a, mut b) = sampled(margin, 0, 1_000_000, 0);
+    flight(&mut a, &mut b, true);
+    ack_b_off(&mut a, 300, 2_000, 0);
+    let (pto, rto) = (300 + 2 * 100 + margin, 300 + a.rto());
+    assert_eq!((a.snd_wnd, a.tlp_deadline), (0, Some(pto)));
+    assert_eq!(a.next_deadline(), Some(rto));
+    no_tx(&mut a, 300);
+    (a, b, pto, rto)
+}
+
+#[test]
+fn reopening_keeps_the_probe_deadline_set_by_the_advancing_ack() {
+    let (mut a, mut b, pto, _) = closed_by_advancing_ack();
+    for (at, window) in [(400, 4_000), (600, 8_000), (pto - 1, 12_000)] {
+        ack_una(&mut a, at, window);
+        assert_eq!(a.next_deadline(), Some(pto));
+        no_tx(&mut a, at);
+    }
+    a.timeout(pto - 1).unwrap();
+    assert!(!a.tlp_pending && !a.retx_pending);
+    no_tx(&mut a, pto - 1);
+    a.timeout(pto).unwrap();
+    let probe = tx(&mut a, pto);
+    assert_eq!((probe.seq(), probe.len()), (3_001, 1_000));
+    assert_eq!(probe.p.as_slice(), &flight_payload()[3_000..]);
+    no_tx(&mut a, pto);
+    in_pkt(&mut b, pto, &probe);
+    read_eq(&mut b, &flight_payload());
+    assert_eq!(b.read(&mut [0; 1]), Err(Error::WouldBlock));
+    a.timeout(pto + 1).unwrap();
+    ack_una(&mut a, pto + 1, 16_000);
+    no_tx(&mut a, pto + 1);
+    assert_eq!(a.next_deadline(), Some(pto + a.rto()));
+    assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (1, 0));
+
+    assert_eq!(del_p(&mut b, &mut a, pto + 2).ack(), 4_001);
+    assert_eq!((a.acknowledged(), a.transport_info().unacked, a.next_deadline()), (4_000, 0, None));
+    no_tx(&mut a, pto + 2);
+}
+
+#[test]
+fn closing_an_open_window_at_or_after_pto_discards_the_probe() {
+    for late in [0, 1] {
+        let (mut a, _, pto, rto) = closed_by_advancing_ack();
+        ack_una(&mut a, 400, 4_000);
+        assert!(a.snd_wnd != 0 && a.persist_interval == 0);
+        assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto)));
+        // The closing ACK arrives before the sender services the due PTO.
+        let close = pto + late;
+        ack_una(&mut a, close, 0);
+        assert_eq!((a.snd_wnd, a.tlp_deadline, a.tlp_pending), (0, None, false));
+        assert_eq!(a.next_deadline(), Some(rto));
+        no_tx(&mut a, close);
+        reopen_and_expect_head(a, close + 1, rto);
+    }
+}
+
+#[test]
+fn reopening_at_probe_expiry_keeps_the_head_timeout() {
+    let (a, _, pto, rto) = closed_by_advancing_ack();
+    // The window update reaches the sender before any timer pass at the PTO.
+    reopen_and_expect_head(a, pto, rto);
+}
+
+#[test]
+fn reopening_after_probe_expiry_keeps_the_head_timeout() {
+    let (mut a, _, pto, rto) = closed_by_advancing_ack();
+    a.timeout(pto).unwrap();
+    no_tx(&mut a, pto);
+    reopen_and_expect_head(a, pto + 1, rto);
+}
+
+#[test]
+fn closing_before_submission_cancels_a_pending_tail_probe() {
+    let (mut a, _, pto, _) = closed_by_advancing_ack();
+    ack_una(&mut a, 400, 4_000);
+    assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto)));
+    let rto = pto + a.rto();
+    a.timeout(pto).unwrap();
+    assert!(a.tlp_pending && a.tlp_end.is_none());
+    assert_eq!(a.loss_timer, Some((LossTimer::Rto, rto)));
+    ack_una(&mut a, pto + 1, 0);
+    assert_eq!((a.snd_wnd, a.tlp_pending, a.tlp_deadline), (0, false, None));
+    assert_eq!(a.loss_timer, Some((LossTimer::Rto, rto)));
+    no_tx(&mut a, pto + 1);
+    reopen_and_expect_head(a, pto + 2, rto);
+}
+
+fn reopen_and_expect_head(mut a: Connection, open: Instant, rto: Instant) {
+    ack_una(&mut a, open, 4_000);
+    assert!(a.snd_wnd != 0 && !a.tlp_pending && a.tlp_deadline.is_none());
+    assert_eq!(a.loss_timer, Some((LossTimer::Rto, rto)));
+    assert_eq!(a.next_deadline(), Some(rto));
+    no_tx(&mut a, open);
+    a.timeout(rto - 1).unwrap();
+    no_tx(&mut a, rto - 1);
+    assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (0, 0));
+    a.timeout(rto).unwrap();
+    let head = tx(&mut a, rto);
+    assert_eq!((head.seq(), head.p.as_slice()), (2_001, &flight_payload()[2_000..3_000]));
+    assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (0, 1));
+}
+
+#[test]
+fn a_closed_window_probes_the_head_byte_or_lone_fin_at_rto() {
+    for (fin, payload) in [(false, &b"x"[..]), (true, &b""[..])] {
+        let (mut a, _) = sampled(2_000, 0, 1_000_000, 0);
+        if fin { a.shutdown().unwrap(); } else { a.write(b"xy").unwrap(); }
+        let sent = tx(&mut a, 200);
+        let (pto, rto, interval) = (400, 200 + a.rto(), a.rto());
+        assert_eq!((sent.seq(), sent.flags() & FIN != 0, sent.len()), (1, fin, if fin { 0 } else { 2 }));
+        assert_eq!(a.loss_timer, Some((LossTimer::Pto, pto)));
+        ack_una(&mut a, 300, 0);
+        assert_eq!((a.snd_wnd, a.tlp_deadline), (0, (!fin).then_some(pto)));
+        assert_eq!(a.next_deadline(), Some(rto));
+        a.timeout(rto - 1).unwrap();
+        no_tx(&mut a, rto - 1);
+        // With a flight, the RTO drives persist. Only data keeps a dormant PTO until then.
+        assert_eq!(a.loss_timer, Some((LossTimer::Rto, rto)));
+        assert_eq!(a.tlp_deadline, (!fin).then_some(pto));
+        a.timeout(rto).unwrap();
+        assert!(a.probe_pending && !a.tlp_pending && a.tlp_deadline.is_none() && a.loss_timer.is_none());
+        let probe = tx(&mut a, rto);
+        assert_eq!((probe.seq(), probe.flags() & FIN != 0, probe.p.as_slice()), (1, fin, payload));
+        assert_eq!((a.loss_events.loss_probes, a.loss_events.timeouts), (0, 0));
+        assert_eq!(a.loss_timer, Some((LossTimer::Rto, rto + 2 * interval)));
+        no_tx(&mut a, rto);
     }
 }
