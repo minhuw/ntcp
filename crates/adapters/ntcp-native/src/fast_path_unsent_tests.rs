@@ -5230,21 +5230,23 @@ fn check_parked_persist_reopen(case: PersistReopen) {
             assert_eq!(counts(&h), (0, 0, 0));
         }
         h.server.endpoint.set_embedding_charge(0);
-        let open = if case == BlockedAtCap {
-            // Receive hands the closed slot over immediately before processing this same ACK.
+        let (open, budget) = if case == BlockedAtCap {
+            // Skip cold timers so they can't reselect a persist lost at handoff before RX.
             h.to_server.borrow_mut().push_back(ack);
-            cap + 100_000
+            (cap + 100_000, WorkBudget { timers: 0, ..BUDGET })
         } else {
             // Fit both steps inside the gap, with no cold timer or output service between them.
+            let promotions = h.server.fast_path_stats().pto_promotions;
             assert!(h.server.sync_conn_fast_state_to_cold_at(slot, probe + 500).unwrap());
+            assert_eq!(h.server.fast_path_stats().pto_promotions, promotions + u64::from(selected));
             assert!(!hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot));
             let end = 14 + usize::from(u16::from_be_bytes([ack[16], ack[17]]));
             let tcp = ntcp_ip::PlainTcp::parse_header_only(&ack[14..end]).unwrap();
             let open = probe + 600;
             assert_eq!(h.server.endpoint.input(open, tcp.ip(), tcp.payload()), Ok(ntcp::InputDisposition::Processed));
-            open
+            (open, BUDGET)
         };
-        h.server.drive_step(open, BUDGET);
+        h.server.drive_step(open, budget);
         assert!(!hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot));
         assert_eq!(acknowledged(&h, s), initial.acknowledged);
         assert_eq!(h.server.transport_info(s).unwrap().unacked, 1);
