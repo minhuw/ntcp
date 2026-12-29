@@ -285,6 +285,9 @@ pub struct DrainReport {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkBudget {
     /// Max packets received (retained replays, shared-flow handoffs, and backend polls).
+    /// A Packet Too Big report already parsed and matched to a connection counts once,
+    /// on arrival. When its output reservation ends, the driver applies that feedback
+    /// before building fresh output, even when `receive` is zero.
     pub receive: usize,
     /// Max frames submitted to the backend (a GSO aggregate counts as one).
     pub transmit: usize,

@@ -495,6 +495,8 @@ struct OwnerChain {
     head: u32,
     tail: u32,
     in_order: bool,
+    // A backlog drop can leave this set until the next walk.
+    check_ptbs: bool,
 }
 
 /// Strictly O(1) per-owner FIFO retained receive queue with preallocated node
@@ -575,6 +577,7 @@ impl RetainedQueue {
         let Some(idx) = self.free.pop() else {
             return Some(item);
         };
+        let check_ptbs = matches!(item.icmp, Some((IcmpWork::CompletePtb, _)));
         self.nodes[idx as usize] = Some(RetainedNode { item, next: RETAINED_NONE });
         self.total += 1;
         match self.chains.entry(owner) {
@@ -582,13 +585,14 @@ impl RetainedQueue {
                 let chain = entry.get_mut();
                 self.nodes[chain.tail as usize].as_mut().unwrap().next = idx;
                 chain.tail = idx;
+                chain.check_ptbs |= check_ptbs;
                 if !chain.in_order {
                     chain.in_order = true;
                     self.order.push_back(owner);
                 }
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(OwnerChain { head: idx, tail: idx, in_order: true });
+                entry.insert(OwnerChain { head: idx, tail: idx, in_order: true, check_ptbs });
                 self.order.push_back(owner);
             }
         }
@@ -597,6 +601,7 @@ impl RetainedQueue {
 
     fn push_front(&mut self, owner: ntcp::ConnectionId, item: RetainedInput) {
         let idx = self.free.pop().expect("popped retained node returns free slot");
+        let check_ptbs = matches!(item.icmp, Some((IcmpWork::CompletePtb, _)));
         self.total += 1;
         match self.chains.entry(owner) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -604,6 +609,7 @@ impl RetainedQueue {
                 let old_head = chain.head;
                 self.nodes[idx as usize] = Some(RetainedNode { item, next: old_head });
                 chain.head = idx;
+                chain.check_ptbs |= check_ptbs;
                 if !chain.in_order {
                     chain.in_order = true;
                     self.order.push_back(owner);
@@ -611,7 +617,7 @@ impl RetainedQueue {
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 self.nodes[idx as usize] = Some(RetainedNode { item, next: RETAINED_NONE });
-                entry.insert(OwnerChain { head: idx, tail: idx, in_order: true });
+                entry.insert(OwnerChain { head: idx, tail: idx, in_order: true, check_ptbs });
                 self.order.push_back(owner);
             }
         }
@@ -674,6 +680,44 @@ impl RetainedQueue {
         Some(item)
     }
 
+    // Walk one owner's chain once in arrival order. `previous` is the last
+    // skipped node, so receive work keeps both its FIFO and its owner's turn.
+    fn take_ptb(
+        &mut self,
+        owner: ntcp::ConnectionId,
+        previous: &mut u32,
+    ) -> Option<(DeferredIcmp, RetainedInput)> {
+        let chain = self.chains.get_mut(&owner)?;
+        if !chain.check_ptbs {
+            return None;
+        }
+        let mut cur = if *previous == RETAINED_NONE {
+            chain.head
+        } else {
+            self.nodes[*previous as usize].as_ref().unwrap().next
+        };
+        while cur != RETAINED_NONE {
+            let node = self.nodes[cur as usize].as_ref().unwrap();
+            if let Some((IcmpWork::CompletePtb, ptb)) = node.item.icmp {
+                if *previous == RETAINED_NONE {
+                    return Some((ptb, self.remove_front(owner).unwrap()));
+                }
+                let node = self.nodes[cur as usize].take().unwrap();
+                self.nodes[*previous as usize].as_mut().unwrap().next = node.next;
+                if chain.tail == cur {
+                    chain.tail = *previous;
+                }
+                self.free.push(cur);
+                self.total -= 1;
+                return Some((ptb, node.item));
+            }
+            *previous = cur;
+            cur = node.next;
+        }
+        chain.check_ptbs = false;
+        None
+    }
+
     fn rekey_non_icmp(
         &mut self,
         old_owner: ntcp::ConnectionId,
@@ -713,7 +757,7 @@ impl RetainedQueue {
         if kept_head != RETAINED_NONE {
             self.chains.insert(
                 old_owner,
-                OwnerChain { head: kept_head, tail: kept_tail, in_order: old_chain.in_order },
+                OwnerChain { head: kept_head, tail: kept_tail, ..old_chain },
             );
         }
         if moved_head != RETAINED_NONE {
@@ -728,7 +772,7 @@ impl RetainedQueue {
                     }
                 }
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(OwnerChain { head: moved_head, tail: moved_tail, in_order: true });
+                    entry.insert(OwnerChain { head: moved_head, tail: moved_tail, in_order: true, check_ptbs: false });
                     self.order.push_back(replacement);
                 }
             }
@@ -827,6 +871,14 @@ impl LinkWatch {
     }
 }
 
+// Host has already validated and correlated both kinds. Only a PTB must
+// finish at the end of the reservation, before selecting more output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IcmpWork {
+    CompletePtb,
+    Replay,
+}
+
 pub(super) struct RetainedInput {
     // A receive buffer, holding the datagram's copy unless `frame` holds it.
     bytes: Vec<u8>,
@@ -839,7 +891,7 @@ pub(super) struct RetainedInput {
     frame: Option<(RxFrame, *const u8)>,
     owner: ntcp::ConnectionId,
     envelope: Option<ProcessedEnvelope>,
-    icmp: Option<DeferredIcmp>,
+    icmp: Option<(IcmpWork, DeferredIcmp)>,
     metadata: ntcp::RxPacketMetadata,
     #[cfg(feature = "arrival-log")]
     stamp: Option<u32>,
@@ -1896,12 +1948,13 @@ impl<P: PacketIo> Network<P> {
             let Some(mut item) = self.retained.pop_front_for_owner(owner) else {
                 continue;
             };
-            if let Some(icmp) = item.icmp {
+            if let Some((work, icmp)) = item.icmp {
+                // Teardown can leave a stale PTB here. Host checks its original generation.
                 match self.host.replay_icmp(&mut self.endpoint, icmp, now) {
                     Ok(IcmpDispatch::Deferred(again)) => {
                         let new_owner = again.owner();
                         item.owner = new_owner;
-                        item.icmp = Some(again);
+                        item.icmp = Some((work, again));
                         self.retained.push_front(new_owner, item);
                         if new_owner != owner {
                             self.retained.push_back_owner(owner);
@@ -2673,13 +2726,15 @@ impl<P: PacketIo> Network<P> {
                 Some(advice) => {
                     let owner = slot.pending.take().unwrap().owner;
                     vacate(&mut self.tx_frames, index);
-                    self.reservation_released(owner);
                     let error = match advice {
                         Advice::NetworkError(error) => Some(error),
                         Advice::PacketTooBig { .. } => None,
                     };
                     self.endpoint.discard_unsubmitted(self.now, attempt, error, DropReason::NeighFailed)?;
-                    if owner.is_none() {
+                    self.reservation_released(owner);
+                    if let Some(owner) = owner {
+                        self.complete_ptbs(owner);
+                    } else {
                         let _ = self.host.collect(&self.endpoint);
                     }
                 }
@@ -4956,7 +5011,11 @@ impl<P: PacketIo> Network<P> {
                 self.host
                     .input_icmp_datagram(&mut self.endpoint, self.now, processed)?
             {
-                self.retain(icmp.owner(), None, Some(icmp), metadata, &mut None)?;
+                let work = match (packet.protocol, packet.payload) {
+                    (1, [3, 4, ..]) | (58, [2, ..]) => IcmpWork::CompletePtb,
+                    _ => IcmpWork::Replay,
+                };
+                self.retain(icmp.owner(), None, Some((work, icmp)), metadata, &mut None)?;
             }
             return Ok(());
         }
@@ -5012,11 +5071,12 @@ impl<P: PacketIo> Network<P> {
             self.config.tcp.dscp,
         )
     }
-    // `retain` for a caller that can't act on the error: the drop of the
-    // message, `datagram`, is recorded here.
+    // The fast path hands off only a pending ICMPv4 Packet Too Big. Record
+    // any backlog drop here since the caller can't act on the error.
     pub(crate) fn retain_deferred_icmp(&mut self, icmp: DeferredIcmp, datagram: &[u8]) {
         let metadata = ntcp::RxPacketMetadata::default();
-        if self.retain(icmp.owner(), None, Some(icmp), metadata, &mut None).is_err() {
+        let ptb = Some((IcmpWork::CompletePtb, icmp));
+        if self.retain(icmp.owner(), None, ptb, metadata, &mut None).is_err() {
             self.drop_ip(DropReason::SocketBacklog, datagram);
         }
     }
@@ -5030,7 +5090,7 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         owner: ntcp::ConnectionId,
         processed: Option<Processed<'_>>,
-        icmp: Option<DeferredIcmp>,
+        icmp: Option<(IcmpWork, DeferredIcmp)>,
         metadata: ntcp::RxPacketMetadata,
         held: &mut Option<RxFrame>,
     ) -> Result<()> {
@@ -5138,6 +5198,9 @@ impl<P: PacketIo> Network<P> {
         {
             return Ok(owner.is_some() || idle);
         }
+        // The last attempt of a split reservation may start in an empty
+        // slot, including on a later drive or a push for this connection.
+        let reserved = slot.pending.as_ref().and_then(|p| p.owner);
         loop {
             match self.send(slot, report)? {
                 Some(retry) => {
@@ -5145,7 +5208,12 @@ impl<P: PacketIo> Network<P> {
                         return Ok(owner.is_some() || idle);
                     }
                 }
-                None => return Ok(false),
+                None => {
+                    if !self.retained.is_empty() && slot.pending.is_none() && let Some(owner) = reserved {
+                        self.complete_ptbs(owner);
+                    }
+                    return Ok(false);
+                }
             }
         }
     }
@@ -5634,6 +5702,28 @@ impl<P: PacketIo> Network<P> {
         }
         Ok(None)
     }
+    // Vacating a TX slot can leave more of the same reservation to send.
+    // Finish only this owner's already charged feedback on the last attempt.
+    #[cold]
+    fn complete_ptbs(&mut self, owner: ntcp::ConnectionId) {
+        if self.endpoint.is_output_reserved(owner) {
+            return;
+        }
+        let mut previous = RETAINED_NONE;
+        while let Some((ptb, mut item)) = self.retained.take_ptb(owner, &mut previous) {
+            match self.host.replay_icmp(&mut self.endpoint, ptb, self.now) {
+                Ok(IcmpDispatch::Completed(_)) => {}
+                Ok(IcmpDispatch::Deferred(again)) => {
+                    item.owner = again.owner();
+                    item.icmp = Some((IcmpWork::CompletePtb, again));
+                    self.retained.push_front(item.owner, item);
+                    break;
+                }
+                Err(error) => self.input_failed(&Error::Host(error), &[]),
+            }
+            self.receive_free.push(item.bytes);
+        }
+    }
     fn reservation_released(&mut self, owner: Option<ntcp::ConnectionId>) {
         if let Some(slot) = owner.and_then(|core| self.connection_slot(core)) {
             self.touch(slot);
@@ -6006,6 +6096,439 @@ impl<P: PacketIo> Network<P> {
 mod tests {
     use super::*;
     use crate::test_support::FastPathHarness;
+
+    use crate::test_support::{
+        BUDGET, CLIENT_MAC, SERVER_MAC, Stepped, build_eth_icmpv4_ptb_frame, make_pattern,
+        parse_eth_ipv4_tcp, read_all_len,
+    };
+
+    fn ptb_mtu(h: &FastPathHarness) -> u32 {
+        h.server.endpoint.path_mtu_info(h.server_core()).unwrap().unwrap().current_mtu
+    }
+
+    fn ptb_drive(h: &mut FastPathHarness, rx: usize, tx: usize) -> DriveReport {
+        let (input, output) = (h.to_server.borrow().len(), h.to_client.borrow().len());
+        // Even a poll that finds the device empty would be a bug at zero budget.
+        h.server_stats.fail_after_receives.set(Some(rx));
+        let now = h.tick(100);
+        let r = h.server.drive(now, WorkBudget::new(rx, tx, 64, 64)).unwrap();
+        h.server_stats.fail_after_receives.set(None);
+        assert!(r.received <= rx && r.transmitted <= tx && r.discarded == 0, "{r:?}");
+        assert_eq!(r.received, input - h.to_server.borrow().len());
+        assert_eq!(r.transmitted, h.to_client.borrow().len() - output);
+        h.server.assert_charge_balanced();
+        r
+    }
+
+    struct PtbFlight {
+        quote: Vec<u8>,
+        data: Vec<u8>,
+        reserved: Option<Vec<u8>>,
+    }
+
+    impl PtbFlight {
+        fn start(h: &mut FastPathHarness) -> (Self, Vec<u8>) {
+            h.server.set_nodelay(h.s, true).unwrap();
+            assert!(!h.server_fast_ok() && h.to_client.borrow().is_empty() && h.to_server.borrow().is_empty());
+            let bytes = make_pattern(1400, 5, 1);
+            h.server.write_whole(h.s, &bytes, WriteOptions::default());
+            assert_eq!(ptb_drive(h, 64, 64).transmitted, 1);
+            let quote = h.to_client.borrow_mut().pop_front().unwrap();
+            let (_, _, payload) = parse_eth_ipv4_tcp(&quote).unwrap();
+            assert!(payload == bytes && ptb_mtu(h) == 1500);
+            let ptb = build_eth_icmpv4_ptb_frame(
+                SERVER_MAC, CLIENT_MAC, [10, 99, 0, 254], [10, 99, 0, 2], 1280, &quote,
+            );
+            // Three full segments leave no room for a search probe and its three followers.
+            let headers = quote.len() - 14 - payload.len();
+            let data = make_pattern(3 * (1500 - headers), 7, 3);
+            h.server.write_whole(h.s, &data, WriteOptions::default());
+            (Self { quote, data, reserved: None }, ptb)
+        }
+
+        fn block(&mut self, h: &mut FastPathHarness) {
+            h.server_stats.tx_blocked.set(true);
+            assert!(ptb_drive(h, 64, 1).tx_blocked);
+            assert_eq!(h.server.tx_pending, 1);
+            let slot = &h.server.tx[h.server.tx_frames[0]];
+            let p = slot.pending.as_ref().unwrap();
+            assert!(p.owner == Some(h.server_core()) && p.group.is_none() && !p.held && p.ip_len == 1500);
+            let (seq, _, payload) = parse_eth_ipv4_tcp(&self.quote).unwrap();
+            assert_eq!(parse_eth_ipv4_tcp(&slot.bytes).unwrap().0, seq.wrapping_add(payload.len() as u32));
+            let mut frame = slot.bytes[..self.quote.len() - payload.len()].to_vec();
+            frame.extend_from_slice(&self.data[..self.data.len() / 3]);
+            self.reserved = Some(frame);
+        }
+
+        // Repairs can cover bytes of the quote or the original reservation. Each fresh byte
+        // must appear exactly once. Check by sequence number, independent of wire order.
+        fn check_wire(&self, h: &FastPathHarness) -> Option<(u32, usize)> {
+            let (seq, _, quote) = parse_eth_ipv4_tcp(&self.quote).unwrap();
+            let stream = [quote, &self.data].concat();
+            let accepted = quote.len() + self.reserved.as_ref().map_or(0, |f| parse_eth_ipv4_tcp(f).unwrap().2.len());
+            let mut seen = vec![false; stream.len() - accepted];
+            let (mut old, mut oversized) = (0, None);
+            for frame in h.to_client.borrow().iter().filter(|f| f[36..38] == self.quote[36..38]) {
+                let (start, _, bytes) = parse_eth_ipv4_tcp(frame).unwrap();
+                let ip_len = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+                assert_eq!(frame.len(), (14 + ip_len).max(60));
+                if Some(frame) == self.reserved.as_ref() {
+                    old += 1;
+                } else if ip_len > 1280 {
+                    oversized.get_or_insert((start, ip_len));
+                }
+                if bytes.is_empty() { continue; }
+                let lo = start.wrapping_sub(seq) as usize;
+                let hi = lo + bytes.len();
+                assert!(stream.get(lo..hi) == Some(bytes), "wrong bytes at {lo}..{hi}");
+                if hi > accepted {
+                    let fresh = &mut seen[lo.saturating_sub(accepted)..hi - accepted];
+                    assert!(!fresh.contains(&true), "duplicate fresh data at {lo}..{hi}");
+                    fresh.fill(true);
+                }
+            }
+            assert_eq!(old, usize::from(self.reserved.is_some()));
+            assert!(seen.iter().all(|&sent| sent), "missing fresh data");
+            oversized
+        }
+    }
+
+    /// Only the frame already offered to the device may exceed the reported MTU. No further
+    /// receive turn is needed to send the rest, even when the release uses up the TX budget.
+    #[test]
+    fn ordinary_ptb_reservation_order() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Arrival { Unblocked, OnRelease, Retained, Split }
+        use Arrival::*;
+
+        fn check(arrival: Arrival, rx: usize, tx: usize, timestamps: bool, staged: bool, two: bool) -> Option<(u32, usize)> {
+            let case = (arrival, rx, tx, timestamps, staged, two);
+            let builder = FastPathHarness::builder().burst(false).port(9128);
+            let builder = if staged { builder.server_chunks(65_536, 64) } else { builder };
+            let mut h = builder.build_with(
+                |c| c.tcp.connection.timestamps = timestamps,
+                |c| {
+                    c.tcp.connection.timestamps = timestamps;
+                    c.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500));
+                },
+            );
+            let other = two.then(|| h.connect_extra());
+            let (s, a) = (h.s, h.server_core());
+            assert_eq!(h.server.transport_info(s).unwrap().timestamps_negotiated, timestamps);
+            let (mut flight, ptb) = PtbFlight::start(&mut h);
+            // Only the scalar TestIo path can return WouldBlock. Restore staging for the retry.
+            let pool = h.server.io.chunk_pool.take();
+            if arrival != Unblocked { flight.block(&mut h); }
+            h.to_server.borrow_mut().push_back(ptb);
+            if matches!(arrival, Retained | Split) {
+                assert_eq!(ptb_drive(&mut h, 1, 64).received, 1);
+                assert_eq!(ptb_mtu(&h), 1500);
+            }
+            assert_eq!(h.server.endpoint.is_output_reserved(a), flight.reserved.is_some());
+            assert!(h.to_client.borrow().is_empty());
+            h.server_stats.tx_blocked.set(false);
+            h.server.io.chunk_pool = pool;
+            let calls = h.server_stats.tx_packet_calls.get();
+            if arrival == Split {
+                // Stop exactly at the occupied slot, wherever the cursor was left.
+                let n = h.server.tx.len();
+                let limit = (h.server.tx_frames[0] + n - h.server.tx_cursor) % n + 1;
+                assert_eq!(ptb_drive(&mut h, 64, limit).transmitted, 1);
+                assert!(!h.server.endpoint.is_output_reserved(a));
+            }
+            if let Some((_, b)) = other {
+                h.server.write_whole(b, b"B", WriteOptions::default());
+            }
+            let mut r = ptb_drive(&mut h, rx, tx);
+            if two && tx == 64 {
+                assert!(h.to_client.borrow().iter().any(|f| f[36..38] != flight.quote[36..38]), "{case:?}");
+            }
+            for _ in 0..h.server.tx.len() + 8 {
+                if !r.more_work { break; }
+                r = ptb_drive(&mut h, 0, tx);
+            }
+            assert!(h.to_server.borrow().is_empty());
+            assert_eq!(h.server_stats.tx_packet_calls.get() > calls, staged);
+            assert_eq!(h.server.transport_info(s).unwrap().notsent_bytes, 0, "{case:?}");
+            assert_eq!((h.server.tx_pending, h.server.tx_held, h.server.tx_staged), (0, 0, 0));
+            assert!(h.server.tx_frames.is_empty() && !h.server.endpoint.has_output_reservations());
+
+            let oversized = flight.check_wire(&h);
+            let mut b_bytes = 0;
+            for frame in h.to_client.borrow().iter().filter(|f| f[36..38] != flight.quote[36..38]) {
+                let (_, b) = other.unwrap();
+                assert_eq!(frame[36..38], h.server.connection_info(b).unwrap().peer.port().to_be_bytes());
+                b_bytes += parse_eth_ipv4_tcp(frame).unwrap().2.len();
+            }
+            assert_eq!(b_bytes, usize::from(two));
+            let expected = [parse_eth_ipv4_tcp(&flight.quote).unwrap().2, &flight.data].concat();
+            h.to_client.borrow_mut().push_front(flight.quote);
+            h.client.drive_step(h.now, BUDGET);
+            assert!(h.read_client_str() == expected, "{case:?}");
+            if let Some((c, _)) = other { assert!(read_all_len(&mut h.client, c) == b"B"); }
+            // Only now let real ACKs arrive and check all receive slots were returned.
+            let _ = ptb_drive(&mut h, 64, 0);
+            assert_eq!(ptb_mtu(&h), 1280);
+            ptb_empty(&h);
+            oversized
+        }
+
+        let mut failures = Vec::new();
+        for (arrival, rx, tx) in [
+            (Unblocked, 64, 64), (OnRelease, 64, 64), (OnRelease, 1, 64),
+            (Retained, 64, 64), (Retained, 0, 64), (Split, 64, 64), (Split, 0, 64), (Retained, 0, 1),
+        ] {
+            for timestamps in [false, true] {
+                for staged in [false, true] {
+                    for two in [false, true] {
+                        if let Some((seq, len)) = check(arrival, rx, tx, timestamps, staged, two) {
+                            failures.push((arrival, rx, tx, timestamps, staged, two, seq, len));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{} cases exceeded 1280, first (arrival, rx, tx, timestamps, staged, two, seq, len) = {:?}",
+            failures.len(), failures.first());
+    }
+
+    fn ptb_empty(h: &FastPathHarness) {
+        let q = h.server.retained.internal_snapshot();
+        assert!(q.order.is_empty() && q.chains.is_empty() && q.total == 0);
+        assert_eq!((q.free_len, h.server.receive_free.len()), (q.capacity, q.capacity));
+        assert_eq!(h.server.stack_counters().retained_input, 0);
+        h.server.assert_charge_balanced();
+    }
+
+    fn lifecycle_blocked(timestamps: bool, mixed: bool) -> (FastPathHarness, PtbFlight) {
+        let mut h = FastPathHarness::builder().burst(false).port(9133).build_with(
+            |cfg| cfg.tcp.connection.timestamps = timestamps,
+            |cfg| {
+                cfg.tcp.max_connections = 1;
+                cfg.retained_receive_packets = Some(3);
+                cfg.tcp.connection.timestamps = timestamps;
+                cfg.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500));
+            },
+        );
+        let owner = h.server_core();
+        assert_eq!(h.server.transport_info(h.s).unwrap().timestamps_negotiated, timestamps);
+        let (mut flight, ptb) = PtbFlight::start(&mut h);
+        flight.block(&mut h);
+        // Keep the quote in flight. Neither peer data frame should acknowledge it.
+        if mixed {
+            h.client.set_nodelay(h.c, true).unwrap();
+            for bytes in [b"first".as_slice(), b"second"] {
+                h.client.write_whole(h.c, bytes, WriteOptions::default());
+                h.client.push_step(h.c, h.now);
+            }
+        }
+        h.to_server.borrow_mut().insert(usize::from(mixed), ptb);
+        let r = ptb_drive(&mut h, 64, 64);
+        assert_eq!((r.received, r.transmitted), (if mixed { 3 } else { 1 }, 0));
+        assert!(r.tx_blocked && h.server.endpoint.is_output_reserved(owner));
+        assert!(h.to_server.borrow().is_empty() && h.to_client.borrow().is_empty());
+        assert_eq!(ptb_mtu(&h), 1500);
+        (h, flight)
+    }
+
+    #[test]
+    fn ordinary_ptb_behind_tcp_preserves_receive_budget_and_fifo() {
+        let mut failures = Vec::new();
+        for timestamps in [false, true] {
+            let (mut h, flight) = lifecycle_blocked(timestamps, true);
+            let received = h.server.stack_counters().received;
+            h.server_stats.tx_blocked.set(false);
+            // A retained PTB may have its own storage. Neither TCP frame can use a TX turn.
+            for _ in 0..2 {
+                let r = ptb_drive(&mut h, 0, 64);
+                assert!(r.more_work && !h.server.endpoint.is_output_reserved(h.server_core()));
+                assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, 0);
+            }
+            assert_eq!(h.server.transport_info(h.s).unwrap().notsent_bytes, 0);
+            let _ = ptb_drive(&mut h, 1, 64);
+            assert_eq!(h.read_server_str(), b"first");
+            let _ = ptb_drive(&mut h, 64, 64);
+            assert_eq!(h.read_server_str(), b"second");
+            assert_eq!(h.server.stack_counters().received, received);
+            assert_eq!(ptb_mtu(&h), 1280);
+            ptb_empty(&h);
+            if let Some((seq, len)) = flight.check_wire(&h) { failures.push((timestamps, seq, len)); }
+        }
+        assert!(failures.is_empty(), "exceeded 1280 (timestamps, seq, len) = {failures:?}");
+    }
+
+    #[test]
+    fn ordinary_ptb_abort_and_slot_reuse_ignore_stale_feedback() {
+        use crate::test_support::drain_all_events;
+
+        let (mut h, _) = lifecycle_blocked(true, false);
+        let (old, owner) = (h.s, h.server_core());
+        // Close waits for the reserved data. Abort it before release, while the
+        // PTB has not yet had a chance to lower the shared path estimate.
+        h.server.close(old).unwrap();
+        h.server.drive_step(h.now, BUDGET);
+        assert!(h.server.endpoint.is_output_reserved(owner));
+        let before = h.server.stack_counters();
+        h.server.abort(old).unwrap();
+        h.server_stats.tx_blocked.set(false);
+        for _ in 0..8 {
+            let now = h.tick(100);
+            h.server.drive_step(now, WorkBudget::new(0, 64, 64, 64));
+            drain_all_events(&mut h.server);
+            if h.server.connections[old.slot()].value.is_none() { break; }
+        }
+        assert!(!h.server.endpoint.connection_exists(owner));
+        assert!(matches!(h.server.connection_info(old), Err(Error::InvalidHandle)));
+        let closed = ntcp::DropReason::SocketClose;
+        assert!(h.server.stack_counters().drops[closed] > before.drops[closed]);
+        for frame in h.to_client.borrow_mut().drain(..) {
+            assert!(parse_eth_ipv4_tcp(&frame).unwrap().2.is_empty());
+        }
+
+        // Active open reuses the sole slot before the next receive pass, even if
+        // teardown leaves stale feedback for ordinary replay to dispose of.
+        let listener = h.client.listen(9134, 1).unwrap();
+        h.s = h.server.connect(([10, 99, 0, 1], 9134).into()).unwrap();
+        assert_eq!((h.s.slot(), h.server_core().index()), (old.slot(), owner.index()));
+        assert_ne!(h.s.generation(), old.generation());
+        assert_ne!(h.server_core().generation(), owner.generation());
+        let pending = h.server.stack_counters();
+        for _ in 0..4 { h.step(1000); }
+        h.c = h.client.accept(listener).unwrap();
+        let stale = ntcp::DropReason::IcmpNoSocket;
+        assert_eq!(h.server.stack_counters().drops[stale], pending.drops[stale] + pending.retained_input as u64);
+        ptb_empty(&h);
+        assert_eq!(ptb_mtu(&h), 1500);
+        h.server.write_whole(h.s, &[3; 1400], WriteOptions::default());
+        h.server.drive_step(h.now, BUDGET);
+        assert_eq!(h.to_client.borrow().len(), 1);
+        assert_eq!(parse_eth_ipv4_tcp(&h.to_client.borrow()[0]).unwrap().2.len(), 1400);
+        h.client.drive_step(h.now, BUDGET);
+        assert_eq!(h.read_client_str(), [3; 1400]);
+    }
+
+    #[test]
+    fn ordinary_ptb_release_completes_only_correlated_ptbs() {
+        use crate::test_support::ones_complement_checksum;
+
+        // Four retained inputs need one more place than lifecycle_blocked provides.
+        let mut h = FastPathHarness::builder().burst(false).port(9135).build_with(
+            |_| {}, |c| c.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500)),
+        );
+        let owner = h.server_core();
+        let report = |quote: &[u8], mtu| build_eth_icmpv4_ptb_frame(
+            SERVER_MAC, CLIENT_MAC, [10, 99, 0, 254], [10, 99, 0, 2], mtu, quote,
+        );
+        // Quote a separate submitted packet for ICMPv4 Host Unreachable (type 3, code 1).
+        h.server.write_whole(h.s, b"earlier", WriteOptions::default());
+        assert_eq!(ptb_drive(&mut h, 64, 64).transmitted, 1);
+        let mut soft = report(&h.to_client.borrow_mut().pop_front().unwrap(), 0);
+        soft[35] = 1;
+        soft[36..38].fill(0);
+        let sum = ones_complement_checksum(&soft[34..]);
+        soft[36..38].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(ntcp_icmp::decode_icmp(&soft[14..]).unwrap().ipv4_network_error(),
+            Some(ntcp::NetworkError::SoftUnreachable));
+
+        // Both decreases quote the same outstanding packet, above any proven delivery size.
+        let (mut flight, smaller) = PtbFlight::start(&mut h);
+        flight.block(&mut h);
+        h.to_server.borrow_mut().extend([soft, report(&flight.quote, 1400)]);
+        h.client.write_whole(h.c, b"budgeted", WriteOptions::default());
+        h.client.push_step(h.c, h.now);
+        h.to_server.borrow_mut().push_back(smaller);
+        let r = ptb_drive(&mut h, 64, 64);
+        assert_eq!((r.received, r.transmitted, ptb_mtu(&h)), (4, 0, 1500));
+        assert!(r.tx_blocked && h.server.endpoint.is_output_reserved(owner));
+        let head = |h: &FastPathHarness| {
+            let q = &h.server.retained;
+            q.nodes[q.chains[&owner].head as usize].as_ref().unwrap().item.icmp
+        };
+        let error = head(&h).unwrap();
+
+        // Release must finish both PTBs without spending a receive turn on either other input.
+        h.server_stats.tx_blocked.set(false);
+        for _ in 0..2 {
+            let r = ptb_drive(&mut h, 0, 64);
+            assert!(r.more_work && !h.server.endpoint.is_output_reserved(owner));
+            assert_eq!((r.received, ptb_mtu(&h), head(&h)), (0, 1280, Some(error)));
+            assert_eq!(h.server.stack_counters().retained_input, 2);
+            assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, 0);
+        }
+        assert_eq!(flight.check_wire(&h), None);
+        // Each unit of receive budget must go to replay, even with an empty backend.
+        h.server_stats.fail_after_receives.set(Some(0));
+        for left in [1, 0] {
+            let now = h.tick(100);
+            let r = h.server.drive(now, WorkBudget::new(1, 0, 64, 64)).unwrap();
+            assert_eq!((r.received, r.discarded, h.server.stack_counters().retained_input), (0, 0, left));
+            if left == 1 { assert_eq!(h.server.transport_info(h.s).unwrap().receive_used, 0); }
+        }
+        h.server_stats.fail_after_receives.set(None);
+        assert_eq!(h.read_server_str(), b"budgeted");
+        assert_eq!(ptb_mtu(&h), 1280);
+        ptb_empty(&h);
+    }
+
+    #[test]
+    fn ordinary_ptb_after_blocked_gso_falls_back_to_scalar() {
+        // Reserve two of the three full segments. The third needs a new selection.
+        let mut caps = crate::test_support::default_bulk_tso_caps(true);
+        caps.max_segments = 2;
+        let mut h = FastPathHarness::builder().burst(false).port(9136)
+            .server_tso(Some(caps)).server_chunks(65_536, 64).build_with(
+                |_| {}, |c| c.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500)),
+            );
+        let owner = h.server_core();
+        let (flight, ptb) = PtbFlight::start(&mut h);
+        // TestIo can block segmented output without the pool, then refuse the staged retry.
+        let pool = h.server.io.chunk_pool.take();
+        h.server_stats.tx_blocked.set(true);
+        assert!(ptb_drive(&mut h, 0, 1).tx_blocked);
+        assert_eq!(h.server.tx_pending, 1);
+        let index = h.server.tx_frames[0];
+        let pending = h.server.tx[index].pending.as_ref().unwrap();
+        assert_eq!(pending.owner, Some(owner));
+        let group = h.server.endpoint.transmit_group(pending.group.unwrap()).unwrap();
+        assert_eq!(group.segment_count, 2);
+        let fresh = group.header.sequence.wrapping_add(group.payload_len as u32);
+        let tail = &flight.data[group.payload_len..];
+        assert!(tail.len() > 1280);
+        h.to_server.borrow_mut().push_back(ptb);
+        assert_eq!(ptb_drive(&mut h, 1, 0).received, 1);
+        assert!(h.server.endpoint.is_output_reserved(owner) && h.to_client.borrow().is_empty());
+
+        h.server.io.chunk_pool = pool;
+        h.server_stats.tx_blocked.set(false);
+        h.server_stats.gso_refuse_remaining.set(1);
+        let before = h.server.stack_counters().segmentation_refused;
+        // Stop exactly at the retry. One scalar was accepted, but the owner is still reserved.
+        let n = h.server.tx.len();
+        let tx = (index + n - h.server.tx_cursor) % n + 1;
+        assert_eq!(ptb_drive(&mut h, 0, tx).transmitted, 1);
+        assert_eq!(h.server_stats.gso_refuse_remaining.get(), 0);
+        assert_eq!(h.server.stack_counters().segmentation_refused, before + 1);
+        assert_eq!((h.server.tx_pending, ptb_mtu(&h)), (0, 1500));
+        assert!(h.server.endpoint.is_output_reserved(owner));
+
+        // The remaining scalar ends the reservation without another pending driver slot.
+        // Ignore repairs and all bytes covered by the original group when checking fresh output.
+        for _ in 0..3 {
+            if !ptb_drive(&mut h, 0, 64).more_work { break; }
+        }
+        assert!(!h.server.endpoint.is_output_reserved(owner));
+        let mut got = Vec::new();
+        for frame in h.to_client.borrow().iter() {
+            let (seq, _, bytes) = parse_eth_ipv4_tcp(frame).unwrap();
+            if bytes.is_empty() || seq.wrapping_sub(fresh) as usize >= tail.len() { continue; }
+            assert_eq!(seq, fresh.wrapping_add(got.len() as u32));
+            assert!(frame.len() <= 14 + 1280, "fresh seq={seq}, IP length={}", frame.len() - 14);
+            got.extend_from_slice(bytes);
+        }
+        assert_eq!(got, tail);
+        assert_eq!(ptb_mtu(&h), 1280);
+        ptb_empty(&h);
+    }
 
     fn owners(count: usize) -> Vec<ntcp::ConnectionId> {
         let mut h = FastPathHarness::builder().connect(false).port(9126).build();
