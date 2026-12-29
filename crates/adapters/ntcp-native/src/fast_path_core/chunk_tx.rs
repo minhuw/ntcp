@@ -31,21 +31,6 @@ impl ChunkSpan {
         let start = self.offset as usize;
         store.arena().get(&self.chunk).bytes(start..start + self.len as usize)
     }
-
-    /// Lend the stack a span to copy. Even in the same chunk, `TxChunk::append` uses a raw copy
-    /// to write only past the filled prefix that contains this span.
-    ///
-    /// # Safety
-    /// `store` must be there for as long as the slice is used.
-    #[allow(unsafe_code)]
-    unsafe fn lent_bytes<'a>(&'a self, store: &TxStore) -> &'a [u8] {
-        let bytes = self.bytes(store);
-        // SAFETY: this span's reference, which can't be given back while the span is borrowed, keeps the chunk. Its
-        // memory stays where it is when the store grows. Even if the stack appends to this same chunk,
-        // `TxChunk::append` copies through a raw pointer past the filled prefix, so the destination
-        // cannot overlap this slice and no mutable reference covers it.
-        unsafe { core::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) }
-    }
 }
 
 impl ChunkUnsentQueue {
@@ -350,17 +335,6 @@ impl ChunkUnsentQueue {
         }
     }
 
-    /// What the first span holds, for the stack to copy.
-    ///
-    /// # Safety
-    /// As `ChunkSpan::lent_bytes`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn lent_front_span<'a>(&'a self, store: &TxStore) -> Option<&'a [u8]> {
-        // SAFETY: the caller's promise.
-        self.spans.front().map(|s| unsafe { s.lent_bytes(store) })
-    }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn compact_prefix(
@@ -586,11 +560,15 @@ impl FlightSpans {
         }
     }
 
-    #[inline]
-    pub(crate) fn copy_to_vec(&self, store: &TxStore, dst: &mut Vec<u8>) {
-        for span in self.as_slice() {
-            dst.extend_from_slice(span.bytes(store));
-        }
+    /// Yield the owned spans in the same order as `as_slice`, without allocating.
+    fn into_spans(self) -> impl Iterator<Item = ChunkSpan> {
+        let (pair, rest) = match self {
+            Self::Empty => ([None, None], Vec::new()),
+            Self::One(s) => ([Some(s), None], Vec::new()),
+            Self::Two(pair) => (pair.map(Some), Vec::new()),
+            Self::Many(v) => ([None, None], v),
+        };
+        pair.into_iter().flatten().chain(rest)
     }
 }
 
@@ -658,7 +636,6 @@ impl ChunkRetxTable {
         self.age.live_count != 0
             && self.conn_fifos.get(core_slot as usize).is_some_and(|f| f.head != CHUNK_NODE_NONE)
     }
-    #[cfg(test)]
     pub(crate) fn conn_bytes(&self, core_slot: u32) -> usize {
         if self.age.live_count == 0 {
             return 0;
@@ -828,16 +805,35 @@ impl ChunkRetxTable {
         debug_assert_eq!((self.age.live_count, self.total_bytes), (0, 0));
     }
 
+    fn conn_nodes(&self, core_slot: u32) -> impl Iterator<Item = u32> + '_ {
+        let mut cur = self.conn_fifos.get(core_slot as usize).map_or(CHUNK_NODE_NONE, |fifo| fifo.head);
+        core::iter::from_fn(move || {
+            if cur == CHUNK_NODE_NONE { return None; }
+            let idx = cur;
+            cur = self.nodes[idx as usize].next_in_conn;
+            Some(idx)
+        })
+    }
+
+    /// Only for a previously kept sender that may stay. The gaps between its
+    /// chunk flights, including both ends, are the runs of ring slots.
+    pub(crate) fn handoff_storage(&self, core_slot: u32, hot: &HotFastPathConn) -> (usize, usize) {
+        let copied = (hot.flight_bytes() as usize).saturating_sub(self.conn_bytes(core_slot));
+        let (mut ranges, mut runs, mut end) = (0, 0usize, hot.snd_una);
+        for idx in self.conn_nodes(core_slot) {
+            let node = &self.nodes[idx as usize];
+            ranges += node.spans.span_count();
+            runs += usize::from(end != node.seq_start);
+            end = node.seq_end;
+        }
+        runs += usize::from(end != hot.snd_nxt);
+        (copied, ranges + runs.saturating_sub(1))
+    }
+
+    #[cfg(test)]
     pub(crate) fn collect_conn_nodes(&self, core_slot: u32, out_nodes: &mut Vec<u32>) {
         out_nodes.clear();
-        let Some(fifo) = self.conn_fifos.get(core_slot as usize) else {
-            return;
-        };
-        let mut cur = fifo.head;
-        while cur != CHUNK_NODE_NONE {
-            out_nodes.push(cur);
-            cur = self.nodes[cur as usize].next_in_conn;
-        }
+        out_nodes.extend(self.conn_nodes(core_slot));
     }
 
     /// The octets of the first segment that `core_slot` has in flight here, if it starts at `seq`.
@@ -865,66 +861,11 @@ impl ChunkRetxTable {
         left == 0
     }
 
-    /// Octets of those of `nodes` that lie in more than one chunk, which `prepare_handoff_scratch` joins.
+    /// Octets of flights that lie in more than one chunk.
+    #[cfg(test)]
     pub(crate) fn joined_bytes(&self, nodes: &[u32]) -> usize {
         let nodes = nodes.iter().map(|&idx| &self.nodes[idx as usize]);
         nodes.filter(|n| n.spans.span_count() > 1).map(|n| n.payload_len as usize).sum()
-    }
-
-    pub(crate) fn prepare_handoff_scratch(
-        &self,
-        nodes: &[u32],
-        store: &TxStore,
-        scratch: &mut Vec<u8>,
-    ) -> Result<Vec<(usize, usize)>, AllocError> {
-        scratch.clear();
-        let total_multi = self.joined_bytes(nodes);
-        if total_multi > scratch.capacity() {
-            scratch.try_reserve(total_multi - scratch.len()).map_err(|_| AllocError::OutOfMemory)?;
-        }
-        let mut ranges = Vec::new();
-        ranges.try_reserve_exact(nodes.len()).map_err(|_| AllocError::OutOfMemory)?;
-        for &idx in nodes {
-            let n = &self.nodes[idx as usize];
-            if n.spans.span_count() > 1 {
-                let start = scratch.len();
-                n.spans.copy_to_vec(store, scratch);
-                ranges.push((start, scratch.len()));
-            } else {
-                ranges.push((usize::MAX, 0));
-            }
-        }
-        Ok(ranges)
-    }
-
-    /// A flight, for the stack to copy: from `scratch` if `prepare_handoff_scratch` gathered it there.
-    ///
-    /// # Safety
-    /// As `ChunkSpan::lent_bytes`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn flight_slice<'a>(
-        &'a self,
-        node_idx: u32,
-        store: &TxStore,
-        scratch: &'a [u8],
-        scratch_range: (usize, usize),
-    ) -> FastPathFlightSlice<'a> {
-        let n = &self.nodes[node_idx as usize];
-        let payload = if scratch_range.0 != usize::MAX {
-            &scratch[scratch_range.0..scratch_range.1]
-        } else {
-            // SAFETY: the caller's promise.
-            unsafe { n.spans.as_slice()[0].lent_bytes(store) }
-        };
-        debug_assert_eq!(payload.len(), n.payload_len as usize);
-        FastPathFlightSlice {
-            seq_start: n.seq_start,
-            seq_end: n.seq_end,
-            payload,
-            tx_instant: n.tx_instant,
-            seg_mss: n.seg_mss,
-        }
     }
 }
 
@@ -1138,92 +1079,97 @@ pub(crate) fn take_if_room(endpoint: &mut Endpoint, bytes: usize) -> Option<ntcp
     if bytes <= endpoint.buffer_room() { endpoint.take(bytes) } else { None }
 }
 
-/// Hands the flights of `core_slot` to the general path. Unless it had no memory for them, or this
-/// function had none, the adapter's records are gone afterwards.
+/// Offer the flights together. The stack may refuse before it asks for the first span.
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn inject_conn_tx_to_cold(
     endpoint: &mut Endpoint,
-    retx_ring: Option<&mut FastPathRetxRing>,
-    fifo: Option<&mut ConnTxFifo>,
+    mut retx_ring: Option<&mut FastPathRetxRing>,
+    mut fifo: Option<&mut ConnTxFifo>,
     chunk_retx: &mut ChunkRetxTable,
-    handoff_scratch: &mut Vec<u8>,
+    unsent: (usize, usize),
     core_slot: u32,
 ) -> FastPathInjectOutcome {
     use FastPathInjectOutcome::NoMemory;
-    // Every ACK of its peer brings a parked connection here, and to gather its flights may take a copy of all.
-    if endpoint.fast_path_parked_without_room(core_slot) {
+    // A parked sender can time out with both FIFOs still here. Retire them without
+    // allocating flight records. The caller discards unsent data and settles its byte count.
+    if endpoint.fast_path_slot_is_closed(core_slot) {
+        if let (Some(ring), Some(fifo)) = (retx_ring, fifo) {
+            ring.commit_detach_conn_fifo(fifo);
+        }
+        if chunk_retx.conn_has_flights(core_slot) {
+            chunk_retx.commit_detach_conn_fifo(core_slot, endpoint.tx_store_mut());
+            endpoint.fast_path_tx_released();
+        }
+        return FastPathInjectOutcome::Done;
+    }
+    if endpoint.fast_path_slot_sync_pending(core_slot)
+        && endpoint.fast_path_parked_without_room_for(core_slot, chunk_retx.conn_bytes(core_slot))
+    {
         return NoMemory;
     }
     let has_chunks = chunk_retx.conn_has_flights(core_slot);
-    if !has_chunks {
-        let (Some(ring), Some(fifo)) = (retx_ring, fifo) else {
-            return endpoint.fast_path_inject_flights(core_slot, &[]);
-        };
-        if let Some(single) = ring.peek_single_slot(fifo) {
-            let outcome = endpoint.fast_path_inject_flights(core_slot, &[ring.flight_slice(single)]);
-            if outcome != NoMemory {
-                ring.commit_detach_single_slot(fifo, single);
-            }
-            return outcome;
-        }
-        let mut slots = Vec::new();
-        ring.collect_conn_fifo(fifo, &mut slots);
-        let flights: Vec<_> = slots.iter().map(|&s| ring.flight_slice(s)).collect();
-        let outcome = endpoint.fast_path_inject_flights(core_slot, &flights);
-        if outcome != NoMemory {
-            ring.commit_detach_conn_fifo(fifo);
-        }
+    if !has_chunks
+        && let (Some(ring), Some(fifo)) = (retx_ring.as_deref_mut(), fifo.as_deref_mut())
+        && let Some(single) = ring.peek_single_slot(fifo)
+    {
+        let outcome = endpoint.fast_path_inject_tx(core_slot, &[ring.flight_slice(single)], 0, unsent, &mut core::iter::empty());
+        if outcome != NoMemory { ring.commit_detach_single_slot(fifo, single); }
         return outcome;
     }
 
-    let mut ring_slots = Vec::new();
-    let has_ring = match (&retx_ring, &fifo) {
-        (Some(ring), Some(fifo)) if !fifo.is_empty() => {
-            ring.collect_conn_fifo(fifo, &mut ring_slots);
-            !ring_slots.is_empty()
-        }
-        _ => false,
-    };
-    let mut chunk_nodes = Vec::new();
-    chunk_retx.collect_conn_nodes(core_slot, &mut chunk_nodes);
-    let joined = chunk_retx.joined_bytes(&chunk_nodes);
-    if !scratch_with_room(endpoint, handoff_scratch, joined, take_if_room) {
-        endpoint.fast_path_park_without_memory(core_slot);
-        return NoMemory;
-    }
-    let Ok(scratch_ranges) = chunk_retx.prepare_handoff_scratch(&chunk_nodes, endpoint.tx_store(), handoff_scratch) else {
-        return NoMemory;
-    };
     let mut flights = Vec::new();
-    if flights.try_reserve_exact(ring_slots.len() + chunk_nodes.len()).is_err() {
-        return NoMemory;
-    }
-    if has_ring {
-        let ring = retx_ring.as_deref().unwrap();
-        for &slot in &ring_slots {
-            flights.push(ring.flight_slice(slot));
+    let mut ranges = 0;
+    if let (Some(ring), Some(fifo)) = (&retx_ring, &fifo) {
+        for f in ring.flights(fifo) {
+            if flights.try_reserve(1).is_err() {
+                endpoint.fast_path_park_without_memory(core_slot);
+                return NoMemory;
+            }
+            flights.push(f);
         }
     }
-    for (&node_idx, &range) in chunk_nodes.iter().zip(scratch_ranges.iter()) {
-        #[allow(unsafe_code)]
-        // SAFETY: `endpoint` has the store, and outlives `flights`.
-        flights.push(unsafe { chunk_retx.flight_slice(node_idx, endpoint.tx_store(), handoff_scratch, range) });
+    let has_ring = !flights.is_empty();
+    for idx in chunk_retx.conn_nodes(core_slot) {
+        let n = &chunk_retx.nodes[idx as usize];
+        if flights.try_reserve(1).is_err() {
+            endpoint.fast_path_park_without_memory(core_slot);
+            return NoMemory;
+        }
+        ranges += n.spans.span_count();
+        flights.push(FastPathFlightSlice {
+            seq_start: n.seq_start, seq_end: n.seq_end, payload: &[], tx_instant: n.tx_instant, seg_mss: n.seg_mss,
+        });
     }
-    if has_ring && let Some(hot) = endpoint.fast_path_slot_hot(core_slot) {
+    if has_ring && has_chunks && let Some(hot) = endpoint.fast_path_slot_hot(core_slot) {
         sort_flights(&mut flights, hot.snd_una);
     }
-    let outcome = endpoint.fast_path_inject_flights(core_slot, &flights);
-    drop(flights);
-    if outcome == NoMemory {
-        return outcome;
-    }
+
+    let outcome = {
+        // Only next() changes ownership. A refusal leaves even the first node intact.
+        let mut cur = chunk_retx.conn_fifos.get(core_slot as usize).map_or(CHUNK_NODE_NONE, |fifo| fifo.head);
+        let sent = core::iter::from_fn(|| {
+            if cur == CHUNK_NODE_NONE { return None; }
+            let node = &mut chunk_retx.nodes[cur as usize];
+            cur = node.next_in_conn;
+            Some(core::mem::replace(&mut node.spans, FlightSpans::Empty))
+        }).flat_map(FlightSpans::into_spans);
+        let mut spans = sent.map(|s| (s.chunk, s.offset, s.len));
+        let outcome = endpoint.fast_path_inject_tx(core_slot, &flights, ranges, unsent, &mut spans);
+        if outcome != NoMemory {
+            // An abort can leave part of a flight in the iterator.
+            for (chunk, ..) in spans { endpoint.tx_store_mut().release_drop(chunk); }
+        }
+        outcome
+    };
+    if outcome == NoMemory { return outcome; }
     if has_ring && let (Some(ring), Some(fifo)) = (retx_ring, fifo) {
         ring.commit_detach_conn_fifo(fifo);
     }
-    chunk_retx.commit_detach_conn_fifo(core_slot, endpoint.tx_store_mut());
-    endpoint.fast_path_tx_released();
+    if has_chunks {
+        chunk_retx.commit_detach_conn_fifo(core_slot, endpoint.tx_store_mut());
+        endpoint.fast_path_tx_released();
+    }
     outcome
 }
 
@@ -1235,7 +1181,7 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
     retx_ring: Option<&mut FastPathRetxRing>,
     fifo: Option<&mut ConnTxFifo>,
     chunk_retx: &mut ChunkRetxTable,
-    handoff_scratch: &mut Vec<u8>,
+    unsent: (usize, usize),
     pending_rx: Option<&mut PendingFastRx>,
     mut delack_ring: Option<&mut FastPathDelayedAckRing>,
     mut conn_delack_slot: Option<&mut u16>,
@@ -1278,9 +1224,7 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
         || chunk_retx.conn_has_flights(core_slot)
         || endpoint.fast_path_slot_hot(core_slot).is_some_and(HotFastPathConn::has_flight);
     if has_tx {
-        let outcome = inject_conn_tx_to_cold(endpoint, retx_ring, fifo, chunk_retx, handoff_scratch, core_slot);
-        free_scratch(endpoint, handoff_scratch);
-        match outcome {
+        match inject_conn_tx_to_cold(endpoint, retx_ring, fifo, chunk_retx, unsent, core_slot) {
             FastPathInjectOutcome::NoMemory => {
                 handoff.mark_pending(core_slot, false, false);
                 return HandoffOutcome::Blocked;
@@ -1304,7 +1248,7 @@ pub(crate) fn sync_core_slot_to_cold_with_chunks(
     if endpoint.fast_path_slot_hot(core_slot).is_some_and(HotFastPathConn::fast_ok)
         || endpoint.fast_path_slot_sync_pending(core_slot)
     {
-        match endpoint.fast_path_inject_flights(core_slot, &[]) {
+        match endpoint.fast_path_inject_tx(core_slot, &[], 0, unsent, &mut core::iter::empty()) {
             FastPathInjectOutcome::NoMemory => {
                 handoff.mark_pending(core_slot, false, false);
                 return HandoffOutcome::Blocked;
@@ -1500,6 +1444,57 @@ mod tests {
         assert_eq!(lim_pool.tx_store().arena().live(), 0);
     }
 
+    /// A parked timeout leaves both flight stores to the adapter. A reset first retires
+    /// the chunk flights and a single ring slot, but can leave several slots or just unsent data.
+    #[test]
+    fn a_parked_sender_that_ends_needs_no_flight_allocation() {
+        use crate::test_support::{BUDGET, FastPathHarness, Stepped, dpdk_tso_caps, refuse};
+        use crate::WriteOptions;
+        use ntcp::CloseReason::{Reset, TimedOut};
+
+        for (slots, bytes, reason) in [(2, 60_000, TimedOut), (2, 0, Reset), (0, 4_344, TimedOut), (0, 60_000, Reset)] {
+            let mut h = FastPathHarness::stage2(
+                1500, 4096, 32, Some(dpdk_tso_caps()), true, |_| {},
+                |cfg| cfg.tcp.connection.user_timeout_us = 1_000_000, 7592,
+            );
+            let (core, cs) = (h.server_core(), h.server_core_slot());
+            for _ in 0..slots {
+                assert_eq!(h.server.write_turn(h.s, &[3; 256], true, || h.now).unwrap().0, 256);
+            }
+            if bytes != 0 {
+                h.server.write_whole(h.s, &vec![5; bytes], WriteOptions::default());
+                h.server.push_step(h.s, h.now);
+            }
+            h.to_client.borrow_mut().clear();
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!(fp.retx_ring.live_count(), slots);
+            assert_eq!(fp.chunk_retx.conn_has_flights(cs), bytes != 0);
+            assert_eq!(fp.unsent_tx_total_bytes != 0, bytes == 60_000);
+            h.server.endpoint.set_embedding_charge(64 * 1024 * 1024);
+            assert!(!h.server.sync_fast_path_conn_to_cold(core));
+            assert!(h.server.endpoint.fast_path_slot_sync_pending(cs));
+
+            if reason == Reset {
+                h.client.abort(h.c).unwrap();
+                h.client.drive_step(h.now, BUDGET);
+            } else {
+                h.tick(1_100_000);
+            }
+            let refused = refuse::during(|size| size == 4 * size_of::<FastPathFlightSlice<'_>>(), || {
+                h.server.drive_step(h.now, BUDGET);
+            });
+            assert_eq!(h.server.connection_info(h.s).unwrap().reason, Some(reason));
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((refused, fp.retx_ring.live_count(), fp.chunk_retx.live_count(), fp.unsent_tx_total_bytes), (0, 0, 0, 0));
+            assert!(fp.conn_tx_fifo[cs as usize].is_empty() && !fp.conn_has_chunk_retx(cs));
+            assert!(fp.conn_unsent_tx[cs as usize].is_empty() && fp.unsent_tx_conns.is_empty());
+            assert_eq!(fp.unsent_tx_waiting, 0);
+            assert!(!h.server.is_fast_path_handoff_pending(cs) && !h.server.endpoint.fast_path_slot_sync_pending(cs));
+            assert_eq!(h.server.endpoint.tx_store().arena().live(), 0);
+            assert_eq!(h.server_pool.as_ref().unwrap().live(), 0);
+        }
+    }
+
     #[test]
     fn mixed_ring_chunk_oom_rollback_and_closed_slot_terminal_handoff() {
         use crate::test_support::{BUDGET, FastPathHarness, Stepped, make_pattern};
@@ -1573,7 +1568,7 @@ mod tests {
                     fp.retx_ring.as_mut(),
                     fp.conn_tx_fifo.get_mut(cs as usize),
                     &mut fp.chunk_retx,
-                    &mut fp.handoff_payload_scratch,
+                    (0, 0),
                     Some(&mut pending_rx),
                     fp.delack_ring.as_mut(),
                     fp.conn_delack_slot.get_mut(cs as usize),
@@ -1639,14 +1634,11 @@ mod tests {
             fp.chunk_retx.collect_conn_nodes(cs, &mut nodes);
             assert!(nodes.len() >= 2 && fp.retx_ring.live_count() == 0);
             let last = *nodes.last().unwrap();
-            let mut scratch = Vec::new();
-            let ranges = fp.chunk_retx.prepare_handoff_scratch(&nodes, h.server.endpoint.tx_store(), &mut scratch).unwrap();
-            #[allow(unsafe_code)]
-            // SAFETY: the endpoint has the store, and outlives `f`.
-            let f = unsafe { fp.chunk_retx.flight_slice(last, h.server.endpoint.tx_store(), &scratch, *ranges.last().unwrap()) };
-            assert_eq!(f.payload, reply);
+            let f = &fp.chunk_retx.nodes[last as usize];
+            let payload: Vec<_> = f.spans.as_slice().iter().flat_map(|s| s.bytes(h.server.endpoint.tx_store())).copied().collect();
+            assert_eq!(payload, reply);
             let ring = fp.retx_ring.get_or_init().unwrap();
-            ring.alloc_slot_for_conn(&mut fp.conn_tx_fifo[cs as usize], cs, f.tx_instant, f.seq_start, f.seq_end, f.payload);
+            ring.alloc_slot_for_conn(&mut fp.conn_tx_fifo[cs as usize], cs, f.tx_instant, f.seq_start, f.seq_end, &payload);
             let before = nodes[nodes.len() - 2];
             fp.chunk_retx.nodes[before as usize].next_in_conn = CHUNK_NODE_NONE;
             fp.chunk_retx.conn_fifos[cs as usize].tail = before;

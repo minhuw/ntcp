@@ -308,6 +308,26 @@ impl SendBuffer {
         })
     }
 
+    /// Copy a ring flight at its sequence offset. Two runs separated by a flight in chunks
+    /// need distinct entries even when the copies touch in the pool. Until the copies all
+    /// succeed the gaps are empty, so rollback gives back only the copies.
+    pub(crate) fn append_slot(&mut self, pool: &mut TxPool, start: usize, input: &[u8]) -> usize {
+        if start == self.len { return self.append_sent(pool, input); }
+        self.materialize();
+        self.len = start;
+        pool.append_into(input, |arena, chunk, offset, len| self.push_copy(arena.dup(chunk), offset, len))
+    }
+
+    /// Take an existing range. Only a younger ring flight can have put an entry ahead of it.
+    pub(crate) fn take_flight(&mut self, start: usize, chunk: ChunkRef, offset: u32, len: u32) {
+        if start == self.len { return self.push_copy(chunk, offset, len); }
+        assert!(self.entries.len() < self.entries.capacity(), "TxSeg entries not reserved before insert");
+        let index = self.entries.partition_point(|s| self.seg_start(s) < start);
+        let data = TxSegData::Chunk { chunk, offset, len };
+        self.entries.insert(index, TxSeg { start: self.head.wrapping_add(start as u32), data, flags: 0 });
+        *self.mode.deque_bytes_mut() += len as usize;
+    }
+
     fn extend_copy(&mut self, taken: u32) {
         if let EntryMode::Deque { chunk_bytes } = &mut self.mode {
             let TxSegData::Chunk { len, .. } = &mut self.entries.back_mut().unwrap().data else { unreachable!() };
@@ -317,7 +337,7 @@ impl SendBuffer {
         self.len += taken as usize;
     }
 
-    fn push_copy(&mut self, chunk: ChunkRef, offset: u32, taken: u32) {
+    pub(crate) fn push_copy(&mut self, chunk: ChunkRef, offset: u32, taken: u32) {
         if matches!(self.mode, EntryMode::Empty) {
             self.mode = EntryMode::Copied { chunk, offset };
         } else {

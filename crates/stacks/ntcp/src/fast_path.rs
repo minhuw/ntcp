@@ -369,18 +369,54 @@ pub struct FastPathFlightSlice<'a> {
 }
 
 impl FastPathFlightSlice<'_> {
+    pub(crate) const fn flight_len(&self) -> usize {
+        self.seq_end.wrapping_sub(self.seq_start) as usize
+    }
+
     #[inline(always)]
     pub const fn wire_seg_count(&self) -> usize {
-        if self.seg_mss != 0 && (self.seg_mss as usize) < self.payload.len() {
-            self.payload.len().div_ceil(self.seg_mss as usize)
-        } else {
-            1
-        }
+        if self.gso_size() != 0 { self.flight_len().div_ceil(self.seg_mss as usize) } else { 1 }
     }
 
     #[inline(always)]
     pub(crate) const fn gso_size(&self) -> u16 {
-        if self.seg_mss != 0 && (self.seg_mss as usize) < self.payload.len() { self.seg_mss } else { 0 }
+        if (self.seg_mss as usize) < self.flight_len() { self.seg_mss } else { 0 }
+    }
+}
+
+/// What to reserve before taking any ranges. Copies on opposite sides of a gap need
+/// distinct send entries even when they both fit in the same chunk.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FastPathTx {
+    pub(crate) bytes: usize,
+    pub(crate) wire_segs: usize,
+    pub(crate) copied: usize,
+    pub(crate) extra_entries: usize,
+}
+
+impl FastPathTx {
+    pub(crate) fn checked(flights: &[FastPathFlightSlice<'_>], ranges: usize) -> Option<Self> {
+        let mut seq = flights.first().map_or(0, |f| f.seq_start);
+        let (mut bytes, mut wire_segs, mut copied) = (0usize, 0usize, 0usize);
+        let (mut runs, mut copying, mut gaps) = (0usize, false, 0usize);
+        for f in flights {
+            let (len, segs) = (f.flight_len(), f.wire_seg_count());
+            if len == 0 || f.seq_start != seq || segs > usize::from(u16::MAX) { return None; }
+            if f.payload.is_empty() {
+                gaps += 1;
+                copying = false;
+            } else {
+                if f.payload.len() != len { return None; }
+                copied = copied.checked_add(len)?;
+                runs += usize::from(!copying);
+                copying = true;
+            }
+            bytes = bytes.checked_add(len)?;
+            wire_segs = wire_segs.checked_add(segs)?;
+            seq = f.seq_end;
+        }
+        if ranges < gaps || ranges > bytes - copied { return None; }
+        Some(Self { bytes, wire_segs, copied, extra_entries: ranges.checked_add(runs.saturating_sub(1))? })
     }
 }
 
@@ -2880,13 +2916,36 @@ impl Endpoint {
         }]) == FastPathInjectOutcome::Done
     }
 
-    /// Whether `slot` is parked and the budget has no room for the chunks that its flights take at least. Then
-    /// `fast_path_inject_flights` refuses them, so that they needn't be gathered for it. All that it changes is to
-    /// file an old deadline of the stack's again, and the timers of a parked connection are the adapter's.
+    fn fast_path_leave_tx(&self, idx: usize, copied: usize, extra_entries: usize) -> FastPathTx {
+        let hot = &self.hot_fast_path[idx];
+        FastPathTx {
+            bytes: hot.flight_bytes() as usize,
+            wire_segs: (self.fast_path_cold_meta[idx].in_flight_wire_segs as usize).max(usize::from(hot.has_flight())),
+            copied,
+            extra_entries,
+        }
+    }
+
+    /// The adapter has only ring slots for this connection.
     #[inline]
     pub fn fast_path_parked_without_room(&self, slot: u32) -> bool {
-        self.fast_path_slot_sync_pending(slot)
-            && self.tx_pool.growth_bytes(self.hot_fast_path[slot as usize].flight_bytes() as usize) > self.buffer_room()
+        self.fast_path_parked_without_room_for(slot, 0)
+    }
+
+    /// A parked retry needn't gather flights if even a lower bound won't fit.
+    /// Count one range per flight if all are in chunks, otherwise at least one
+    /// for a nonempty chunk FIFO. Only the ring bytes need copying.
+    #[doc(hidden)]
+    #[inline]
+    pub fn fast_path_parked_without_room_for(&self, slot: u32, chunk_bytes: usize) -> bool {
+        if !self.fast_path_slot_sync_pending(slot) || self.fast_path_slot_is_closed(slot) { return false; }
+        let idx = slot as usize;
+        let hot = &self.hot_fast_path[idx];
+        if !hot.has_flight() || hot.flight_bytes() == 0 { return false; }
+        let Some(copied) = (hot.flight_bytes() as usize).checked_sub(chunk_bytes) else { return false };
+        let ranges = if copied == 0 { usize::from(pipe_slot_in_flight(hot)) } else { usize::from(chunk_bytes != 0) };
+        let tx = self.fast_path_leave_tx(idx, copied, ranges);
+        self.slots[idx].as_ref().unwrap().connection.fast_path_flights_min_cost(&self.tx_pool, tx) > self.buffer_room()
     }
 
     /// Parks `slot` as `fast_path_inject_flights` does if it finds no memory: there is none to gather the flights for it.
@@ -2899,41 +2958,57 @@ impl Endpoint {
     #[cold]
     #[inline(never)]
     pub fn fast_path_inject_flights(&mut self, slot: u32, flights: &[FastPathFlightSlice<'_>]) -> FastPathInjectOutcome {
+        self.fast_path_inject_tx(slot, flights, 0, (0, 0), &mut core::iter::empty())
+    }
+
+    /// A flight with no payload in the slice has its data in this endpoint's transmit store.
+    /// `spans` yields those flights in sequence order, in `ranges` nonempty ranges in all.
+    /// `unsent` gives the bytes and range count that will follow, for the group claim only.
+    /// NoMemory leaves the iterator untouched. After any other outcome
+    /// the caller releases whatever the stack did not take.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_inject_tx(
+        &mut self,
+        slot: u32,
+        flights: &[FastPathFlightSlice<'_>],
+        ranges: usize,
+        unsent: (usize, usize),
+        spans: &mut dyn Iterator<Item = (ntcp_buffer::ChunkRef, u32, u32)>,
+    ) -> FastPathInjectOutcome {
         let idx = slot as usize;
-        if self.slots.get(idx).and_then(Option::as_ref).is_none() { return FastPathInjectOutcome::Done; }
+        if self.fast_path_slot_is_closed(slot) { return FastPathInjectOutcome::Done; }
         let hot = self.hot_fast_path[idx];
         let sync_needed = hot.fast_ok() || self.fast_path_cold_meta[idx].sync_pending;
+        if hot.has_flight() == flights.is_empty() { return self.fast_path_abort_flight_mismatch(idx); }
         if flights.is_empty() {
-            if hot.has_flight() { return self.fast_path_abort_flight_mismatch(idx); }
+            if ranges != 0 { return self.fast_path_abort_flight_mismatch(idx); }
+            if unsent.0 != 0 { self.fast_path_claim_leave(idx, FastPathTx::default(), unsent); }
             if sync_needed && matches!(self.fast_path_finish_sync(idx, FastPathExitReason::ApiControl), FastPathSyncResult::Aborted) {
                 return FastPathInjectOutcome::Contradiction;
             }
             return FastPathInjectOutcome::Done;
         }
-        if !hot.has_flight() { return self.fast_path_abort_flight_mismatch(idx); }
-        let (mut expect_seq, mut total_bytes) = (hot.snd_una, 0usize);
-        for f in flights {
-            let flen = f.payload.len();
-            if flen == 0 || f.seq_start != expect_seq
-                || flen != crate::seq::Seq(f.seq_end).distance_from(crate::seq::Seq(f.seq_start)) as usize
-                || (f.gso_size() != 0 && f.wire_seg_count() > usize::from(u16::MAX))
-            {
-                return self.fast_path_abort_flight_mismatch(idx);
-            }
-            expect_seq = f.seq_end;
-            let Some(next) = total_bytes.checked_add(flen) else { return self.fast_path_abort_flight_mismatch(idx) };
-            total_bytes = next;
-        }
-        if expect_seq != hot.snd_nxt || total_bytes != hot.flight_bytes() as usize {
+        let Some(tx) = FastPathTx::checked(flights, ranges) else {
+            return self.fast_path_abort_flight_mismatch(idx);
+        };
+        if flights.first().is_some_and(|f| f.seq_start != hot.snd_una)
+            || flights.last().is_some_and(|f| f.seq_end != hot.snd_nxt)
+            || tx.bytes != hot.flight_bytes() as usize
+        {
             return self.fast_path_abort_flight_mismatch(idx);
         }
 
-        let segments = flights.iter().map(FastPathFlightSlice::wire_seg_count).fold(0, usize::saturating_add);
-        self.want(self.slots[idx].as_ref().unwrap().connection.fast_path_flights_cost(&self.tx_pool, total_bytes, segments));
+        if !self.fast_path_claim_leave(idx, tx, unsent) {
+            self.settle_tx_pool_charge();
+            if sync_needed { self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure); }
+            return FastPathInjectOutcome::NoMemory;
+        }
         let room = self.room(false);
         let taken = self.take_rest(false);
         let staged = self.slots[idx].as_mut().unwrap().connection
-            .fast_path_stage_flights(&mut self.tx_pool, room, flights, !sync_needed);
+            .fast_path_stage_flights(&mut self.tx_pool, room, flights, !sync_needed, tx);
         let (old_charge, new_charge) = match staged {
             Ok((old, new)) | Err(FastPathStageError::NoMemory { old_charge: old, new_charge: new }) => (old, new),
             Err(FastPathStageError::Contradiction) => (0, 0),
@@ -2943,12 +3018,15 @@ impl Endpoint {
             Ok(_) => {}
             Err(FastPathStageError::NoMemory { .. }) => {
                 self.settle_tx_pool_charge();
-                self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure);
+                if sync_needed { self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure); }
                 return FastPathInjectOutcome::NoMemory;
             }
             Err(FastPathStageError::Contradiction) => return self.fast_path_abort_flight_mismatch(idx),
         }
 
+        if !self.slots[idx].as_mut().unwrap().connection.fast_path_take_flights(&mut self.tx_pool, flights, ranges, spans) {
+            return self.fast_path_abort_flight_mismatch(idx);
+        }
         let meta = &mut self.fast_path_cold_meta[idx];
         let cc_already_recorded = !meta.pipe_flights.is_empty();
         let last_ack_progress = meta.last_ack_progress_instant;
@@ -2968,7 +3046,7 @@ impl Endpoint {
         self.fast_path_set_sync_pending(idx, false);
         self.settle_tx_pool_charge();
         self.refresh(idx);
-        self.fast_path_share_room_left();
+        if tx.copied != 0 { self.fast_path_share_room_left(); }
         FastPathInjectOutcome::Done
     }
 
@@ -3081,15 +3159,32 @@ impl Endpoint {
     #[cold]
     #[inline(never)]
     pub fn fast_path_stay_with_unsent(&mut self, slot: u32, unsent: usize) -> FastPathUnsent {
+        self.fast_path_stay_with_ranges(slot, unsent, |_| (0, 0))
+    }
+
+    /// Only the first unsent range has to fit to start draining the queue.
+    /// Ask about flight storage only if an earlier refusal kept the sender here.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_stay_with_ranges(
+        &mut self, slot: u32, unsent: usize, flight_storage: impl FnOnce(&HotFastPathConn) -> (usize, usize),
+    ) -> FastPathUnsent {
         use FastPathUnsent::{Leaves, Stays, Waits};
         let idx = slot as usize;
         let parked = self.fast_path_slot_sync_pending(slot);
         let Some(hot) = self.hot_fast_path.get(idx).filter(|hot| parked || hot.fast_ok()).copied() else { return Leaves };
-        if self.fast_path_slot_is_closed(slot) || self.fast_path_claim_leave(idx, unsent + hot.flight_bytes() as usize) { return Leaves; }
+        if self.fast_path_slot_is_closed(slot) { return Leaves; }
         let meta = &self.fast_path_cold_meta[idx];
-        if hot.has_flight() {
-            return if hot.fast_ok() && meta.unsent_without_room && meta.pending_exit_reason.is_none() { Stays } else { Leaves };
+        if hot.has_flight() && (!hot.fast_ok() || !meta.unsent_without_room || meta.pending_exit_reason.is_some()) {
+            return Leaves;
         }
+        let (copied, entries) = if hot.has_flight() { flight_storage(&hot) } else { (0, 0) };
+        let mut tx = self.fast_path_leave_tx(idx, copied, entries.saturating_add(1));
+        tx.bytes = tx.bytes.saturating_add(unsent);
+        if self.fast_path_claim_leave(idx, tx, (0, 0)) { return Leaves; }
+        if hot.has_flight() { return Stays; }
+        let meta = &self.fast_path_cold_meta[idx];
         let now_us = self.config.connection.timebase.us_from_ticks(self.now) as u32;
         let idle = fast_idle_restart_due(&hot, now_us);
         let refused = !parked && !idle && meta.pending_exit_reason == Some(FastPathExitReason::TxFallback);
@@ -3360,7 +3455,7 @@ impl Endpoint {
 
     /// Connections share the chunk that is filled last. If a hand-over leaves room in it, those that
     /// wait for memory have to hear of that: nobody gave it back, which is what they wait for.
-    fn fast_path_share_room_left(&mut self) {
+    pub(crate) fn fast_path_share_room_left(&mut self) {
         if self.tx_pool.tail_remaining() != 0 { self.wake_memory_waiters(); }
     }
 
@@ -5471,6 +5566,75 @@ mod tests {
         srv.release(id).unwrap();
         drain_tx(&mut srv, 0);
         assert_eq!((srv.tx_pool_live(), srv.tx_pool_bytes(), srv.buffer_bytes()), (0, 0, fixed));
+    }
+
+    #[test]
+    fn a_parked_retry_counts_reference_flights_with_a_delayed_ack() {
+        // Eight flights need a larger send list than one, even with one range per flight.
+        for count in [0, 1, 8] {
+            let mut fx = Fx::cubic(false, 65_536);
+            let mss = fx.hot().mss;
+            let data = vec![0x5a; usize::from(mss)];
+            fx.t += 100;
+            assert!(matches!(fx.rx_data(&data), FastPathPipeRxOutcome::FastData { need_immediate_ack: false, .. }));
+            assert!(!fx.hot().has_flight());
+            assert_eq!(fx.hot().tx_slot, PIPE_SLOT_SINGLE_RX_LEN | mss);
+            assert_eq!(pipe_slot_in_flight(&fx.hot()), 0);
+            if count == 0 {
+                fx.srv.set_embedding_charge(fx.srv.buffer_room());
+                fx.srv.fast_path_park_without_memory(fx.slot);
+                assert!(fx.srv.fast_path_slot_sync_pending(fx.slot) && !fx.srv.fast_path_slot_is_closed(fx.slot));
+                assert_eq!(fx.srv.buffer_room(), 0);
+                assert_eq!(pipe_slot_single_rx_len(&fx.hot()), Some(mss));
+                assert!(!fx.srv.fast_path_parked_without_room_for(fx.slot, 0));
+                continue;
+            }
+
+            let (mut flights, mut spans) = (Vec::new(), Vec::new());
+            for _ in 0..count {
+                let chunk = fx.srv.fast_path_copy_tx_chunk(&data).unwrap();
+                let (start, end, _) = fx.tx_multi(u32::from(mss), mss, true, false, 0);
+                flights.push(flight(start, end, fx.t, &[], 0));
+                spans.push((chunk, 0, u32::from(mss)));
+            }
+            let mut spans = spans.into_iter();
+            let sent = fx.hot().snd_nxt;
+            fx.t += 100;
+            assert!(matches!(fx.rx_data(&data), FastPathPipeRxOutcome::FastData { acked_bytes: 0, need_immediate_ack: false, .. }));
+            assert_eq!(fx.meta().unacked_rx_bytes, u32::from(mss));
+            let tx = FastPathTx::checked(&flights, count).unwrap();
+            let cost = fx.conn().fast_path_flights_cost(fx.srv.tx_store(), tx);
+            let room = fx.srv.buffer_room();
+            fx.srv.set_embedding_charge(room);
+            assert_eq!(fx.srv.buffer_room(), 0);
+            assert_eq!(fx.srv.fast_path_inject_tx(fx.slot, &flights, count, (0, 0), &mut spans), NoMemory);
+            assert_eq!(spans.len(), count);
+            let hot = fx.hot();
+            assert!(fx.srv.fast_path_slot_sync_pending(fx.slot) && !hot.fast_ok() && hot.has_flight());
+            assert_ne!(hot.hot_flags & FAST_PATH_FLAG_ACK_DELAYED, 0);
+            assert_eq!(pipe_slot_cc_active(&hot), count > 1);
+            assert_eq!(pipe_slot_single_rx_len(&hot), None);
+            assert_eq!(usize::from(hot.tx_slot & PIPE_SLOT_COUNT_MASK), count);
+            assert_eq!(usize::from(pipe_slot_in_flight(&hot)), count);
+
+            fx.srv.set_embedding_charge(room - cost + 1);
+            assert_eq!(fx.srv.buffer_room(), cost - 1);
+            assert!(fx.srv.fast_path_parked_without_room_for(fx.slot, tx.bytes));
+            assert_eq!(fx.srv.fast_path_inject_tx(fx.slot, &flights, count, (0, 0), &mut spans), NoMemory);
+            assert_eq!(spans.len(), count);
+            fx.srv.set_embedding_charge(room - cost);
+            assert_eq!(fx.srv.buffer_room(), cost);
+            assert!(!fx.srv.fast_path_parked_without_room_for(fx.slot, tx.bytes));
+            assert_eq!(fx.srv.fast_path_inject_tx(fx.slot, &flights, count, (0, 0), &mut spans), Done);
+            assert!(!fx.srv.fast_path_slot_sync_pending(fx.slot) && !fx.hot().has_flight());
+            assert_eq!((spans.len(), fx.srv.tx_pool_live()), (0, count));
+            assert!(fx.conn().fast_path_ack_deadline().is_some());
+            fx.srv.set_embedding_charge(0);
+            fx.t += 100;
+            fx.cold_ack(sent);
+            assert_eq!((fx.srv.acknowledged(fx.sid).unwrap(), fx.srv.tx_pool_live()), (tx.bytes as u64, 0));
+            fx.srv.assert_charge_balanced(0, false);
+        }
     }
 
     #[test]
@@ -7835,6 +7999,49 @@ mod tests {
         fx.srv.fast_path_set_sync_pending(fx.slot as usize, true);
         assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(s, e, fx.t, &p1, 0)]), Contradiction);
         assert_aborted(fx, e, "bytes queued");
+    }
+
+    #[test]
+    fn a_failed_handover_settles_the_pool_after_purging_staged_flights() {
+        let mut fx = Fx::armed(true, false);
+        let (start, mid, _) = fx.tx(1);
+        let (_, end, _) = fx.tx(1);
+        let flights = [flight(start, mid, fx.t, b"a", 0), flight(mid, end, fx.t, &[], 0)];
+        // The surplus drops one reference. Only the purge releases the other.
+        let chunk = fx.srv.fast_path_copy_tx_chunk(b"bc").unwrap();
+        let first = fx.srv.tx_store_mut().dup(&chunk);
+        let mut spans = [(first, 0, 1), (chunk, 1, 1)].into_iter();
+        assert_eq!(fx.srv.fast_path_inject_tx(fx.slot, &flights, 1, (0, 0), &mut spans), Contradiction);
+        assert_eq!((spans.len(), fx.conn().close_reason()), (0, Some(crate::CloseReason::Aborted)));
+        assert_eq!(fx.srv.tx_pool_live(), usize::from(fx.srv.tx_store().tail_remaining() != 0));
+        assert_eq!(fx.srv.fast_path_tx_charged(), fx.srv.tx_store().storage_bytes());
+        fx.srv.assert_charge_balanced(0, false);
+    }
+
+    #[test]
+    fn a_surplus_range_aborts_the_handover_and_leaves_the_rest_to_the_caller() {
+        let mut fx = Fx::armed(true, false);
+        let (start, end, _) = fx.tx(1);
+        let flights = [flight(start, end, fx.t, &[], 0)];
+        let chunk = fx.srv.fast_path_copy_tx_chunk(b"abc").unwrap();
+        let mut store = fx.srv.tx_store_mut();
+        let first = store.dup(&chunk);
+        let extra = store.dup(&chunk);
+        assert_eq!(store.arena().references(&chunk), 3);
+        let mut spans = [(first, 0, 1), (extra, 1, 1), (chunk, 2, 1)].into_iter();
+
+        // The first range fills the flight. The stack discovers the surplus on its next pull.
+        assert_eq!(fx.srv.fast_path_inject_tx(fx.slot, &flights, 1, (0, 0), &mut spans), Contradiction);
+        assert_eq!(fx.conn().close_reason(), Some(crate::CloseReason::Aborted));
+        let (last, offset, len) = spans.next().unwrap();
+        assert_eq!((offset, len, spans.len()), (2, 1, 0));
+        assert_eq!(fx.srv.tx_store().arena().references(&last), 1);
+        assert_eq!(fx.srv.tx_store_mut().release_drop(last), 3);
+        fx.srv.fast_path_tx_released();
+
+        fx.srv.release(fx.sid).unwrap();
+        drain_tx(&mut fx.srv, fx.t);
+        assert_eq!((fx.srv.tx_pool_live(), fx.srv.tx_pool_bytes(), fx.srv.buffer_bytes()), (0, 0, 0));
     }
 
     /// While a connection is parked, the newest of its state is with the adapter. A call that would

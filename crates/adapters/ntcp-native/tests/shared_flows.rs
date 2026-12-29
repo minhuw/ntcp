@@ -1259,7 +1259,7 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     }
 
     // Queue 5,792 B of fast-path flights on member 0 (leaving packets held on wire)
-    // and fill the remaining send space so member 1 can block a copy of the whole flight.
+    // and fill the remaining send space so member 1 can block the handoff.
     let mut expected = Vec::new();
     for i in 0u8..4 {
         let seg = vec![0x30 + i; 1448];
@@ -1273,10 +1273,15 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
     // Hold member 0's TX packets in transit so flights stay unacked while OOM hits.
     let held_on_wire = members[0].2.drain();
 
-    // Saturate shared BufferMemory from member 1 until WouldBlock.
+    // Fill member 1's send buffer under pressure.
     let filler = vec![0xBBu8; 65_536];
     let held_mem = write_all(&mut members[1].0, s1, &filler);
     assert!(held_mem > 0 && held_mem < filler.len(), "held {held_mem} budget {} high {high}, base {base_bytes}", flows.buffer_memory().buffer_bytes());
+    // A short write can leave enough room for a handoff by reference. Charge the
+    // remainder as a packet in transit until after the holder wakes the sender.
+    let shared = flows.buffer_memory();
+    let in_transit = shared.take_packet(high - shared.buffer_bytes()).unwrap();
+    assert_eq!(shared.buffer_bytes(), high);
     // Trigger cold handoff on member 0 -> OOM blocks handoff (`Err(Error::NoMemory)`).
     let transfer = members[0].0.set_nodelay(s0, true);
     assert!(matches!(transfer, Err(Error::NoMemory)), "transfer {transfer:?} high {high} base {base_bytes} used {} held {held_mem}", flows.buffer_memory().buffer_bytes());
@@ -1322,7 +1327,8 @@ fn burst_wire_shared_flows_oom_handoff_wakes_and_delivers() {
         }
     }
     assert_eq!(got, expected, "all unacked + unsent bytes must arrive in order after OOM wakeup");
-    let _ = flows;
+    // Only the holder's memory paid for the handoff.
+    flows.buffer_memory().return_packet(in_transit);
 }
 
 /// Member 0 hands member 1 the SYNs of a host that answers no ARP, more than member 1 has places, and

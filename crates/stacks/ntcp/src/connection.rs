@@ -23808,15 +23808,25 @@ impl Connection {
         true
     }
 
-    fn fast_path_flights_growth(&self, pool: &TxPool, bytes: usize, wire_segs: usize) -> (Option<usize>, usize, usize, usize) {
-        // None of them is in the ledgers, or they are about to leave.
-        let (byte_wanted, byte_target) = self.ledger_growth_for(bytes.div_ceil(self.mss.max(1)));
+    fn fast_path_ledgers(&self, entries: usize, wire_segs: usize) -> (usize, usize) {
+        let (byte_wanted, byte_target) = self.ledger_growth_for(entries);
         let flight_needed = wire_segs.saturating_add(SPARE);
         let wanted = byte_wanted.max(flight_needed);
         let target = byte_target.max(flight_needed.checked_next_power_of_two().unwrap_or(flight_needed));
-        let needed_entries = self.send.needed_entries_for_copy(pool, bytes);
-        let entries = (!self.send.has_entry_room(needed_entries)).then(|| self.send.entry_target(needed_entries));
-        (entries, wanted, target, pool.growth_bytes(bytes))
+        (wanted, target)
+    }
+
+    fn fast_path_flights_growth(&self, pool: &TxPool, tx: crate::fast_path::FastPathTx) -> (Option<usize>, usize, usize, usize) {
+        self.fast_path_tx_growth(pool, tx, tx.bytes.div_ceil(self.mss.max(1)))
+    }
+
+    fn fast_path_tx_growth(
+        &self, pool: &TxPool, tx: crate::fast_path::FastPathTx, records: usize,
+    ) -> (Option<usize>, usize, usize, usize) {
+        let (wanted, target) = self.fast_path_ledgers(records, tx.wire_segs);
+        let needed = self.send.needed_entries_for_copy(pool, tx.copied).saturating_add(tx.extra_entries);
+        let entries = (!self.send.has_entry_room(needed)).then(|| self.send.entry_target(needed));
+        (entries, wanted, target, pool.growth_bytes(tx.copied))
     }
 
     /// The most that what is in flight can cost once it has left the stack: in chunks of the fast path, or back
@@ -23824,15 +23834,37 @@ impl Connection {
     pub(crate) fn fast_path_return_cost(&self, pool: &TxPool) -> usize {
         let (bytes, open) = (self.send.len(), pool.tail_remaining());
         if bytes == 0 { return 0; }
-        let (_, wanted, target, _) = self.fast_path_flights_growth(pool, bytes, self.rack.len());
+        let (wanted, target) = self.fast_path_ledgers(bytes.div_ceil(self.mss.max(1)), self.rack.len());
         let pieces = usize::from(open != 0) + bytes.div_ceil(pool.chunk_size().max(1));
         let entries = (!self.send.has_entry_room(pieces)).then(|| self.send.entry_target(pieces));
         self.storage_growth_cost(entries, wanted, target, pool.growth_bytes(bytes.saturating_add(open))).unwrap_or(usize::MAX)
     }
 
+    /// Snapshot for a parked retry. Bound the number of RACK blocks priced here.
+    /// The actual claim and staging still price every block.
+    pub(crate) fn fast_path_flights_min_cost(&self, pool: &TxPool, tx: crate::fast_path::FastPathTx) -> usize {
+        let (entries, wanted, target, chunk_cost) = self.fast_path_flights_growth(pool, tx);
+        let limit = usize::from(crate::FAST_PATH_MAX_PIPE_FLIGHT);
+        self.storage_growth_cost(entries, wanted.min(limit), target.min(limit), chunk_cost).unwrap_or(usize::MAX)
+    }
+
+    /// Once the flights have been staged, each wire segment has a record. Each unsent
+    /// range needs a send entry, but only the ring copies can need new chunks. As the
+    /// ranges follow, an old list and its replacement may both be live.
+    pub(crate) fn fast_path_unsent_cost(
+        &self, pool: &TxPool, mut tx: crate::fast_path::FastPathTx, bytes: usize, ranges: usize,
+    ) -> usize {
+        let mss = self.mss.max(1);
+        let records = tx.bytes.div_ceil(mss).max(tx.wire_segs.saturating_add(bytes.div_ceil(mss)));
+        tx.extra_entries = tx.extra_entries.saturating_add(ranges);
+        let (entries, wanted, target, chunks) = self.fast_path_tx_growth(pool, tx, records);
+        let lists = self.storage_growth_cost(entries, wanted, target, 0).unwrap_or(usize::MAX);
+        chunks.saturating_add(lists.saturating_mul(2))
+    }
+
     /// What [`Self::fast_path_stage_flights`] asks for.
-    pub(crate) fn fast_path_flights_cost(&self, pool: &TxPool, bytes: usize, wire_segs: usize) -> usize {
-        let (entries, wanted, target, chunk_cost) = self.fast_path_flights_growth(pool, bytes, wire_segs);
+    pub(crate) fn fast_path_flights_cost(&self, pool: &TxPool, tx: crate::fast_path::FastPathTx) -> usize {
+        let (entries, wanted, target, chunk_cost) = self.fast_path_flights_growth(pool, tx);
         self.storage_growth_cost(entries, wanted, target, chunk_cost).unwrap_or(usize::MAX)
     }
 
@@ -23844,40 +23876,18 @@ impl Connection {
         max_additional_budget: usize,
         flights: &[crate::FastPathFlightSlice<'_>],
         expect_cold_aligned: bool,
+        tx: crate::fast_path::FastPathTx,
     ) -> Result<(usize, usize), crate::fast_path::FastPathStageError> {
         use crate::fast_path::FastPathStageError::{Contradiction, NoMemory};
         let old_charge = self.buffer_charge();
         let Some(first) = flights.first() else { return Err(Contradiction) };
-        let last = flights.last().unwrap();
-        let (mut total_bytes, mut total_wire_segs, mut expect_seq) = (0usize, 0usize, first.seq_start);
-        for f in flights {
-            let (flen, segs) = (f.payload.len(), f.wire_seg_count());
-            if flen == 0
-                || f.seq_start != expect_seq
-                || flen != Seq(f.seq_end).distance_from(Seq(f.seq_start)) as usize
-                || (f.gso_size() != 0 && segs > usize::from(u16::MAX))
-            {
-                return Err(Contradiction);
-            }
-            expect_seq = f.seq_end;
-            let (Some(nb), Some(ns)) =
-                (total_bytes.checked_add(flen), total_wire_segs.checked_add(segs))
-            else {
-                return Err(Contradiction);
-            };
-            (total_bytes, total_wire_segs) = (nb, ns);
-        }
-        if total_bytes == 0
-            || total_bytes != Seq(last.seq_end).distance_from(Seq(first.seq_start)) as usize
-            || self.send.len() != 0
-            || (expect_cold_aligned
-                && (self.send_base != Seq(first.seq_start)
-                    || self.snd_una != Seq(first.seq_start)
-                    || self.snd_nxt != Seq(first.seq_start)))
+        let base = first.seq_start;
+        if self.send.len() != 0 || expect_cold_aligned
+            && (self.send_base != Seq(base) || self.snd_una != Seq(base) || self.snd_nxt != Seq(base))
         {
             return Err(Contradiction);
         }
-        let (entries, wanted, target, chunk_cost) = self.fast_path_flights_growth(pool, total_bytes, total_wire_segs);
+        let (entries, wanted, target, chunk_cost) = self.fast_path_flights_growth(pool, tx);
         if self
             .grow_ledgers_and_entries(entries, wanted, target, chunk_cost, max_additional_budget)
             .is_err()
@@ -23887,18 +23897,54 @@ impl Connection {
         // Admission rounds the total once. Only the last copy may round up a
         // private extent, since earlier copies must share their unused tail.
         let unit = pool.chunk_size().max(1);
-        let mut left = total_bytes;
+        let mut left = tx.copied;
         for f in flights {
             left -= f.payload.len();
             let limit = if left == 0 { usize::MAX } else { unit };
+            let mut start = f.seq_start.wrapping_sub(base) as usize;
             for part in f.payload.chunks(limit) {
-                if self.send.append_sent(pool, part) != part.len() {
+                if self.send.append_slot(pool, start, part) != part.len() {
                     self.send.truncate(pool, 0);
                     return Err(NoMemory { old_charge, new_charge: self.buffer_charge() });
                 }
+                start += part.len();
             }
         }
         Ok((old_charge, self.buffer_charge()))
+    }
+
+    /// Take ranges only after all fallible copies succeed. On mismatch, abort purges
+    /// the accepted ranges and the adapter releases what remains in the iterator.
+    pub(crate) fn fast_path_take_flights(
+        &mut self,
+        pool: &mut TxPool,
+        flights: &[crate::FastPathFlightSlice<'_>],
+        mut ranges_left: usize,
+        spans: &mut dyn Iterator<Item = (ntcp_buffer::ChunkRef, u32, u32)>,
+    ) -> bool {
+        for f in flights.iter().filter(|f| f.payload.is_empty()) {
+            let mut start = f.seq_start.wrapping_sub(flights[0].seq_start) as usize;
+            let mut bytes_left = f.flight_len();
+            while bytes_left != 0 {
+                let Some((chunk, offset, len)) = spans.next() else { return false };
+                if ranges_left == 0 || len == 0 || len as usize > bytes_left
+                    || offset.checked_add(len).is_none_or(|end| end as usize > pool.arena().get(&chunk).len())
+                {
+                    pool.release(chunk);
+                    return false;
+                }
+                ranges_left -= 1;
+                bytes_left -= len as usize;
+                self.send.take_flight(start, chunk, offset, len);
+                start += len as usize;
+            }
+        }
+        if ranges_left != 0 { return false; }
+        if let Some((extra, ..)) = spans.next() {
+            pool.release(extra);
+            return false;
+        }
+        true
     }
 
     #[cold]
@@ -23931,7 +23977,7 @@ impl Connection {
         }
         let mut running_flight = 0u32;
         for f in flights {
-            let (flen, gso_size) = (f.payload.len() as u32, f.gso_size());
+            let (flen, gso_size) = (f.flight_len() as u32, f.gso_size());
             running_flight = running_flight.wrapping_add(flen);
             if let Some(p) = &mut self.cold.pmtud {
                 let seg_step = if gso_size != 0 { u32::from(gso_size) } else { flen };
@@ -24006,6 +24052,23 @@ impl Connection {
         }
         self.send_deadline = None;
         self.arm_work();
+    }
+
+    /// Like a prepared PUSH write, with a reference into the transmit store in
+    /// place of a copy. The adapter drops its reference when the range is spent.
+    pub(crate) fn fast_path_take_unsent(
+        &mut self,
+        pool: &mut TxPool,
+        chunk: &ntcp_buffer::ChunkRef,
+        offset: u32,
+        len: u32,
+        room: usize,
+    ) -> Result<usize, Error> {
+        self.send_backpressured |= room < len as usize;
+        if room == 0 { return Err(Error::WouldBlock); }
+        let application_idle = !self.application_timer_needed();
+        self.send.push_copy(pool.dup(chunk), offset, room as u32);
+        Ok(self.finish_enqueue_write(room, true, false, false, application_idle))
     }
 
     /// Advance cold `snd_nxt` up to `final_snd_nxt` immediately before `abort()`

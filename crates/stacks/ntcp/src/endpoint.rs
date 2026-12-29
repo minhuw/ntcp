@@ -4270,15 +4270,24 @@ impl Endpoint {
         cost <= self.room(false)
     }
 
-    /// Takes room for `bytes` that are to leave the fast path for the stack, for the same reason. The lists there
-    /// grow by doubling, and while one is moved both are there.
+    /// Claim room for the flights and the following ranges before another member
+    /// can take it during a ring copy. The estimate assumes ordinary list growth.
+    /// An allocation failure can change the next growth target. Only the flights
+    /// must fit now, and each following range still checks its own budget.
     #[inline]
-    pub(crate) fn fast_path_claim_leave(&mut self, idx: usize, bytes: usize) -> bool {
-        let chunks = self.tx_pool.growth_bytes(bytes);
-        let all = self.slots[idx].as_ref().unwrap().connection.fast_path_flights_cost(&self.tx_pool, bytes, 0);
-        let cost = all.saturating_add(all - chunks);
+    pub(crate) fn fast_path_claim_leave(
+        &mut self, idx: usize, tx: crate::fast_path::FastPathTx, (bytes, ranges): (usize, usize),
+    ) -> bool {
+        let conn = &self.slots[idx].as_ref().unwrap().connection;
+        let cost = if tx.bytes == 0 { 0 } else { conn.fast_path_flights_cost(&self.tx_pool, tx) };
         self.want(cost);
-        cost <= self.room(false)
+        if cost > self.room(false) { return false; }
+        if bytes != 0 && self.budget.owns_share() {
+            let conn = &self.slots[idx].as_ref().unwrap().connection;
+            let peak = conn.fast_path_unsent_cost(&self.tx_pool, tx, bytes, ranges);
+            self.want_rest(peak);
+        }
+        true
     }
 
     /// One free arena slot and a chunk below pressure need no per-connection calculation.
@@ -8698,6 +8707,33 @@ impl Endpoint {
         hash.write_u64(self.memory_retry_draws);
         let ms = hash.finish() % 200 + 2;
         self.config.connection.timebase.ticks_from_us(ms * 1000)
+    }
+
+    /// Queue a prefix of an unsent range from this endpoint's transmit store.
+    /// Only the lists may grow. The caller retains the suffix on a short write.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_inject_unsent_range<E: From<EndpointError>>(
+        &mut self,
+        id: ConnectionId,
+        chunk: &ChunkRef,
+        offset: u32,
+        len: u32,
+        check: impl FnOnce(StreamState<'_>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.with_owner_turn(id, |endpoint, finish| {
+            check(endpoint.stream_state(id)?)?;
+            if len == 0 || offset.checked_add(len).is_none_or(|end| end as usize > endpoint.tx_pool.arena().get(chunk).len()) {
+                return Err(E::from(Error::InvalidArgument.into()));
+            }
+            let kind = SendWriteKind::Shared { new_entries: 1 };
+            let room = endpoint.prepare_write_metadata(id, len as usize, None, None, kind)?;
+            let writer = endpoint.write_slot(id)?;
+            let written = writer.slot.connection.fast_path_take_unsent(writer.pool, chunk, offset, len, room);
+            endpoint.refresh_in_turn(id.slot, finish);
+            written.map_err(EndpointError::from).map_err(E::from)
+        })
     }
 
     pub fn write_shared(
@@ -14252,6 +14288,29 @@ mod memory_wait_tests {
         assert_eq!(a.write(y, &[2; 3]), Ok(3));
         assert_eq!(a.write(x, &[3; 8]), Ok(5));
         assert_eq!((a.tx_pool.live(), a.tx_pool.tail_remaining()), (1, 0));
+    }
+
+    #[test]
+    fn an_unsent_range_keeps_memory_waiters_in_order_with_an_open_tail() {
+        let (mut a, mut b, l) = endpoints();
+        let [(first, f), (second, s), (dest, _)] = [40000, 40001, 40002].map(|port| connect(&mut a, &mut b, l, port));
+        for pair in [(first, f), (second, s)] { use_up(&mut a, &mut b, pair); }
+        // The destination already has list space. Both waiters need their lists to grow.
+        assert_eq!(a.write(dest, b"x"), Ok(1));
+        let chunk = a.fast_path_copy_tx_chunk(b"y").unwrap();
+        a.settle_tx_pool_charge();
+        a.config.max_buffer_bytes = a.buffer_bytes() + a.reserve_bytes();
+        for id in [first, second] { assert_eq!(a.write(id, b"z"), Err(Error::WouldBlock.into())); }
+        let order = [first.slot, second.slot];
+        assert_eq!(a.memory_waiters.iter().collect::<Vec<_>>(), order);
+        let tail = a.tx_pool.tail_remaining();
+        assert!(tail > 0);
+
+        let written = a.fast_path_inject_unsent_range(dest, &chunk, 0, 1, |_| Ok::<_, EndpointError>(()));
+        a.tx_store_mut().release_drop(chunk);
+        assert_eq!(written, Ok(1));
+        assert_eq!(a.tx_pool.tail_remaining(), tail);
+        assert_eq!(a.memory_waiters.iter().collect::<Vec<_>>(), order);
     }
 
     #[test]

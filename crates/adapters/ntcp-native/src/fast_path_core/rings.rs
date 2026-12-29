@@ -336,13 +336,14 @@ impl FastPathRetxRing {
         (head != FAST_PATH_NONE_U16 && head == fifo.tail).then_some(head)
     }
 
-    pub(crate) fn collect_conn_fifo(&self, fifo: &ConnTxFifo, out_slots: &mut Vec<u16>) {
-        out_slots.clear();
+    pub(crate) fn flights(&self, fifo: &ConnTxFifo) -> impl Iterator<Item = FastPathFlightSlice<'_>> {
         let mut cur = fifo.head;
-        while cur != FAST_PATH_NONE_U16 {
-            out_slots.push(cur);
+        core::iter::from_fn(move || {
+            if cur == FAST_PATH_NONE_U16 { return None; }
+            let flight = self.flight_slice(cur);
             cur = self.owners[usize::from(cur)].next_in_conn;
-        }
+            Some(flight)
+        })
     }
 
     #[inline]

@@ -13653,7 +13653,8 @@ fn fast_path_gso_ptb_repairs_only_quoted_wire_segment_and_short_tail() {
             seg_mss: 1448,
         }];
         let mut pool = a.local_tx.take().unwrap();
-        a.fast_path_stage_flights(&mut pool, usize::MAX, &flights, true)
+        let tx = crate::fast_path::FastPathTx::checked(&flights, 0).unwrap();
+        a.fast_path_stage_flights(&mut pool, usize::MAX, &flights, true, tx)
             .unwrap();
         a.local_tx = Some(pool);
         a.fast_path_commit_staged_fast_flights(&flights, false, 40, Default::default());
@@ -13715,7 +13716,8 @@ fn fast_path_gso_ptb_repairs_only_quoted_wire_segment_and_short_tail() {
             seg_mss: 1448,
         }];
         let mut pool = a.local_tx.take().unwrap();
-        a.fast_path_stage_flights(&mut pool, usize::MAX, &flights, true)
+        let tx = crate::fast_path::FastPathTx::checked(&flights, 0).unwrap();
+        a.fast_path_stage_flights(&mut pool, usize::MAX, &flights, true, tx)
             .unwrap();
         a.local_tx = Some(pool);
         a.fast_path_commit_staged_fast_flights(&flights, false, 40, Default::default());

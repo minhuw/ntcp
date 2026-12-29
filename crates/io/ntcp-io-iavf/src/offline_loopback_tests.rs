@@ -574,7 +574,11 @@ fn peers_that_stopped_reading(chunk_n: u32, others: u16, mtu: u32) -> (Side, Sid
     (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (1 << 20, 0);
     cfg.tcp.max_connections = 63;
     let mut client = Network::new(cfg, make_iavf(&cspec), [0x35; 32], 0).unwrap();
-    let mut server = Network::new(net_config(SERVER_IP, SERVER_MAC, CLIENT_MAC, mtu), make_iavf(&spec()), [0x46; 32], 0).unwrap();
+    let mut scfg = net_config(SERVER_IP, SERVER_MAC, CLIENT_MAC, mtu);
+    // The buffers of peers that read nothing must not grow, or they go on acknowledging and give chunks back.
+    scfg.tcp.connection.receive_capacity_max = 0;
+    let window = scfg.tcp.connection.receive_capacity as u64;
+    let mut server = Network::new(scfg, make_iavf(&spec()), [0x46; 32], 0).unwrap();
     let (mut cs, mut ss, mut now) = (SimNic::default(), SimNic::default(), 1_000_000u64);
     let mut open = |port: u16| establish(&mut client, &mut cs, &mut server, &mut ss, port, &mut now, false);
     let reading: Vec<_> = (0..others).map(|i| open(9_000 + i)).collect();
@@ -590,6 +594,11 @@ fn peers_that_stopped_reading(chunk_n: u32, others: u16, mtu: u32) -> (Side, Sid
         pump(&client, &mut cs, &server, &mut ss);
         step(&mut server, now);
         pump(&client, &mut cs, &server, &mut ss);
+    }
+    // Each took no more than its first window, and has data outstanding.
+    for &(c, _) in &stopped {
+        let p = client.send_progress(c).unwrap();
+        assert!(p.acknowledged <= window && p.acknowledged < p.queued_end, "{p:?}");
     }
     let (chunks, mut source) = (client.backend().tx_chunks(), client.backend().tx_chunk_source());
     let rest: Vec<_> = std::iter::from_fn(|| source.allocate()).collect();

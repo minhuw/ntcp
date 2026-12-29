@@ -1244,9 +1244,7 @@ pub(crate) struct FastPathState {
     pub(crate) unsent_departures_seen: u64,
     /// Total queued bytes across all `conn_unsent_tx` queues (for O(1) `BufferMemory` rule).
     pub(crate) unsent_tx_total_bytes: usize,
-    /// Joins the slices of a small `write_turn_vectored`, which keeps it, and during a
-    /// cold handoff the flights that lie in several chunks, which gives it back. Its whole
-    /// capacity is charged.
+    /// Joins the slices of a small `write_turn_vectored`. Its whole capacity is charged.
     pub(crate) handoff_payload_scratch: Vec<u8>,
     /// Connections whose cold handoff (`fast_path_inject_flights` or
     /// `fast_path_inject_unread_rx_batch`) failed due to memory pressure and must be
@@ -2000,7 +1998,7 @@ impl FastPathState {
     }
 
     /// Cold-handoff spill append into `conn_unsent_tx` using heap-backed chunks, which
-    /// `drain_unsent_tx_to_cold` drains atomically, or which leave from here if the stack has no room
+    /// drain in FIFO order after the flights, or leave from here if the stack has no room
     /// (`stay_with_unsent`). Backends copy what is in none of their own chunks.
     #[cold]
     #[inline(never)]
@@ -3883,7 +3881,8 @@ impl<P: PacketIo> Network<P> {
         //      and fires any latched PTO/delack promotion. On `Blocked`, BOTH
         //      `conn_chunk_retx` and chunk-backed `conn_unsent_tx` stay 100% intact.
         let was_parked = self.endpoint.fast_path_slot_sync_pending(core_slot);
-        let had_flight = self.endpoint.fast_path_slot_hot(core_slot).is_some_and(ntcp::HotFastPathConn::has_flight);
+        let queue = &self.fast_path.as_ref().unwrap().conn_unsent_tx[idx];
+        let unsent = (queue.len(), queue.spans.len());
         let outcome = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             let retx_ring = fast_path.retx_ring.as_mut();
@@ -3896,7 +3895,7 @@ impl<P: PacketIo> Network<P> {
                 retx_ring,
                 fifo,
                 &mut fast_path.chunk_retx,
-                &mut fast_path.handoff_payload_scratch,
+                unsent,
                 pending_rx,
                 delack_ring,
                 conn_delack_slot,
@@ -3913,7 +3912,7 @@ impl<P: PacketIo> Network<P> {
             }
         }
 
-        let promoted_in_sync = match outcome {
+        let (promoted_in_sync, closed) = match outcome {
             HandoffOutcome::Blocked => {
                 if let Some(conn_slot) = conn_slot_opt
                     && self.endpoint.fast_path_unread(core_slot) != 0
@@ -3936,6 +3935,10 @@ impl<P: PacketIo> Network<P> {
                 ..
             } => {
                 let fast_path = self.fast_path.as_deref_mut().unwrap();
+                let closed = self.endpoint.fast_path_slot_is_closed(core_slot);
+                if closed {
+                    fast_path.discard_pending_tx_for_core(core_slot, &mut self.endpoint);
+                }
                 if fast_path.conn_fast_path_flags[idx] & FAST_PATH_CONN_HAS_CHUNK_RETX != 0 && !fast_path.chunk_retx.conn_has_flights(core_slot) {
                     fast_path.clear_conn_has_chunk_retx(core_slot);
                     if fast_path.chunk_retx.live_count() == 0
@@ -3973,23 +3976,26 @@ impl<P: PacketIo> Network<P> {
                         self.requeue_reader(conn_slot);
                     }
                 }
-                pto_promoted || delack_promoted
+                (pto_promoted || delack_promoted, closed)
             }
         };
+
+        if let Some(ptb) = self.fast_path.as_deref_mut().unwrap().handoff.take_pending_ptb(core_slot) {
+            if closed {
+                // The quote belonged to the closed connection. Never look its tuple up again.
+                self.drop_ip(ntcp::DropReason::IcmpNoSocket, &ptb.datagram);
+            } else {
+                // Validate against the current window even if the last ACK arrived on an
+                // earlier retry, before a short write can leave a repair using the old MTU.
+                self.replay_pending_icmp_ptb(ptb, now);
+            }
+        }
 
         // 6. Drain remaining buffered TX (`conn_unsent_tx`, then what is in a slot) in exact FIFO order.
         let has_unsent = self
             .fast_path
             .as_ref()
             .is_some_and(|r| r.conn_has_unsent_tx(core_slot));
-        // A short write can leave the stack sending the flights it just took. Replay
-        // their PTB first. With no flights to move, keep blocking fast-path output
-        // until the hand-over completes.
-        if had_flight && (has_unsent || in_slot)
-            && let Some(ptb) = self.fast_path.as_deref_mut().unwrap().handoff.take_pending_ptb(core_slot)
-        {
-            self.replay_pending_icmp_ptb(ptb, now);
-        }
         if has_unsent && !self.drain_unsent_tx_to_cold(core_slot) {
             self.fast_path
                 .as_deref_mut()
@@ -4011,13 +4017,6 @@ impl<P: PacketIo> Network<P> {
             fast_path.clear_fast_write_waiting(core_slot);
         }
 
-        // `#297` §2.1: take any retained ICMPv4 PTB BEFORE `clear_handoff_pending`
-        // (which clears `HandoffTracker`'s per-slot PTB entry) and immediately
-        // replay it now that live flights are synced into cold `pmtud.sent`/`snd_nxt`.
-        let retained_ptb = self
-            .fast_path
-            .as_deref_mut()
-            .and_then(|fast_path| fast_path.handoff.take_pending_ptb(core_slot));
         let _ = self
             .fast_path
             .as_deref_mut()
@@ -4033,10 +4032,6 @@ impl<P: PacketIo> Network<P> {
             && self.slot_write_waiting_ready(conn_slot)
         {
             self.ready.push(conn_slot);
-        }
-
-        if let Some(ptb) = retained_ptb {
-            self.replay_pending_icmp_ptb(ptb, now);
         }
 
         Ok((true, promoted_in_sync))
@@ -4059,8 +4054,12 @@ impl<P: PacketIo> Network<P> {
             let _ = self.prepare_fast_path_egress_for_grad(core, core_slot as usize);
         }
         let fast_path = self.fast_path.as_deref_mut().unwrap();
-        let unsent = fast_path.conn_unsent_tx_len(core_slot);
-        match self.endpoint.fast_path_stay_with_unsent(core_slot, unsent) {
+        let idx = core_slot as usize;
+        let q = &fast_path.conn_unsent_tx[idx];
+        let first = q.spans.front().expect("unsent queue has data").len as usize;
+        match self.endpoint.fast_path_stay_with_ranges(core_slot, first, |hot| {
+            fast_path.chunk_retx.handoff_storage(core_slot, hot)
+        }) {
             ntcp::FastPathUnsent::Leaves => return false,
             ntcp::FastPathUnsent::Stays => {
                 fast_path.mark_handoff_pending(core_slot, false, false);
@@ -4085,99 +4084,49 @@ impl<P: PacketIo> Network<P> {
         self.clear_empty_reader_slot(conn_slot);
     }
 
-    /// Stream chunk-backed `conn_unsent_tx[core_slot]` spans directly into cold
-    /// `Endpoint::fast_path_inject_unsent` in exact FIFO order without intermediate
-    /// buffer copies, releasing consumed `ChunkRef`s immediately. Returns `false`
-    /// (leaving any unwritten tail intact at the front of `conn_unsent_tx`) on
-    /// cold `WouldBlock` / `NoMemory`.
+    /// The stack can service the flights while an unaccepted suffix waits here.
+    /// Each successful PUSH takes a reference to just the accepted prefix.
     #[cold]
     #[inline(never)]
     fn drain_unsent_tx_to_cold(&mut self, core_slot: u32) -> bool {
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
         let idx = core_slot as usize;
-        let Some((conn_slot, generation)) = self
-            .fast_path
-            .as_ref()
-            .and_then(|r| r.conn_unsent_tx.get(idx))
-            .filter(|q| !q.is_empty())
-            .map(|q| (q.conn_slot as usize, q.generation))
+        let q = &mut fast_path.conn_unsent_tx[idx];
+        let Some(conn) = self.connections.get_mut(q.conn_slot as usize)
+            .filter(|s| s.generation == q.generation)
+            .and_then(|s| s.value.as_mut())
+            .filter(|c| c.core.index() == idx && !c.abort_requested && !c.released)
         else {
-            if let Some(fast_path) = self.fast_path.as_deref_mut() {
-                fast_path.mark_unsent_empty_if_needed(core_slot, &mut self.endpoint);
-            }
+            fast_path.discard_unsent_tx_for_core(core_slot, &mut self.endpoint);
             return true;
         };
-        let Some(core) = self
-            .connections
-            .get(conn_slot)
-            .filter(|s| s.generation == generation)
-            .and_then(|s| s.value.as_ref())
-            .filter(|c| !c.abort_requested && !c.released)
-            .map(|c| c.core)
-        else {
-            if let Some(fast_path) = self.fast_path.as_deref_mut() {
-                fast_path.discard_unsent_tx_for_core(core_slot, &mut self.endpoint);
-            }
-            return true;
-        };
-        loop {
-            let write_outcome = {
-                let fast_path = self.fast_path.as_deref_mut().unwrap();
-                let Some(q) = fast_path.conn_unsent_tx.get(idx) else {
-                    fast_path.mark_unsent_empty_if_needed(core_slot, &mut self.endpoint);
+        while let Some(span) = q.spans.front() {
+            let len = span.len as usize;
+            let accepted = match self.endpoint.fast_path_inject_unsent_range(
+                conn.core, &span.chunk, span.offset, span.len, crate::check_write_state,
+            ) {
+                Ok(n) => n,
+                Err(Error::Tcp(
+                    ntcp::EndpointError::Connection(ntcp::Error::WouldBlock | ntcp::Error::NoMemory)
+                    | ntcp::EndpointError::FastPathPending,
+                )) => 0,
+                Err(_) => {
+                    fast_path.discard_unsent_tx_for_core(core_slot, &mut self.endpoint);
                     return true;
-                };
-                #[allow(unsafe_code)]
-                // SAFETY: the endpoint has the store, and outlives `bytes`.
-                let Some(bytes) = (unsafe { q.lent_front_span(self.endpoint.tx_store()) }) else {
-                    fast_path.mark_unsent_empty_if_needed(core_slot, &mut self.endpoint);
-                    return true;
-                };
-                let span_len = bytes.len();
-                (
-                    span_len,
-                    self.endpoint
-                        .fast_path_inject_unsent(core, bytes, crate::check_write_state),
-                )
+                }
             };
-            match write_outcome {
-                (span_len, Ok(accepted)) => {
-                    let fast_path = self.fast_path.as_deref_mut().unwrap();
-                    if accepted != 0
-                        && let Some(q) = fast_path.conn_unsent_tx.get_mut(idx)
-                    {
-                        q.consume_prefix(self.endpoint.tx_store_mut(), accepted);
-                        self.endpoint.fast_path_tx_released();
-                        fast_path.unsent_tx_total_bytes =
-                            fast_path.unsent_tx_total_bytes.saturating_sub(accepted);
-                    }
-                    if accepted < span_len {
-                        if let Some(c) = self.connections[conn_slot].value.as_mut() {
-                            c.write_waiting = Some(crate::TxTimestampRequest::default());
-                        }
-                        return false;
-                    }
-                }
-                (
-                    _,
-                    Err(Error::Tcp(
-                        ntcp::EndpointError::Connection(ntcp::Error::WouldBlock | ntcp::Error::NoMemory)
-                        | ntcp::EndpointError::FastPathPending,
-                    )),
-                ) => {
-                    if let Some(c) = self.connections[conn_slot].value.as_mut() {
-                        c.write_waiting = Some(crate::TxTimestampRequest::default());
-                    }
-                    return false;
-                }
-                (_, Err(_)) => {
-                    self.fast_path
-                        .as_deref_mut()
-                        .unwrap()
-                        .discard_unsent_tx_for_core(core_slot, &mut self.endpoint);
-                    return true;
-                }
+            if accepted != 0 {
+                q.consume_prefix(self.endpoint.tx_store_mut(), accepted);
+                fast_path.unsent_tx_total_bytes -= accepted;
+                self.endpoint.fast_path_tx_released();
+            }
+            if accepted < len {
+                conn.write_waiting = Some(crate::TxTimestampRequest::default());
+                return false;
             }
         }
+        fast_path.mark_unsent_empty_if_needed(core_slot, &mut self.endpoint);
+        true
     }
 
     /// Internal: retire any live `FastPathRetxRing` flights and unread fast-RX
@@ -12438,6 +12387,119 @@ mod tests {
         }
     }
 
+    // At 8 KiB the MTU change could stall. At 14 KiB it could leave the other stream unable to send.
+    #[test]
+    fn mtu_decrease_keeps_both_streams_moving_with_8_kib() {
+        mtu_decrease_with_interleaved_writes(8 * 1024);
+    }
+
+    #[test]
+    fn mtu_decrease_keeps_both_streams_moving_with_14_kib() {
+        mtu_decrease_with_interleaved_writes(14 * 1024);
+    }
+
+    fn mtu_decrease_with_interleaved_writes(room: usize) {
+        const N: usize = 128;
+        let mut h = FastPathHarness::graduated(|_| {}, |cfg| {
+            let mut pmtud = ntcp::PmtudConfig::new(1500);
+            pmtud.policy.search_aging = ntcp::SearchAging::Infinity;
+            cfg.tcp.connection.pmtud = Some(pmtud);
+        }, false, 7105);
+        let (c2, s2) = h.connect_extra();
+        h.graduate_zero_cold_tx(&[(c2, s2)]);
+        let core = h.server_core();
+        assert_eq!(h.server.endpoint.path_mtu_info(core).unwrap().unwrap().current_mtu, 1500);
+        let mut primary = make_pattern(1_400, 19, 0);
+        assert_eq!(h.server.write_turn(h.s, &primary, true, || h.now).unwrap().0, primary.len());
+        let dropped = h.to_client.borrow_mut().pop_front().unwrap();
+        assert!(dropped.len() > 1280 + 14);
+
+        // Alternate writes on the shared tail, using a distinct byte for each write.
+        let companion = make_pattern(N, 1, 128);
+        for &byte in &companion {
+            let part = [!byte; 4];
+            for (id, bytes) in [(h.s, &part[..]), (s2, &[byte][..])] {
+                let write = h.server.try_write_vectored(id, &[io::IoSlice::new(bytes)]).unwrap();
+                assert_eq!(write.accepted, bytes.len());
+            }
+            primary.extend(part);
+        }
+        let fp = h.server.fast_path.as_ref().unwrap();
+        assert_eq!(fp.retx_ring.live_count(), 1);
+        assert!(h.to_client.borrow().is_empty() && h.to_server.borrow().is_empty());
+        let streams = [(h.s, primary.len(), 4), (s2, companion.len(), 1)].map(|(id, len, width)| {
+            let slot = h.server.open_core(id).unwrap().index();
+            let queue = &fp.conn_unsent_tx[slot];
+            assert_eq!((queue.spans.len(), queue.len()), (N, N * width));
+            let start = h.server.send_progress(id).unwrap();
+            assert_eq!(start.queued_end - start.acknowledged, len as u64);
+            (id, slot as u32, start.queued_end)
+        });
+
+        // Keep the pressure in place for the PTB and the next 300 ms of simulated time.
+        let pressure = h.server.endpoint.buffer_room() - room;
+        h.server.endpoint.set_embedding_charge(h.server.icmp_charge + pressure);
+        assert_eq!(h.server.endpoint.buffer_room(), room);
+        h.to_server.borrow_mut().push_back(build_eth_icmpv4_ptb_frame(
+            SERVER_MAC, CLIENT_MAC, [10, 99, 0, 254], [10, 99, 0, 2], 1280, &dropped,
+        ));
+        let (mut got, mut other) = (Vec::new(), Vec::new());
+        for step in 0..=20 {
+            let now = h.tick(if step == 0 { 1_000 } else { 15_000 });
+            h.server.drive_step(now, BUDGET);
+            assert!(h.to_client.borrow().iter().all(|frame| frame.len() <= 1280 + 14));
+            h.client.drive_step(now, BUDGET);
+            got.extend(h.read_client_str());
+            other.extend(read_all_len(&mut h.client, c2));
+        }
+        assert_eq!(h.server.endpoint.path_mtu_info(core).unwrap().unwrap().current_mtu, 1280);
+        assert_eq!(got, primary);
+        assert_eq!(other, companion);
+        for (id, slot, end) in streams {
+            let sent = h.server.send_progress(id).unwrap();
+            assert_eq!((sent.acknowledged, sent.queued_end), (end, end));
+            assert!(!h.server.is_fast_path_handoff_pending(slot));
+        }
+        let charged = h.server.endpoint.buffer_bytes();
+        h.server.endpoint.set_embedding_charge(h.server.icmp_charge);
+        assert_eq!(h.server.endpoint.buffer_bytes() + pressure, charged);
+        h.server.assert_charge_balanced();
+        h.client.assert_charge_balanced();
+    }
+
+    #[test]
+    fn a_parked_timeout_discards_the_retained_ptb_without_host_lookup() {
+        let mut h = FastPathHarness::builder().port(7204).build_with(|_| {}, |cfg| {
+            cfg.tcp.connection.adaptive_ack = false;
+            cfg.tcp.connection.user_timeout_us = 5_000_000;
+            cfg.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1500));
+        });
+        h.graduate_zero_cold_tx(&[(h.c, h.s)]);
+        let slot = h.server_core_slot();
+        assert_eq!(h.server.write_turn(h.s, &[7; 1_400], true, || h.now).unwrap().0, 1_400);
+        let sent = h.to_client.borrow_mut().pop_front().unwrap();
+        let report = build_eth_icmpv4_ptb_frame(SERVER_MAC, CLIENT_MAC, [10, 99, 0, 254], [10, 99, 0, 2], 1280, &sent);
+        let base = h.server.endpoint.buffer_bytes();
+        let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base + 512, base + 1_024, base + 2_048);
+        h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
+        h.to_server.borrow_mut().push_back(report);
+        let now = h.tick(1_000);
+        h.server.drive_step(now, BUDGET);
+        let pending = |h: &FastPathHarness| h.server.fast_path.as_ref().unwrap().handoff.has_pending_ptb(slot);
+        assert!(pending(&h) && h.server.endpoint.fast_path_slot_sync_pending(slot));
+
+        // A replay would count the discard in Host. The adapter already knows the owner is gone.
+        let host = h.server.host.drop_counts();
+        let drops = h.server.stack_counters().drops[ntcp::DropReason::IcmpNoSocket];
+        let now = h.tick(5_100_000);
+        h.server.drive_step(now, BUDGET);
+        assert!(h.server.endpoint.fast_path_slot_is_closed(slot));
+        assert!(!pending(&h) && !h.server.is_fast_path_handoff_pending(slot));
+        assert_eq!(h.server.host.drop_counts(), host);
+        assert_eq!(h.server.stack_counters().drops[ntcp::DropReason::IcmpNoSocket], drops + 1);
+        h.server.endpoint.leave_buffer_memory();
+    }
+
     #[test]
     fn icmpv4_ptb_pmtud_oom_retention_and_spoof_rejection() {
         let with_pmtud = |cfg: &mut NetworkConfig| {
@@ -13055,11 +13117,9 @@ mod tests {
             {
                 let fp = h.server.fast_path.as_ref().unwrap();
                 let ring = fp.retx_ring.as_ref().unwrap();
-                let mut slots = Vec::new();
-                ring.collect_conn_fifo(&fp.conn_tx_fifo[cs as usize], &mut slots);
-                assert_eq!(slots.len(), PIPE_DEPTH);
-                for (k, &sl) in slots.iter().enumerate() {
-                    let s = ring.flight_slice(sl);
+                let flights: Vec<_> = ring.flights(&fp.conn_tx_fifo[cs as usize]).collect();
+                assert_eq!(flights.len(), PIPE_DEPTH);
+                for (k, s) in flights.iter().enumerate() {
                     assert_eq!((s.payload, s.tx_instant), (make_rep(k).as_slice(), base_tx + (k as u64) * step_10us));
                 }
             }
@@ -13158,7 +13218,7 @@ mod tests {
 
     #[test]
     fn bug_a_unsent_tx_cold_spill_fifo_and_gate_tg() {
-        // Part A: Cold-spilled `pending_tx` in `conn_unsent_tx` unblocks on peer ACK.
+        // Part A: With no room to spill, the slot holds the tail until the peer ACKs.
         {
             let mut h = FastPathHarness::builder().connect(false).build_with(
                 |cfg| { cfg.tcp.connection.adaptive_ack = false; cfg.tcp.connection.delayed_ack_us = 0; },
@@ -13211,6 +13271,10 @@ mod tests {
             h.server.drive_step(now, BUDGET);
             assert!(!h.server.fast_path_state_unsynced(cs) && h.server.is_fast_path_handoff_pending(cs));
             assert_eq!(h.server.fast_path_pending_tx_bytes(h.s, cs), 85);
+            let fp = h.server.fast_path.as_ref().unwrap();
+            let (slot, len) = fp.held_tx_slot(cs).unwrap();
+            assert_eq!(&fp.pending_tx_bufs[slot][..len], &expected[FLIGHT_BYTES..]);
+            assert_eq!(fp.conn_unsent_tx_len(cs), 0);
             assert!(matches!(h.server.try_write(h.s, b"after-spill", WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));
 
             let now = h.tick(1_000);
@@ -13218,7 +13282,7 @@ mod tests {
                 h.client.drive_step(now, BUDGET);
             }
             let mut got = h.read_client_str();
-            assert_eq!(got.len(), FLIGHT_BYTES);
+            assert_eq!(got, expected[..FLIGHT_BYTES]);
             let now = h.tick(1_000);
             h.server.drive_step(now, BUDGET);
             assert!(!h.server.is_fast_path_handoff_pending(cs));
@@ -13292,6 +13356,13 @@ mod tests {
             expected.extend_from_slice(&tail);
             assert_eq!(h.server.try_write(h.s, &chunk, WriteOptions::default()).unwrap().accepted, chunk.len());
             assert_eq!(h.server.try_write(h.s, &tail, WriteOptions::default()).unwrap().accepted, tail.len());
+            let buffered = h.server.send_progress(h.s).unwrap();
+            assert_eq!(buffered.queued_end - buffered.acknowledged, expected.len() as u64);
+            let fp = h.server.fast_path.as_ref().unwrap();
+            let slot = fp.pending_tx_slot_for_core(cs1).unwrap();
+            let len = usize::from(fp.pending_tx_meta[slot].len);
+            assert_eq!(&fp.pending_tx_bufs[slot][..len], &expected[1_023..]);
+            assert_eq!(fp.conn_unsent_tx_len(cs1), 0);
 
             if !refuse_flight_sync {
                 assert!(h.server.endpoint.fast_path_open_tx_tail::<()>(|| unreachable!()).is_ok());
@@ -13302,40 +13373,75 @@ mod tests {
             let base = h.server.endpoint.buffer_bytes();
             let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base / 2, base, base + chunk.len() + tail.len());
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
-            // Refuse the exact segment so the entire buffered write spills together.
-            refuse::during(|n| n == 1_448, || {
+            // B stops at the flights. C gets as far as copying the slot and is refused one segment.
+            // In both cases the entire slot spills into one heap chunk before the next push.
+            let refused = refuse::during(|n| n == 1_448, || {
                 assert!(!h.server.sync_conn_fast_state_to_cold_with_reason(cs1, h.now, FastPathExitReason::TxFallback).unwrap());
+            });
+            assert_eq!(refused, usize::from(!refuse_flight_sync));
+            assert_eq!(h.server.endpoint.fast_path_slot_sync_pending(cs1), refuse_flight_sync);
+            let check_spill = |h: &FastPathHarness, prefix: usize| {
+                let fp = h.server.fast_path.as_ref().unwrap();
+                let stack = h.server.endpoint.send_progress(core1).unwrap();
+                let suffix = &expected[1_023 + prefix..];
+                assert_eq!(stack.queued_end - stack.acknowledged, (1_023 + prefix) as u64);
+                assert_eq!(h.server.endpoint.transport_info(core1).unwrap().notsent_bytes, prefix);
+                assert!(h.server.is_fast_path_handoff_pending(cs1));
+                assert!(!fp.has_tx_slot(cs1));
+                assert_eq!(fp.conn_unsent_tx_len(cs1), suffix.len());
+                let spans = &fp.conn_unsent_tx[cs1 as usize].spans;
+                assert_eq!(spans.len(), 1);
+                assert_eq!(spans[0].offset as usize, prefix);
+                assert_eq!(spans[0].bytes(h.server.endpoint.tx_store()), suffix);
+                assert_eq!(h.server.send_progress(h.s).unwrap(), buffered);
+            };
+            check_spill(&h, 0);
+
+            // With the flights in the stack, a reference to the spill can fill the remaining send space.
+            let prefix = if refuse_flight_sync { 0 } else {
+                let info = h.server.endpoint.transport_info(core1).unwrap();
+                let room = info.send_space - info.send_used;
+                assert!((1..chunk.len()).contains(&room));
+                room
+            };
+            let refused = refuse::during(|n| n == 1_448, || {
                 let pr = h.server.push(h.s, h.now).unwrap();
                 assert!(pr.tx_blocked && pr.more_work && h.server.is_fast_path_handoff_pending(cs1));
             });
-            assert_eq!(h.server.fast_path.as_ref().unwrap().conn_unsent_tx_len(cs1), chunk.len() + tail.len());
+            assert_eq!(refused, 0);
+            check_spill(&h, prefix);
+            if refuse_flight_sync {
+                assert!(h.server.endpoint.fast_path_conn_state(core1).unwrap().sync_pending);
+            } else {
+                assert_eq!((h.server.endpoint.fast_path_active_count(), h.server.endpoint.fast_path_sync_pending_count()), (0, 0));
+                assert_eq!(h.server.fast_path_drive_mode, crate::FAST_PATH_DRIVE_ACTIVE);
+            }
+            assert!(matches!(h.server.try_write(h.s, b"NEW", WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));
+            check_spill(&h, prefix);
 
             let mut got = Vec::new();
             if refuse_flight_sync {
-                assert!(h.server.endpoint.fast_path_conn_state(core1).unwrap().sync_pending);
-                let prog = h.server.endpoint.send_progress(core1).unwrap();
-                assert_eq!(prog.queued_end - prog.acknowledged, 1_023);
                 h.server.abort(pairs[1].1).unwrap();
                 let now = h.tick(1_000);
                 h.server.drive_step(now, BUDGET);
                 assert!(!h.server.endpoint.fast_path_conn_state(core1).unwrap().sync_pending);
+                assert!(!h.server.is_fast_path_handoff_pending(cs1));
+                assert_eq!(h.server.endpoint.send_progress(core1).unwrap(), buffered);
             } else {
-                assert_eq!((h.server.endpoint.fast_path_active_count(), h.server.endpoint.fast_path_sync_pending_count()), (0, 0));
-                assert_eq!(h.server.fast_path_drive_mode, crate::FAST_PATH_DRIVE_ACTIVE);
-                assert!(matches!(h.server.try_write(h.s, b"NEW", WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));
                 for _ in 0..8 {
                     let now = h.tick(1_000);
                     h.client.drive_step(now, BUDGET);
                     got.extend_from_slice(&h.read_client_str());
                     if got.len() == 1_023 { break; }
                 }
-                assert_eq!(got.len(), 1_023);
+                assert_eq!(got, expected[..1_023]);
                 for _ in 0..4 {
                     let now = h.tick(1_000);
                     h.server.drive_step(now, BUDGET);
                     if !h.server.is_fast_path_handoff_pending(cs1) { break; }
                 }
                 assert!(!h.server.is_fast_path_handoff_pending(cs1));
+                assert_eq!(h.server.endpoint.send_progress(core1).unwrap().queued_end, buffered.queued_end);
                 expected.extend_from_slice(b"NEW");
                 assert_eq!(h.server.try_write(h.s, b"NEW", WriteOptions::default()).unwrap().accepted, 3);
             }
