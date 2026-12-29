@@ -777,6 +777,7 @@ impl FastPathSlotMeta {
 
     /// What was sent up to `now` is not timed. A backed-off RTO stays until something else is.
     fn time_only_after(&mut self, now: Instant) {
+        self.parked.backoff = self.backoff_left();
         self.rtt_sample_after = self.rtt_sample_after.max(now.saturating_add(1));
         self.parked.untimed = self.rtt_sample_after;
     }
@@ -3182,8 +3183,13 @@ impl Endpoint {
         } else {
             parked.since
         };
-        let rto = self.fast_path_rto_ticks_for(hot);
-        let rto = rto.saturating_mul(1 << (parked.backoff + parked.asked).min(31)).min(rto.max(tb.ticks_from_us(60_000_000)));
+        // Until the first new sample, the stack retains any backoff that the SRTT and variance omit.
+        let rto = if (hot.hot_flags & FAST_PATH_FLAG_RTT_SAMPLED) == 0 {
+            connection.fast_path_rto_ticks()
+        } else {
+            self.fast_path_rto_ticks_for(hot)
+        };
+        let rto = rto.saturating_mul(1 << (meta.backoff_left() + parked.asked).min(31)).min(rto.max(tb.ticks_from_us(60_000_000)));
         if self.now < sent.max(parked.head_at).saturating_add(rto) { return Waits; }
         // Due and not only sent: one that can never leave from here gets no answer, either.
         let parked = &mut self.fast_path_cold_meta[idx].parked;
@@ -3252,17 +3258,17 @@ impl Endpoint {
         } else {
             meta.parked.retry_end = Some(crate::seq::Seq(hot.snd_una.wrapping_add(u32::from(len))));
         }
-        if !probe && timeout {
-            meta.parked.backoff = (meta.parked.backoff + 1).min(31);
-            meta.parked.timeouts = meta.parked.timeouts.saturating_add(1);
-            (meta.cwnd, meta.ssthresh) =
-                connection.fast_path_parked_timeout(meta.parked.timeouts, hot.flight_bytes(), crate::seq::Seq(hot.snd_nxt));
-        }
         if len != 0 {
             // An ACK may be for either copy, so nothing that is in flight now is timed any more.
             meta.time_only_after(self.now);
             hot.last_tx_us = self.config.connection.timebase.us_from_ticks(self.now) as u32;
             connection.fast_path_count_retransmission();
+        }
+        if !probe && timeout {
+            meta.parked.backoff = (meta.backoff_left() + 1).min(31);
+            meta.parked.timeouts = meta.parked.timeouts.saturating_add(1);
+            (meta.cwnd, meta.ssthresh) =
+                connection.fast_path_parked_timeout(meta.parked.timeouts, hot.flight_bytes(), crate::seq::Seq(hot.snd_nxt));
         }
         self.refresh(idx);
     }
@@ -3900,6 +3906,7 @@ impl Endpoint {
                     update_fast_rtt_inner::<false, true>(hot, &mut updated_flags, rtt_ticks, self.fast_path_rto_margin_ticks);
                 }
                 meta.rtt_sample_after = now_inst.saturating_add(u64::from(rtt_ticks_u64 == 0));
+                meta.parked.backoff = 0;
                 rtt_updated = true;
             }
             (meta.last_rtt_us, meta.last_rtt_ack_us) = (tb.us_from_ticks(rtt_ticks_u64) as u32, burst_now_us);
@@ -3929,6 +3936,8 @@ impl Endpoint {
                 && (updated_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED) == 0
                 && !s.connection.fast_path_needs_cc_active_when_idle()
                 && meta.cwnd >= s.connection.fast_path_min_single_flight_cwnd(hot.mss)
+                // A single-cache-line ACK would leave rtt_sample_after unchanged and the backoff in force.
+                && (rtt_updated || meta.backoff_left() == 0)
             {
                 hot.tx_slot = 0;
                 let rx_delta = burst_now_us.wrapping_sub(hot.last_tx_us);
@@ -4506,8 +4515,10 @@ impl Endpoint {
                 (ts_recent_at, last_ts_tick, ts_tick_bytes, hot.snd_nxt);
         }
         if !hot.has_flight() {
+            // No staged flight will carry the backoff to the stack after the RTT sync.
+            s.connection.fast_path_take_backoff(meta.backoff_left());
+            meta.parked = ParkedTimer::default();
             meta.clear_pipe_flights();
-            meta.reset_parked(0, false);
         }
         meta.unsent_without_room = false;
         self.fast_path_set_sync_pending(index, false);
@@ -6058,6 +6069,346 @@ mod tests {
         fx.parked_timeout(sent + rto, 64);
         assert_eq!(fx.srv.loss_counters().timeouts, u64::from(!persist));
         (fx, sent, rto)
+    }
+
+    // One ambiguous ACK drains the parked flight and leaves room for exactly one segment.
+    fn drained_parked_timeout(ts: bool) -> (Fx, u64) {
+        let mut cfg = fp_cfg(ts, false);
+        cfg.connection.tlp = false; // Let the next cold loss fire the RTO itself.
+        let mut fx = Fx::new(fp_cfg(ts, false), cfg);
+        fx.arm(1, 1480);
+        let hot = fx.hot();
+        assert_eq!(hot.hot_flags & FAST_PATH_FLAG_TIMESTAMPS != 0, ts);
+        let rto = fx.srv.fast_path_rto_ticks_for(&hot);
+        let (start, end, _) = fx.tx(64);
+        fx.srv.set_embedding_charge(fx.srv.config.max_buffer_bytes);
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(start, end, fx.t, &[0x5a; 64], 0)]) == NoMemory);
+        fx.parked_timeout(fx.t + rto, 64);
+        assert_eq!(fx.srv.loss_counters().timeouts, 1);
+        fx.t += 100;
+        fx.srv.advance_clock(fx.t).unwrap();
+        fx.peer_wnd = hot.mss >> ((hot.hot_flags >> FAST_PATH_PEER_SCALE_SHIFT) & 0xF);
+        let ack = build_cli_seg(fx.c_seq, end, ACK, fx.peer_wnd, fx.ts_opt(), &[]);
+        assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((end, 0)));
+        assert_eq!(fast_snd_wnd(&fx.hot(), fx.meta()), u32::from(hot.mss));
+        assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_RTT_SAMPLED, 0);
+        assert_eq!((fx.hot().srtt_ticks, fx.hot().rttvar_ticks), (hot.srtt_ticks, hot.rttvar_ticks));
+        assert_eq!(fx.meta().backoff_left(), 1);
+        (fx, rto)
+    }
+
+    fn hand_over_new_flight(fx: &mut Fx) -> (u64, Option<Instant>) {
+        let (start, end, _) = fx.tx(64);
+        let data = flight(start, end, fx.t, &[0x5a; 64], 0);
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[data]) == Done);
+        (fx.conn().fast_path_rto_ticks(), fx.conn().fast_path_test_loss_deadlines().1)
+    }
+
+    #[test]
+    fn a_single_flight_sample_retires_parked_backoff() {
+        for (ts, sample) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut fx, rto) = drained_parked_timeout(ts);
+            assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, 100_000), FastPathUnsent::Stays);
+            // Without the backoff Reno could return to single-cache-line ACKs here.
+            let before = fx.hot();
+            if sample {
+                assert!(fx.t >= fx.meta().rtt_sample_after);
+                assert_eq!(before.hot_flags & FAST_PATH_FLAG_ZERO_RTT_BLOCKED, 0);
+                fx.tx_ack_round(64, 40_000);
+                fx.srv.advance_clock(fx.t).unwrap();
+                assert_ne!(fx.hot().srtt_ticks, before.srtt_ticks);
+                assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_RTT_SAMPLED, 0);
+            }
+            let expected = if sample { fx.srv.fast_path_rto_ticks_for(&fx.hot()) } else { 2 * rto };
+            fx.srv.set_embedding_charge(0);
+            assert_eq!(hand_over_new_flight(&mut fx), (expected, Some(fx.t + expected)), "ts={ts} sample={sample}");
+        }
+    }
+
+    #[test]
+    fn an_idle_exit_transfers_parked_backoff_once() {
+        for ts in [false, true] {
+            let (mut fx, rto) = drained_parked_timeout(ts);
+            fx.srv.set_embedding_charge(0);
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
+            assert!(fx.conn().fast_path_zero_flight_idle() && !fx.hot().fast_ok());
+            let (srtt, var, idle_rto, ..) = fx.conn().fast_path_test_rtt_state();
+            let residual = (fx.meta().parked.backoff, fx.meta().parked.untimed);
+
+            // Follow the actual timer. The second loss doubles the RTO again. Its ACK
+            // gives no sample, and the next handover must leave that RTO alone.
+            let (sent, len) = (fx.t, usize::from(fx.hot().mss));
+            let start = fx.cold_send_seq(&vec![0x5a; len], 2048);
+            let due = fx.conn().fast_path_test_loss_deadlines().1.unwrap();
+            fx.check_tail_timeout(due, start, len, (0, 2, 2));
+            let (after, variance, backed, ..) = fx.conn().fast_path_test_rtt_state();
+            assert_eq!((after, variance, backed), (srtt, var, 2 * idle_rto));
+            assert!(fx.hot().fast_ok() && !fx.hot().has_flight());
+            let handoff = hand_over_new_flight(&mut fx);
+            assert_eq!((idle_rto, due, residual), (2 * rto, sent + 2 * rto, (0, 0)), "ts={ts}");
+            assert_eq!(handoff, (backed, Some(fx.t + backed)), "ts={ts}");
+        }
+    }
+
+    fn check_parked_rto(mut fx: Fx, rto: u64) {
+        let sent = fx.t;
+        let (start, end, _) = fx.tx(64);
+        fx.srv.set_embedding_charge(fx.srv.config.max_buffer_bytes);
+        assert_eq!(fx.srv.buffer_room(), 0);
+        fx.srv.fast_path_park_without_memory(fx.slot);
+        assert!(fx.srv.fast_path_slot_sync_pending(fx.slot) && fx.hot().has_flight());
+        fx.srv.advance_clock(sent + rto - 1).unwrap();
+        assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Waits, "rto={rto}");
+        fx.parked_timeout(sent + rto, 64);
+
+        // Only the new retry doubles the interval again on handover.
+        fx.srv.set_embedding_charge(0);
+        let data = flight(start, end, sent, &[0x5a; 64], 0);
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[data]) == Done);
+        assert_eq!(fx.conn().fast_path_rto_ticks(), 2 * rto);
+        assert_eq!(fx.conn().fast_path_test_loss_deadlines(), (None, Some(fx.t + 2 * rto)));
+    }
+
+    #[test]
+    fn repark_after_idle_keeps_the_transferred_backoff() {
+        for (ts, cold_loss) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut fx, base) = drained_parked_timeout(ts);
+            fx.srv.set_embedding_charge(0);
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
+            assert!(fx.conn().fast_path_zero_flight_idle() && !fx.hot().fast_ok());
+            let rto = if cold_loss {
+                let len = usize::from(fx.hot().mss);
+                let start = fx.cold_send_seq(&vec![0x5a; len], 2048);
+                fx.check_tail_timeout(fx.t + 2 * base, start, len, (0, 2, 2));
+                4 * base
+            } else {
+                fx.arm(1, 1480);
+                2 * base
+            };
+            assert!(fx.hot().fast_ok() && !fx.hot().has_flight());
+            assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_RTT_SAMPLED, 0);
+            assert_eq!(fx.conn().fast_path_rto_ticks(), rto);
+            check_parked_rto(fx, rto);
+        }
+    }
+
+    #[test]
+    fn a_parked_flight_keeps_backoff_from_cold_timeouts() {
+        for (ts, losses) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+            let mut cfg = fp_cfg(ts, false);
+            cfg.connection.tlp = false;
+            let mut fx = Fx::new(fp_cfg(ts, false), cfg);
+            let base = fx.conn().fast_path_rto_ticks();
+            let start = fx.cold_send_seq(&[0x5a; 64], 2048);
+            for n in 1..=losses {
+                fx.t = fx.conn().fast_path_test_loss_deadlines().1.unwrap();
+                fx.srv.on_timeout(fx.t, 16).unwrap();
+                assert_eq!(first_data_pkt(&drain_tx(&mut fx.srv, fx.t)).header.sequence, start);
+                assert_eq!(fx.srv.loss_counters().timeouts, n);
+            }
+            fx.t += 100;
+            fx.cold_ack(start.wrapping_add(64));
+            assert_eq!(fx.conn().fast_path_rto_ticks(), base << losses);
+            fx.arm(1, 1480);
+            check_parked_rto(fx, base << losses);
+        }
+    }
+
+    #[test]
+    fn a_fresh_single_flight_sample_replaces_the_cold_rto_on_repark() {
+        for ts in [false, true] {
+            let (mut fx, base) = drained_parked_timeout(ts);
+            fx.srv.set_embedding_charge(0);
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
+            fx.arm(1, 1480);
+            fx.tx_ack_round(64, 40_000);
+            fx.srv.advance_clock(fx.t).unwrap();
+            assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_RTT_SAMPLED, 0);
+            assert_eq!(fx.conn().fast_path_rto_ticks(), 2 * base);
+            let sampled = fx.srv.fast_path_rto_ticks_for(&fx.hot());
+            assert_ne!(sampled, 2 * base);
+            check_parked_rto(fx, sampled);
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_ack_after_idle_exit_needs_a_negotiated_timestamp_to_clear_backoff() {
+        for ts in [true, false] {
+            let mut fx = Fx::armed(ts, false);
+            let base = fx.srv.fast_path_rto_ticks_for(&fx.hot());
+            let (start, end, _) = fx.tx(64);
+            fx.srv.set_embedding_charge(fx.srv.config.max_buffer_bytes);
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[flight(start, end, fx.t, &[0x5a; 64], 0)]) == NoMemory);
+            fx.parked_timeout(fx.t + base, 64);
+            let ack = build_cli_seg(fx.c_seq, end, ACK, fx.peer_wnd, fx.ts_opt(), &[]);
+            assert_eq!(fx.srv.fast_path_parked_ack(fx.slot, c2s_ip(), &ack), Some((end, 0)));
+            fx.srv.set_embedding_charge(0);
+            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
+            assert!(fx.conn().fast_path_zero_flight_idle() && !fx.hot().fast_ok());
+
+            // Send on the retry tick. Local timing is barred, but the millisecond TS clock
+            // gives the send and the first eligible instant the same nonzero value.
+            let (srtt, var, backed, floor, _, pending) = fx.conn().fast_path_test_rtt_state();
+            assert_eq!((backed, floor), (2 * base, fx.t + 1));
+            let echo = fx.conn().timestamp_value(fx.t);
+            assert_ne!(echo, 0);
+            assert_eq!(echo, fx.conn().timestamp_value(floor));
+            assert_eq!(fx.srv.write(fx.sid, &[0x5a; 64]).unwrap(), 64);
+            let packets = drain_tx(&mut fx.srv, fx.t);
+            let data = first_data_pkt(&packets);
+            assert_eq!((data.header.sequence, data.payload.len()), (end, 64));
+            assert_eq!(data.options.timestamps.map(|t| t.0), ts.then_some(echo));
+
+            fx.t += 10_000;
+            let ack = build_cli_seg(fx.c_seq, end.wrapping_add(64), ACK, fx.peer_wnd, Some((fx.c_ts, echo)), &[]);
+            fx.srv.input(fx.t, c2s_ip(), &ack).unwrap();
+            assert_eq!(fx.srv.transport_info(fx.sid).unwrap().unacked, 0);
+            let (after, variance, rto, next, _, still_pending) = fx.conn().fast_path_test_rtt_state();
+            if ts {
+                assert_ne!(after, srtt);
+                assert!(rto < backed);
+                assert_eq!(next, fx.t);
+            } else {
+                assert_eq!((after, variance, rto, next), (srtt, var, backed, floor));
+            }
+            assert_eq!((pending, still_pending), (ts, false));
+        }
+    }
+
+    #[test]
+    fn an_unsampled_parked_flight_keeps_the_exact_graduation_rto() {
+        for ticks_per_us in [1, 1_000] {
+            for rto_min_us in [1_000_016, 1_000_007] {
+                let mut cfg = fp_cfg(false, false);
+                cfg.syn_cookies = crate::SynCookies::Always;
+                cfg.connection.timebase.units_per_second = 1_000_000 * ticks_per_us;
+                cfg.connection.rto_min_us = rto_min_us;
+                let mut fx = Fx::new(cfg.clone(), cfg);
+                fx.arm(1, 1480);
+                assert_eq!(fx.hot().hot_flags & (FAST_PATH_FLAG_HAS_SRTT | FAST_PATH_FLAG_RTT_SAMPLED), 0);
+                // The initial RTO is one second. rto_min_us only applies after sampling.
+                assert_eq!(fx.conn().fast_path_rto_ticks(), 1_000_000 * ticks_per_us);
+
+                let sent_us = 2_000u32;
+                fx.t = u64::from(sent_us) * ticks_per_us;
+                fx.srv.advance_clock(fx.t).unwrap();
+                let tx = fx.srv.fast_path_tx_reply_pipelined(fx.slot, sent_us, sent_us / 1_000, 64, 0, 0, &mut [0; 32]);
+                let FastPathPipeTxOutcome::Fast { seq_start, seq_end, .. } = tx else { panic!("{tx:?}") };
+                fx.srv.set_embedding_charge(fx.srv.config.max_buffer_bytes);
+                let flights = [flight(seq_start, seq_end, fx.t, &[0x5a; 64], 0)];
+                assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &flights), NoMemory);
+
+                let retry = fx.t + 1_000_000 * ticks_per_us;
+                fx.srv.advance_clock(retry - 1).unwrap();
+                assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Waits);
+                fx.parked_timeout(retry, 64);
+                assert_eq!(fx.srv.loss_counters().timeouts, 1);
+
+                // Inspect the next expiry without sending another retry. Hand over the original flight.
+                let due = retry + 2_000_000 * ticks_per_us;
+                fx.srv.advance_clock(due - 1).unwrap();
+                assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Waits);
+                fx.srv.advance_clock(due).unwrap();
+                assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Due);
+                fx.srv.set_embedding_charge(0);
+                assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &flights), Done);
+                assert_eq!(fx.srv.loss_counters().timeouts, 1);
+                assert_eq!(fx.conn().fast_path_rto_ticks(), 2_000_000 * ticks_per_us);
+            }
+        }
+    }
+
+    fn ack_parked_head(m: &mut Many, closed: bool) {
+        let slot = m.slot(0);
+        let peer = &mut m.peers[0];
+        let end = peer.flights.pop_front().unwrap().1;
+        peer.ts = peer.ts.wrapping_add(1);
+        let ack = build_cli_seg(peer.seq, end, ACK, if closed { 0 } else { peer.wnd }, Some((peer.ts, 0)), &[]);
+        assert_eq!(m.srv.fast_path_parked_ack(slot, c2s_ip(), &ack), Some((end, peer.flights.len() as u16)));
+    }
+
+    // Drain a retry, resume for new writes, then time the first new flight while parked again.
+    fn fresh_parked_sample(us: u64, tail: bool, closed: bool) -> (Many, u64) {
+        let mut m = Many::with(1, |c| (c.timebase.units_per_second, c.rto_min_us) = (1_000_000 * us, 1_000_000));
+        let slot = m.slot(0);
+        let idx = slot as usize;
+        m.at(m.now);
+        let base = m.srv.slots[idx].as_ref().unwrap().connection.fast_path_rto_ticks();
+        assert!(m.send(0));
+        m.srv.set_embedding_charge(m.srv.config.max_buffer_bytes);
+        m.srv.fast_path_park_without_memory(slot);
+        m.at(m.now + base);
+        assert_eq!(m.srv.fast_path_parked_timer(slot, false), FastPathParkedTimer::Due);
+        m.srv.fast_path_parked_sent(slot, 64, true);
+        m.at(m.now + 100 * us);
+        ack_parked_head(&mut m, false);
+        assert_eq!((m.srv.loss_counters().timeouts, m.srv.fast_path_cold_meta[idx].backoff_left()), (1, 1));
+        assert_eq!(m.srv.fast_path_stay_with_unsent(slot, 100_000), FastPathUnsent::Stays);
+        assert!(m.send(0));
+        if tail { assert!(m.send(0)); }
+        m.srv.fast_path_park_without_memory(slot);
+        // Leave time for the tail to exceed the nanosecond RTT limit before its new deadline.
+        m.at(m.now + 950_000 * us);
+        ack_parked_head(&mut m, closed);
+        let hot = &m.srv.hot_fast_path[idx];
+        assert_ne!(hot.hot_flags & FAST_PATH_FLAG_RTT_SAMPLED, 0);
+        assert_eq!(m.srv.fast_path_cold_meta[idx].backoff_left(), 0);
+        let rto = m.srv.fast_path_rto_ticks_for(hot);
+        assert_ne!(rto, base);
+        (m, rto)
+    }
+
+    #[test]
+    fn a_parked_sample_restarts_the_head_and_empty_persist_at_one_rto() {
+        use FastPathParkedTimer::{Due, Waits};
+        for us in [1, 1_000] {
+            for (tail, closed) in [(true, false), (true, true), (false, true)] {
+                let (mut m, rto) = fresh_parked_sample(us, tail, closed);
+                let slot = m.slot(0);
+                if !tail { assert_eq!(m.srv.fast_path_stay_with_unsent(slot, 100_000), FastPathUnsent::Waits); }
+                m.at(m.now + rto - 1);
+                assert_eq!(m.srv.fast_path_parked_timer(slot, !tail), Waits);
+                m.at(m.now + 1);
+                assert_eq!(m.srv.fast_path_parked_timer(slot, !tail), Due, "us={us} tail={tail} closed={closed}");
+            }
+        }
+    }
+
+    fn check_parked_idle_rto(mut m: Many, timeouts: u64, expected: u64) {
+        ack_parked_head(&mut m, false);
+        assert!(m.peers[0].flights.is_empty());
+        m.srv.set_embedding_charge(0);
+        m.hand_over(0);
+        let conn = &m.srv.slots[m.slot(0) as usize].as_ref().unwrap().connection;
+        assert!(conn.fast_path_zero_flight_idle() && !m.is_fast(0));
+        assert_eq!((m.srv.loss_counters().timeouts, conn.fast_path_rto_ticks()), (timeouts, expected));
+    }
+
+    fn check_parked_send_after_sample(probe: bool) {
+        let (mut m, rto) = fresh_parked_sample(1, true, probe);
+        let slot = m.slot(0);
+        // Service late so even a timer still doubled by the old loss reaches the send.
+        m.at(m.now + 2 * rto);
+        assert_eq!(m.srv.fast_path_parked_timer(slot, false), FastPathParkedTimer::Due);
+        m.srv.fast_path_parked_sent(slot, 64, true);
+        assert_eq!(m.srv.loss_counters().retransmitted_segments, 2);
+        m.at(m.now + 100);
+        check_parked_idle_rto(m, if probe { 1 } else { 2 }, if probe { rto } else { 2 * rto });
+    }
+
+    #[test]
+    fn the_first_parked_timeout_after_a_sample_doubles_once() { check_parked_send_after_sample(false); }
+
+    #[test]
+    fn a_parked_probe_cannot_restore_backoff_after_a_sample() { check_parked_send_after_sample(true); }
+
+    #[test]
+    fn an_out_of_range_parked_ack_cannot_restore_backoff_after_a_sample() {
+        let (mut m, rto) = fresh_parked_sample(1_000, true, false);
+        let late = m.peers[0].flights[0].2 + (u64::from(MAX_FAST_NS_RTT_US) + 1) * m.us;
+        assert!(late < m.now + rto);
+        m.at(late);
+        check_parked_idle_rto(m, 1, rto);
     }
 
     #[test]

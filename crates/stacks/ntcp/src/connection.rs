@@ -15800,7 +15800,7 @@ impl Connection {
                 if self.syn_timed_out {
                     self.syn_timed_out = false;
                 }
-            } else if self.karn_pending
+            } else if self.timestamps && self.karn_pending
                 && let Some(sample) = echo
                     .filter(|&tsecr| tsecr != 0)
                     .and_then(|tsecr| self.tsecr_rtt(tsecr))
@@ -24194,9 +24194,9 @@ impl Connection {
 
     /// What the timeouts of a parked connection leave behind: the RTO stays backed off until something is
     /// timed that was sent once.
-    fn fast_path_take_backoff(&mut self, times: u8) {
+    pub(crate) fn fast_path_take_backoff(&mut self, times: u8) {
         for _ in 0..times { self.rtt.backoff(); }
-        self.karn_pending |= times != 0;
+        self.karn_pending |= self.timestamps && times != 0;
     }
 
     /// The window that a send after a long pause starts with.
