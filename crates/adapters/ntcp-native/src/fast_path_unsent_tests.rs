@@ -2524,6 +2524,48 @@ fn fill_tail(h: &mut FastPathHarness) {
     }
 }
 
+/// A retained PTB applies to the flights as soon as the stack owns them, even if it
+/// can take only part of the unsent data and must wait for ACKs to take the rest.
+#[test]
+fn a_retained_ptb_precedes_output_during_a_partial_hand_over() {
+    let data = make_pattern(65_536, 7, 3);
+    let (mut h, _) = senders_without_memory(1, &data, 7_912, false, |cfg| {
+        cfg.tcp.connection.pmtud = Some(ntcp::PmtudConfig::new(1_500));
+    });
+    let (s, core, slot) = (h.s, h.server_core(), h.server_core_slot());
+    let (queued, acked) = (unsent(&h, s), acknowledged(&h, s));
+    let flights = std::mem::take(&mut *h.to_client.borrow_mut());
+    let report = crate::test_support::build_eth_icmpv4_ptb_frame(
+        SERVER_MAC, CLIENT_MAC, [10, 99, 0, 254], [10, 99, 0, 2], 1_280, &flights[0],
+    );
+    h.to_server.borrow_mut().push_back(report);
+    h.server.drive_step(h.now, BUDGET);
+    let pending = |h: &FastPathHarness| h.server.fast_path.as_ref().unwrap().handoff.has_pending_ptb(slot);
+    assert!(pending(&h) && h.server.endpoint.fast_path_slot_sync_pending(slot));
+    assert!(h.to_client.borrow().is_empty() && unsent(&h, s) == queued);
+    assert_eq!(h.server.endpoint.path_mtu_info(core).unwrap().unwrap().current_mtu, 1_500);
+
+    // The tail is full. Allow one chunk for the ring flights and room for the first lists.
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), 0);
+    let chunk = h.server.endpoint.tx_store().chunk_size();
+    leave_room(&mut h, chunk + 3 * 1_024);
+    h.server.drive_step(h.now, BUDGET);
+    assert!(hand_over_waits(&h, s) && (1..queued).contains(&unsent(&h, s)));
+    assert_eq!(h.server.endpoint.path_mtu_info(core).unwrap().unwrap().current_mtu, 1_280);
+    assert!(!pending(&h) && h.to_client.borrow().iter().any(|frame| frame.len() > 66));
+
+    let mut got = Vec::new();
+    for _ in 0..1_000 {
+        assert!(h.to_client.borrow().iter().all(|frame| frame.len() <= 14 + 1_280));
+        if acknowledged(&h, s) == acked + data.len() as u64 { break; }
+        step_padded(&mut h);
+        got.extend(read_all_len(&mut h.client, h.c));
+    }
+    assert!(got == data, "{} of {} arrived", got.len(), data.len());
+    assert_eq!(acknowledged(&h, s) - acked, data.len() as u64);
+    assert!(!hand_over_waits(&h, s));
+}
+
 /// A small write waits for the ACK of the one before, and then for a budget that is full by now. What is
 /// spilled lies in no chunk of the device.
 #[test]

@@ -3615,8 +3615,8 @@ impl<P: PacketIo> Network<P> {
         false
     }
 
-    /// Replay a retained ICMPv4 Packet Too Big datagram after its target slot's
-    /// OOM-blocked cold handoff completes.
+    /// Replay a retained ICMPv4 Packet Too Big datagram once the stack owns
+    /// the state needed to validate the quote.
     #[cold]
     #[inline(never)]
     fn replay_pending_icmp_ptb(&mut self, ptb: PendingIcmpPtb, now: Instant) {
@@ -3883,6 +3883,7 @@ impl<P: PacketIo> Network<P> {
         //      and fires any latched PTO/delack promotion. On `Blocked`, BOTH
         //      `conn_chunk_retx` and chunk-backed `conn_unsent_tx` stay 100% intact.
         let was_parked = self.endpoint.fast_path_slot_sync_pending(core_slot);
+        let had_flight = self.endpoint.fast_path_slot_hot(core_slot).is_some_and(ntcp::HotFastPathConn::has_flight);
         let outcome = {
             let fast_path = self.fast_path.as_deref_mut().unwrap();
             let retx_ring = fast_path.retx_ring.as_mut();
@@ -3981,6 +3982,14 @@ impl<P: PacketIo> Network<P> {
             .fast_path
             .as_ref()
             .is_some_and(|r| r.conn_has_unsent_tx(core_slot));
+        // A short write can leave the stack sending the flights it just took. Replay
+        // their PTB first. With no flights to move, keep blocking fast-path output
+        // until the hand-over completes.
+        if had_flight && (has_unsent || in_slot)
+            && let Some(ptb) = self.fast_path.as_deref_mut().unwrap().handoff.take_pending_ptb(core_slot)
+        {
+            self.replay_pending_icmp_ptb(ptb, now);
+        }
         if has_unsent && !self.drain_unsent_tx_to_cold(core_slot) {
             self.fast_path
                 .as_deref_mut()
