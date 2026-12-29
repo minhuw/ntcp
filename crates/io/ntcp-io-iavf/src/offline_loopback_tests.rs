@@ -562,6 +562,101 @@ fn e2e_tso_zero_copy_chunk_bulk_transfer() {
     assert_eq!(server.backend().rx_frames_outstanding(), Some(0));
 }
 
+type Side = (Network<Iavf<Arc<MockBar>>>, SimNic);
+
+/// A sender whose peers mostly read nothing more, and who beside them has `others` that do. All of its
+/// chunks are taken but those that are kept for copies, the last few by the test itself.
+fn peers_that_stopped_reading(chunk_n: u32, others: u16, mtu: u32) -> (Side, Side, Vec<(ConnId, ConnId)>, u64, Vec<ntcp_io::TxChunk>) {
+    let spec = || if mtu == 1_500 { EpSpec::std() } else { EpSpec { bounce: 2048, ..EpSpec::jumbo(9216) } };
+    let mut cspec = spec();
+    (cspec.cfg.tcp_segmentation, cspec.chunk_n) = (mtu == 1_500, chunk_n);
+    let mut cfg = net_config(CLIENT_IP, CLIENT_MAC, SERVER_MAC, mtu);
+    (cfg.tcp.connection.send_capacity, cfg.tcp.connection.send_capacity_max) = (1 << 20, 0);
+    cfg.tcp.max_connections = 63;
+    let mut client = Network::new(cfg, make_iavf(&cspec), [0x35; 32], 0).unwrap();
+    let mut server = Network::new(net_config(SERVER_IP, SERVER_MAC, CLIENT_MAC, mtu), make_iavf(&spec()), [0x46; 32], 0).unwrap();
+    let (mut cs, mut ss, mut now) = (SimNic::default(), SimNic::default(), 1_000_000u64);
+    let mut open = |port: u16| establish(&mut client, &mut cs, &mut server, &mut ss, port, &mut now, false);
+    let reading: Vec<_> = (0..others).map(|i| open(9_000 + i)).collect();
+    // Each has room for almost 16 chunks.
+    let stopped: Vec<_> = (0..chunk_n as u16 / 16 + 2).map(|i| open(9_100 + i)).collect();
+    let data = pattern(1 << 20, 5);
+    for _ in 0..40 {
+        for &(c, _) in &stopped {
+            while client.try_write(c, &data, WriteOptions::default()).is_ok() {}
+        }
+        now += 200_000;
+        step(&mut client, now);
+        pump(&client, &mut cs, &server, &mut ss);
+        step(&mut server, now);
+        pump(&client, &mut cs, &server, &mut ss);
+    }
+    let (chunks, mut source) = (client.backend().tx_chunks(), client.backend().tx_chunk_source());
+    let rest: Vec<_> = std::iter::from_fn(|| source.allocate()).collect();
+    assert!(rest.len() < 4 && chunks.free_count() == chunks.kept_for_copies(), "{} of {chunk_n}", rest.len());
+    ((client, cs), (server, ss), reading, now, rest)
+}
+
+/// What was written for a peer stays in the device's chunks until it is acknowledged. Peers that read
+/// nothing more may hold all that there are, for as long as they like. Others write to the heap then, and
+/// what they write is copied when it is sent, into the chunks that are kept for that: whole aggregates, or
+/// without those the frames that are too long for a bounce buffer.
+#[test]
+fn e2e_peers_that_stop_reading_keep_every_chunk_and_stop_nobody_else() {
+    let payload = pattern(1 << 20, 7);
+    for (chunk_n, mtu) in [1, 2, 4, 256].into_iter().flat_map(|n| [(n, 1_500), (n, 9_000)]) {
+        let ((mut client, mut cs), (mut server, mut ss), reading, mut now, _rest) = peers_that_stopped_reading(chunk_n, 1, mtu);
+        let (cconn, sconn) = reading[0];
+        let began = now;
+        let (aggregates, copied) = (cs.stats.tso_aggregates, client.backend().tx_queue_stats().sge_packets);
+        let (received, _) = stream_counted(&mut client, &mut cs, &mut server, &mut ss, cconn, sconn, &payload, &mut now, 0);
+        assert!(received == payload, "{chunk_n} chunks, mtu {mtu}: {} octets", received.len());
+        assert!(client.backend().tx_queue_stats().sge_packets > copied, "{chunk_n} chunks, mtu {mtu}");
+        assert_eq!(cs.stats.tso_aggregates > aggregates, mtu == 1_500, "{chunk_n} chunks");
+        // Long before anybody gives a chunk back at a timeout.
+        assert!(now - began < 50_000_000, "{chunk_n} chunks, mtu {mtu}: {} us", (now - began) / 1_000);
+    }
+}
+
+/// What lies on the heap leaves in frames of their own once no chunk is left to copy an aggregate into, and
+/// each needs a bounce buffer until the device has sent it. The fast path stops at the first blocked frame.
+#[test]
+fn e2e_frames_wait_for_a_bounce_buffer_and_a_drive_stops_at_the_first_blocked_frame() {
+    let payload = pattern(512 * 1024, 7);
+    let ((mut client, mut cs), (mut server, mut ss), reading, mut now, _rest) = peers_that_stopped_reading(4, 8, 1_500);
+    for &(c, _) in &reading {
+        assert_eq!(client.try_write(c, &payload, WriteOptions::default()).unwrap().accepted, payload.len());
+    }
+    let mut received = vec![Vec::new(); reading.len()];
+    let (mut buf, mut evs) = (vec![0u8; 64 * 1024], [Event::NetworkStopped; 32]);
+    // Leave room for one scalar after the first aggregate takes the last copy chunk.
+    let bounce = client.backend().tx_ring().bounce_pool().clone();
+    let held: Vec<_> = (1..bounce.free_count()).map(|_| bounce.copy_in_lease(b"held").unwrap()).collect();
+    step(&mut client, now);
+    assert_eq!(bounce.free_count(), 0);
+    for _ in 0..16 {
+        now += 100_000;
+        let refused = client.backend().tx_nombuf();
+        let report = client.drive(now, BUDGET).unwrap();
+        assert!(report.tx_blocked && report.more_work && report.transmitted == 0);
+        assert_eq!(client.backend().tx_nombuf() - refused, 1);
+    }
+    drop(held);
+    for _ in 0..4_000 {
+        now += 100_000;
+        step(&mut client, now);
+        pump(&client, &mut cs, &server, &mut ss);
+        step(&mut server, now);
+        for (&(_, s), received) in reading.iter().zip(&mut received) {
+            while let Ok(ReadOutcome::Data { len, .. }) = server.try_read(s, &mut buf) && len != 0 { received.extend_from_slice(&buf[..len]); }
+        }
+        pump(&client, &mut cs, &server, &mut ss);
+        let _ = (client.drain_events(&mut evs), server.drain_events(&mut evs));
+        if received.iter().all(|r| r.len() == payload.len()) { break; }
+    }
+    assert!(received.iter().all(|r| *r == payload), "{:?}", received.iter().map(Vec::len).collect::<Vec<_>>());
+}
+
 fn jumbo_transfer(server_rx_buf: u16) -> (SimNic, SimNic, Network<Iavf<Arc<MockBar>>>, usize) {
     let (mut client, mut server) = make_pair(make_iavf(&EpSpec::jumbo(9216)), make_iavf(&EpSpec::jumbo(server_rx_buf)), 9000, (0x55, 0x66));
     let (mut cs, mut ss, mut now) = (SimNic::default(), SimNic::default(), 1_000_000u64);
@@ -855,9 +950,9 @@ fn transmit_packet_contracts_and_tx_completion_counter() {
     ));
 }
 
-/// An aggregate that has to be copied takes a chunk, and connections may hold all of them until their
-/// peers acknowledge the very bytes that wait here. So it is refused then. Its sender falls back to
-/// frames, and those are copied into buffers of their own.
+/// An aggregate that has to be copied takes a chunk, and connections may hold all of them, but for a few,
+/// until their peers acknowledge the very bytes that wait here. So it is refused while the device has
+/// those few. Its sender falls back to frames, and those are copied into buffers of their own.
 #[test]
 fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
     let mut spec = EpSpec::std();
@@ -867,13 +962,15 @@ fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
     let mut held: Vec<_> = std::iter::from_fn(|| source.allocate()).collect();
     let mut heap = ntcp_io::TxChunk::heap(16_384);
     let body = pattern(12_000, 5);
-    assert_eq!((held.len(), held[0].append(&body), heap.append(&body)), (2, 12_000, 12_000));
+    assert_eq!((held.len(), held[0].append(&body), heap.append(&body)), (1, 12_000, 12_000));
 
     let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_448 }), ..Default::default() };
     let checksums = TransmitRequest { ipv4_checksum_offload: true, tcp_checksum_offload: true, ..Default::default() };
     let (header, mut frame) = (tcp_header(54 + 6_000, 0x10), tcp_header(54 + 1_448, 0x10));
     let seed = pseudo(&frame, 20 + 1_448);
     frame[50..52].copy_from_slice(&seed.to_be_bytes());
+    let foreign = [TxPart::Chunk(ntcp_io::ChunkSlice::new(&heap, 0..6_000).unwrap())];
+    assert_eq!(io.transmit_packet(&TxPacket { header: &header, payload: &foreign }, tso).unwrap(), TxOutcome::Submitted);
     {
         let part = |chunk, from, len| TxPart::Chunk(ntcp_io::ChunkSlice::new(chunk, from..from + len).unwrap());
         // In more pieces than the device takes, and in none of its chunks.
@@ -885,11 +982,11 @@ fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
             assert_eq!(sent.unwrap(), TxOutcome::Submitted);
         }
     }
-    held.pop();
-    let foreign = [TxPart::Chunk(ntcp_io::ChunkSlice::new(&heap, 0..6_000).unwrap())];
+    io.flush_transmit().unwrap();
+    assert_eq!((sim.drain_tx(&io).len(), sim.stats.tso_aggregates), (5 + 2, 1));
     assert_eq!(io.transmit_packet(&TxPacket { header: &header, payload: &foreign }, tso).unwrap(), TxOutcome::Submitted);
     io.flush_transmit().unwrap();
-    assert_eq!((sim.drain_tx(&io).len(), sim.stats.tso_aggregates), (2 + 5, 1));
+    assert_eq!((sim.drain_tx(&io).len(), sim.stats.tso_aggregates), (5, 2));
 }
 
 /// With a chunk free to be copied into, an aggregate waits for room in a full ring, as frames do. The

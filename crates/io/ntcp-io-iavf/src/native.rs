@@ -481,8 +481,7 @@ impl<B: BarAccess> Iavf<B> {
             };
             s.tx.submit_chunk_tso(iova, len, dma_ref, params.expect("prep succeeded"))
         });
-        // Connections may hold every chunk until their peers acknowledge what is in this aggregate, so
-        // it can't wait for one. Its segments can go as frames, which the bounce buffers take.
+        // While copies occupy the reserve, the segments can still go through bounce buffers.
         if no_chunk && matches!(res, Ok(Submit::WouldBlock)) { return Err(TransmitError::Unsupported); }
         Self::outcome(res)
     }

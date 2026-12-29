@@ -464,7 +464,8 @@ impl TestChunkPool {
             .inspect_err(|_| { self.refusals.fetch_add(1, Ordering::Relaxed); })
             .ok()?;
         self.allocs.fetch_add(1, Ordering::Relaxed);
-        let mut mem = std::mem::ManuallyDrop::new(Vec::<u8>::with_capacity(self.chunk_size));
+        // Let the test allocator refuse a heap chunk without refusing a mock device buffer.
+        let mut mem = std::mem::ManuallyDrop::new(Vec::<u8>::with_capacity(self.chunk_size + 1));
         let (ptr, cap) = (mem.as_mut_ptr(), mem.capacity());
         let ctx = Box::into_raw(Box::new(TestChunkCtx { pool: self.clone(), buf: ptr, cap, refs: AtomicUsize::new(1) }));
         if let Some(elsewhere) = AS_A_CHUNK_GOES.take() { elsewhere(); }

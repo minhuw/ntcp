@@ -2,20 +2,13 @@
 //!
 //! Transmit chunks: a queue has a fixed number of them ([`PortConfig::tx_chunks_per_queue`], of
 //! [`PortConfig::tx_chunk_size`] octets each), and all its connections share them. What is
-//! written stays in them until the peer acknowledges it. Don't use this backend as it is where
-//! peers may stop reading, or vanish without closing: they keep their chunks for as long as the
-//! connection lasts, and once they hold all of a queue's, nobody else on it can write more than a
-//! segment at a time. `try_write_shared` still can, as it leaves the data in the caller's memory.
+//! written stays in them until the peer acknowledges it. While they are used up, writes with room
+//! under `tcp.max_buffer_bytes` go to heap chunks of the same size. The driver copies these on send
+//! and keeps a quarter of the queue's chunks for copies, with a minimum of one and a maximum of 32.
 //!
-//! Busy senders that share too few chunks with replies longer than a segment hold those up as well:
-//! a write that finds no chunk waits, and the busy ones may take each chunk that comes back. Such
-//! replies can come late or not at all.
-//!
-//! Raise the number of chunks first and their size second, as one octet keeps a chunk of any size.
-//! Together a queue's should hold at least rate times round trip, and on top what peers that stop
-//! can keep. Their send buffers don't bound that: a peer that gets many short writes beside busy
-//! senders can keep a chunk for each. If writes are very short, no practical setting is sure to be
-//! enough.
+//! To avoid copies, raise the number of chunks first and their size second, as one octet keeps a
+//! chunk of any size. Together a queue's should hold at least rate times round trip, and on top
+//! what peers that stop reading can keep.
 
 pub(crate) mod cqe;
 #[cfg(any(feature = "native", test))]
@@ -41,6 +34,7 @@ pub use native::{Mlx5, Mlx5Config, RX_BURST_LEN, TX_TIMESTAMP_CAPACITY};
 pub use ntcp_io::mem::{
     self, AlignedRegion, HUGEPAGE_SIZE_2M, HugepagePolicy, PAGE_SIZE_4K, PageBacking,
 };
+pub use ntcp_io::slab::TX_STAGE_LEN;
 pub use ntcp_io::{
     CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, Rss, RssAlgorithm,
     bracketed_reading,
@@ -63,7 +57,6 @@ pub(crate) fn unsupported_device_counters() -> io::Error {
 pub const MAX_PACKET_LEN: usize = 65_535;
 pub const DEFAULT_TX_INLINE_MAX: u16 = 256;
 pub const DEFAULT_TX_COPYBREAK: usize = 512;
-pub const TX_STAGE_LEN: usize = 32;
 
 /// Default 40-byte ConnectX Toeplitz RSS hash key.
 pub const DEFAULT_RSS_KEY: [u8; 40] = [
@@ -115,9 +108,8 @@ pub struct PortConfig {
     pub require_hugepages: bool,
     pub tx_chunk_size: usize,
     /// What is written lies in these chunks until the peer acknowledges it, sent or not. All of them
-    /// together should hold at least rate times round trip. A peer that stops reading keeps its chunks:
-    /// once such peers hold all of a queue's, nobody else on it can write more than a segment at a
-    /// time, except with `try_write_shared`. The top of the crate says what helps.
+    /// together should hold at least rate times round trip. The top of the crate says what happens
+    /// when they are used up.
     pub tx_chunks_per_queue: usize,
     pub tx_bounce_buffers_per_queue: usize,
     pub tx_bounce_buf_size: usize,

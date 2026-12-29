@@ -25,11 +25,10 @@
 //! left. EAL adds hugepages as they are needed, so `-m` and `--socket-mem`
 //! alone don't cap them. A `--socket-limit` for every socket does, or `-m`
 //! together with `--legacy-mem` or `--no-huge`, and so do the hugepages
-//! reserved. If EAL has no memory left, writes of more than a segment wait
-//! until a chunk comes back (`try_write_shared` needs none), and beside busy
-//! senders such replies can come late or not at all. If the device fails the
-//! check for zero copy (`HostedQueue::zero_copy_error`), chunks come from the
-//! ordinary heap instead.
+//! reserved. While EAL has no memory left, writes with room in the budget
+//! go to the ordinary heap and are copied into mbufs when sent. If the device
+//! fails the check for zero copy (`HostedQueue::zero_copy_error`), all chunks
+//! come from the ordinary heap.
 //!
 //! Received frames: `Dpdk::receive_frame` hands the mbuf itself over (one
 //! segment of the queue's own pool), released back to the pool from any

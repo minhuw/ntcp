@@ -2911,10 +2911,8 @@ impl Endpoint {
         self.want(self.slots[idx].as_ref().unwrap().connection.fast_path_flights_cost(&self.tx_pool, total_bytes, segments));
         let room = self.room(false);
         let taken = self.take_rest(false);
-        self.tx_pool.set_takes_over(true);
         let staged = self.slots[idx].as_mut().unwrap().connection
             .fast_path_stage_flights(&mut self.tx_pool, room, flights, !sync_needed);
-        self.tx_pool.set_takes_over(false);
         let (old_charge, new_charge) = match staged {
             Ok((old, new)) | Err(FastPathStageError::NoMemory { old_charge: old, new_charge: new }) => (old, new),
             Err(FastPathStageError::Contradiction) => (0, 0),
@@ -3328,9 +3326,7 @@ impl Endpoint {
         bytes: &[u8],
         check: impl FnOnce(crate::StreamState<'_>) -> Result<(), E>,
     ) -> Result<usize, E> {
-        self.tx_pool.set_takes_over(true);
         let written = self.write_stream_checked(id, bytes, None, check);
-        self.tx_pool.set_takes_over(false);
         self.fast_path_share_room_left();
         written.map(|((), count)| count)
     }

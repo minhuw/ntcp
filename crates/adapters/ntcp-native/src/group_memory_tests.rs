@@ -427,8 +427,8 @@ mod departed {
             fn detach_returns(&mut self) -> Option<ntcp_io::TxChunkReturns> { self.0.detach_returns() }
             fn kept_bytes(&self) -> usize { self.1.len() }
         }
-        let memory = AlignedRegion::allocate(SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let slab = TxChunkSlab::from_memory(memory, 1, SIZE, &VTABLE).unwrap();
+        let memory = AlignedRegion::allocate(2 * SIZE, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(memory, 2, SIZE, &VTABLE).unwrap();
         let mut ep = Endpoint::new(Default::default(), [1; 32], 0, |_| true).unwrap();
         ep.share_buffer_memory(flows.buffer_memory(), 0).unwrap();
         ep.enable_tx_chunk_source(Box::new(Source(slab.source(), vec![0; kept]))).unwrap();

@@ -1217,7 +1217,7 @@ fn allow(pool: &TestChunkPool, chunks: usize) { pool.limit.store(chunks, Orderin
 fn is_dry(pool: &TestChunkPool) -> bool { pool.live() >= pool.limit.load(Ordering::Acquire) }
 
 #[test]
-fn tx_chunk_refusals_count_each_pool_that_finds_the_device_dry() {
+fn tx_chunk_refusals_count_only_when_the_heap_refuses_too() {
     let data = [7; 8_192];
     let (mut h, pairs, pool) = pairs_with_chunks(2, 8_122, data.len(), |_| {}, |_| {});
     let counts = |h: &FastPathHarness| {
@@ -1233,19 +1233,21 @@ fn tx_chunk_refusals_count_each_pool_that_finds_the_device_dry() {
     assert!(is_dry(&pool) && h.server_stats.reclaimed_chunks.get() == 1);
     assert_eq!(counts(&h), (0, 0));
 
-    // This time the fast path fails again after reclaim, then the stack asks once.
-    let write = h.server.try_write(h.s, &data, WriteOptions::default());
-    assert!(matches!(write, Err(Error::WouldBlock(BlockReason::SendBuffer))));
-    assert_eq!(counts(&h), (1, 1));
+    // This time the fast path fails after reclaim, then the stack asks once. Neither gets a heap chunk.
+    let refused = refuse::during(|n| n == 8_192, || {
+        let write = h.server.try_write(h.s, &data, WriteOptions::default());
+        assert!(matches!(write, Err(Error::WouldBlock(BlockReason::SendBuffer))));
+        assert_eq!(counts(&h), (1, 1));
+        let admission = h.server.endpoint.prepare_write_admission(h.server_core(), data.len(), None, Default::default());
+        assert_eq!(admission, Err(ntcp::Error::WouldBlock.into()));
+        assert_eq!(counts(&h), (1, 2));
+    });
+    assert_eq!(refused, 3);
 
-    let admission = h.server.endpoint.prepare_write_admission(h.server_core(), data.len(), None, Default::default());
-    assert_eq!(admission, Err(ntcp::Error::WouldBlock.into()));
-    assert_eq!(counts(&h), (1, 2));
-
-    // The stack counts the refusal even though the heap takes the flight.
+    // The device is still dry, but the heap takes the hand-over.
     let core = h.server.open_core(holder).unwrap();
     assert!(h.server.sync_fast_path_conn_to_cold(core));
-    assert_eq!(counts(&h), (1, 3));
+    assert_eq!(counts(&h), (1, 2));
 }
 
 #[test]
@@ -1268,7 +1270,7 @@ fn a_full_buffer_budget_does_not_count_as_a_tx_chunk_refusal() {
 enum Exit {
     /// A call for which the stack has to have everything.
     Call,
-    /// A write that finds no chunk.
+    /// A write that finds no device chunk stays on the fast path.
     Write,
     /// A lost segment.
     Loss,
@@ -1285,6 +1287,7 @@ fn hand_over_when_dry(i: usize, exit: Exit, n: usize) {
     let case = format!("{exit:?}, {n} connections");
     let (mut h, pairs, pool) = pairs_with_chunks(n, 7_830 + i as u16, CHUNK, |_| {}, |_| {});
     allow(&pool, pool.live() + CHUNKS);
+    let before = exits(&h);
     let idle = h.server.endpoint.buffer_bytes();
     let each = CHUNKS * CHUNK / n;
     let more = if exit == Exit::Write { 1_000 } else { 0 };
@@ -1314,9 +1317,17 @@ fn hand_over_when_dry(i: usize, exit: Exit, n: usize) {
             Exit::Close => h.server.close(s).unwrap(),
         }
     }
+    if exit == Exit::Write {
+        // The extra write is now fast. Hand over explicitly while the pool is still dry.
+        assert_eq!(exits(&h), before, "{case}");
+        for &(_, s) in &pairs {
+            let core = h.server.open_core(s).unwrap();
+            assert!(h.server.sync_fast_path_conn_to_cold(core));
+        }
+    }
     if exit != Exit::Close {
         finish(&mut h, &pairs, &data, vec![]);
-        assert!(exits(&h) >= n as u64, "{case}: {}", exits(&h));
+        assert!(exits(&h) >= before + n as u64, "{case}: {}", exits(&h));
     } else {
         let mut got = vec![Vec::new(); n];
         for _ in 0..400 {
@@ -1411,15 +1422,23 @@ fn writers_come_to_rest(port: u16, n: usize, nodelay: bool, flight: usize, way: 
         assert!(unsent(&h, s) == 0 && fast_ok(&h, s), "{case}");
     }
     allow(&pool, 0);
+    // Hand over the flights before refusing storage for new writes.
+    for &(_, s) in &pairs {
+        let core = h.server.connections[s.slot()].value.as_ref().unwrap().core;
+        assert!(h.server.sync_fast_path_conn_to_cold(core) && !fast_ok(&h, s), "{case}");
+    }
+    // Otherwise one writer could use this room, come back on push, then wait for a hand-over.
+    fill_tail(&mut h);
     let mut writers: Vec<_> = pairs.iter().map(|&(_, s)| Writer { s, data: &data, written: flight, waits: false }).collect();
-    write_until_quiet(&mut h, &mut writers, way, piece);
+    refuse::during(|size| size == CHUNK, || { write_until_quiet(&mut h, &mut writers, way, piece); });
     assert!(writers.iter().all(|w| w.waits && w.written < data.len() && !fast_ok(&h, w.s)) && fast_ok(&h, idle), "{case}");
 
     let before = (exits(&h), returns(&h));
     // Memory comes back, which wakes all who wait for it.
     h.server.endpoint.set_embedding_charge(1);
     h.server.endpoint.set_embedding_charge(0);
-    let heard = write_until_quiet(&mut h, &mut writers, way, piece);
+    let mut heard = 0;
+    refuse::during(|size| size == CHUNK, || heard = write_until_quiet(&mut h, &mut writers, way, piece));
     assert_eq!((heard, exits(&h), returns(&h)), (n, before.0, before.1), "{case}");
 
     allow(&pool, 4_096);
@@ -1460,6 +1479,40 @@ fn short_writes_that_wait_for_a_chunk_do_not_keep_each_other_busy() {
         for (j, way) in WAYS[..2].iter().enumerate() {
             writers_come_to_rest(7_970 + (2 * i + j) as u16, 2, nodelay, flight, *way, piece);
         }
+    }
+}
+
+/// A device miss after reclaim must not force the writer off the fast path. Its chunks
+/// remain charged while queued or retained for retransmission.
+#[test]
+fn heap_writes_stay_on_the_fast_path_and_pay_for_each_chunk() {
+    const CHUNK: usize = 8_192;
+    let data = make_pattern(3 * CHUNK, 7, 3);
+    for (i, (write, copies)) in [(WAYS[0], 0), (WAYS[2], 1)].into_iter().enumerate() {
+        let (mut h, pairs, pool) = pairs_with_chunks(1, 8_180 + i as u16, CHUNK, |_| {}, |_| {});
+        let s = h.s;
+        allow(&pool, 0);
+        let (before, page) = (h.server.endpoint.buffer_bytes(), h.server.endpoint.tx_store().arena().growth_bytes());
+        let original = (exits(&h), returns(&h));
+        for (k, bytes) in data.chunks(CHUNK).enumerate() {
+            assert_eq!(write(&mut h, s, bytes).unwrap(), CHUNK);
+            assert_eq!(h.server.endpoint.buffer_bytes(), before + page + (k + 1) * CHUNK);
+            assert_eq!(unsent(&h, s), (k + 1) * CHUNK);
+        }
+        assert_eq!(pool.live(), 0);
+        allow(&pool, copies);
+        let now = h.now;
+        h.server.push_step(s, now);
+        assert_eq!(h.server.stack_counters().segmentation_refused != 0, copies == 0);
+        assert_eq!(h.server.stack_counters().fast_path_tx_chunk_refusals, 0);
+        // Ten scalar segments go to the resend ring and release one full chunk. An
+        // aggregate keeps its original spans in the retransmit table until the ACK.
+        assert_eq!(unsent(&h, s), data.len() - 10 * 1_448);
+        assert_eq!(h.server.endpoint.tx_store().arena().chunk_bytes(), (2 + copies) * CHUNK);
+        finish(&mut h, &pairs, &data, vec![]);
+        assert_eq!(h.server.endpoint.tx_store().arena().chunk_bytes(), 0);
+        assert_eq!((exits(&h), returns(&h)), original);
+        assert!(fast_ok(&h, s));
     }
 }
 
@@ -1505,10 +1558,12 @@ fn a_write_brings_its_connection_back_once_there_is_a_chunk_for_it() {
             let (s, before) = (h.s, (exits(&h), returns(&h)));
             if room != 0 {
                 h.server.endpoint.set_cork(h.server_core(), true).unwrap();
-                assert_eq!(write(&mut h, s, &data).unwrap(), room, "{case}");
+                refuse::during(|n| n == 8_192, || assert_eq!(write(&mut h, s, &data).unwrap(), room, "{case}"));
             }
-            let refused = write(&mut h, s, &data[room..]);
-            assert!(matches!(refused, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{case}: {refused:?}");
+            refuse::during(|n| n == 8_192, || {
+                let refused = write(&mut h, s, &data[room..]);
+                assert!(matches!(refused, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{case}: {refused:?}");
+            });
             assert!(!fast_ok(&h, s) && (exits(&h), returns(&h)) == before && is_dry(&pool), "{case}");
 
             if room != 0 { h.server.endpoint.set_cork(h.server_core(), false).unwrap(); }
@@ -1538,15 +1593,40 @@ fn a_write_that_needs_no_chunk_brings_its_connection_back() {
     let data = make_pattern(1_000, 7, 3);
     let (mut h, pairs, pool) = off_without_a_chunk(7_858, 0);
     let (s, before) = (h.s, (exits(&h), returns(&h)));
-    send(&mut h, s, &data);
+    let attempts = || pool.allocs.load(Ordering::Relaxed) + pool.refusals.load(Ordering::Relaxed);
+    let tried = attempts();
+    let refused = refuse::during(|n| n == 8_192, || h.server.write_whole(s, &data, WriteOptions::default()));
+    assert_eq!((refused, attempts()), (0, tried));
+    assert!(fast_ok(&h, s));
+    let now = h.now;
+    h.server.push_step(s, now);
     assert!(fast_ok(&h, s) && (exits(&h), returns(&h)) == (before.0, before.1 + 1) && is_dry(&pool));
     finish(&mut h, &pairs[..1], &data, vec![]);
 
-    let (mut h, ..) = off_without_a_chunk(7_859, 0);
+    let (mut h, pairs, pool) = off_without_a_chunk(7_859, 0);
     let (s, before) = (h.s, (exits(&h), returns(&h)));
-    let refused = WAYS[2](&mut h, s, &data);
-    assert!(matches!(refused, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{refused:?}");
-    assert!(!fast_ok(&h, s) && (exits(&h), returns(&h)) == before);
+    assert_eq!(WAYS[2](&mut h, s, &data).unwrap(), data.len());
+    assert!(fast_ok(&h, s) && (exits(&h), returns(&h)) == (before.0, before.1 + 1) && is_dry(&pool));
+    assert_eq!(unsent(&h, s), data.len());
+    let now = h.now;
+    h.server.push_step(s, now);
+    finish(&mut h, &pairs[..1], &data, vec![]);
+
+    // A refused writer waits for Writable before it can graduate, but it can retry at once.
+    let (mut h, pairs, pool) = off_without_a_chunk(7_860, 0);
+    let (s, before) = (h.s, (exits(&h), returns(&h)));
+    let refused = refuse::during(|n| n == 8_192, || {
+        let write = WAYS[2](&mut h, s, &data);
+        assert!(matches!(write, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{write:?}");
+    });
+    assert_ne!(refused, 0);
+    assert!(!fast_ok(&h, s) && (exits(&h), returns(&h)) == before && is_dry(&pool));
+    assert_eq!(h.server.transport_info(s).unwrap().send_used, 0);
+    assert_eq!(WAYS[2](&mut h, s, &data).unwrap(), data.len());
+    assert!(is_dry(&pool));
+    let now = h.now;
+    h.server.push_step(s, now);
+    finish(&mut h, &pairs[..1], &data, vec![]);
 }
 
 /// Only the device can tell whether there is a chunk, and it tells of an error only once. So that stops the network
@@ -1677,7 +1757,8 @@ fn a_paced_write_asks_for_a_chunk_however_short_it_is() {
             let _ = h.server.endpoint.fast_path_invalidate_slot(core_slot(&h, s));
             allow(&pool, pool.live() + free);
             let before = (exits(&h), returns(&h));
-            let written = write(&mut h, s, &[b'x'; 100]);
+            let mut written = Ok(0);
+            refuse::during(|n| n == 8_192, || written = write(&mut h, s, &[b'x'; 100]));
             if free == 0 {
                 assert!(matches!(written, Err(Error::WouldBlock(BlockReason::SendBuffer))), "{case}: {written:?}");
             }
@@ -1725,7 +1806,7 @@ fn a_write_that_stays_off_gets_the_open_chunk_that_nobody_uses() {
 /// Connections share the chunk that the stack fills last. A hand-over can leave room in a new one, and
 /// nobody gave that room back. A writer that waits for room hears of it nevertheless, whether the new
 /// chunk is one of the device's or not, and whether what was in flight leaves the room or what was
-/// unsent. It gets that room and no more: only what is handed over goes to the heap.
+/// unsent. When both sources refuse, it gets that room and no more.
 #[test]
 fn a_writer_hears_of_room_that_a_hand_over_leaves() {
     const CHUNK: usize = 5 * 1_448;
@@ -1742,20 +1823,22 @@ fn a_writer_hears_of_room_that_a_hand_over_leaves() {
         allow(&pool, pool.live());
         // The writer fills the stack's chunk, and there is no other.
         let mut written = 0;
-        let refused = loop {
+        refuse::during(|n| n == CHUNK, || loop {
             match h.server.try_write(writer, &data[written..], WriteOptions::default()) {
                 Ok(receipt) => written += receipt.accepted,
-                Err(refused) => break refused,
+                Err(Error::WouldBlock(BlockReason::SendBuffer)) => break,
+                Err(err) => panic!("{err:?}"),
             }
-        };
-        assert!(matches!(refused, Error::WouldBlock(BlockReason::SendBuffer)), "{refused:?}");
+        });
         assert!(fast_ok(&h, sender) && !fast_ok(&h, writer));
         drain_all_events(&mut h.server);
 
         if !dry {
             allow(&pool, 4_096);
         }
-        h.server.set_nodelay(sender, true).unwrap();
+        // Observe the tail before a return to the fast path could fill it again.
+        let sender_core = h.server.open_core(sender).unwrap();
+        assert!(h.server.sync_fast_path_conn_to_cold(sender_core));
         let events = drain_all_events(&mut h.server);
         assert!(events.contains(&Event::Writable(writer)), "sent {sent}, dry {dry}: {events:?}");
         if dry {
@@ -1763,7 +1846,10 @@ fn a_writer_hears_of_room_that_a_hand_over_leaves() {
             allow(&pool, pool.live());
         }
         let room = CHUNK - sent % CHUNK;
-        let more = h.server.try_write(writer, &data[written..], WriteOptions::default()).unwrap().accepted;
+        let mut more = 0;
+        refuse::during(|n| n == CHUNK, || {
+            more = h.server.try_write(writer, &data[written..], WriteOptions::default()).unwrap().accepted;
+        });
         assert_eq!(more, if dry { room } else { data.len() - written }, "sent {sent}, dry {dry}");
         written += more;
         h.server.endpoint.set_cork(core, false).unwrap();
@@ -1799,9 +1885,11 @@ fn what_was_handed_over_leaves_while_others_hold_every_chunk() {
     let mut taken = [40_000; 2];
     let mut fill = |h: &mut FastPathHarness| {
         for (&(_, s), taken) in others.iter().zip(&mut taken) {
-            while let Ok(receipt) = h.server.try_write(s, &data[*taken..*taken + 1_000], WriteOptions::default()) {
-                *taken += receipt.accepted;
-            }
+            refuse::during(|n| n == CHUNK, || {
+                while let Ok(receipt) = h.server.try_write(s, &data[*taken..*taken + 1_000], WriteOptions::default()) {
+                    *taken += receipt.accepted;
+                }
+            });
         }
     };
     fill(&mut h);
@@ -1819,14 +1907,14 @@ fn what_was_handed_over_leaves_while_others_hold_every_chunk() {
         h.server.drive_step(now, BUDGET);
         fill(&mut h);
         if got.len() == written && written < 200_000 {
-            // It goes on like that.
+            assert!(is_dry(&pool));
             if let Ok(receipt) = h.server.try_write(s, &data[written..written + 20_000], WriteOptions::default()) {
                 written += receipt.accepted;
                 h.server.push_step(s, now);
             }
         }
     }
-    assert!(got.len() >= 60_000 && got == data[..written], "{} of {written}", got.len());
+    assert!(written > 60_000 && got == data[..written], "{} of {written}", got.len());
     assert_eq!(timeouts(&h), before);
     assert_ne!(h.server.stack_counters().segmentation_refused, 0);
 }
@@ -2819,7 +2907,7 @@ fn a_read_that_finds_its_own_writer_ready_is_due() {
 
         let pool = h.server_pool.clone().unwrap();
         pool.limit.store(pool.live(), Ordering::Release);
-        while h.server.try_write(writer, &data, WriteOptions::default()).is_ok() {}
+        refuse::during(|n| n == 8_192, || while h.server.try_write(writer, &data, WriteOptions::default()).is_ok() {});
         let now = h.now;
         while h.server.drive(now, BUDGET).unwrap().more_work {}
         drain_all_events(&mut h.server);
@@ -3183,6 +3271,13 @@ fn octets_in_a_slot_outlast_a_refused_hand_over() {
     }
 }
 
+// Refuse the fast path's heap fallback once. The stack still needs storage for the way back.
+fn refuse_first_chunk<const SIZE: usize>(call: impl FnOnce()) -> usize {
+    thread_local! { static FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+    FIRST.set(true);
+    refuse::during(|n| n == SIZE && FIRST.replace(false), call)
+}
+
 /// In one turn the stack can take the older octets of a short write and have no room for all of the younger ones. What is
 /// left is tried again after 10 ms, though the hand-over itself went through.
 #[test]
@@ -3192,14 +3287,17 @@ fn a_write_that_the_stack_takes_in_part_is_tried_again() {
     let (s, slot) = (h.s, core_slot(&h, h.s));
     let sent = fill_cwnd_far_away(&mut h, s, &data);
     let whole = [&b"xxxxxxxxxx"[..], &data[..sent + 2_400]].concat();
-    // Without a chunk of the device the older ones can't wait here, so the stack gets them on their own.
+    // Without a device or heap chunk the older ones can't wait here, so the stack gets them on their own.
     allow(&pool, 0);
     // Room for one chunk: what is in flight, the older octets, and some of the younger ones.
     leave_room(&mut h, 24_000);
     h.server.write_whole(s, &data[sent..sent + 1_000], WriteOptions::default());
     let now = h.now;
-    let (written, pushed) = h.server.write_turn(s, &data[sent + 1_000..sent + 2_400], true, || now).unwrap();
-    assert!(written == 1_400 && pushed.unwrap().1.unwrap().tx_blocked);
+    let refused = refuse_first_chunk::<16_384>(|| {
+        let (written, pushed) = h.server.write_turn(s, &data[sent + 1_000..sent + 2_400], true, || now).unwrap();
+        assert!(written == 1_400 && pushed.unwrap().1.unwrap().tx_blocked);
+    });
+    assert_eq!(refused, 1);
     assert!(hand_over_waits(&h, s) && !h.server.endpoint.fast_path_slot_sync_pending(slot) && unsent(&h, s) != 0);
     let retry_at = Some(now + us_to_ticks(&h.server, 10_000));
     assert_eq!(h.server.fast_path.as_ref().unwrap().handoff_retry_at, retry_at);
@@ -3295,7 +3393,8 @@ fn a_return_that_runs_out_of_chunks_half_way_leaves_nothing_behind() {
     allow(&pool, 2);
     let live = h.server.endpoint.tx_store().arena().live();
     let before = returns(&h);
-    h.server.maybe_graduate_fast_path(core);
+    let refused = refuse_first_chunk::<4_096>(|| h.server.maybe_graduate_fast_path(core));
+    assert_eq!(refused, 1);
     let fast_path = h.server.fast_path.as_ref().unwrap();
     assert!(returns(&h) == before + 1 && !fast_ok(&h, s), "the return didn't begin, or found every chunk it needs");
     assert!(!fast_path.conn_has_chunk_retx(slot));
@@ -3335,7 +3434,7 @@ fn a_return_goes_on_after_another_member_took_the_rest_of_the_room() {
         let other = Rc::new(RefCell::new(ntcp::Endpoint::new(ntcp::EndpointConfig::default(), [1; 32], 0, |_| true).unwrap()));
         other.borrow_mut().share_buffer_memory(&shared, 1).unwrap();
 
-        // It gets the first chunk. Then the room is gone, and in the second round the device has no more chunks either.
+        // It gets the first chunk. Then the room is gone, and in the second round both sources refuse.
         allow(&pool, pool.live() + chunks);
         let taker = other.clone();
         AS_A_CHUNK_GOES.set(Some(Box::new(move || {
@@ -3345,7 +3444,8 @@ fn a_return_goes_on_after_another_member_took_the_rest_of_the_room() {
             taker.set_embedding_charge(room);
         })));
         let before = returns(&h);
-        h.server.maybe_graduate_fast_path(core);
+        let refused = refuse_first_chunk::<4_096>(|| h.server.maybe_graduate_fast_path(core));
+        assert_eq!(refused, usize::from(chunks == 1));
         assert!(AS_A_CHUNK_GOES.take().is_none() && returns(&h) == before + 1, "the return didn't begin");
         assert_eq!(h.server.transport_info(s).unwrap().state, ntcp::State::Established, "{chunks} chunks");
         assert_eq!(fast_ok(&h, s), chunks == 2);
@@ -3410,8 +3510,9 @@ fn a_return_needs_room_for_the_way_back() {
         leave_room(&mut h, room);
         allow(&pool, pool.live() + 1);
         let before = returns(&h);
-        h.server.maybe_graduate_fast_path(core);
+        let refused = refuse_first_chunk::<4_096>(|| h.server.maybe_graduate_fast_path(core));
         let returned = returns(&h) != before;
+        assert_eq!(refused, usize::from(returned));
         // The flights are all in the stack, and nothing waits for memory.
         assert!(!fast_ok(&h, s) && !h.server.is_fast_path_handoff_pending(core.index() as u32), "room for {room}");
         assert!(!h.server.fast_path.as_ref().unwrap().conn_has_chunk_retx(core.index() as u32));
@@ -3472,7 +3573,9 @@ fn fast_budget_refused_append_and_device_failure_release_the_partial_copy() {
         assert_eq!(h.server.endpoint.buffer_bytes(), initial + page + 4096);
         allow(&pool, 2);
         h.server_stats.fail_reclaim.set(failure);
-        let result = h.server.try_write(s, &[4; 8192], WriteOptions::default());
+        let mut result = None;
+        refuse::during(|n| n == 4_096, || result = Some(h.server.try_write(s, &[4; 8192], WriteOptions::default())));
+        let result = result.unwrap();
         if failure {
             assert!(result.is_err() && h.server.is_stopped());
             assert_eq!(h.server.endpoint.buffer_bytes(), initial + page + 4096);
@@ -3505,13 +3608,13 @@ fn fast_budget_ack_wakes_a_stack_writer_in_the_same_drive() {
     allow(&pool, pool.live());
     let data = [9; SIZE];
     let mut written = 0;
-    loop {
+    refuse::during(|n| n == SIZE, || loop {
         match h.server.try_write(writer, &data, WriteOptions::default()) {
             Ok(receipt) => written += receipt.accepted,
             Err(Error::WouldBlock(BlockReason::SendBuffer)) => break,
             err => panic!("{err:?}"),
         }
-    }
+    });
     while !drain_all_events(&mut h.server).is_empty() {}
     let room = h.server.endpoint.buffer_room();
     h.server.endpoint.set_embedding_charge(room);

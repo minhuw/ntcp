@@ -1404,22 +1404,13 @@ mod tests {
         assert_eq!((retx.live_count(), pool.tx_store().arena().live()), (0, 0));
     }
 
-    struct LimitedChunkSource {
-        chunk_size: usize,
-        remaining: usize,
-    }
+    struct LimitedChunkSource(Vec<TxChunk>);
     impl TxChunkSource for LimitedChunkSource {
-        fn chunk_size(&self) -> usize { self.chunk_size }
         fn take_returned(&mut self) -> usize { 0 }
         fn detach_returns(&mut self) -> Option<ntcp_buffer::TxChunkReturns> { None }
         fn kept_bytes(&self) -> usize { 0 }
-        fn allocate(&mut self) -> Option<TxChunk> {
-            if self.remaining == 0 {
-                return None;
-            }
-            self.remaining -= 1;
-            TxChunk::try_heap(self.chunk_size)
-        }
+        fn chunk_size(&self) -> usize { 32 }
+        fn allocate(&mut self) -> Option<TxChunk> { self.0.pop() }
     }
 
     #[test]
@@ -1483,15 +1474,23 @@ mod tests {
 
         // 3. Exhaustion `rollback_vec_deque` restores exact span count, back len, and pool.tx_store().arena().live().
         let mut lim_pool = Endpoint::new(Default::default(), [7; 32], 0, |_| true).unwrap();
-        lim_pool.enable_tx_chunk_source(Box::new(LimitedChunkSource { chunk_size: 32, remaining: 2 })).unwrap();
+        lim_pool.enable_tx_chunk_source(Box::new(LimitedChunkSource(vec![TxChunk::heap(32), TxChunk::heap(32)]))).unwrap();
         let mut spans = VecDeque::new();
         ChunkUnsentQueue::append_into_vec_deque(&mut lim_pool, &mut spans, &[0xAA; 20], &mut reclaim).unwrap();
         let live_before = lim_pool.tx_store().arena().live();
         assert_eq!((spans.len(), spans[0].len), (1, 20));
         // Asking for 60B extends the 20B back span by 12B, fills a 2nd 32B chunk, then exhausts
         // on the 3rd chunk: rollback must undo both the new chunk and the back span extension.
-        let err = ChunkUnsentQueue::append_into_vec_deque(&mut lim_pool, &mut spans, &[0xBB; 60], &mut reclaim);
+        let mut err = Ok(());
+        let mut requests = 0;
+        crate::test_support::refuse::during(|n| n == 32, || {
+            err = ChunkUnsentQueue::append_into_vec_deque(&mut lim_pool, &mut spans, &[0xBB; 60], &mut || {
+                requests += 1;
+                Ok(0)
+            });
+        });
         assert!(matches!(err, Err(ChunkAllocError::Exhausted)));
+        assert_eq!(requests, 1);
         assert_eq!((spans.len(), spans[0].len, lim_pool.tx_store().arena().live()), (1, 20, live_before));
         assert_eq!(spans[0].bytes(lim_pool.tx_store()), &[0xAA; 20]);
         while let Some(s) = spans.pop_front() {
@@ -1738,14 +1737,17 @@ mod tests {
         let (mut q, payload) = (ChunkUnsentQueue::new(0, 1, 0), vec![0x5a; 4_097]);
         // `buffer_bytes` leaves out what the pool has charged and doesn't use, but pressure counts it.
         let before = ep.fast_path_tx_charged();
-        let hits = crate::test_support::refuse::during(|size| matches!(size, 4_097 | 65_536), || {
+        let hits = crate::test_support::refuse::during(|size| size == 65_536, || {
             assert!(matches!(ChunkUnsentQueue::ensure(&mut ep, &mut || Ok(0)), Err(ChunkAllocError::Exhausted)));
             assert_eq!(ep.fast_path_tx_charged(), before);
+        });
+        // The custom source asks before and after reclaim, then the heap fallback asks once.
+        assert_eq!(hits, 3);
+        let spill = crate::test_support::refuse::during(|size| size == 4_097, || {
             assert!(matches!(q.push_cold_spill_bytes(&mut ep, &payload), Err(ChunkAllocError::OutOfMemory)));
             assert_eq!(ep.fast_path_tx_charged(), before);
         });
-        // The device's chunk is asked for twice, before and after the reclaim.
-        assert_eq!(hits, 3);
+        assert_eq!(spill, 1);
         ChunkUnsentQueue::ensure(&mut ep, &mut || Ok(0)).unwrap();
         assert!(ep.fast_path_tx_charged() >= before + 65_536);
     }

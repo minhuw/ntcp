@@ -582,8 +582,7 @@ impl Mlx5 {
                 None => { this.sq.stats.tx_nombuf += 1; Ok(TxOutcome::WouldBlock) }
             }
         })?;
-        // Connections may hold every chunk until their peers acknowledge what is in this aggregate, so
-        // it can't wait for one. Its segments can go as frames, which the bounce buffers take.
+        // While copies occupy the reserve, the segments can still go through bounce buffers.
         if no_chunk && outcome == TxOutcome::WouldBlock { return Err(TransmitError::Unsupported); }
         Ok(outcome)
     }

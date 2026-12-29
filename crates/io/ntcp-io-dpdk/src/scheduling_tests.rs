@@ -392,6 +392,8 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         assert_eq!(ntcp_test_available(), 1023);
         dpdk_chunk_source_network(new_io());
         assert_eq!((ntcp_test_available(), chunk::live_dpdk_chunks()), (1023, 0));
+        network_without_hugepages(new_io());
+        assert_eq!((ntcp_test_available(), chunk::live_dpdk_chunks()), (1023, 0));
         for hold in [false, true] {
             later_burst_network(new_io(), hold);
             assert_eq!((ntcp_test_available(), chunk::live_dpdk_chunks()), (1023, 0));
@@ -1937,6 +1939,46 @@ unsafe fn dpdk_chunk_source_network(mut io: Dpdk) {
     net.drain_residual(30_000_000, budget, true);
     drop(net);
     assert_eq!((unsafe { ntcp_test_available() }, chunk::live_dpdk_chunks()), (1023, 0));
+}
+
+/// Chunks that the device can read come from the hugepages. When those are used up, what is written lies on
+/// the heap, and we copy it into the device's buffers when it is sent, whole aggregates as well.
+unsafe fn network_without_hugepages(mut io: Dpdk) {
+    io.shared_limit = Some(8);
+    io.tso = Some(TsoConfig { mtu: 1500, room: 128, max_descriptors: 512 });
+    let mut source = io.tx_chunk_source();
+    let held: Vec<_> = std::iter::from_fn(|| source.allocate()).collect();
+    assert!(!held.is_empty() && io.tx_chunk_source().allocate().is_none());
+    let cfg = |addr, side| net_cfg(addr, side, Some(256 * 1024), false);
+    let mut net = NetPair::new(io, cfg("10.77.0.1", 1), cfg("10.77.0.2", 2), "10.77.0.2", 9101, (5, 6), true);
+
+    let data: Vec<u8> = (0..200_000).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+    let budget = WorkBudget::new(64, 64, 64, 0);
+    let (mut server, mut written, mut received, mut out, mut aggregates) = (None, 0, Vec::new(), vec![0u8; 65536], 0);
+    for step in 1..5_000u64 {
+        let now = step * 1000;
+        if server.is_some() && let Ok(r) = net.a.try_write(net.client, &data[written..], WriteOptions::default()) {
+            written += r.accepted;
+        }
+        drive_step(&mut net.a, now, budget);
+        while let Some(tx) = unsafe { TestTx::dequeue() } {
+            assert!(!tx.has_ext());
+            let (wire, mss) = (tx.read(), tx.info.tso_segsz as usize);
+            aggregates += usize::from(mss != 0);
+            net.incoming.borrow_mut().extend(if mss != 0 { cut(&wire, mss) } else { vec![wire] });
+        }
+        drive_step(&mut net.b, now, budget);
+        net.pump_b_to_a(false);
+        server = server.or_else(|| net.b.accept(net.listener).ok());
+        while let Some(s) = server && let Ok(ReadOutcome::Data { len, .. }) = net.b.try_read(s, &mut out) {
+            received.extend_from_slice(&out[..len]);
+        }
+        if received.len() == data.len() { break; }
+    }
+    assert!(received == data, "{} of {written}", received.len());
+    assert!(aggregates != 0 && net.a.backend().tx_copy_refusals().not_dma_backed.packets != 0);
+    net.drain_residual(30_000_000, budget, true);
+    drop((net, held));
 }
 
 unsafe fn later_burst_ring_test(io: &mut Dpdk) {

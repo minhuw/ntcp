@@ -385,6 +385,9 @@ impl<M: SlabMemory> Drop for TxChunkDmaRef<M> {
     }
 }
 
+/// How many frames a driver collects before it rings the doorbell. The card sends none of them earlier.
+pub const TX_STAGE_LEN: usize = 32;
+
 /// Shared handle to a pre-registered DMA/MR TX chunk slab.
 pub struct TxChunkSlab<M: SlabMemory> {
     inner: Arc<TxChunkSlabInner<M>>,
@@ -436,7 +439,9 @@ impl<M: SlabMemory> TxChunkSlab<M> {
     #[inline] pub fn free_count(&self) -> usize { self.inner.core.free_slots.approx_len() }
     #[inline] pub fn chunk_refcnt(&self, id: u32) -> u32 { self.inner.chunks[id as usize].refs.load(Ordering::Acquire) }
     #[inline] pub fn dma_addr_for_chunk(&self, id: u32, offset: usize) -> Option<u64> { self.inner.core.dma_addr_at(id, offset) }
-    /// A source for one owner of chunks. It gets back what the device had last of its own chunks only.
+    /// A source for one owner. It reports only its own chunks whose last reference the device released.
+    /// With one allocator per queue, sources leave [`Self::kept_for_copies`] for the driver.
+    /// Concurrent allocators can observe the same free count, so the reserve is advisory then.
     pub fn source(&self) -> TxChunkSlabSource<M> {
         let returned = Arc::new(AtomicUsize::new(0));
         let mut all = self.inner.returned.lock().unwrap_or_else(PoisonError::into_inner);
@@ -445,6 +450,14 @@ impl<M: SlabMemory> TxChunkSlab<M> {
         drop(all);
         TxChunkSlabSource { slab: self.clone(), number, returned }
     }
+
+    /// Keep one chunk per frame of a doorbell batch, since none can come back before the doorbell.
+    /// Leave most for writers by limiting this to a quarter of the slab, with a minimum of one.
+    /// A copy holds its chunk until completion, a write until a peer acknowledges it, possibly never.
+    /// Without a chunk, a copied aggregate can fall back to individual frames. A frame too large
+    /// for a bounce buffer must wait for a chunk.
+    #[inline]
+    pub fn kept_for_copies(&self) -> usize { (self.chunk_count() as usize / 4).clamp(1, TX_STAGE_LEN) }
 
     /// A chunk for a copy of the driver's own, which no source counts.
     #[inline]
@@ -565,6 +578,9 @@ impl<M: SlabMemory> TxChunkSource for TxChunkSlabSource<M> {
     fn kept_bytes(&self) -> usize { 0 }
 
     fn allocate(&mut self) -> Option<TxChunk> {
+        if self.slab.free_count() <= self.slab.kept_for_copies() {
+            return None;
+        }
         self.slab.allocate_for(self.number)
     }
 }
@@ -771,8 +787,8 @@ mod tests {
     /// nor is a copy, which no owner ever had.
     #[test]
     fn a_chunk_comes_back_once_if_the_device_had_it_last() {
-        let mem = AlignedRegion::allocate(2 * 1024, HugepagePolicy::RegularOnly).unwrap();
-        let slab = TxChunkSlab::from_memory(mem, 2, 1024, &TEST_CHUNK_VTABLE).unwrap();
+        let mem = AlignedRegion::allocate(3 * 1024, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(mem, 3, 1024, &TEST_CHUNK_VTABLE).unwrap();
         let mut source = slab.source();
         let mut filled = || {
             let mut chunk = source.allocate().unwrap();
@@ -784,15 +800,15 @@ mod tests {
         let early = slab.retain_chunk_slice(&sent, 0, 64).unwrap().1;
         drop(early);
         assert!(!sent.release() && held.release());
-        assert_eq!((source.take_returned(), slab.free_count()), (0, 1));
+        assert_eq!((source.take_returned(), slab.free_count()), (0, 2));
         let [first, last] = refs;
         drop(first);
-        assert_eq!((source.take_returned(), slab.free_count()), (0, 1));
+        assert_eq!((source.take_returned(), slab.free_count()), (0, 2));
         std::thread::spawn(move || drop(last)).join().unwrap();
-        assert_eq!((slab.free_count(), source.take_returned(), source.take_returned()), (2, 1024, 0));
+        assert_eq!((slab.free_count(), source.take_returned(), source.take_returned()), (3, 1024, 0));
 
         drop(slab.copy_slices_in(&[b"copy"]).unwrap());
-        assert_eq!((slab.free_count(), source.take_returned()), (2, 0));
+        assert_eq!((slab.free_count(), source.take_returned()), (3, 0));
     }
 
     /// Two sources of one slab, the first one with a chunk in the device: whether it is still there or gone, the second
@@ -824,6 +840,30 @@ mod tests {
             assert_eq!((slab.free_count(), second.take_returned()), (4, 1024));
             for _ in 0..4 { drop(slab.copy_slices_in(&[b"copy"]).unwrap()); drop(slab.allocate().unwrap()); }
             assert_eq!(second.take_returned(), 0);
+        }
+    }
+
+    /// What connections hold may never come back. So some chunks are only for copies, a quarter but at
+    /// most 32, and those are back as soon as the frame is sent.
+    #[test]
+    fn a_tx_chunk_slab_keeps_some_for_copies() {
+        for (count, kept) in [(1, 1), (2, 1), (7, 1), (8, 2), (64, 16), (256, 32)] {
+            let mem = AlignedRegion::allocate(count * 1024, HugepagePolicy::RegularOnly).unwrap();
+            let slab = TxChunkSlab::from_memory(mem, count as u32, 1024, &TEST_CHUNK_VTABLE).unwrap();
+            let mut source = slab.source();
+            let mut held: Vec<_> = core::iter::from_fn(|| source.allocate()).collect();
+            assert_eq!((held.len(), slab.free_count()), (count - kept, kept));
+
+            // The driver gets the last ones, whichever way it copies.
+            let own = slab.allocate();
+            let mut copies: Vec<_> = core::iter::from_fn(|| slab.copy_slices_in(&[b"frame"])).collect();
+            assert!(own.is_some() && copies.len() == kept - 1 && slab.allocate().is_none());
+            // They come back to it and not to the connections, whose own ones do.
+            drop((own, copies.pop()));
+            assert!(source.allocate().is_none() && slab.allocate().is_some());
+            copies.clear();
+            let came_back = held.pop().is_some();
+            assert_eq!((came_back, source.allocate().is_some()), (count > kept, count > kept));
         }
     }
 

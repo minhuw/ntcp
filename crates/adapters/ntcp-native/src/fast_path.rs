@@ -15070,7 +15070,7 @@ mod tests {
 
     #[test]
     fn stage2_chunk_exhaustion_reclaim_blocked_handoff_drop_and_partial_flush() {
-        // Part A: Reclaim on exhaustion, un-reclaimable `WouldBlock`, blocked handoff rollback & retry, drop zero leaks.
+        // Part A: reclaim before the heap, blocked handoff rollback & retry, drop zero leaks.
         {
             let mut h = FastPathHarness::stage2(
                 1500, 4096, 4, Some(dpdk_tso_caps()), true, |_| {},
@@ -15088,12 +15088,12 @@ mod tests {
             h.server.endpoint.tx_store_mut().release_idle_tail();
             let pinned: Vec<_> = (0..4).map(|_| pool.try_alloc_chunk().unwrap()).collect();
             let p_fb = make_pattern(6_000, 5, 9);
-            assert!(matches!(h.server.try_write(h.s, &p_fb, WriteOptions::default()), Err(Error::WouldBlock(BlockReason::SendBuffer))));
-            assert_eq!(h.server.fast_path.as_ref().unwrap().conn_unsent_tx_len(cs), 0);
-            drop(pinned);
             assert_eq!(h.server.try_write(h.s, &p_fb, WriteOptions::default()).unwrap().accepted, p_fb.len());
+            assert!(h.server_fast_ok());
+            assert_eq!(h.server.fast_path.as_ref().unwrap().conn_unsent_tx_len(cs), p_fb.len());
             h.server.push_step(h.s, h.now);
             h.pump_server_to_client(&p_fb, 60, 1_000);
+            drop(pinned);
 
             pool.limit.store(32, std::sync::atomic::Ordering::Release);
             let (p_fl, p_un) = (vec![0x33u8; 5_792], vec![0x44u8; 4_096]);

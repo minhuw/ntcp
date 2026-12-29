@@ -149,10 +149,9 @@ pub struct TxPool {
     store: TxStore,
     tail: Option<ChunkRef>,
     tail_remaining: u32,
-    takes_over: bool,
     pub(crate) prepare: PrepareState,
     pub(crate) refusals: u32,
-    /// Requests by the fast path that still found no chunk after reclaim.
+    /// Requests by the fast path that found no chunk, neither after reclaim nor on the heap.
     pub fast_path_refusals: u32,
 }
 
@@ -173,7 +172,6 @@ impl TxPool {
             store: TxStore { arena: ChunkArena::new(), source },
             tail: None,
             tail_remaining: 0,
-            takes_over: false,
             prepare: PrepareState::Idle,
             refusals: 0,
             fast_path_refusals: 0,
@@ -200,6 +198,17 @@ impl TxPool {
     pub fn arena_mut(&mut self) -> &mut ChunkArena { &mut self.store.arena }
     #[inline]
     pub fn allocate(&mut self) -> Option<ntcp_buffer::TxChunk> { self.store.source.allocate() }
+
+    /// A chunk for what is written while the device has none, as peers may hold all of its chunks for as
+    /// long as they like. The driver copies it when it is sent. None if the source is the heap already.
+    #[cold]
+    pub(crate) fn heap_chunk(&self) -> Option<ntcp_buffer::TxChunk> {
+        match &self.store.source {
+            TxSource::Custom(s) => ntcp_buffer::TxChunk::try_heap(s.chunk_size()),
+            TxSource::Heap(_) => None,
+        }
+    }
+
     #[inline]
     pub fn chunk_size(&self) -> usize { self.store.source.chunk_size() }
     /// [`TxChunkSource::kept_bytes`] of the pool's source, which `storage_bytes` doesn't have.
@@ -340,19 +349,6 @@ impl TxPool {
         (offset, taken)
     }
 
-    /// Whether what is appended from now on was accepted before and is handed over by the fast path.
-    /// Such data goes to the heap if the source has no chunk: the fast path may hold the device's last
-    /// ones, for this very data, and lets go of them only once it is here. The backend copies it when
-    /// it is sent.
-    #[inline]
-    pub(crate) fn set_takes_over(&mut self, takes_over: bool) { self.takes_over = takes_over; }
-
-    #[cold]
-    #[inline(never)]
-    fn chunk_to_take_over(&self) -> Option<ntcp_buffer::TxChunk> {
-        if self.takes_over { ntcp_buffer::TxChunk::try_heap(self.chunk_size()) } else { None }
-    }
-
     pub(crate) fn append_into(
         &mut self,
         mut bytes: &[u8],
@@ -362,11 +358,11 @@ impl TxPool {
         while !bytes.is_empty() {
             let mut private = false;
             if self.tail.is_none() {
-                let chunk = self.store.source.allocate_for_write(bytes.len()).or_else(|| {
+                let chunk = self.store.source.allocate_for_write(bytes.len()).or_else(|| self.heap_chunk());
+                let Some(chunk) = chunk else {
                     self.refusals = self.refusals.saturating_add(1);
-                    self.chunk_to_take_over()
-                });
-                let Some(chunk) = chunk else { break };
+                    break;
+                };
                 let rem = chunk.remaining() as u32;
                 if rem == 0 {
                     break;
@@ -431,7 +427,7 @@ impl TxPool {
         if needed == 0 || self.tail_remaining() >= needed {
             return true;
         }
-        let Some(chunk) = self.store.source.allocate() else {
+        let Some(chunk) = self.allocate().or_else(|| self.heap_chunk()) else {
             self.refusals = self.refusals.saturating_add(1);
             return false;
         };
@@ -521,6 +517,7 @@ impl TxStoreMut<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allocation_tests::fail_after;
     use alloc::vec::Vec;
     use ntcp_buffer::TxChunk;
 
@@ -570,6 +567,11 @@ mod tests {
             ep.assert_charge_balanced(0, false);
             assert_eq!(ep.tx_store_mut().release_drop(copied), SIZE);
             ep.fast_path_tx_released();
+            // The source is now dry. The same limit still buys one full heap chunk and its page.
+            ep.fast_path_open_tx_tail::<()>(|| Ok(0)).unwrap();
+            assert_eq!((ep.tx_store().tail_remaining(), ep.tx_store().fast_path_refusals), (SIZE, 0));
+            assert_eq!((ep.buffer_bytes(), ep.fast_path_tx_charged(), group.buffer_bytes()), (high, high, high));
+            ep.assert_charge_balanced(0, false);
             drop(ep);
             assert_eq!(group.buffer_bytes(), 0);
         }
@@ -585,7 +587,7 @@ mod tests {
         ep.fast_path_open_tx_tail::<()>(|| unreachable!()).unwrap();
         let before = ep.fast_path_tx_charged();
         for attempt in 0..3 {
-            let result = catch_unwind(AssertUnwindSafe(|| ep.fast_path_open_tx_tail(|| {
+            let mut open = || catch_unwind(AssertUnwindSafe(|| ep.fast_path_open_tx_tail(|| {
                 assert_eq!(group.buffer_bytes(), before + 4096);
                 match attempt {
                     0 => Err(42),
@@ -593,6 +595,7 @@ mod tests {
                     _ => panic!("reclaim unwound"),
                 }
             })));
+            let result = if attempt == 1 { fail_after(0, open) } else { open() };
             match attempt {
                 0 => assert!(matches!(result, Ok(Err(crate::TxChunkError::Io(42))))),
                 1 => assert!(matches!(result, Ok(Err(crate::TxChunkError::Exhausted)))),
@@ -638,7 +641,7 @@ mod tests {
         assert!(ep.fast_path_promise(1));
         let checks = [0, reserve / 2, 2 * reserve].map(|prior| {
             ep.want(peak + prior);
-            let refused = ep.fast_path_open_tx_tail::<()>(|| Ok(0));
+            let refused = fail_after(0, || ep.fast_path_open_tx_tail::<()>(|| Ok(0)));
             let after = group.buffer_bytes();
             let unwound = catch_unwind(AssertUnwindSafe(|| ep.fast_path_open_tx_tail::<()>(|| panic!("reclaim"))));
             let failed = matches!(refused, Err(crate::TxChunkError::Exhausted)) && unwound.is_err();
@@ -667,12 +670,12 @@ mod tests {
             // A dry retry can end pressure from an earlier refusal. The next has nothing to report.
             for refused in [false, false, true, false] {
                 if refused { assert!(ep.fast_path_copy_tx_chunk(&[0; 8192]).is_none()); }
-                let dry = ep.fast_path_open_tx_tail::<()>(|| {
+                let dry = fail_after(0, || ep.fast_path_open_tx_tail::<()>(|| {
                     // A sole owner publishes only settled charges. A share covers the whole take.
                     assert_eq!(group.buffer_bytes(), if owners == 2 { peak } else { 0 });
                     assert_eq!(group.memory_pressure(), refused);
                     Ok(0)
-                });
+                }));
                 assert!(matches!(dry, Err(crate::TxChunkError::Exhausted)));
                 assert_eq!((ep.buffer_bytes(), ep.fast_path_tx_charged(), group.buffer_bytes()), (0, 0, 0));
                 assert!(!group.memory_pressure());
@@ -702,7 +705,8 @@ mod tests {
         peer.share_buffer_memory(&group, 1).unwrap();
         ep.enable_tx_chunk_source(Box::new(LimitedSource(4096, 0))).unwrap();
         let dry = |ep: &mut crate::Endpoint| {
-            assert!(matches!(ep.fast_path_open_tx_tail::<()>(|| Ok(0)), Err(crate::TxChunkError::Exhausted)));
+            let opened = fail_after(0, || ep.fast_path_open_tx_tail::<()>(|| Ok(0)));
+            assert!(matches!(opened, Err(crate::TxChunkError::Exhausted)));
         };
         // Without waiters the ordinary advance applies. A waiter gets it back without a wake.
         dry(&mut ep);
@@ -729,7 +733,7 @@ mod tests {
 
     #[test]
     fn installed_store_drops_a_refused_chunk_and_retries_a_dry_source_once() {
-        use crate::allocation_tests::{counting, fail_after};
+        use crate::allocation_tests::counting;
         let (mut ep, group) = member(2, 65536);
         for heap in [false, true] {
             // The chunk succeeds. The first page of the arena fails.
@@ -882,13 +886,21 @@ mod tests {
     fn dry_source_oom_and_tx_parts_buf() {
         let mut pool = TxPool::new(Box::new(LimitedSource(8, 2)));
         let (n, mut refs) = append_collect(&mut pool, &[7u8; 25], false);
-        assert_eq!((n, refs.len(), pool.tail_remaining()), (16, 2, 0));
-        assert_eq!(append_into_vec(&mut pool, &mut refs, b"more", false), 0);
+        // Device chunks come first; the admitted write uses the heap once they are gone.
+        assert_eq!((n, refs.len(), pool.tail_remaining(), pool.chunk_bytes()), (25, 4, 7, 32));
+        assert!(pool.allocate().is_none() && pool.ensure_tail_for(8));
+        assert_eq!((pool.tail_remaining(), pool.chunk_bytes(), pool.refusals), (8, 40, 0));
+        // With neither source available, the open tail is all that fits.
+        refs.reserve(1);
+        let taken = fail_after(0, || append_into_vec(&mut pool, &mut refs, &[7u8; 25], false));
+        assert_eq!((taken, pool.refusals), (8, 1));
+        assert!(!fail_after(0, || pool.ensure_tail_for(8)));
+        assert_eq!(pool.refusals, 2);
         for (h, _, _) in refs { pool.release(h); }
         assert_eq!(pool.live(), 0);
 
         let mut oom_pool = TxPool::heap(64);
-        let (taken, oom_refs) = crate::allocation_tests::fail_after(0, || append_collect(&mut oom_pool, &[1u8; 32], false));
+        let (taken, oom_refs) = fail_after(0, || append_collect(&mut oom_pool, &[1u8; 32], false));
         assert_eq!((taken, oom_refs.len(), oom_pool.live()), (0, 0, 0));
 
         let (mut c1, mut c2) = (TxChunk::heap(16), TxChunk::heap(8));

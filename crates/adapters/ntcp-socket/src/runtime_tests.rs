@@ -455,7 +455,9 @@ fn short_write_single_tx_chunk_nonblocking_and_blocking() {
     pump(&mut a, &mut b);
     let srv = b.execute(l, Op::Accept(SOCK_NONBLOCK)).unwrap().value as u64;
 
-    // Nonblocking 32 KiB send with 1 x 16 KiB chunk returns accepted prefix without panicking.
+    // The one device chunk is reserved for copies. Limit the send buffer to one heap chunk
+    // so the 32 KiB send still has to return a prefix, then continue as ACKs arrive.
+    a.execute(c, Op::Set(SOL_SOCKET, SO_SNDBUF, 8 * 1024)).unwrap();
     let payload: Vec<u8> = (0..32 * 1024).map(|i| (i % 251) as u8).collect();
     let (reply, rx) = mpsc::sync_channel(1);
     let mut nb = Request {
@@ -481,7 +483,7 @@ fn short_write_single_tx_chunk_nonblocking_and_blocking() {
     }
     assert_eq!(got, payload[..n]);
 
-    // Blocking 32 KiB send with 1 x 16 KiB chunk completes across chunk recycling without panicking.
+    // The blocking send completes across two or more turns.
     let (mut blk, brx) = logical_request(&mut a, c, Op::Send(vec![(payload.as_ptr() as usize, payload.len())], 0));
     let (mut got2, mut done) = (Vec::new(), false);
     for _ in 0..128 {

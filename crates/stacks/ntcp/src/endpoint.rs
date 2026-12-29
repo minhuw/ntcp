@@ -310,7 +310,7 @@ pub struct Taken(usize);
 /// Why the fast path could not open a transmit chunk.
 #[derive(Debug)]
 pub enum TxChunkError<E> {
-    /// The source has no usable chunk, even after reclaim.
+    /// No usable chunk was available after reclaim and heap fallback.
     Exhausted,
     /// The budget or the arena refused the allocation.
     OutOfMemory,
@@ -4110,7 +4110,8 @@ impl Endpoint {
     }
 
     /// Open a fresh tail from the installed source. If it is empty, call `reclaim` and try once
-    /// more under the same charge. On failure the previous tail and charge stay in place.
+    /// more, then try the heap for a device source, all under the same charge. On failure the
+    /// previous tail and charge stay in place.
     ///
     /// ```compile_fail,E0624
     /// fn exchange(a: &mut ntcp::Endpoint, b: &mut ntcp::Endpoint) {
@@ -4132,7 +4133,7 @@ impl Endpoint {
             Some(chunk) => chunk,
             None => {
                 reclaim().map_err(TxChunkError::Io)?;
-                let Some(chunk) = pool.allocate() else {
+                let Some(chunk) = pool.allocate().or_else(|| pool.heap_chunk()) else {
                     pool.fast_path_refusals = pool.fast_path_refusals.saturating_add(1);
                     return Err(TxChunkError::Exhausted);
                 };
@@ -15451,8 +15452,8 @@ mod memory_wait_tests {
         use ntcp_io::{mem::{AlignedRegion, HugepagePolicy}, slab::{TxChunkSlab, TxChunkSlabVtable}};
         static VTABLE: TxChunkSlabVtable<AlignedRegion> = TxChunkSlabVtable::new();
         const SIZE: usize = 4096;
-        let memory = AlignedRegion::allocate(SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let slab = TxChunkSlab::from_memory(memory, 1, SIZE, &VTABLE).unwrap();
+        let memory = AlignedRegion::allocate(2 * SIZE, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(memory, 2, SIZE, &VTABLE).unwrap();
         let group = crate::SharedBufferMemory::new(1, crate::BufferMemory::resolve(4 * SIZE, None, None), 0).unwrap();
         let cfg = EndpointConfig { max_buffer_bytes: 2 * SIZE, ..config() };
         let mut ep = crate::test_support::make_endpoint(cfg, 1, 0);

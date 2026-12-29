@@ -398,11 +398,11 @@ pub struct Counters {
     pub acks_skipped_paws: u64,
     /// Writes throttled by the buffer budget or allocator (`sk_stream_wait_memory`).
     pub memory_throttled_writes: u64,
-    /// Times the fast path's source still had no chunk after reclaim (the system refused memory
-    /// for a heap source), regardless of what the writer did next.
-    pub fast_path_tx_chunk_refusals: u64,
-    /// Times the stack's source had no chunk (the system refused memory for a heap source),
+    /// Times the fast path got no chunk, neither from its source after reclaim nor from the heap,
     /// regardless of what the writer did next.
+    pub fast_path_tx_chunk_refusals: u64,
+    /// Times the stack got no chunk, neither from its source nor from the heap, regardless of what the
+    /// writer did next.
     pub stack_tx_chunk_refusals: u64,
     /// Buffer memory charge and pressure counters (group-wide when sharing buffer memory).
     pub buffer_bytes: usize,

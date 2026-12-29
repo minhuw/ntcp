@@ -1267,8 +1267,8 @@ mod tests {
             fn take_returned(&mut self) -> usize { self.0.take_returned() }
             fn detach_returns(&mut self) -> Option<crate::TxChunkReturns> { self.0.detach_returns() }
         }
-        let memory = AlignedRegion::allocate(SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let slab = TxChunkSlab::from_memory(memory, 1, SIZE, &VTABLE).unwrap();
+        let memory = AlignedRegion::allocate(2 * SIZE, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(memory, 2, SIZE, &VTABLE).unwrap();
         let high = 4 * SIZE;
         for (owners, handoff) in [(1, false), (2, false), (1, true), (2, true)] {
             let group = SharedBufferMemory::new(owners, BufferMemory::resolve(high, None, None), high * 2).unwrap();
@@ -1329,8 +1329,8 @@ mod tests {
                 assert_eq!(self.1.take_packet(HIGH - KEPT - 2 * SIZE + 1), None);
             }
         }
-        let memory = AlignedRegion::allocate(2 * SIZE, HugepagePolicy::RegularOnly).unwrap();
-        let slab = TxChunkSlab::from_memory(memory, 2, SIZE, &VTABLE).unwrap();
+        let memory = AlignedRegion::allocate(3 * SIZE, HugepagePolicy::RegularOnly).unwrap();
+        let slab = TxChunkSlab::from_memory(memory, 3, SIZE, &VTABLE).unwrap();
         for group_first in [true, false] {
             let group = SharedBufferMemory::new(2, BufferMemory::resolve(HIGH, None, None), 0).unwrap();
             let observer = Arc::downgrade(&group.group);
@@ -1367,7 +1367,7 @@ mod tests {
                 assert!(next.poll_shared_memory() && !next.poll_shared_memory());
                 assert_eq!((group.buffer_bytes(), next.buffer_room()), (0, HIGH));
             }
-            assert_eq!(slab.free_count(), 2);
+            assert_eq!(slab.free_count(), 3);
         }
     }
 

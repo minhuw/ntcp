@@ -619,9 +619,9 @@ fn tcp_header(payload_len: u16) -> [u8; 54] {
     h
 }
 
-/// An aggregate that has to be copied takes a chunk, and connections may hold all of them until their
-/// peers acknowledge the very bytes that wait here. So it is refused then. Its sender falls back to
-/// frames, and those are copied into buffers of their own.
+/// An aggregate that has to be copied takes a chunk, and connections may hold all of them, but for a few,
+/// until their peers acknowledge the very bytes that wait here. So it is refused while the device has
+/// those few. Its sender falls back to frames, and those are copied into buffers of their own.
 #[test]
 fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
     let cfg = Mlx5Config { tcp_segmentation: true, max_lso_bytes: 65_535, ..Default::default() };
@@ -630,10 +630,15 @@ fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
     let mut held: Vec<_> = std::iter::from_fn(|| source.allocate()).collect();
     let mut heap = TxChunk::heap(16_384);
     let body: Vec<u8> = (0..12_000).map(|i| (i % 251) as u8).collect();
-    assert_eq!((held.len(), held[0].append(&body), heap.append(&body)), (16, 12_000, 12_000));
+    assert_eq!((held.len(), held[0].append(&body), heap.append(&body)), (12, 12_000, 12_000));
 
     let tso = TransmitRequest { segmentation: Some(TcpSegmentationRequest { segment_payload_len: 1_448 }), ..Default::default() };
     let (header, frame) = (tcp_header(6_000), tcp_header(1_448));
+    let foreign = [TxPart::Chunk(ChunkSlice::new(&heap, 0..6_000).unwrap())];
+    // The device has 4 of the 16 for itself.
+    for _ in 0..4 {
+        assert_eq!(io.transmit_packet(&TxPacket { header: &header, payload: &foreign }, tso).unwrap(), TxOutcome::Submitted);
+    }
     {
         let part = |chunk, from, len| TxPart::Chunk(ChunkSlice::new(chunk, from..from + len).unwrap());
         // In more pieces than the device takes, and in none of its chunks.
@@ -645,11 +650,11 @@ fn an_aggregate_does_not_wait_for_a_chunk_to_be_copied_into() {
             assert_eq!(sent.unwrap(), TxOutcome::Submitted);
         }
     }
-    held.pop();
-    let foreign = [TxPart::Chunk(ChunkSlice::new(&heap, 0..6_000).unwrap())];
+    io.flush_transmit().unwrap();
+    assert_eq!((mem.drain_tx_wqes(&io).len(), io.tx_queue_stats().lso_wqes), (4 * 5 + 2, 4));
     assert_eq!(io.transmit_packet(&TxPacket { header: &header, payload: &foreign }, tso).unwrap(), TxOutcome::Submitted);
     io.flush_transmit().unwrap();
-    assert_eq!((mem.drain_tx_wqes(&io).len(), io.tx_queue_stats().lso_wqes), (2 + 5, 1));
+    assert_eq!((mem.drain_tx_wqes(&io).len(), io.tx_queue_stats().lso_wqes), (5, 5));
 }
 
 /// A small aggregate is copied into a bounce buffer, and nobody but the device holds those. So it is not
@@ -782,9 +787,12 @@ fn a_packet_that_goes_on_in_the_next_slot_holds_both_chunks() {
             assert_eq!(io.transmit_packet(&packet, request).unwrap(), TxOutcome::Submitted);
         }
         assert_eq!(ids.map(|id| mem.tx_chunks.chunk_refcnt(id)), [2, 2]);
-        // The connection is gone, and the next writer fills whatever is free before the device reads.
+        // The connection is gone. Fill every free slot before the device reads, including the
+        // four kept for driver copies after the next writer has taken its share.
         drop(chunks);
         let mut next: Vec<_> = std::iter::from_fn(|| source.allocate()).collect();
+        assert_eq!((next.len(), mem.tx_chunks.free_count()), (10, 4));
+        next.extend(std::iter::from_fn(|| mem.tx_chunks.allocate()));
         assert_eq!(next.len(), 14);
         for chunk in &mut next { chunk.append(&vec![9; size]); }
         io.flush_transmit().unwrap();
