@@ -6097,7 +6097,9 @@ impl Endpoint {
                     self.syn_received_slots -= 1;
                 }
             }
-            self.loss_counters.add(core::mem::take(&mut slot.connection.cold.loss_events));
+            if !slot.connection.cold.loss_events.is_empty() {
+                self.loss_counters.add(core::mem::take(&mut slot.connection.cold.loss_events));
+            }
             self.ledger_split_refusals += slot.connection.take_split_refusals();
             if let Some((cookie, mss)) = slot.connection.cold.fast_open_learned.take()
                 && let Some(service) = self.fast_open.as_mut()

@@ -381,6 +381,12 @@ pub struct Counters {
     pub retransmitted_segments: u64,
     pub timeout_retransmitted_segments: u64,
     pub timeouts: u64,
+    /// Of `timeouts`, by the state they fired in (see `ntcp::LossCounters`).
+    pub reno_failures: u64,
+    pub sack_failures: u64,
+    pub reno_recovery_failures: u64,
+    pub sack_recovery_failures: u64,
+    pub loss_failures: u64,
     pub loss_probes: u64,
     pub loss_probe_recoveries: u64,
     pub sack_recoveries: u64,

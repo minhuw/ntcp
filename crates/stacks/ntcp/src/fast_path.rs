@@ -6018,6 +6018,17 @@ mod tests {
     }
 
     #[test]
+    fn a_parked_connection_counts_each_further_timeout_as_one_in_loss_recovery() {
+        let (mut fx, _, _) = parked_with_two_flights();
+        for n in 1..=3 {
+            fx.srv.fast_path_parked_sent(fx.slot, 64, true);
+            assert_eq!(fx.srv.loss_counters(), crate::LossCounters {
+                retransmitted_segments: n, timeout_retransmitted_segments: n, timeouts: n, loss_failures: n - 1, ..Default::default()
+            });
+        }
+    }
+
+    #[test]
     fn p0_atomic_fast_flight_handoff_failure_and_retry_1024_flights() { exercise_large_handoff(false); }
 
     #[test]

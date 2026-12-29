@@ -1921,7 +1921,7 @@ const _: () = {
     use core::mem::{align_of, size_of};
     assert!(align_of::<Connection>() == 64);
     assert!(size_of::<Connection>() <= 2752);
-    assert!(size_of::<ConnectionCold>() <= 3264);
+    assert!(size_of::<ConnectionCold>() <= 3328);
 };
 
 #[cfg(test)]
@@ -8805,7 +8805,7 @@ impl Connection {
 
     fn refresh_work_held(&self) -> bool {
         self.send_expand_pending
-            || self.cold.loss_events != crate::LossCounters::default()
+            || !self.cold.loss_events.is_empty()
             || self.rack.split_refusals != 0
             || self.cold.fast_open_learned.is_some()
             || self.cold.fast_open_peer_reset
@@ -22116,7 +22116,19 @@ impl Connection {
             if self.end_orphan() {
                 return Ok(());
             }
-            self.cold.loss_events.timeouts += 1;
+            let loss = &mut self.cold.loss_events;
+            loss.timeouts += 1;
+            if self.sack_post_rto.is_some() || self.consecutive_timeouts != 0 {
+                loss.loss_failures += 1;
+            } else if self.sack_recovery.is_some() {
+                loss.sack_recovery_failures += 1;
+            } else if self.congestion.in_fast_recovery() {
+                loss.reno_recovery_failures += 1;
+            } else if !self.scoreboard.is_empty() {
+                loss.sack_failures += 1;
+            } else if self.duplicate_acks != 0 {
+                loss.reno_failures += 1;
+            }
             self.refresh_work = true;
             self.cold.growth_dupack_bytes = 0;
             self.congestion.disarm_initial_ack_heuristic();
@@ -24109,6 +24121,7 @@ impl Connection {
     /// other fast state. Gives the congestion window and the slow start threshold.
     pub(crate) fn fast_path_parked_timeout(&mut self, count: u8, flight: u32, snd_nxt: Seq) -> (u32, u32) {
         self.cold.loss_events.timeouts += 1;
+        self.cold.loss_events.loss_failures += u64::from(count > 1);
         self.congestion.on_timeout(flight, snd_nxt);
         if count == 3 {
             self.events.raise(Signal::RetransmissionWarning);

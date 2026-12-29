@@ -159,3 +159,26 @@ fn an_ack_on_the_fast_path_ends_the_grant() {
     assert!(!on_fast_path(&h.client, h.c));
     assert_eq!(taken(&h.to_server).len(), 0);
 }
+
+/// `Network::stack_counters()` forwards `reno_failures` and `loss_failures`.
+#[test]
+fn stack_counters_forward_reno_failures_and_loss_failures() {
+    let mut h = pair(false, 7_615);
+    let sent = sends(&mut h, &make_pattern(4_000, 7, 3));
+    assert_eq!(sent.len(), 3);
+    // sent[0] is lost, the others draw two duplicate ACKs.
+    for idx in [1, 2] {
+        assert!(after_ack(&mut h, &sent[idx]).is_empty());
+    }
+    // The resend after the first timeout is lost too.
+    for expected in [(1u64, 1u64, 0u64), (2, 1, 1)] {
+        while h.client.stack_counters().timeouts < expected.0 {
+            let dl = h.client.next_deadline().unwrap();
+            h.now = dl.max(h.now + 1);
+            h.client.drive_step(h.now, BUDGET);
+            taken(&h.to_server);
+        }
+        let c = h.client.stack_counters();
+        assert_eq!((c.timeouts, c.reno_failures, c.loss_failures), expected);
+    }
+}

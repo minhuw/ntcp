@@ -42,6 +42,34 @@ pub struct LossCounters {
     /// than an RTO ago only rearms; neither counts, as Linux counts neither
     /// its zero-window expiry nor a timer not yet due.
     pub timeouts: u64,
+    /// Of `timeouts`, those outside any recovery after a duplicate ACK had come for the present
+    /// SND.UNA, on a connection without SACK: Linux's TCPRenoFailures
+    /// (LINUX_MIB_TCPRENOFAILURES). There may have been three or more: right after a recovery they
+    /// start no new one (RFC 6582 section 3.2).
+    ///
+    /// A timeout counts in at most one of this and the next four. If it counts in none, neither a
+    /// duplicate ACK for SND.UNA nor a SACK block had come, or none that counts: with SACK agreed,
+    /// a duplicate ACK without a block doesn't, as in Linux, nor does a block that ntcp can't use.
+    /// While a connection is parked between fast path and stack, only the second timeout in a row
+    /// and later ones are told apart.
+    ///
+    /// Linux looks at the state only at the first expiry of a series, ntcp at each. And without
+    /// SACK, Linux leaves a recovery only once something beyond its end is acknowledged. Until then
+    /// it counts TCPLossFailures or TCPRenoRecoveryFail, where ntcp counts here or nowhere.
+    pub reno_failures: u64,
+    /// Of `timeouts`, those outside any recovery with a SACK block above SND.UNA: Linux's
+    /// TCPSackFailures (LINUX_MIB_TCPSACKFAILURES).
+    pub sack_failures: u64,
+    /// Of `timeouts`, those in a recovery that `reno_recoveries` counts: Linux's TCPRenoRecoveryFail
+    /// (LINUX_MIB_TCPRENORECOVERYFAIL).
+    pub reno_recovery_failures: u64,
+    /// Of `timeouts`, those in a recovery that `sack_recoveries` counts: Linux's TCPSackRecoveryFail
+    /// (LINUX_MIB_TCPSACKRECOVERYFAIL).
+    pub sack_recovery_failures: u64,
+    /// Of `timeouts`, those while the connection still recovered from an earlier one (what
+    /// `TransportInfo::loss` reports), each backed-off expiry included: Linux's TCPLossFailures
+    /// (LINUX_MIB_TCPLOSSFAILURES).
+    pub loss_failures: u64,
     /// Tail loss probes sent (RFC 8985 section 7), of new data or
     /// retransmitting the highest segment: Linux's TCPLossProbes
     /// (LINUX_MIB_TCPLOSSPROBES). A retransmitting probe also counts in
@@ -58,10 +86,8 @@ pub struct LossCounters {
     pub sack_recoveries: u64,
     /// Entries into fast recovery on the third duplicate ACK without SACK
     /// evidence (RFC 6582 NewReno): Linux's TCPRenoRecovery
-    /// (LINUX_MIB_TCPRENORECOVERY). Linux classifies by whether the
-    /// connection negotiated SACK; ntcp by whether recovery uses SACK
-    /// information, so a SACK connection whose peer has sent no SACK block
-    /// counts here.
+    /// (LINUX_MIB_TCPRENORECOVERY). With SACK agreed none counts here, as in
+    /// Linux: duplicate ACKs without a SACK block start no recovery.
     pub reno_recoveries: u64,
     /// ACKs on a connection using SACK whose first SACK block reports
     /// duplicate data (a D-SACK, RFC 2883): below the ACK, or within the
@@ -91,10 +117,22 @@ pub struct LossCounters {
 }
 
 impl LossCounters {
+    /// Whether nothing was counted. What is part of another counter needs no look.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.retransmitted_segments | self.timeouts | self.loss_probes | self.loss_probe_recoveries
+            | self.sack_recoveries | self.reno_recoveries | self.dsack_received | self.acks_skipped_seq
+            | self.acks_skipped_paws | self.spurious_rto_undos | self.dsack_undos == 0
+    }
+
     pub(crate) fn add(&mut self, other: LossCounters) {
         self.retransmitted_segments += other.retransmitted_segments;
         self.timeout_retransmitted_segments += other.timeout_retransmitted_segments;
         self.timeouts += other.timeouts;
+        self.reno_failures += other.reno_failures;
+        self.sack_failures += other.sack_failures;
+        self.reno_recovery_failures += other.reno_recovery_failures;
+        self.sack_recovery_failures += other.sack_recovery_failures;
+        self.loss_failures += other.loss_failures;
         self.loss_probes += other.loss_probes;
         self.loss_probe_recoveries += other.loss_probe_recoveries;
         self.sack_recoveries += other.sack_recoveries;
