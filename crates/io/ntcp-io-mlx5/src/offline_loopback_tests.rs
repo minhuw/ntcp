@@ -68,9 +68,14 @@ struct SimEndpointMem {
 
 impl SimEndpointMem {
     fn create(sq_wqebbs: u16, rq_size: u16, use_mprq: bool, cfg: Mlx5Config, wait_on_time: bool, tx_inline_max: usize) -> (Mlx5, Self) {
+        let sq = SqConfig { sq_wqebbs, tx_inline_max, wait_on_time_enabled: wait_on_time, ..Default::default() };
+        Self::with_sq(sq, rq_size, use_mprq, cfg, (16, 64 * 1024))
+    }
+
+    fn with_sq(sq: SqConfig, rq_size: u16, use_mprq: bool, cfg: Mlx5Config, (count, size): (u32, usize)) -> (Mlx5, Self) {
         let (rx_cq_buf, rx_cq_dbr, tx_cq_buf, tx_cq_dbr) = (alloc_ring((1 << LOG_CQ) * 64), alloc_ring(4096), alloc_ring((1 << LOG_CQ) * 64), alloc_ring(4096));
         let (rq_buf, rq_dbr) = (alloc_ring(usize::from(rq_size) * if use_mprq { MPRQ_WQE_SIZE } else { DS_SIZE }), alloc_ring(4096));
-        let (sq_buf, sq_dbr, bf_buf) = (alloc_ring(usize::from(sq_wqebbs) * WQEBB_SIZE), alloc_ring(4096), alloc_ring(4096));
+        let (sq_buf, sq_dbr, bf_buf) = (alloc_ring(usize::from(sq.sq_wqebbs) * WQEBB_SIZE), alloc_ring(4096), alloc_ring(4096));
         let rx_cq = unsafe { CqRing::new(rx_cq_buf.as_mut_ptr(), rx_cq_dbr.as_mut_ptr().cast(), LOG_CQ, CqeSize::Bytes64, MiniCqeResFormat::Hash) };
         let tx_cq = unsafe { CqRing::new(tx_cq_buf.as_mut_ptr(), tx_cq_dbr.as_mut_ptr().cast(), LOG_CQ, CqeSize::Bytes64, MiniCqeResFormat::Hash) };
 
@@ -85,11 +90,10 @@ impl SimEndpointMem {
         };
         let sq = unsafe {
             SqRing::new(sq_buf.as_mut_ptr(), sq_dbr.as_mut_ptr().cast(), bf_buf.as_mut_ptr(), SqConfig {
-                sqn: 0x100, sq_wqebbs, min_inline_mode: InlineMode::L2, tx_inline_max,
-                empw_enabled: true, wait_on_time_enabled: wait_on_time, bf_size: 64, tx_cqe_interval: 16, ..Default::default()
+                sqn: 0x100, tx_cqe_interval: 16, ..sq
             })
         };
-        let tx_chunks = Mlx5ChunkPool::new(16, 64 * 1024, 0x2222_0001, HugepagePolicy::RegularOnly).unwrap();
+        let tx_chunks = Mlx5ChunkPool::new(count, size, 0x2222_0001, HugepagePolicy::RegularOnly).unwrap();
         let tx_bounce = TxBouncePool::new(64, 2048, 0x3333_0001, HugepagePolicy::RegularOnly).unwrap();
         let io = Mlx5::new(rx_cq, tx_cq, rx, sq, tx_chunks.clone(), tx_bounce.clone(), cfg);
         let mem = Self {
@@ -388,6 +392,140 @@ fn connect_pair(c: &mut Network<Mlx5>, cm: &mut SimEndpointMem, s: &mut Network<
     }
     assert!(ok);
     (cc, sc.expect("server must accept"), now)
+}
+
+#[test]
+fn inline_capacity_empw_and_copy_fallbacks() {
+    // The control and Ethernet segments take 32 bytes, the inline header another four.
+    for (sq_wqebbs, max_wqe_ds, tx_inline_max, limit) in [
+        (4, 63, 256, 220), (8, 63, 512, 476), (8, 15, 512, 204), (8, 63, 256, 256), (8, 6, 256, 60), (64, 63, 1024, 972),
+    ] {
+        let sq = SqConfig { sq_wqebbs, max_wqe_ds, tx_inline_max, ..Default::default() };
+        let (mut io, mut mem) = SimEndpointMem::with_sq(sq, 32, false, Mlx5Config::default(), (2, 1600));
+        let bytes: Vec<_> = (0..=limit).map(|i| i as u8).collect();
+        let frame = bytes.as_slice();
+        let too_big = io.transmit_fast_path_in_place_staged(limit + 1, Default::default(), |_| unreachable!());
+        assert!(matches!(too_big, Err(TransmitError::Unsupported)), "{too_big:?}");
+        let fits = io.transmit_fast_path_in_place_staged(limit, Default::default(), |dst| dst.copy_from_slice(&frame[..limit]));
+        assert_eq!(fits.unwrap(), TxOutcome::Submitted);
+        if io.sq().free_wqebbs() == 0 {
+            let blocked = io.transmit_fast_path_in_place_staged(64, Default::default(), |_| unreachable!());
+            assert_eq!(blocked.unwrap(), TxOutcome::WouldBlock);
+        }
+        io.flush_transmit().unwrap();
+        assert_eq!(mem.drain_tx_wqes(&io), [&frame[..limit]]);
+        assert_eq!(io.poll_tx_completions().unwrap(), 1);
+
+        let (header, data) = frame.split_at(54);
+        let mut heap = TxChunk::heap(1600);
+        assert_eq!(heap.append(data), data.len());
+        let parts = [TxPart::Chunk(ChunkSlice::new(&heap, 0..data.len()).unwrap())];
+        let packet = TxPacket { header, payload: &parts };
+        assert_eq!(io.transmit(frame).unwrap(), TxOutcome::Submitted);
+        assert_eq!(io.transmit_packet(&packet, Default::default()).unwrap(), TxOutcome::Submitted);
+        if sq_wqebbs == 4 {
+            assert_eq!(io.transmit_fast_path_copy_staged(header, data, Default::default()).unwrap(), TxOutcome::WouldBlock);
+        }
+        io.flush_transmit().unwrap();
+        assert_eq!(mem.drain_tx_wqes(&io), [frame; 2]);
+        assert_eq!(io.transmit_fast_path_copy_staged(header, data, Default::default()).unwrap(), TxOutcome::Submitted);
+        io.flush_transmit().unwrap();
+        assert_eq!(mem.drain_tx_wqes(&io), [frame]);
+        assert_eq!(io.tx_queue_stats().inline_packets, 1);
+    }
+}
+
+#[test]
+fn inline_capacity_send_includes_the_ethernet_header_and_wait_prefix() {
+    let clock = ClockDescriptor { domain: ClockDomain::Device(9), unit: TimestampUnit::RawTicks { identity: 99 } };
+    let cfg = Mlx5Config { tx_scheduling_clock: Some(clock), ..Default::default() };
+    for (min_inline_mode, scheduled, limit) in [
+        (InlineMode::L2, false, 222), (InlineMode::Ip, false, 210), (InlineMode::TcpUdp, true, 150),
+    ] {
+        let sq = SqConfig { sq_wqebbs: 4, min_inline_mode, empw_enabled: scheduled, wait_on_time_enabled: true, ..Default::default() };
+        let (mut io, mut mem) = SimEndpointMem::with_sq(sq, 32, false, cfg.clone(), (2, 1600));
+        for len in [limit, limit + 1] {
+            let frame = vec![5; len];
+            let out = if scheduled { io.transmit_at(&frame, TransmitTime { value: 42, clock }, None) } else { io.transmit(&frame) };
+            assert_eq!(out.unwrap(), TxOutcome::Submitted, "{min_inline_mode:?}, {len}");
+            io.flush_transmit().unwrap();
+            assert_eq!(mem.drain_tx_wqes(&io), [frame]);
+            assert_eq!(io.poll_tx_completions().unwrap(), 1);
+        }
+        assert_eq!((io.tx_queue_stats().inline_packets, io.tx_queue_stats().wait_wqes), (1, 2 * u64::from(scheduled)));
+    }
+    // A 14-byte header leaves four bytes of padding in the Ethernet segment.
+    let sq = SqConfig { sq_wqebbs: 4, empw_enabled: false, ..Default::default() };
+    let (mut io, _mem) = SimEndpointMem::with_sq(sq, 32, false, cfg, (2, 1600));
+    assert_eq!(io.transmit_fast_path_copy_staged(&[1; 14], &[2; 205], Default::default()).unwrap(), TxOutcome::Submitted);
+    assert_eq!(io.tx_queue_stats().bounce_packets, 1);
+}
+
+#[test]
+fn a_header_only_send_can_use_the_last_ds() {
+    // A TCP ACK with timestamps. The entire header fits in the Ethernet segment and needs no SGE.
+    let mut header = tcp_header(12).to_vec();
+    header[46] = 8 << 4;
+    header.extend_from_slice(&[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2]);
+    apply_hw_tx_checksums(&mut header, MLX5_ETH_WQE_L3_CSUM | MLX5_ETH_WQE_L4_CSUM);
+    let packet = TxPacket { header: &header, payload: &[] };
+    let clock = ClockDescriptor { domain: ClockDomain::Device(9), unit: TimestampUnit::RawTicks { identity: 99 } };
+    let cfg = Mlx5Config { tx_scheduling_clock: Some(clock), tx_timestamp_clock: Some(clock), ..Default::default() };
+    let sq = SqConfig {
+        sq_wqebbs: 4, max_wqe_ds: 1 + eth_seg_ds_count(header.len()), min_inline_mode: InlineMode::TcpUdp,
+        tx_inline_max: WQEBB_SIZE, wait_on_time_enabled: true, ..Default::default()
+    };
+    let (mut io, mut mem) = SimEndpointMem::with_sq(sq, 32, false, cfg, (2, 1600));
+    let scheduled = TransmitRequest {
+        when: Some(TransmitTime { value: 5_000_000, clock }),
+        timestamp: Some(TxTimestampRequest { cookie: 42, software: false, hardware: true }), ..Default::default()
+    };
+    let mut drain = |io: &mut Mlx5| {
+        io.flush_transmit().unwrap();
+        let frames = mem.drain_tx_wqes(io);
+        assert_eq!(io.poll_tx_completions().unwrap(), frames.len());
+        frames
+    };
+    let sends = [
+        ("ordinary", io.transmit_packet(&packet, Default::default()), drain(&mut io)),
+        ("staged copy", io.transmit_fast_path_copy_staged(&header, &[], Default::default()), drain(&mut io)),
+        ("scheduled", io.transmit_packet(&packet, scheduled), drain(&mut io)),
+    ];
+    assert!(sends.iter().all(|(_, out, _)| matches!(out, Ok(TxOutcome::Submitted))), "{sends:?}");
+    for (path, _, frames) in sends { assert_eq!(frames, [header.as_slice()], "{path}"); }
+    assert_eq!(io.tx_queue_stats().wait_wqes, 1);
+    assert_eq!(io.poll_tx_timestamp().unwrap().unwrap().cookie, 42);
+}
+
+#[test]
+fn inline_capacity_tcp_write_delivers_the_last_frame() {
+    for tcp_segmentation in [true, false] {
+        let cfg = Mlx5Config { tcp_segmentation, ..Default::default() };
+        let sq = SqConfig { sq_wqebbs: 4, tx_inline_max: crate::DEFAULT_TX_INLINE_MAX.into(), ..Default::default() };
+        let (cio, mut cm) = SimEndpointMem::with_sq(sq, 64, false, cfg, (2, 1600));
+        let (sio, mut sm) = SimEndpointMem::create(128, 64, false, Mlx5Config::default(), false, 256);
+        let mut c = make_net(CLIENT_IP, CLIENT_MAC, SERVER_MAC, cio, 0x11);
+        let mut s = make_net(SERVER_IP, SERVER_MAC, CLIENT_MAC, sio, 0x22);
+        let (cc, sc, mut now) = connect_pair(&mut c, &mut cm, &mut s, &mut sm, 8080, true, false);
+        // Two full segments leave 190 bytes, a 256-byte frame with headers.
+        let data: Vec<_> = (0..3086).map(|i| (i % 251) as u8).collect();
+        let budget = WorkBudget::new(64, 64, 64, 64);
+        now += 500_000;
+        step(&mut c, now, budget);
+        assert_eq!(c.try_write(cc, &data, WriteOptions::default()).unwrap().accepted, data.len());
+        let mut got = vec![0; data.len()];
+        let mut read = 0;
+        for _ in 0..32 {
+            now += 500_000;
+            step(&mut c, now, budget);
+            pump_wire(&mut c, &mut cm, &mut s, &mut sm, false);
+            step(&mut s, now, budget);
+            if let Ok(ReadOutcome::Data { len, .. }) = s.try_read(sc, &mut got[read..]) { read += len; }
+            if read == data.len() { break; }
+        }
+        assert_eq!(read, data.len(), "TSO enabled = {tcp_segmentation}");
+        assert_eq!(got, data);
+    }
 }
 
 #[test]

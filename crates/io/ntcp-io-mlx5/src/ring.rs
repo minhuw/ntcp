@@ -755,6 +755,7 @@ pub struct SqRing {
     uar_bf_reg: *mut u8,
     bf_offset: usize,
     cfg: SqConfig,
+    empw_inline_max: usize,
     ring_bytes: usize,
     pi: u16,
     ci: u16,
@@ -772,6 +773,11 @@ pub struct SqRing {
 // SAFETY: owned exclusively by one TX queue thread.
 unsafe impl Send for SqRing {}
 
+#[inline]
+fn inline_send_ds(eth_ds: usize, rem_len: usize) -> usize {
+    1 + eth_ds + if rem_len > 0 { inline_seg_ds_count(rem_len) } else { 0 }
+}
+
 impl SqRing {
     /// # Safety
     /// `sq_buf` must hold `cfg.sq_wqebbs * 64` bytes, `dbr` 8 bytes, and `uar_bf_reg` `max(8, 2 * cfg.bf_size)` bytes.
@@ -781,8 +787,14 @@ impl SqRing {
         assert!((4..=MAX_WQE_DS).contains(&cfg.max_wqe_ds));
         cfg.tx_cqe_interval = cfg.tx_cqe_interval.clamp(1, cfg.sq_wqebbs / 2);
         let ring_bytes = usize::from(cfg.sq_wqebbs) * WQEBB_SIZE;
+        // A WQE (including any eMPW appends) has to fit the empty ring. WAIT takes a block of its own.
+        cfg.max_wqe_ds = cfg.max_wqe_ds.min(ring_bytes / DS_SIZE);
+        // eMPW has two fixed segments followed by an inline header and the whole frame.
+        let empw_inline_max = if cfg.empw_enabled {
+            cfg.tx_inline_max.min((cfg.max_wqe_ds - 2) * DS_SIZE - size_of::<WqeInlineHeader>())
+        } else { 0 };
         Self {
-            sq_buf, dbr, uar_bf_reg, bf_offset: 0, cfg, ring_bytes,
+            sq_buf, dbr, uar_bf_reg, bf_offset: 0, cfg, empw_inline_max, ring_bytes,
             pi: 0, ci: 0, uncompleted_signaled: 0, pending_packets: 0,
             last_wqe_start_bb: 0, last_wqe_bb_count: 0, empw: None,
             sw_wqes: (0..usize::from(cfg.sq_wqebbs)).map(|_| SqWqeMeta::default()).collect(),
@@ -798,8 +810,32 @@ impl SqRing {
     #[cfg(any(feature = "native", test))] #[inline] pub fn wait_on_time_enabled(&self) -> bool { self.cfg.wait_on_time_enabled }
     #[cfg(test)] #[inline] pub fn has_open_empw(&self) -> bool { self.empw.is_some() }
     #[inline] pub fn empw_enabled(&self) -> bool { self.cfg.empw_enabled }
-    #[inline] pub fn tx_inline_max(&self) -> usize { self.cfg.tx_inline_max }
-    #[inline] pub fn max_wqe_ds(&self) -> usize { self.cfg.max_wqe_ds }
+    #[inline] pub fn empw_inline_max(&self) -> usize { self.empw_inline_max }
+
+    #[inline]
+    pub fn max_wqe_ds(&self, scheduled: bool) -> usize {
+        if scheduled { self.cfg.max_wqe_ds.min((self.ring_bytes - WQEBB_SIZE) / DS_SIZE) } else { self.cfg.max_wqe_ds }
+    }
+
+    #[inline]
+    pub fn can_inline(&self, total: usize, header_len: usize, scheduled: bool, force_cqe: bool) -> bool {
+        if !scheduled && !force_cqe {
+            if total <= self.empw_inline_max { return true; }
+            if self.cfg.empw_enabled { return false; }
+        }
+        // SEND can leave padding after a short header in the Ethernet segment.
+        let hdr = header_len.min(self.cfg.min_inline_mode.min_inline_bytes());
+        total <= self.cfg.tx_inline_max && inline_send_ds(eth_seg_ds_count(hdr), total - hdr) <= self.max_wqe_ds(scheduled)
+    }
+
+    #[inline]
+    pub fn copy_header_len(&self, header_len: usize, total: usize, scheduled: bool) -> usize {
+        // After the control segment, reserve an SGE only if there is a tail to copy.
+        let max = (self.max_wqe_ds(scheduled) - 1) * DS_SIZE - std::mem::offset_of!(WqeEthSeg, inline_hdr_start);
+        if header_len == total && total <= max { return total; }
+        header_len.min((max - DS_SIZE).max(self.cfg.min_inline_mode.min_inline_bytes()))
+    }
+
     #[inline] pub fn min_inline_mode(&self) -> InlineMode { self.cfg.min_inline_mode }
     #[inline] pub fn pending_packets(&self) -> usize { self.pending_packets }
     #[inline] pub fn last_wqe_start_bb(&self) -> u16 { self.last_wqe_start_bb }
@@ -910,13 +946,10 @@ impl SqRing {
     }
 
     pub fn try_reserve_empw_inline_mut(&mut self, len: usize, cs_flags: u8) -> Result<EmpwInlineReservation<'_>, EmpwReserveError> {
-        if !self.cfg.empw_enabled || len == 0 || len > self.cfg.tx_inline_max {
+        if len == 0 || len > self.empw_inline_max {
             return Err(EmpwReserveError::Unsupported);
         }
         let ds_needed = inline_seg_ds_count(len);
-        if 2 + ds_needed > self.cfg.max_wqe_ds {
-            return Err(EmpwReserveError::Unsupported);
-        }
         let need_new = self.empw.as_ref().is_none_or(|e| e.cs_flags != cs_flags || e.ds_used + ds_needed > self.cfg.max_wqe_ds);
         let (start_bb, cur_ds, old_bbs) = if need_new {
             let next_pi = match &self.empw {
@@ -959,7 +992,7 @@ impl SqRing {
         }
         let total = header.len() + payload.len();
         let ds_needed = inline_seg_ds_count(total);
-        if total == 0 || total > self.cfg.tx_inline_max || 2 + ds_needed > self.cfg.max_wqe_ds {
+        if total == 0 || total > self.empw_inline_max {
             return TxOutcome::Rejected;
         }
         if self.empw.as_ref().is_none_or(|e| e.cs_flags != cs_flags || e.ds_used + ds_needed > self.cfg.max_wqe_ds) {
@@ -998,8 +1031,8 @@ impl SqRing {
         let eth_inl_len = self.cfg.min_inline_mode.min_inline_bytes().min(header.len());
         let eth_ds = eth_seg_ds_count(eth_inl_len);
         let rem_len = total - eth_inl_len;
-        let total_ds = 1 + eth_ds + if rem_len > 0 { inline_seg_ds_count(rem_len) } else { 0 };
-        if total_ds > self.cfg.max_wqe_ds {
+        let total_ds = inline_send_ds(eth_ds, rem_len);
+        if total_ds > self.max_wqe_ds(when.is_some()) {
             return Err(TransmitError::InvalidInput);
         }
         let pkt_bbs = ds_to_wqebbs(total_ds) as u16;
@@ -1070,7 +1103,7 @@ impl SqRing {
         }
         let eth_ds = eth_seg_ds_count(header.len());
         let total_ds = 1 + eth_ds + sges.len();
-        if total_ds > self.cfg.max_wqe_ds {
+        if total_ds > self.max_wqe_ds(when.is_some()) {
             return Err(TransmitError::InvalidInput);
         }
         let pkt_bbs = ds_to_wqebbs(total_ds) as u16;

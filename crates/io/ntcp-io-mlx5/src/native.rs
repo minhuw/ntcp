@@ -448,7 +448,7 @@ impl Mlx5 {
     fn submit_contiguous_bytes(&mut self, packet: &[u8], cs_flags: u8, when: Option<u64>, force_cqe: bool) -> Result<TxOutcome, TransmitError> {
         if packet.is_empty() || packet.len() > MAX_PACKET_LEN { return Err(TransmitError::InvalidInput); }
         self.submit_with_retry(|this| {
-            if packet.len() <= this.sq.tx_inline_max() {
+            if this.sq.can_inline(packet.len(), packet.len(), when.is_some(), force_cqe) {
                 this.post_inline_opt(when, packet, &[], cs_flags, force_cqe)
             } else {
                 this.post_large_contiguous(packet, cs_flags, when, force_cqe)
@@ -563,7 +563,7 @@ impl Mlx5 {
 
     fn submit_lso_packet(&mut self, lso_hdr: &[u8], extra_hdr_payload: &[u8], parts: &[TxPart<'_>], payload_len: usize, mss: u16) -> Result<TxOutcome, TransmitError> {
         let cs_flags = MLX5_ETH_WQE_L3_CSUM | MLX5_ETH_WQE_L4_CSUM;
-        let max_sges = self.sq.max_wqe_ds().saturating_sub(1 + eth_seg_ds_count(lso_hdr.len()));
+        let max_sges = self.sq.max_wqe_ds(false).saturating_sub(1 + eth_seg_ds_count(lso_hdr.len()));
         if max_sges == 0 { return Err(TransmitError::InvalidInput); }
         let mut no_chunk = false;
         let outcome = self.submit_with_retry(|this| {
@@ -590,7 +590,9 @@ impl Mlx5 {
 
     fn submit_non_lso_packet(&mut self, packet: &TxPacket<'_>, total_len: usize, cs_flags: u8, when: Option<u64>, force_cqe: bool) -> Result<TxOutcome, TransmitError> {
         // 1. Small packet fitting inline WQE limit -> eMPW / inline SEND.
-        if total_len <= self.sq.tx_inline_max() {
+        // Only a single payload part is posted separately. Multiple parts are gathered first.
+        let header_len = if packet.payload.len() == 1 { packet.header.len() } else { total_len };
+        if self.sq.can_inline(total_len, header_len, when.is_some(), force_cqe) {
             return match packet.payload {
                 [] => self.submit_contiguous_bytes(packet.header, cs_flags, when, force_cqe),
                 [only] => {
@@ -617,7 +619,7 @@ impl Mlx5 {
         let min_inl = self.sq.min_inline_mode().min_inline_bytes().max(18).min(total_len);
         let payload_len = total_len - packet.header.len();
         if !packet.payload.is_empty() && (min_inl..=MAX_SGE_ETH_INLINE_HDR).contains(&packet.header.len()) {
-            let max_sges = self.sq.max_wqe_ds().saturating_sub(1 + eth_seg_ds_count(packet.header.len()));
+            let max_sges = self.sq.max_wqe_ds(when.is_some()).saturating_sub(1 + eth_seg_ds_count(packet.header.len()));
             let mut sges = [(0u64, 0u32, 0u32); MAX_STACK_SGES];
             if max_sges > 0 && let Some(initial) = self.try_build_zero_copy_sges(packet.payload, max_sges, &mut sges) && initial.0 > 0 {
                 let mut cached = Some(initial);
@@ -645,7 +647,7 @@ impl Mlx5 {
             }
             (&short_inl_buf[..filled], &[], filled - packet.header.len())
         } else {
-            let n = packet.header.len().min(MAX_SGE_ETH_INLINE_HDR);
+            let n = self.sq.copy_header_len(packet.header.len().min(MAX_SGE_ETH_INLINE_HDR), total_len, when.is_some());
             (&packet.header[..n], &packet.header[n..], 0)
         };
         let sge_payload_len = extra_hdr.len() + (payload_len - skip_payload);
@@ -1012,7 +1014,7 @@ impl PacketIo for Mlx5 {
         if len == 0 || len > MAX_PACKET_LEN || (cs_flags != 0 && len < 54) {
             return Err(TransmitError::InvalidInput);
         }
-        if !self.in_place_tx || !self.sq.empw_enabled() || len > self.sq.tx_inline_max() {
+        if !self.in_place_tx || len > self.sq.empw_inline_max() {
             return Err(TransmitError::Unsupported);
         }
         let mut write = Some(write);
@@ -1036,7 +1038,7 @@ impl PacketIo for Mlx5 {
         if cs_flags != 0 && (header.len() < 54 || header[12..15] != [0x08, 0x00, 0x45] || header[23] != 6) {
             return Err(TransmitError::InvalidInput);
         }
-        if total <= self.sq.tx_inline_max() {
+        if self.sq.can_inline(total, header.len(), false, false) {
             return self.submit_with_retry(|this| Ok(this.sq.post_empw_inline(header, payload, cs_flags)));
         }
 
@@ -1048,7 +1050,7 @@ impl PacketIo for Mlx5 {
             short_inl_buf[header.len()..min_inl].copy_from_slice(&payload[..need]);
             (&short_inl_buf[..min_inl], &[], &payload[need..])
         } else {
-            let n = header.len().min(MAX_SGE_ETH_INLINE_HDR);
+            let n = self.sq.copy_header_len(header.len().min(MAX_SGE_ETH_INLINE_HDR), total, false);
             (&header[..n], &header[n..], payload)
         };
         let rem_len = rem_hdr.len() + tail_pay.len();
