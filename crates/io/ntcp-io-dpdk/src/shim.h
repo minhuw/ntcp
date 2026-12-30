@@ -35,6 +35,18 @@ struct ntcp_tx_alloc_slot {
     void *mbuf;
     uint8_t *data;
 };
+#ifdef NTCP_TX_ACCEPTANCE
+struct ntcp_tx_token {
+    uint64_t core_generation, absolute_start;
+    uint32_t core_index;
+    uint16_t payload_len, invalid;
+};
+#define NTCP_TX_TOKEN_ARG , const struct ntcp_tx_token *token
+#define NTCP_TX_TOKEN_PASS , token
+#else
+#define NTCP_TX_TOKEN_ARG
+#define NTCP_TX_TOKEN_PASS
+#endif
 struct ntcp_tx_stage {
     uint16_t count;
     uint16_t alloc_count;
@@ -57,7 +69,19 @@ struct ntcp_tx_stage {
     void *mbufs[NTCP_TX_STAGE];
     struct ntcp_tx_alloc_slot alloc_slots[NTCP_TX_ALLOC_CACHE];
     struct ntcp_tx_queue_stats stats;
+#ifdef NTCP_TX_ACCEPTANCE
+    struct ntcp_tx_token tokens[NTCP_TX_STAGE];
+    uint64_t appended;
+    void *recorder;
+#endif
 };
+#ifdef NTCP_TX_ACCEPTANCE
+void ntcp_dpdk_tx_append_token(struct ntcp_tx_stage *stage, uint16_t index,
+                                const struct ntcp_tx_token *token);
+void ntcp_dpdk_tx_loss(void *recorder, uint16_t discarded);
+void ntcp_dpdk_tx_accepted(void *recorder, const struct ntcp_tx_token *tokens,
+                           uint16_t sent, uint64_t tsc);
+#endif
 void ntcp_dpdk_mbuf_tx_layout(struct ntcp_mbuf_tx_layout *out);
 void ntcp_dpdk_tx_stage_init(struct ntcp_tx_stage *stage, uint16_t port,
                              uint16_t queue, void *pool);
@@ -156,7 +180,7 @@ enum {
 int ntcp_dpdk_transmit_fast_path_copy_staged(struct ntcp_tx_stage *stage,
                                        const uint8_t *header, size_t header_length,
                                        const uint8_t *payload, size_t payload_length,
-                                       uint32_t flags);
+                                       uint32_t flags NTCP_TX_TOKEN_ARG);
 void ntcp_dpdk_pool_geometry(const void *pool, uint32_t *element, uint32_t *cache,
                              uint32_t *size);
 uint16_t ntcp_dpdk_pool_room(const void *pool);
@@ -221,14 +245,14 @@ int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, struct ntcp_tx_
     const uint8_t *header, uint16_t header_length,
     const struct ntcp_ext_part *parts, uint16_t count,
     ntcp_release_fn shared_release,
-    const struct ntcp_tx_offload *offload, void *out);
+    const struct ntcp_tx_offload *offload, void *out NTCP_TX_TOKEN_ARG);
 
 int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
     void *pool,
     const uint8_t *header, size_t header_length,
     const struct ntcp_copy_part *parts, size_t count,
     const struct ntcp_tx_offload *offload,
-    uint16_t max_descriptors);
+    uint16_t max_descriptors NTCP_TX_TOKEN_ARG);
 
 // Host setup: owns EAL, ports, pools and flows (see host.rs for ordering).
 int ntcp_dpdk_eal_init(int argc, char **argv);

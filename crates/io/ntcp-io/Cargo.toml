@@ -10,9 +10,14 @@ repository = "https://github.com/minhuw/ntcp"
 [features]
 default = []
 example-support = []
+tx-acceptance = []
 
 [dependencies]
 ntcp-buffer = { version = "0.0.1", path = "../../net/ntcp-buffer" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[[test]]
+name = "tx_acceptance"
+required-features = ["tx-acceptance"]

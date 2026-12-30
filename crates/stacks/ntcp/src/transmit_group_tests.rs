@@ -92,6 +92,121 @@ fn add_cwr(a: &mut Endpoint) {
     a.reservations[0].current.as_mut().unwrap().departure.as_mut().unwrap().segmentation.as_mut().unwrap().terminal_flags |= wire::CWR;
 }
 
+#[cfg(feature = "tx-acceptance")]
+#[test]
+fn tx_acceptance_declined_scalar_keeps_its_range_through_mtu_repair() {
+    let (mut a, _, id, _) = pair(false, false, 16_384);
+    let mut out = [0; 2048];
+    a.write(id, b"prefix").unwrap();
+    let (_, prefix) = poll_att(&mut a, id, 2, &mut out);
+    assert!(a.accept_transmit(2, prefix).unwrap());
+
+    // An ordinary write has a stream range even without a timestamp request.
+    a.write(id, &[7; 300]).unwrap();
+    let mut offered = None;
+    let poll = a.offer_fresh_transmit(3, id, &mut out, 34, false, |f| {
+        assert_eq!(f.payload_len(), 300);
+        offered = f.packet().tx_timestamp;
+        None
+    }).unwrap();
+    let FreshPoll::Reserved { attempt, .. } = poll else { panic!("expected a held scalar") };
+    let token = offered.unwrap();
+    assert_eq!(token.connection(), id);
+    assert_eq!(token.stream_range(), crate::TxStreamRange { start: 6, end: 306 });
+    assert_eq!(a.transmit_attempt_stream_start(attempt), Some(6));
+    assert_eq!(a.transmit_attempt_stream_start(prefix), None);
+    a.set_first_hop_mtu(3, id, 100).unwrap();
+    assert!(a.reject_unsubmitted(attempt).unwrap());
+    assert_eq!(a.transmit_attempt_stream_start(attempt), None);
+
+    // The first two attempts at offset 60 cover the same bytes. Only an
+    // accepted fragment advances the reservation, even after a refusal.
+    for (offset, accept) in [(0, true), (60, false), (60, true), (120, true), (180, true), (240, true)] {
+        let (_, attempt) = a.poll_transmit_attempt(4, &mut out, 1, Some(id)).unwrap();
+        let attempt = attempt.unwrap();
+        let packet = a.transmit_attempt_packet_ref(attempt).unwrap();
+        assert!(packet.tx_timestamp.is_none());
+        assert_eq!(packet.len - a.transmit_attempt_resident_len(attempt).unwrap(), 60);
+        assert_eq!(a.transmit_attempt_stream_start(attempt), Some(6 + offset));
+        if accept {
+            assert!(a.accept_transmit(4, attempt).unwrap());
+        } else {
+            assert!(a.reject_unsubmitted(attempt).unwrap());
+        }
+        assert_eq!(a.transmit_attempt_stream_start(attempt), None);
+    }
+    a.shutdown(id).unwrap();
+    let (fin, attempt) = poll_att(&mut a, id, 5, &mut out);
+    assert_ne!(wire::parse(fin.ip, &out[..fin.len]).unwrap().header.flags & wire::FIN, 0);
+    assert_eq!(a.transmit_attempt_stream_start(attempt), None);
+}
+
+#[cfg(feature = "tx-acceptance")]
+#[test]
+fn tx_acceptance_group_start_survives_decline_promotion_and_scalar_retry() {
+    let (mut a, mut peer, id, _) = connected_with(false, false, 16_384, |c| c.pmtud = None);
+    let mut out = [0; 2048];
+    a.write(id, &[1; 2000]).unwrap();
+    exchange_endpoints(&mut a, &mut peer, 2);
+    assert_eq!(a.acknowledged(id).unwrap(), 2000);
+    a.enable_output_reservations_with_gso(1, crate::GsoLimits { max_bytes: 8000, max_segments: 8 }).unwrap();
+    a.write(id, &[2; 5000]).unwrap();
+    let two = crate::TransmitGroupLimits { max_segments: 2, ..limits() };
+    assert_eq!(offer(&mut a, id, 3, 2).unwrap().len(), 2);
+
+    // 2000 acknowledged, 2000 in flight, 3000 unsent. Decline the fresh
+    // group and reserve the same suffix, initially as one scalar attempt.
+    let mut fresh = None;
+    let poll = a.offer_fresh_transmit_group(4, id, limits(), &mut out, 34, false, |g| {
+        assert!(g.view().packet.tx_timestamp.is_none());
+        fresh = Some((g.payload_stream_start().unwrap(), g.payload_len()));
+        None
+    }).unwrap();
+    assert!(matches!(poll, FreshGroupPoll::Unavailable));
+    assert_eq!(fresh, Some((4000, 3000)));
+    let (packet, attempt) = poll_att(&mut a, id, 4, &mut out);
+    assert_eq!(packet.tx_timestamp.unwrap().stream_range(), crate::TxStreamRange { start: 4000, end: 5000 });
+    let start = a.transmit_attempt_stream_start(attempt).unwrap();
+    let group = a.prepare_transmit_group(attempt, two).unwrap().unwrap();
+    assert_eq!(a.transmit_attempt_stream_start(attempt), None);
+    let view = a.transmit_group(group).unwrap();
+    assert!(view.packet.tx_timestamp.is_none());
+    assert_eq!((start, view.payload_len), (4000, 2000));
+    assert!(a.reject_unsubmitted_group(group).unwrap());
+    let (_, retry) = poll_att(&mut a, id, 5, &mut out);
+    assert_eq!(a.transmit_attempt_stream_start(retry), Some(start));
+    assert!(a.accept_transmit(5, retry).unwrap());
+
+    let (_, next) = poll_att(&mut a, id, 5, &mut out);
+    assert_eq!(a.transmit_attempt_stream_start(next), Some(5000));
+    let group = a.prepare_transmit_group(next, two).unwrap().unwrap();
+    assert_eq!(a.transmit_group(group).unwrap().payload_len, 2000);
+    assert!(a.accept_transmit_group(5, group).unwrap());
+    assert!(!a.is_output_reserved(id));
+}
+
+#[cfg(feature = "tx-acceptance")]
+#[test]
+fn tx_acceptance_retransmission_uses_the_original_stream_range() {
+    let (mut a, mut peer, id, _) = connected_with(false, false, 16_384, |c| c.pmtud = None);
+    a.write(id, &[1; 2000]).unwrap();
+    exchange_endpoints(&mut a, &mut peer, 2);
+    assert_eq!(a.acknowledged(id).unwrap(), 2000);
+    a.enable_output_reservations().unwrap();
+    a.write(id, b"lost").unwrap();
+    let mut out = [0; 2048];
+    let (first, attempt) = poll_att(&mut a, id, 3, &mut out);
+    assert_eq!(first.tx_timestamp.unwrap().stream_range(), crate::TxStreamRange { start: 2000, end: 2004 });
+    assert!(a.accept_transmit(3, attempt).unwrap());
+    // The sender sees no ACK for this packet.
+    let due = a.next_deadline().unwrap();
+    a.on_timeout(due, 16).unwrap();
+    let (retry, attempt) = poll_att(&mut a, id, due, &mut out);
+    assert_eq!(wire::parse(retry.ip, &out[..retry.len]).unwrap().payload, b"lost");
+    assert_eq!(retry.tx_timestamp, first.tx_timestamp);
+    assert_eq!(a.transmit_attempt_stream_start(attempt), Some(2000));
+}
+
 #[test]
 fn group_acceptance_v4_v6_timestamps_submitted_and_lifecycle() {
     let mut out = [0; 2048];

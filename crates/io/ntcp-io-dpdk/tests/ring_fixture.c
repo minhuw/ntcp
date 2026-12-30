@@ -926,6 +926,44 @@ void ntcp_test_tx_prepare_spy_remove(uint16_t port_id) {
 static eth_tx_burst_t saved_tx_burst;
 static unsigned spy_bursts_taken;
 
+#ifdef NTCP_TX_ACCEPTANCE
+// Substitute only the ring PMD callback. The real prepare, burst, counters and
+// compaction run in the shim. Invalidate accepted pointers before returning.
+static uint16_t take_limit;
+static uint8_t expected_marker;
+static uint64_t release_tsc;
+static uint16_t release_prefix(void *txq, struct rte_mbuf **packets, uint16_t count) {
+    (void)txq;
+    uint16_t sent = RTE_MIN(count, take_limit);
+    for (uint16_t i = 0; i < sent; ++i) {
+        struct rte_mbuf *m = packets[i];
+        uint8_t marker = *rte_pktmbuf_mtod(m, const uint8_t *);
+        assert(marker == expected_marker);
+        expected_marker++;
+        rte_pktmbuf_free(m);
+        packets[i] = NULL;
+    }
+    // Last observation on the pinned EAL owner before returning the prefix.
+    // A timestamp taken before rte_eth_tx_burst cannot reach this lower bound.
+    if (sent) {
+        uint32_t lo, hi;
+        __asm__ volatile("lfence; rdtsc; lfence" : "=a" (lo), "=d" (hi) : : "memory");
+        release_tsc = ((uint64_t)hi << 32) | lo;
+    }
+    return sent;
+}
+void ntcp_test_tx_release_install(uint16_t port_id) {
+    assert(!saved_tx_burst && port_id == port);
+    saved_tx_burst = rte_eth_fp_ops[port_id].tx_pkt_burst;
+    take_limit = 0;
+    expected_marker = 0xa1;
+    release_tsc = 0;
+    rte_eth_fp_ops[port_id].tx_pkt_burst = release_prefix;
+}
+void ntcp_test_tx_release_limit(uint16_t limit) { take_limit = limit; }
+uint64_t ntcp_test_tx_release_tsc(void) { return release_tsc; }
+#endif
+
 static uint16_t test_tx_burst_spy(void *txq, struct rte_mbuf **packets, uint16_t count) {
     uint16_t taken = saved_tx_burst(txq, packets, count);
     spy_bursts_taken += taken != 0;

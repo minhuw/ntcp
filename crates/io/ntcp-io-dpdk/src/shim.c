@@ -546,6 +546,58 @@ uint16_t ntcp_dpdk_pool_room(const void *pool) {
     return room > RTE_PKTMBUF_HEADROOM ? (uint16_t)(room - RTE_PKTMBUF_HEADROOM) : 0;
 }
 
+#ifdef NTCP_TX_ACCEPTANCE
+_Static_assert(sizeof(struct ntcp_tx_token) == 24, "StagedToken size");
+_Static_assert(offsetof(struct ntcp_tx_token, core_generation) == 0, "StagedToken generation");
+_Static_assert(offsetof(struct ntcp_tx_token, absolute_start) == 8, "StagedToken start");
+_Static_assert(offsetof(struct ntcp_tx_token, core_index) == 16, "StagedToken index");
+_Static_assert(offsetof(struct ntcp_tx_token, payload_len) == 20, "StagedToken length");
+_Static_assert(offsetof(struct ntcp_tx_token, invalid) == 22, "StagedToken validity");
+_Static_assert(offsetof(struct ntcp_tx_stage, tokens) == 1160, "TxStage tokens");
+_Static_assert(offsetof(struct ntcp_tx_stage, appended) == 1928, "TxStage appended");
+_Static_assert(offsetof(struct ntcp_tx_stage, recorder) == 1936, "TxStage recorder");
+_Static_assert(sizeof(struct ntcp_tx_stage) == 1944, "TxStage size");
+
+static inline uint64_t tx_return_tsc(void) {
+#ifndef __x86_64__
+#error "TX acceptance requires an ordered x86-64 TSC"
+#endif
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc; lfence" : "=a" (lo), "=d" (hi) : : "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+
+// Shared by Rust in-place and the three C appends. Count even before
+// installation so an empty stage after a flush or discard cannot start a log.
+void ntcp_dpdk_tx_append_token(struct ntcp_tx_stage *stage, uint16_t index,
+                                const struct ntcp_tx_token *token) {
+    int overflow = stage->appended == UINT64_MAX;
+    stage->appended += !overflow;
+    if (stage->recorder) {
+        stage->tokens[index] = *token;
+        if (unlikely(overflow || token->invalid)) ntcp_dpdk_tx_loss(stage->recorder, 0);
+    }
+}
+#endif
+
+static inline void discard_unprepared(struct ntcp_tx_stage *stage) {
+    uint16_t bad = stage->prepared;
+    rte_pktmbuf_free((struct rte_mbuf *)stage->mbufs[bad]);
+    stage->count--;
+    if (bad < stage->count) {
+        memmove(&stage->mbufs[bad], &stage->mbufs[bad + 1],
+                (stage->count - bad) * sizeof(*stage->mbufs));
+#ifdef NTCP_TX_ACCEPTANCE
+        if (stage->recorder)
+            memmove(&stage->tokens[bad], &stage->tokens[bad + 1],
+                    (stage->count - bad) * sizeof(*stage->tokens));
+#endif
+    }
+#ifdef NTCP_TX_ACCEPTANCE
+    if (stage->recorder) ntcp_dpdk_tx_loss(stage->recorder, 1);
+#endif
+}
+
 __attribute__((noinline, cold))
 static void prepare_staged_slow(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage) {
     while (stage->prepared < stage->count) {
@@ -554,13 +606,7 @@ static void prepare_staged_slow(uint16_t port, uint16_t queue, struct ntcp_tx_st
             port, queue, (struct rte_mbuf **)&stage->mbufs[stage->prepared], to_prep);
         stage->prepared += prepped;
         if (stage->prepared < stage->count) {
-            uint16_t bad = stage->prepared;
-            rte_pktmbuf_free((struct rte_mbuf *)stage->mbufs[bad]);
-            stage->count--;
-            if (bad < stage->count) {
-                memmove(&stage->mbufs[bad], &stage->mbufs[bad + 1],
-                        (stage->count - bad) * sizeof(*stage->mbufs));
-            }
+            discard_unprepared(stage);
         }
     }
 }
@@ -573,13 +619,7 @@ static inline void prepare_staged_pending(uint16_t port, uint16_t queue,
             port, queue, (struct rte_mbuf **)&stage->mbufs[stage->prepared], to_prep);
         stage->prepared += prepped;
         if (unlikely(prepped < to_prep)) {
-            uint16_t bad = stage->prepared;
-            rte_pktmbuf_free((struct rte_mbuf *)stage->mbufs[bad]);
-            stage->count--;
-            if (bad < stage->count) {
-                memmove(&stage->mbufs[bad], &stage->mbufs[bad + 1],
-                        (stage->count - bad) * sizeof(*stage->mbufs));
-            }
+            discard_unprepared(stage);
             if (stage->prepared < stage->count) {
                 prepare_staged_slow(port, queue, stage);
             }
@@ -592,8 +632,19 @@ uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage 
     if (unlikely(stage->count == 0)) {
         return 0;
     }
+#ifdef NTCP_TX_ACCEPTANCE
+    void *recorder = stage->recorder;
+#endif
     uint16_t sent = rte_eth_tx_burst(port, queue, (struct rte_mbuf **)stage->mbufs,
                                      stage->count);
+#ifdef NTCP_TX_ACCEPTANCE
+    if (sent && recorder) {
+        uint64_t tsc = tx_return_tsc();
+        // The PMD may already have freed every mbuf in the prefix.
+        ntcp_dpdk_tx_accepted(recorder, stage->tokens, sent, tsc);
+    }
+    if (unlikely(stage->stats.bursts == UINT64_MAX && recorder)) ntcp_dpdk_tx_loss(recorder, 0);
+#endif
     stage->stats.bursts++;
     stage->stats.packets += sent;
     stage->stats.accepted_per_burst[sent]++;
@@ -604,6 +655,10 @@ uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage 
         if (sent) {
             stage->stats.partial_bursts++;
             memmove(stage->mbufs, stage->mbufs + sent, stage->count * sizeof(*stage->mbufs));
+#ifdef NTCP_TX_ACCEPTANCE
+            if (recorder)
+                memmove(stage->tokens, stage->tokens + sent, stage->count * sizeof(*stage->tokens));
+#endif
         }
     }
     return stage->count;
@@ -613,6 +668,9 @@ uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage 
 // freed with the adapter.
 void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage) {
     if (stage->count) {
+#ifdef NTCP_TX_ACCEPTANCE
+        if (stage->recorder) ntcp_dpdk_tx_loss(stage->recorder, stage->count);
+#endif
         rte_pktmbuf_free_bulk((struct rte_mbuf **)stage->mbufs, stage->count);
         stage->count = 0;
     }
@@ -821,12 +879,15 @@ static inline int stage_room(uint16_t port, uint16_t queue, struct ntcp_tx_stage
 // `head` joins the stage, which stage_room found room in; the PMD owns it
 // from here, and a stage it fills goes to the PMD at once.
 static inline void stage_put_prepared(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
-                                      struct rte_mbuf *head) {
+                                      struct rte_mbuf *head NTCP_TX_TOKEN_ARG) {
     uint16_t idx = stage->count;
     if (stage->prepared == idx) {
         stage->prepared = idx + 1;
     }
     stage->mbufs[idx] = head;
+#ifdef NTCP_TX_ACCEPTANCE
+    ntcp_dpdk_tx_append_token(stage, idx, token);
+#endif
     idx++;
     stage->count = idx;
     if (unlikely(idx == NTCP_TX_STAGE)) {
@@ -838,7 +899,7 @@ __attribute__((noinline))
 static int transmit_fast_path_copy_staged_slow(struct ntcp_tx_stage *stage,
                                                const uint8_t *header, size_t header_length,
                                                const uint8_t *payload, size_t payload_length,
-                                               uint32_t flags) {
+                                               uint32_t flags NTCP_TX_TOKEN_ARG) {
     uint16_t port = stage->port;
     uint16_t queue = stage->queue;
     if (unlikely(header_length > NTCP_DPDK_MAX_PACKET_LEN ||
@@ -903,6 +964,9 @@ static int transmit_fast_path_copy_staged_slow(struct ntcp_tx_stage *stage,
         stage->prepared = idx + 1;
     }
     stage->mbufs[idx] = m;
+#ifdef NTCP_TX_ACCEPTANCE
+    ntcp_dpdk_tx_append_token(stage, idx, token);
+#endif
     idx++;
     stage->count = idx;
     if (unlikely(idx == NTCP_TX_STAGE)) {
@@ -914,12 +978,12 @@ static int transmit_fast_path_copy_staged_slow(struct ntcp_tx_stage *stage,
 int ntcp_dpdk_transmit_fast_path_copy_staged(struct ntcp_tx_stage *stage,
                                        const uint8_t *header, size_t header_length,
                                        const uint8_t *payload, size_t payload_length,
-                                       uint32_t flags) {
+                                       uint32_t flags NTCP_TX_TOKEN_ARG) {
     uint32_t alloc_n = stage->alloc_count;
     if (unlikely(header_length > 128u || payload_length > 128u ||
                  alloc_n == 0 || stage->count >= NTCP_TX_STAGE)) {
         return transmit_fast_path_copy_staged_slow(
-            stage, header, header_length, payload, payload_length, flags);
+            stage, header, header_length, payload, payload_length, flags NTCP_TX_TOKEN_PASS);
     }
     size_t total = header_length + payload_length;
     if (unlikely(total == 0)) {
@@ -965,6 +1029,9 @@ int ntcp_dpdk_transmit_fast_path_copy_staged(struct ntcp_tx_stage *stage,
         stage->prepared = stage_n + 1;
     }
     stage->mbufs[stage_n] = m;
+#ifdef NTCP_TX_ACCEPTANCE
+    ntcp_dpdk_tx_append_token(stage, stage_n, token);
+#endif
     stage_n++;
     stage->count = stage_n;
     if (unlikely(stage_n == NTCP_TX_STAGE)) {
@@ -1247,7 +1314,7 @@ uint16_t ntcp_dpdk_chunk_refcnt(const void *chunk) {
 // error). tx_prepare runs per packet, so that its refusal stays a typed
 // rejection before submission.
 static int prepare_and_stage(uint16_t port, uint16_t queue, struct ntcp_tx_stage *stage,
-                             struct rte_mbuf *head, const struct ntcp_tx_offload *offload) {
+                             struct rte_mbuf *head, const struct ntcp_tx_offload *offload NTCP_TX_TOKEN_ARG) {
     if (offload->timestamp_offset >= 0) {
         *RTE_MBUF_DYNFIELD(head, offload->timestamp_offset, rte_mbuf_timestamp_t *) =
             offload->timestamp;
@@ -1310,7 +1377,7 @@ static int prepare_and_stage(uint16_t port, uint16_t queue, struct ntcp_tx_stage
     if (unlikely(stage->prepared < stage->count)) {
         prepare_staged_pending(port, queue, stage);
     }
-    stage_put_prepared(port, queue, stage, head);
+    stage_put_prepared(port, queue, stage, head NTCP_TX_TOKEN_PASS);
     return 1;
 }
 
@@ -1319,7 +1386,7 @@ int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, struct ntcp_tx_
     const uint8_t *header, uint16_t header_length,
     const struct ntcp_ext_part *parts, uint16_t count,
     ntcp_release_fn shared_release,
-    const struct ntcp_tx_offload *offload, void *out) {
+    const struct ntcp_tx_offload *offload, void *out NTCP_TX_TOKEN_ARG) {
     struct rte_mbuf *head = NULL;
     struct ntcp_tx_out *o = out;
     uint16_t consumed = 0;
@@ -1427,7 +1494,7 @@ int ntcp_dpdk_packet_transmit_ext(uint16_t port, uint16_t queue, struct ntcp_tx_
         head->pkt_len += pad->data_len;
         tail = pad;
     }
-    result = prepare_and_stage(port, queue, stage, head, offload);
+    result = prepare_and_stage(port, queue, stage, head, offload NTCP_TX_TOKEN_PASS);
     head = NULL;
 done:
     rte_pktmbuf_free(head);
@@ -1483,7 +1550,7 @@ int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, struct ntcp_tx
     const uint8_t *header, size_t header_length,
     const struct ntcp_copy_part *parts, size_t count,
     const struct ntcp_tx_offload *offload,
-    uint16_t max_descriptors) {
+    uint16_t max_descriptors NTCP_TX_TOKEN_ARG) {
     if (!offload) return -EINVAL;
     size_t total = header_length;
     for (size_t i = 0; i < count; ++i) {
@@ -1532,7 +1599,7 @@ int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, struct ntcp_tx
         if (total < wire_len) memset(dst, 0, wire_len - total);
         head->data_len = (uint16_t)wire_len;
         head->pkt_len = (uint32_t)wire_len;
-        return prepare_and_stage(port, queue, stage, head, offload);
+        return prepare_and_stage(port, queue, stage, head, offload NTCP_TX_TOKEN_PASS);
     }
     struct rte_mbuf *cur = head;
     uint8_t *dst = rte_pktmbuf_mtod(head, uint8_t *);
@@ -1562,7 +1629,7 @@ int ntcp_dpdk_packet_transmit_copy(uint16_t port, uint16_t queue, struct ntcp_tx
             return status;
         }
     }
-    return prepare_and_stage(port, queue, stage, head, offload);
+    return prepare_and_stage(port, queue, stage, head, offload NTCP_TX_TOKEN_PASS);
 }
 
 // Host setup. Unlike everything above, these functions own EAL, ports, pools

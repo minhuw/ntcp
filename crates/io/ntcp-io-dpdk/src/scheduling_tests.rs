@@ -16,6 +16,10 @@ use std::{
     },
 };
 
+#[cfg(feature = "tx-acceptance")]
+#[path = "tx_acceptance_pmd_tests.rs"]
+mod tx_acceptance_pmd;
+
 #[cfg(feature = "arrival-log")]
 #[path = "arrival_tests.rs"]
 mod arrival;
@@ -412,6 +416,8 @@ fn scheduled_mbuf_encoding_and_rejection_not_live_launch() {
         assert_eq!(ntcp_test_available(), 1023);
         tx_prepare_batching_and_rejection(new_io());
         assert_eq!(ntcp_test_available(), 1023);
+        #[cfg(feature = "tx-acceptance")]
+        tx_acceptance_pmd::ring_test(new_io);
         promote_rx_slot_direct_and_fallback_matrix(new_io());
         assert_eq!(ntcp_test_available(), 1023);
         rx_lro_and_rss_forwarding(new_io());

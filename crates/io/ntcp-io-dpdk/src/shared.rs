@@ -143,6 +143,7 @@ impl Dpdk {
                 self.port, self.tx_queue, &mut self.tx_stage, self.pool.as_ptr(),
                 packet.header.as_ptr(), packet.header.len() as u16,
                 parts.as_ptr(), parts.len() as u16, release, &offload, self.tx_out.as_ptr().cast(),
+                #[cfg(feature = "tx-acceptance")] &StagedToken::from(TxToken::Missing),
             )
         };
         match res {

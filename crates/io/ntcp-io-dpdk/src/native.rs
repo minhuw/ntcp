@@ -50,6 +50,11 @@ mod chunk;
 mod segmentation;
 #[path = "shared.rs"]
 mod shared;
+#[cfg(feature = "tx-acceptance")]
+#[path = "tx_acceptance.rs"]
+pub(crate) mod tx_acceptance;
+#[cfg(feature = "tx-acceptance")]
+use {ntcp_io::TxToken, tx_acceptance::StagedToken};
 pub use shared::DpdkBuffer;
 use shared::TxRelease;
 
@@ -108,6 +113,12 @@ struct TxStage {
     mbufs: [*mut c_void; TX_STAGE_LEN],
     alloc_slots: [AllocSlot; TX_ALLOC_CACHE_LEN],
     stats: TxQueueStats,
+    #[cfg(feature = "tx-acceptance")]
+    tokens: [StagedToken; TX_STAGE_LEN],
+    #[cfg(feature = "tx-acceptance")]
+    appended: u64,
+    #[cfg(feature = "tx-acceptance")]
+    recorder: *mut c_void,
 }
 
 const FAST_TX_IPV4_CSUM: u32 = 1 << 0;
@@ -393,6 +404,7 @@ unsafe extern "C" {
     fn ntcp_dpdk_transmit_fast_path_copy_staged(
         stage: *mut TxStage, header: *const u8, header_length: usize,
         payload: *const u8, payload_length: usize, flags: u32,
+        #[cfg(feature = "tx-acceptance")] token: *const StagedToken,
     ) -> i32;
     fn ntcp_dpdk_flow_fast_path_mark(
         port: u16, src_ip_be: u32, dst_ip_be: u32, src_port_be: u16, dst_port_be: u16, mark: u32, queue: u16,
@@ -411,6 +423,7 @@ unsafe extern "C" {
         port: u16, queue: u16, stage: *mut TxStage, pool: *mut c_void,
         header: *const u8, header_length: u16, parts: *const ExtPart, count: u16,
         shared_release: unsafe extern "C" fn(*mut c_void), offload: *const TxOffload, out: *mut c_void,
+        #[cfg(feature = "tx-acceptance")] token: *const StagedToken,
     ) -> i32;
     fn ntcp_dpdk_tx_out_new() -> *mut c_void;
     fn ntcp_dpdk_tx_out_leave(out: *mut c_void);
@@ -418,6 +431,7 @@ unsafe extern "C" {
         port: u16, queue: u16, stage: *mut TxStage, pool: *mut c_void,
         header: *const u8, header_length: usize, parts: *const CopyPart, count: usize,
         offload: *const TxOffload, max_descriptors: u16,
+        #[cfg(feature = "tx-acceptance")] token: *const StagedToken,
     ) -> i32;
     fn ntcp_dpdk_receive(
         packet: *mut c_void, out: *mut u8, capacity: usize, len: *mut usize,
@@ -430,6 +444,8 @@ unsafe extern "C" {
     fn ntcp_dpdk_refill_fast_path_tx_alloc(stage: *mut TxStage, csum_flags: u8) -> i32;
     fn ntcp_dpdk_tx_flush(port: u16, queue: u16, stage: *mut TxStage) -> u16;
     fn ntcp_dpdk_tx_stage_free(stage: *mut TxStage);
+    #[cfg(feature = "tx-acceptance")]
+    fn ntcp_dpdk_tx_append_token(stage: *mut TxStage, index: u16, token: *const StagedToken);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -872,7 +888,9 @@ impl Dpdk {
         }
     }
 
-    fn submit(&mut self, packet: &[u8], when: Option<TransmitTime>, l3: u16) -> io::Result<TxOutcome> {
+    fn submit(&mut self, packet: &[u8], when: Option<TransmitTime>, l3: u16,
+        #[cfg(feature = "tx-acceptance")] token: TxToken,
+    ) -> io::Result<TxOutcome> {
         let cfg = when.and(self.tx_scheduling);
         let offload = TxOffload {
             timestamp_offset: cfg.map_or(-1, |c| c.offset), timestamp_flag: cfg.map_or(0, |c| c.flag),
@@ -882,6 +900,7 @@ impl Dpdk {
             ntcp_dpdk_packet_transmit_copy(
                 self.port, self.tx_queue, &mut self.tx_stage, self.pool.as_ptr(),
                 packet.as_ptr(), packet.len(), ptr::null(), 0, &offload, 0,
+                #[cfg(feature = "tx-acceptance")] &StagedToken::from(token),
             )
         };
         self.map_tx_outcome(res).map_err(|e| match e {
@@ -890,11 +909,14 @@ impl Dpdk {
         })
     }
 
-    fn transmit_copied_packet(&mut self, packet: &TxPacket<'_>, offload: &TxOffload, max_descriptors: u16) -> i32 {
+    fn transmit_copied_packet(&mut self, packet: &TxPacket<'_>, offload: &TxOffload, max_descriptors: u16,
+        #[cfg(feature = "tx-acceptance")] token: TxToken,
+    ) -> i32 {
         with_copy_parts(packet.payload, |parts| unsafe {
             ntcp_dpdk_packet_transmit_copy(
                 self.port, self.tx_queue, &mut self.tx_stage, self.pool.as_ptr(),
                 packet.header.as_ptr(), packet.header.len(), parts.as_ptr(), parts.len(), offload, max_descriptors,
+                #[cfg(feature = "tx-acceptance")] &StagedToken::from(token),
             )
         })
     }
@@ -914,7 +936,9 @@ impl Dpdk {
         slot.bytes += payload_len as u64;
     }
 
-    fn transmit_external_packet(&mut self, packet: &TxPacket<'_>, total_len: usize, offload: &TxOffload, max_descriptors: u16, limit: u16) -> Result<i32, Refused> {
+    fn transmit_external_packet(&mut self, packet: &TxPacket<'_>, total_len: usize, offload: &TxOffload, max_descriptors: u16, limit: u16,
+        #[cfg(feature = "tx-acceptance")] token: TxToken,
+    ) -> Result<i32, Refused> {
         let mut merged = SmallBuf::<MergedPart<'_>, INLINE_PARTS>::new();
         for &part in packet.payload {
             if part.is_empty() { continue; }
@@ -979,6 +1003,7 @@ impl Dpdk {
                 self.port, self.tx_queue, &mut self.tx_stage, self.pool.as_ptr(),
                 packet.header.as_ptr(), packet.header.len() as u16,
                 ext_slice.as_ptr(), ext_slice.len() as u16, shared::release, offload, self.tx_out.as_ptr().cast(),
+                #[cfg(feature = "tx-acceptance")] &StagedToken::from(token),
             )
         })
     }
@@ -1128,6 +1153,7 @@ impl PacketIo for Dpdk {
             ntcp_dpdk_packet_transmit_copy(
                 self.port, self.tx_queue, &mut self.tx_stage, self.pool.as_ptr(),
                 packet.as_ptr(), packet.len(), ptr::null(), 0, &offload, config.max_descriptors,
+                #[cfg(feature = "tx-acceptance")] &StagedToken::from(TxToken::Missing),
             )
         };
         self.map_tx_outcome(res).map_err(transmit_error_to_seg)
@@ -1229,16 +1255,24 @@ impl PacketIo for Dpdk {
         }
         let cfg = self.tx_scheduling.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "DPDK TX scheduling disabled"))?;
         if when.clock != cfg.clock { return Err(io::Error::new(io::ErrorKind::InvalidInput, "DPDK TX clock mismatch")); }
-        self.submit(packet, Some(when), 0)
+        self.submit(packet, Some(when), 0, #[cfg(feature = "tx-acceptance")] TxToken::Missing)
     }
 
-    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> { self.submit(packet, None, 0) }
+    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+        self.submit(packet, None, 0, #[cfg(feature = "tx-acceptance")] TxToken::Missing)
+    }
+    #[cfg(feature = "tx-acceptance")]
+    fn tx_acceptance_position(&self) -> Option<u64> { self.tx_stage.position() }
+    #[cfg(feature = "tx-acceptance")]
+    fn transmit_tagged(&mut self, packet: &[u8], token: TxToken) -> io::Result<TxOutcome> {
+        self.submit(packet, None, 0, token)
+    }
     fn tcp_checksum_offload(&self) -> bool { self.tx_checksum }
 
     fn transmit_tcp_checksum_offload(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
         if !self.tx_checksum { return Err(transmit_error_to_io(TransmitError::Unsupported)); }
         let l3 = tcp_frame_l3(packet, packet.len()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not an Ethernet TCP frame"))?;
-        self.submit(packet, None, l3)
+        self.submit(packet, None, l3, #[cfg(feature = "tx-acceptance")] TxToken::Missing)
     }
 
     fn tx_chunk_source(&self) -> Box<dyn TxChunkSource> {
@@ -1246,59 +1280,15 @@ impl PacketIo for Dpdk {
         else { Box::new(HeapChunkSource::default()) }
     }
 
+    #[inline]
     fn transmit_packet(&mut self, packet: &TxPacket<'_>, request: TransmitRequest) -> Result<TxOutcome, TransmitError> {
-        let total_len = packet.checked_len().ok_or(TransmitError::InvalidInput)?;
-        let TransmitRequest { ipv4_checksum_offload, tcp_checksum_offload, segmentation, timestamp, when } = request;
-        if timestamp.is_some()
-            || (segmentation.is_some() && (when.is_some() || ipv4_checksum_offload))
-            || ((tcp_checksum_offload || ipv4_checksum_offload) && when.is_some())
-        {
-            return Err(TransmitError::Unsupported);
-        }
-        let mut offload = TxOffload { pad_min_eth: 1, ..TxOffload::default() };
-        let mut max_descriptors = 0u16;
-        if let Some(seg) = segmentation {
-            let config = self.tso.ok_or(TransmitError::Unsupported)?;
-            if total_len == 0 || total_len > MAX_PACKET_LEN { return Err(TransmitError::InvalidInput); }
-            let (l3, l4) = segmentation::validate_header(packet.header, total_len, seg.segment_payload_len, self.tcp_segmentation_capabilities().unwrap())?;
-            if config.room < 14 + l3 + l4 { return Err(TransmitError::Unsupported); }
-            (offload.l3, offload.l4, offload.mss, max_descriptors) = (l3, l4, seg.segment_payload_len as u16, config.max_descriptors);
-        } else if let Some(when) = when {
-            let cfg = self.tx_scheduling.ok_or(TransmitError::Unsupported)?;
-            if when.clock != cfg.clock || total_len == 0 || total_len > MAX_PACKET_LEN { return Err(TransmitError::InvalidInput); }
-            (offload.timestamp_offset, offload.timestamp_flag, offload.timestamp) = (cfg.offset, cfg.flag, when.value);
-        } else if tcp_checksum_offload || ipv4_checksum_offload {
-            if (ipv4_checksum_offload && !self.tx_ipv4_checksum) || (tcp_checksum_offload && !self.tx_checksum) {
-                return Err(TransmitError::Unsupported);
-            }
-            if total_len == 0 || total_len > MAX_PACKET_LEN { return Err(TransmitError::InvalidInput); }
-            offload.l3 = if tcp_checksum_offload {
-                let l3 = tcp_frame_l3(packet.header, total_len).ok_or(TransmitError::InvalidInput)?;
-                if ipv4_checksum_offload && (u16::from_be_bytes([packet.header[12], packet.header[13]]) != 0x0800 || (packet.header[14] >> 4) != 4) {
-                    return Err(TransmitError::InvalidInput);
-                }
-                l3
-            } else {
-                ipv4_frame_l3(packet.header, total_len).ok_or(TransmitError::InvalidInput)?
-            };
-            (offload.ipv4_csum, offload.tcp_csum) = (u8::from(ipv4_checksum_offload), u8::from(tcp_checksum_offload));
-        } else if total_len == 0 || total_len > MAX_PACKET_LEN {
-            return Err(TransmitError::InvalidInput);
-        }
+        self.submit_packet(packet, request, #[cfg(feature = "tx-acceptance")] TxToken::Missing)
+    }
 
-        let external = self.shared_limit
-            .filter(|_| total_len - packet.header.len() > self.tx_copybreak)
-            .map(|limit| self.transmit_external_packet(packet, total_len, &offload, max_descriptors, limit));
-        let res = match external {
-            Some(Ok(r)) => { if r == 1 { self.tx_external += 1; } r }
-            Some(Err(refused)) => {
-                let r = self.transmit_copied_packet(packet, &offload, max_descriptors);
-                if r == 1 { self.copied_refused(refused, total_len - packet.header.len()); }
-                r
-            }
-            None => self.transmit_copied_packet(packet, &offload, max_descriptors),
-        };
-        self.map_tx_outcome(res)
+    #[cfg(feature = "tx-acceptance")]
+    #[inline]
+    fn transmit_packet_tagged(&mut self, packet: &TxPacket<'_>, request: TransmitRequest, token: TxToken) -> Result<TxOutcome, TransmitError> {
+        self.submit_packet(packet, request, token)
     }
 
     #[inline] fn fast_path_burst_supported(&self) -> bool { !self.rx_timestamps_enabled() }
@@ -1416,9 +1406,127 @@ impl PacketIo for Dpdk {
 
     #[inline(always)]
     fn transmit_fast_path_in_place_staged(
+        &mut self, len: usize, flags: FastPathTxFlags, write: impl FnOnce(&mut [u8]),
+    ) -> Result<TxOutcome, TransmitError> {
+        self.submit_in_place(len, flags, #[cfg(feature = "tx-acceptance")] TxToken::Missing, write)
+    }
+
+    #[cfg(feature = "tx-acceptance")]
+    #[inline(always)]
+    fn transmit_fast_path_in_place_staged_tagged(
+        &mut self, len: usize, flags: FastPathTxFlags, token: TxToken, write: impl FnOnce(&mut [u8]),
+    ) -> Result<TxOutcome, TransmitError> {
+        self.submit_in_place(len, flags, token, write)
+    }
+
+    #[inline(always)]
+    fn transmit_fast_path_copy_staged(&mut self, header: &[u8], payload: &[u8], flags: FastPathTxFlags) -> Result<TxOutcome, TransmitError> {
+        self.submit_fast_copy(header, payload, flags, #[cfg(feature = "tx-acceptance")] TxToken::Missing)
+    }
+
+    #[cfg(feature = "tx-acceptance")]
+    #[inline(always)]
+    fn transmit_fast_path_copy_staged_tagged(
+        &mut self, header: &[u8], payload: &[u8], flags: FastPathTxFlags, token: TxToken,
+    ) -> Result<TxOutcome, TransmitError> {
+        self.submit_fast_copy(header, payload, flags, token)
+    }
+
+    #[inline] fn flush_fast_path_staged(&mut self) -> io::Result<usize> { self.flush_transmit() }
+
+    fn install_fast_path_flow_mark(&mut self, local_ip: Ipv4Addr, remote_ip: Ipv4Addr, local_port: u16, remote_port: u16, mark: u32) -> Option<u64> {
+        if self.rx_timestamps_enabled() || self.fast_path_flow_marks_disabled
+            || mark == 0 || mark > 0x00ff_ffff || self.fast_path_flow_marks.len() >= FAST_PATH_FLOW_MARK_LIMIT
+        {
+            return None;
+        }
+        let flow = unsafe {
+            ntcp_dpdk_flow_fast_path_mark(
+                self.port, u32::from(remote_ip).to_be(), u32::from(local_ip).to_be(),
+                remote_port.to_be(), local_port.to_be(), mark, self.rx_queue,
+            )
+        };
+        let Some(flow) = NonNull::new(flow) else {
+            if self.fast_path_flow_marks.is_empty() { self.fast_path_flow_marks_disabled = true; }
+            return None;
+        };
+        let handle = self.next_fast_path_flow_mark_handle;
+        self.next_fast_path_flow_mark_handle = handle.wrapping_add(1).max(1);
+        self.fast_path_flow_marks.insert(handle, flow);
+        Some(handle)
+    }
+
+    fn remove_fast_path_flow_mark(&mut self, handle: u64) {
+        if let Some(flow) = self.fast_path_flow_marks.remove(&handle) {
+            unsafe { ntcp_dpdk_flow_destroy(self.port, flow.as_ptr()); }
+        }
+    }
+}
+
+impl Dpdk {
+    fn submit_packet(&mut self, packet: &TxPacket<'_>, request: TransmitRequest,
+        #[cfg(feature = "tx-acceptance")] token: TxToken,
+    ) -> Result<TxOutcome, TransmitError> {
+        let total_len = packet.checked_len().ok_or(TransmitError::InvalidInput)?;
+        let TransmitRequest { ipv4_checksum_offload, tcp_checksum_offload, segmentation, timestamp, when } = request;
+        if timestamp.is_some()
+            || (segmentation.is_some() && (when.is_some() || ipv4_checksum_offload))
+            || ((tcp_checksum_offload || ipv4_checksum_offload) && when.is_some())
+        {
+            return Err(TransmitError::Unsupported);
+        }
+        let mut offload = TxOffload { pad_min_eth: 1, ..TxOffload::default() };
+        let mut max_descriptors = 0u16;
+        if let Some(seg) = segmentation {
+            let config = self.tso.ok_or(TransmitError::Unsupported)?;
+            if total_len == 0 || total_len > MAX_PACKET_LEN { return Err(TransmitError::InvalidInput); }
+            let (l3, l4) = segmentation::validate_header(packet.header, total_len, seg.segment_payload_len, self.tcp_segmentation_capabilities().unwrap())?;
+            if config.room < 14 + l3 + l4 { return Err(TransmitError::Unsupported); }
+            (offload.l3, offload.l4, offload.mss, max_descriptors) = (l3, l4, seg.segment_payload_len as u16, config.max_descriptors);
+        } else if let Some(when) = when {
+            let cfg = self.tx_scheduling.ok_or(TransmitError::Unsupported)?;
+            if when.clock != cfg.clock || total_len == 0 || total_len > MAX_PACKET_LEN { return Err(TransmitError::InvalidInput); }
+            (offload.timestamp_offset, offload.timestamp_flag, offload.timestamp) = (cfg.offset, cfg.flag, when.value);
+        } else if tcp_checksum_offload || ipv4_checksum_offload {
+            if (ipv4_checksum_offload && !self.tx_ipv4_checksum) || (tcp_checksum_offload && !self.tx_checksum) {
+                return Err(TransmitError::Unsupported);
+            }
+            if total_len == 0 || total_len > MAX_PACKET_LEN { return Err(TransmitError::InvalidInput); }
+            offload.l3 = if tcp_checksum_offload {
+                let l3 = tcp_frame_l3(packet.header, total_len).ok_or(TransmitError::InvalidInput)?;
+                if ipv4_checksum_offload && (u16::from_be_bytes([packet.header[12], packet.header[13]]) != 0x0800 || (packet.header[14] >> 4) != 4) {
+                    return Err(TransmitError::InvalidInput);
+                }
+                l3
+            } else {
+                ipv4_frame_l3(packet.header, total_len).ok_or(TransmitError::InvalidInput)?
+            };
+            (offload.ipv4_csum, offload.tcp_csum) = (u8::from(ipv4_checksum_offload), u8::from(tcp_checksum_offload));
+        } else if total_len == 0 || total_len > MAX_PACKET_LEN {
+            return Err(TransmitError::InvalidInput);
+        }
+
+        let external = self.shared_limit
+            .filter(|_| total_len - packet.header.len() > self.tx_copybreak)
+            .map(|limit| self.transmit_external_packet(packet, total_len, &offload, max_descriptors, limit, #[cfg(feature = "tx-acceptance")] token));
+        let res = match external {
+            Some(Ok(r)) => { if r == 1 { self.tx_external += 1; } r }
+            Some(Err(refused)) => {
+                let r = self.transmit_copied_packet(packet, &offload, max_descriptors, #[cfg(feature = "tx-acceptance")] token);
+                if r == 1 { self.copied_refused(refused, total_len - packet.header.len()); }
+                r
+            }
+            None => self.transmit_copied_packet(packet, &offload, max_descriptors, #[cfg(feature = "tx-acceptance")] token),
+        };
+        self.map_tx_outcome(res)
+    }
+
+    #[inline(always)]
+    fn submit_in_place(
         &mut self,
         len: usize,
         flags: FastPathTxFlags,
+        #[cfg(feature = "tx-acceptance")] token: TxToken,
         write: impl FnOnce(&mut [u8]),
     ) -> Result<TxOutcome, TransmitError> {
         if (flags.ipv4_checksum_offload && !self.tx_ipv4_checksum)
@@ -1492,6 +1600,8 @@ impl PacketIo for Dpdk {
         }
         // SAFETY: `stage_n < TX_STAGE_LEN` ensured above.
         unsafe { *self.tx_stage.mbufs.get_unchecked_mut(stage_n) = m };
+        #[cfg(feature = "tx-acceptance")]
+        unsafe { ntcp_dpdk_tx_append_token(&mut self.tx_stage, stage_n as u16, &StagedToken::from(token)) };
         let next_count = stage_n + 1;
         self.tx_stage.count = next_count as u16;
         if next_count == TX_STAGE_LEN {
@@ -1502,7 +1612,9 @@ impl PacketIo for Dpdk {
     }
 
     #[inline(always)]
-    fn transmit_fast_path_copy_staged(&mut self, header: &[u8], payload: &[u8], flags: FastPathTxFlags) -> Result<TxOutcome, TransmitError> {
+    fn submit_fast_copy(&mut self, header: &[u8], payload: &[u8], flags: FastPathTxFlags,
+        #[cfg(feature = "tx-acceptance")] token: TxToken,
+    ) -> Result<TxOutcome, TransmitError> {
         if (flags.ipv4_checksum_offload && !self.tx_ipv4_checksum) || (flags.tcp_checksum_offload && !self.tx_checksum) {
             return Err(TransmitError::Unsupported);
         }
@@ -1523,39 +1635,10 @@ impl PacketIo for Dpdk {
             ntcp_dpdk_transmit_fast_path_copy_staged(
                 &mut self.tx_stage, header.as_ptr(), header.len(),
                 payload.as_ptr(), payload.len(), tx_flags,
+                #[cfg(feature = "tx-acceptance")] &StagedToken::from(token),
             )
         };
         self.map_tx_outcome(res)
-    }
-
-    #[inline] fn flush_fast_path_staged(&mut self) -> io::Result<usize> { self.flush_transmit() }
-
-    fn install_fast_path_flow_mark(&mut self, local_ip: Ipv4Addr, remote_ip: Ipv4Addr, local_port: u16, remote_port: u16, mark: u32) -> Option<u64> {
-        if self.rx_timestamps_enabled() || self.fast_path_flow_marks_disabled
-            || mark == 0 || mark > 0x00ff_ffff || self.fast_path_flow_marks.len() >= FAST_PATH_FLOW_MARK_LIMIT
-        {
-            return None;
-        }
-        let flow = unsafe {
-            ntcp_dpdk_flow_fast_path_mark(
-                self.port, u32::from(remote_ip).to_be(), u32::from(local_ip).to_be(),
-                remote_port.to_be(), local_port.to_be(), mark, self.rx_queue,
-            )
-        };
-        let Some(flow) = NonNull::new(flow) else {
-            if self.fast_path_flow_marks.is_empty() { self.fast_path_flow_marks_disabled = true; }
-            return None;
-        };
-        let handle = self.next_fast_path_flow_mark_handle;
-        self.next_fast_path_flow_mark_handle = handle.wrapping_add(1).max(1);
-        self.fast_path_flow_marks.insert(handle, flow);
-        Some(handle)
-    }
-
-    fn remove_fast_path_flow_mark(&mut self, handle: u64) {
-        if let Some(flow) = self.fast_path_flow_marks.remove(&handle) {
-            unsafe { ntcp_dpdk_flow_destroy(self.port, flow.as_ptr()); }
-        }
     }
 }
 

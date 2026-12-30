@@ -31,6 +31,8 @@ fn native() {
     let mut shim = cc::Build::new();
     #[cfg(feature = "rx-poll-window")]
     shim.define("NTCP_RX_POLL_WINDOW", None);
+    #[cfg(feature = "tx-acceptance")]
+    shim.define("NTCP_TX_ACCEPTANCE", None);
     shim.file("src/shim.c")
         .flags(&flags)
         .flag_if_supported("-std=gnu11")
@@ -40,8 +42,10 @@ fn native() {
     {
         println!("cargo:rerun-if-changed=tests/ring_fixture.c");
         println!("cargo:rerun-if-changed=tests/host_fixture.c");
-        cc::Build::new()
-            .file("tests/ring_fixture.c")
+        let mut fixture = cc::Build::new();
+        #[cfg(feature = "tx-acceptance")]
+        fixture.define("NTCP_TX_ACCEPTANCE", None);
+        fixture.file("tests/ring_fixture.c")
             .file("tests/host_fixture.c")
             .flags(&flags)
             .flag_if_supported("-std=gnu11")

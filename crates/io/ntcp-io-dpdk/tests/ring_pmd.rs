@@ -215,6 +215,8 @@ fn real_ring_pmd_copy_and_ownership() {
         drop_with_leftovers_and_outstanding_frames(port, pool);
         rx_views_fault_injected_mbufs(port, pool);
         transmit_rewrite_and_midchain_nombuf(port, pool);
+        #[cfg(feature = "tx-acceptance")]
+        acceptance::run(port, pool);
         ntcp_test_fill_fast_path_slots_matrix();
         assert_eq!(ntcp_test_available(), 1023);
 
@@ -582,5 +584,188 @@ unsafe fn transmit_rewrite_and_midchain_nombuf(port: u16, pool: *mut c_void) {
         assert_eq!((ntcp_test_loopback(), io.receive(&mut out).unwrap(), &out[..257], ntcp_test_available()), (3, Some(257), three_seg.as_slice(), 3));
         ntcp_test_release();
         assert_eq!(ntcp_test_available(), 1023);
+    }
+}
+
+#[cfg(feature = "tx-acceptance")]
+mod acceptance {
+    use super::*;
+    use common::send_tagged;
+    use ntcp_io::{FastPathTxFlags, TxToken};
+    use ntcp_io_dpdk::TxAcceptedData;
+
+    unsafe extern "C" {
+        fn ntcp_test_take(out: *mut u8, cap: u32, mss: *mut u32) -> u32;
+    }
+
+    pub(super) unsafe fn run(port: u16, pool: *mut c_void) {
+        // The caller owns the isolated ring and keeps it alive through every drop.
+        let queue = || unsafe { Dpdk::from_borrowed(port, 0, 0, pool).unwrap() };
+        setup_and_loss(queue);
+        overflow_and_recovery(queue());
+        for last in 0..4 {
+            inline_and_retry(queue(), last);
+            assert_eq!(unsafe { ntcp_test_available() }, 1023);
+        }
+        for initial in [0, 4, 7] {
+            final_flush(queue(), initial);
+            assert_eq!(unsafe { ntcp_test_available() }, 1023);
+        }
+    }
+
+    fn take(io: &mut Dpdk, marker: u8) {
+        let mut out = [0; 64];
+        assert_eq!(unsafe { ntcp_test_loopback() }, 1);
+        assert_eq!(io.receive(&mut out).unwrap(), Some(64));
+        assert_eq!(out, [marker; 64]);
+    }
+
+    fn setup_and_loss(queue: impl Fn() -> Dpdk) {
+        let mut io = queue();
+        assert_eq!(io.tx_acceptance_position(), None);
+        for i in 0..4 {
+            send_tagged(&mut io, i, i as u8, TxToken::Invalid);
+        }
+        assert!(io.enable_tx_acceptance(8).is_err());
+        assert_eq!(io.flush_transmit().unwrap(), 0);
+        assert!(io.enable_tx_acceptance(8).is_err());
+        for i in 0..4 { take(&mut io, i); }
+        drop(io);
+
+        let mut io = queue();
+        assert!(io.enable_tx_acceptance(0).is_err());
+        let mut reader = io.enable_tx_acceptance(2).unwrap();
+        assert!(io.enable_tx_acceptance(2).is_err());
+        drop(io);
+        assert!(reader.read().is_none() && reader.seal().unwrap().matches(0, 0));
+
+        let overflow = TxToken::Data {
+            core_index: 1, core_generation: 2, absolute_start: u64::MAX, payload_len: 1.try_into().unwrap(),
+        };
+        for token in [TxToken::Missing, TxToken::Invalid, overflow] {
+            let mut io = queue();
+            let mut reader = io.enable_tx_acceptance(8).unwrap();
+            let flags = FastPathTxFlags::default();
+            assert!(io.transmit_fast_path_in_place_staged_tagged(129, flags, token, |_| unreachable!()).is_err());
+            assert!(io.transmit_tagged(&[], token).is_err());
+            assert!(!reader.lost());
+            if token == TxToken::Missing {
+                assert_eq!(io.transmit(&[1; 64]).unwrap(), TxOutcome::Submitted);
+            } else {
+                send_tagged(&mut io, 3, 1, token);
+            }
+            assert!(reader.lost() && reader.read().is_none());
+            send_tagged(&mut io, 2, 2, TxToken::data(1, 2, 3, 10));
+            io.flush_transmit().unwrap();
+            take(&mut io, 1);
+            take(&mut io, 2);
+            drop(io);
+            let batch = reader.read().unwrap();
+            assert_eq!((batch.count, batch.data_mask, batch.data[0].absolute_start), (2, 2, 3));
+            assert!(reader.seal().unwrap().lost);
+        }
+    }
+
+    fn overflow_and_recovery(mut io: Dpdk) {
+        let mut reader = io.enable_tx_acceptance(2).unwrap();
+        let token = TxToken::data(0, 23, 90, 6);
+        // One slot is free when the second burst needs two. It cannot
+        // publish even a header, but the accepted position still advances.
+        send_tagged(&mut io, 0, 1, TxToken::Control);
+        io.flush_transmit().unwrap();
+        send_tagged(&mut io, 1, 2, token);
+        io.flush_transmit().unwrap();
+        assert_eq!(io.tx_acceptance_position(), Some(2));
+        assert!(reader.lost());
+        assert_eq!(reader.read().unwrap().first_position, 0);
+        assert!(reader.read().is_none());
+        send_tagged(&mut io, 3, 3, token);
+        io.flush_transmit().unwrap();
+        for marker in 1..=3 { take(&mut io, marker); }
+        drop(io);
+        let seal = reader.seal().unwrap();
+        assert_eq!((seal.appended, seal.accepted, seal.discarded, seal.positive_bursts), (3, 3, 0, 3));
+        assert!(seal.lost && !seal.matches(3, 3));
+        assert_eq!(reader.read().unwrap().first_position, 2);
+        assert!(reader.read().is_none());
+    }
+
+    fn inline_and_retry(mut io: Dpdk, last: usize) {
+        let mut reader = io.enable_tx_acceptance(64).unwrap();
+        let send = |io: &mut Dpdk, i: u8| {
+            let token = if i % 5 == 0 { TxToken::Control } else { TxToken::data(65_536, 1 << 40, u64::from(i) << 33, 10) };
+            send_tagged(io, (usize::from(i) + last + 1) % 4, i, token);
+        };
+        for i in 0..31 { send(&mut io, i); }
+        assert_eq!(io.tx_acceptance_position(), Some(0));
+        send(&mut io, 31); // Each append site gets a turn filling the stage.
+        assert_eq!((io.tx_acceptance_position(), io.tx_staged()), (Some(7), 25));
+        for i in 32..39 { send(&mut io, i); }
+        assert_eq!(io.flush_transmit().unwrap(), 32);
+        assert_eq!(io.transmit_fast_path_in_place_staged_tagged(64, Default::default(), TxToken::Invalid,
+            |_| unreachable!()).unwrap(), TxOutcome::WouldBlock);
+        assert_eq!(io.tx_acceptance_position(), Some(7));
+        take(&mut io, 0);
+        take(&mut io, 1);
+        // Making room accepts two older frames. The proposed one runs out of
+        // mbufs, so its invalid tag must have no effect on any later append.
+        unsafe { ntcp_test_hold(0) };
+        assert_eq!(io.transmit_tagged(&[99; 64], TxToken::Invalid).unwrap(), TxOutcome::WouldBlock);
+        unsafe { ntcp_test_release() };
+        assert_eq!((io.tx_acceptance_position(), io.tx_staged()), (Some(9), 30));
+        send(&mut io, 39);
+        send(&mut io, 40);
+        for i in 2..41 {
+            if unsafe { ntcp_test_tx_count() } == 0 { io.flush_transmit().unwrap(); }
+            take(&mut io, i);
+        }
+        assert_eq!((io.tx_acceptance_position(), io.tx_staged()), (Some(41), 0));
+        assert!(!reader.lost() && reader.seal().is_none());
+        drop(io);
+        let mut first = 0;
+        for count in [7, 2, 7, 7, 7, 7, 4] {
+            let batch = reader.read().unwrap();
+            assert_eq!((batch.first_position, batch.count), (first, count));
+            let mut data = batch.data.iter();
+            for bit in 0..count {
+                let i = first + u64::from(bit);
+                assert_eq!(batch.data_mask & (1 << bit) != 0, i % 5 != 0);
+                if i % 5 != 0 {
+                    assert_eq!(*data.next().unwrap(), TxAcceptedData {
+                        core_index: 65_536, core_generation: 1 << 40, absolute_start: i << 33, payload_len: 10,
+                    });
+                }
+            }
+            assert!(data.next().is_none());
+            first += u64::from(count);
+        }
+        assert!(reader.read().is_none() && reader.seal().unwrap().matches(41, 7));
+    }
+
+    fn final_flush(mut io: Dpdk, initial: u16) {
+        // The PMD takes all, some, or none at drop. Only the first positive
+        // batch fits in the recorder. The allocation cache is never a discard.
+        let mut reader = io.enable_tx_acceptance(1).unwrap();
+        for i in 0..initial { send_tagged(&mut io, 3, i as u8, TxToken::Control); }
+        assert_eq!(io.flush_transmit().unwrap(), 0);
+        for i in initial..initial + 5 { send_tagged(&mut io, 3, i as u8, TxToken::Control); }
+        assert!(reader.seal().is_none() && !reader.lost());
+        drop(io);
+        let seal = reader.seal().unwrap();
+        let accepted = (initial + 5).min(7);
+        let bursts = if initial == 4 { 2 } else { 1 };
+        assert_eq!((seal.appended, seal.accepted, seal.discarded),
+            ((initial + 5).into(), accepted.into(), (initial + 5 - accepted).into()));
+        assert_eq!((seal.stats_packets, seal.stats_positive_bursts, seal.positive_bursts), (accepted.into(), bursts, bursts));
+        assert_eq!(seal.lost, initial != 0);
+        let batch = reader.read().unwrap();
+        assert_eq!((batch.count, batch.data_mask), (if initial == 0 { 5 } else { initial }, 0));
+        assert!(reader.read().is_none());
+        for i in 0..accepted {
+            let mut wire = [0; 64];
+            let mut mss = 0;
+            assert_eq!(unsafe { ntcp_test_take(wire.as_mut_ptr(), 64, &mut mss) }, 64);
+            assert_eq!(wire, [i as u8; 64]);
+        }
     }
 }

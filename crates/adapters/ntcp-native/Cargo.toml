@@ -10,6 +10,7 @@ description = "Caller-driven native Rust TCP connection groups"
 [features]
 # One entry for each received TCP frame with data, in a ring of the caller's (src/arrival.rs).
 arrival-log = ["ntcp/arrival-log"]
+tx-acceptance = ["ntcp-io/tx-acceptance", "ntcp/tx-acceptance"]
 
 [dependencies]
 ntcp = { path = "../../stacks/ntcp", version = "0.0.1" }

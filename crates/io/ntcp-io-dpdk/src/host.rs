@@ -721,6 +721,11 @@ impl HostedQueue {
     }
     pub fn mac_address(&self) -> io::Result<[u8; 6]> { mac_address(self.port.port) }
     pub fn dpdk(&self) -> &Dpdk { &self.io }
+    /// Start recording before the first submission. See [`Dpdk::enable_tx_acceptance`].
+    #[cfg(feature = "tx-acceptance")]
+    pub fn enable_tx_acceptance(&mut self, slots: usize) -> io::Result<crate::TxAcceptanceReader> {
+        self.io.enable_tx_acceptance(slots)
+    }
     pub fn tx_nombuf(&self) -> u64 { self.io.tx_nombuf() }
     pub fn device_counters(&self) -> io::Result<DeviceCounters> {
         let (rx_nombuf, rx_missed) = self.port.port_stats()?;

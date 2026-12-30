@@ -18,7 +18,10 @@ rx-poll-window = ["native"]
 # What the arrival log of ntcp-native takes from a queue: receive stamps that leave the fast path
 # on, the count of output flushes, and the port's clock for another thread.
 arrival-log = ["native", "ntcp-native/arrival-log"]
+tx-acceptance = ["native", "ntcp-io/tx-acceptance"]
 test-pmd = ["native"]
+# The end-to-end PMD test also needs Network::tx_base on the native dev-dependency.
+test-native-tx-acceptance = ["test-pmd", "tx-acceptance", "ntcp-native/tx-acceptance"]
 
 [dependencies]
 ntcp-io = { version = "0.0.1", path = "../ntcp-io" }
@@ -52,6 +55,10 @@ required-features = ["test-pmd"]
 [[test]]
 name = "rx_burst_pmd"
 required-features = ["test-pmd"]
+
+[[test]]
+name = "tx_acceptance"
+required-features = ["test-pmd", "tx-acceptance"]
 
 [[example]]
 name = "dpdk_echo"

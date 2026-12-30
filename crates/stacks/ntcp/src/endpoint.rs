@@ -619,6 +619,16 @@ impl FreshTransmitGroup<'_> {
     pub fn segment_count(&self) -> usize { self.segment_count }
     pub fn headroom(&mut self) -> &mut [u8] { &mut self.bytes[..self.offset] }
 
+    /// Absolute start of the group's payload in the owner's send stream.
+    /// The fresh offer still borrows the send buffer at the selected offset.
+    #[cfg(feature = "tx-acceptance")]
+    pub fn payload_stream_start(&self) -> Option<u64> {
+        let connection = &self.slot.connection;
+        let start = connection.acknowledged().checked_add(self.payload_offset as u64)?;
+        let end = start.checked_add(self.payload_len as u64)?;
+        (start < end && end <= connection.queued_end()).then_some(start)
+    }
+
     pub fn plain_encapsulation(&mut self) -> Option<(ConnectedIpHeader<'_>, &mut [u8])> {
         self.slot.ipv4_options.is_empty().then(|| {
             (
@@ -11172,6 +11182,27 @@ impl Endpoint {
         let mut parts = TxPartsBuf::new();
         slot.collect_parts(self.tx_pool.arena(), r.offset, group.bytes, &mut parts);
         Some(f(parts.as_slice()))
+    }
+
+    /// Absolute payload start for a current attempt. A repaired fragment can
+    /// lack its own timestamp token, so use the original reservation's range.
+    /// Save the start before group promotion replaces the attempt. The group
+    /// starts at the same offset and supplies its own payload length.
+    #[cfg(feature = "tx-acceptance")]
+    pub fn transmit_attempt_stream_start(&self, attempt: crate::TransmitAttempt) -> Option<u64> {
+        let r = self.current_attempt_reservation(attempt)?;
+        let token = r.packet.tx_timestamp?;
+        let range = token.stream_range();
+        let departure = r.departure.as_ref()?;
+        if token.connection() != r.packet.connection?
+            || !departure.stream
+            || range.end.checked_sub(range.start)? != departure.payload as u64
+            || r.emitted_bytes == 0
+        {
+            return None;
+        }
+        let start = range.start.checked_add(r.offset as u64)?;
+        (start.checked_add(r.emitted_bytes as u64)? <= range.end).then_some(start)
     }
 
     pub fn transmit_attempt_resident_len(

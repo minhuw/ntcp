@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+#[cfg(feature = "tx-acceptance")]
+use ntcp_io::TxToken;
 use ntcp_io::{
     FastPathTxFlags, PacketIo, PacketLayer, ReceivedPacket, RxBurstSlot, RxFrame, TransmitError,
     TransmitRequest, TxChunk, TxChunkSource, TxOutcome, TxPacket,
@@ -170,6 +172,11 @@ impl CrossQueue {
         (Self { tx, rx, stats: Some(Rc::clone(&stats)) }, stats)
     }
 
+    fn record_in_place(&self, frame: &[u8]) {
+        self.record_tx(frame, 0);
+        if let Some(stats) = &self.stats { stats.borrow_mut().tx_in_place += 1; }
+    }
+
     fn record_tx(&self, header: &[u8], extra: usize) {
         if let Some(stats) = &self.stats
             && let Some(len) = parse_eth_ipv4_tcp_payload_len(header, header.len().saturating_add(extra))
@@ -242,13 +249,46 @@ impl PacketIo for CrossQueue {
             write(dst);
             frame.extend_from_slice(dst);
         })?;
-        if res == TxOutcome::Submitted {
-            self.record_tx(&frame, 0);
-            if let Some(stats) = &self.stats { stats.borrow_mut().tx_in_place += 1; }
-        }
+        if res == TxOutcome::Submitted { self.record_in_place(&frame); }
         Ok(res)
     }
     fn flush_fast_path_staged(&mut self) -> std::io::Result<usize> { self.tx.borrow_mut().flush_fast_path_staged() }
+
+    #[cfg(feature = "tx-acceptance")]
+    fn tx_acceptance_position(&self) -> Option<u64> { self.tx.borrow().tx_acceptance_position() }
+    #[cfg(feature = "tx-acceptance")]
+    fn transmit_tagged(&mut self, packet: &[u8], token: TxToken) -> std::io::Result<TxOutcome> {
+        let res = self.tx.borrow_mut().transmit_tagged(packet, token)?;
+        if res == TxOutcome::Submitted { self.record_tx(packet, 0); }
+        Ok(res)
+    }
+    #[cfg(feature = "tx-acceptance")]
+    fn transmit_packet_tagged(&mut self, packet: &TxPacket<'_>, request: TransmitRequest, token: TxToken) -> Result<TxOutcome, TransmitError> {
+        let extra: usize = packet.payload.iter().map(|p| p.bytes().len()).sum();
+        let res = self.tx.borrow_mut().transmit_packet_tagged(packet, request, token)?;
+        if res == TxOutcome::Submitted { self.record_tx(packet.header, extra); }
+        Ok(res)
+    }
+    #[cfg(feature = "tx-acceptance")]
+    fn transmit_fast_path_copy_staged_tagged(
+        &mut self, header: &[u8], payload: &[u8], flags: FastPathTxFlags, token: TxToken,
+    ) -> Result<TxOutcome, TransmitError> {
+        let res = self.tx.borrow_mut().transmit_fast_path_copy_staged_tagged(header, payload, flags, token)?;
+        if res == TxOutcome::Submitted { self.record_tx(header, payload.len()); }
+        Ok(res)
+    }
+    #[cfg(feature = "tx-acceptance")]
+    fn transmit_fast_path_in_place_staged_tagged(
+        &mut self, len: usize, flags: FastPathTxFlags, token: TxToken, write: impl FnOnce(&mut [u8]),
+    ) -> Result<TxOutcome, TransmitError> {
+        let mut frame = Vec::new();
+        let res = self.tx.borrow_mut().transmit_fast_path_in_place_staged_tagged(len, flags, token, |dst| {
+            write(dst);
+            frame.extend_from_slice(dst);
+        })?;
+        if res == TxOutcome::Submitted { self.record_in_place(&frame); }
+        Ok(res)
+    }
 }
 
 pub fn make_cross_net_cfg(addr: &str, mtu: u32, mac_tag: u8, side: u8, cap: usize, max_buf: usize) -> NetworkConfig {
@@ -308,4 +348,22 @@ pub fn teardown_cross(
     drop(port);
     assert_eq!(port_named(port_name), None);
     assert_eq!(pools(), (0, 0));
+}
+
+#[cfg(feature = "tx-acceptance")]
+pub fn send_tagged(io: &mut impl PacketIo, way: usize, marker: u8, token: ntcp_io::TxToken) {
+    let frame = [marker; 64];
+    let header_len = match token {
+        ntcp_io::TxToken::Data { payload_len, .. } => frame.len() - usize::from(payload_len.get()),
+        _ => frame.len(),
+    };
+    let flags = FastPathTxFlags::default();
+    let result = match way {
+        0 => io.transmit_tagged(&frame, token).unwrap(),
+        1 => io.transmit_packet_tagged(&TxPacket { header: &frame, payload: &[] }, TransmitRequest::default(), token).unwrap(),
+        2 => io.transmit_fast_path_copy_staged_tagged(&frame[..header_len], &frame[header_len..], flags, token).unwrap(),
+        3 => io.transmit_fast_path_in_place_staged_tagged(64, flags, token, |out| out.copy_from_slice(&frame)).unwrap(),
+        _ => unreachable!(),
+    };
+    assert_eq!(result, TxOutcome::Submitted);
 }

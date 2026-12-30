@@ -14,6 +14,8 @@ include = ["/src/**", "/examples/**", "/tests/**", "/Cargo.toml", "/README.md", 
 [features]
 # The sequence numbers of the receive side, for ntcp-native's arrival log.
 arrival-log = []
+# Read the original payload coordinates for the native TX acceptance recorder.
+tx-acceptance = []
 tfo-linux-cookie = ["dep:subtle"]
 
 [dependencies]

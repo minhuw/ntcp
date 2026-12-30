@@ -16,6 +16,8 @@ use ntcp_host::{
     EgressPrefix, FAST_PATH_ETH_IPV4_LEN, FastPathRxL2L3, emit_tx_eth_ipv4_34b,
     emit_tx_eth_ipv4_34b_with_csum, validate_rx_eth_ipv4_tcp, validate_rx_eth_ipv4_tcp_sw_l4,
 };
+#[cfg(feature = "tx-acceptance")]
+use ntcp_io::TxToken;
 use ntcp_io::{
     FastPathTxFlags, PacketLayer, RX_BURST_MAX, RxBurstSlot, RxChecksum, RxFrame,
     TcpSegmentationRequest, TransmitError, TransmitRequest, TxOutcome,
@@ -236,11 +238,70 @@ unsafe fn write_fast_path_in_place_frame_direct(
     }
 }
 
+#[cfg(not(feature = "tx-acceptance"))]
+type FastPathTx<'a, P> = P;
+
+/// One submission, including all its inline, copy and checksum retries. A refusal
+/// drops the token with the borrow. Nothing is left on the device for a later call.
+#[cfg(feature = "tx-acceptance")]
+struct FastPathTx<'a, P> {
+    io: &'a mut P,
+    token: TxToken,
+}
+
+#[cfg(feature = "tx-acceptance")]
+impl<P: PacketIo> FastPathTx<'_, P> {
+    #[inline(always)]
+    fn fast_path_in_place_tx_supported(&self) -> bool {
+        self.io.fast_path_in_place_tx_supported()
+    }
+
+    #[inline(always)]
+    fn transmit_fast_path_in_place_staged(
+        &mut self,
+        len: usize,
+        flags: FastPathTxFlags,
+        write: impl FnOnce(&mut [u8]),
+    ) -> core::result::Result<TxOutcome, TransmitError> {
+        self.io.transmit_fast_path_in_place_staged_tagged(len, flags, self.token, write)
+    }
+
+    #[inline(always)]
+    fn transmit_fast_path_copy_staged(
+        &mut self,
+        header: &[u8],
+        payload: &[u8],
+        flags: FastPathTxFlags,
+    ) -> core::result::Result<TxOutcome, TransmitError> {
+        self.io.transmit_fast_path_copy_staged_tagged(header, payload, flags, self.token)
+    }
+
+    #[inline]
+    fn transmit_packet(
+        &mut self,
+        packet: &ntcp::TxPacket<'_>,
+        request: TransmitRequest,
+    ) -> core::result::Result<TxOutcome, TransmitError> {
+        self.io.transmit_packet_tagged(packet, request, self.token)
+    }
+}
+
+/// The core frontier advances only at commit. Native send progress also counts
+/// pending and unsent bytes, including the very prefix we are about to submit.
+#[cfg(feature = "tx-acceptance")]
+#[inline]
+fn fresh_tx_token(endpoint: &ntcp::Endpoint, slot: u32, len: usize) -> TxToken {
+    match (endpoint.fast_path_connection_id(slot), endpoint.fast_path_tx_stream_end(slot)) {
+        (Some(core), Some(start)) => TxToken::data(core.index(), core.generation(), start, len),
+        _ => TxToken::Invalid,
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn transmit_fast_path_in_place_unsupported_direct_cold<P: PacketIo>(
-    io: &mut P,
+    io: &mut FastPathTx<'_, P>,
     tx_ipv4_offload: &mut bool,
     prefix: &EgressPrefix,
     ipv4_dst_be: u32,
@@ -271,7 +332,7 @@ fn transmit_fast_path_in_place_unsupported_direct_cold<P: PacketIo>(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn transmit_fast_path_direct_sw_csum_cold<P: PacketIo>(
-    io: &mut P,
+    io: &mut FastPathTx<'_, P>,
     tx_ipv4_offload: &mut bool,
     prefix: &EgressPrefix,
     ipv4_dst_be: u32,
@@ -296,7 +357,7 @@ fn transmit_fast_path_direct_sw_csum_cold<P: PacketIo>(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn transmit_fast_path_direct_copy_staged<P: PacketIo>(
-    io: &mut P,
+    io: &mut FastPathTx<'_, P>,
     tx_ipv4_offload: &mut bool,
     prefix: &EgressPrefix,
     ipv4_dst_be: u32,
@@ -336,7 +397,7 @@ fn transmit_fast_path_direct_copy_staged<P: PacketIo>(
 #[inline(always)]
 #[allow(clippy::too_many_arguments, unsafe_code)]
 fn transmit_fast_path_frame_staged_direct<P: PacketIo>(
-    io: &mut P,
+    io: &mut FastPathTx<'_, P>,
     tx_ipv4_offload: &mut bool,
     prefix: &EgressPrefix,
     ipv4_dst_be: u32,
@@ -418,7 +479,7 @@ fn transmit_fast_path_frame_staged_direct<P: PacketIo>(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn transmit_fast_path_in_place_unsupported_cold<P: PacketIo>(
-    io: &mut P,
+    io: &mut FastPathTx<'_, P>,
     tx_ipv4_offload: &mut bool,
     prefix: &EgressPrefix,
     ipv4_dst_be: u32,
@@ -469,7 +530,7 @@ fn transmit_fast_path_in_place_unsupported_cold<P: PacketIo>(
 #[inline(always)]
 #[allow(clippy::too_many_arguments, unsafe_code)]
 fn transmit_fast_path_frame_staged<P: PacketIo>(
-    io: &mut P,
+    io: &mut FastPathTx<'_, P>,
     tx_ipv4_offload: &mut bool,
     prefix: &EgressPrefix,
     ipv4_dst_be: u32,
@@ -3539,11 +3600,26 @@ impl<P: PacketIo> Network<P> {
         frame[FAST_PATH_ETH_IPV4_LEN..headers].copy_from_slice(&tcp[..tcp_len]);
         let (head, payload) = frame.split_at_mut(headers);
         complete_tcp_checksum_from_pseudo(&mut head[FAST_PATH_ETH_IPV4_LEN..], payload);
+        // The replay starts at SND.UNA. Neither the empty probe at SND.UNA-1
+        // nor the Ethernet padding consumes any stream bytes.
+        #[cfg(feature = "tx-acceptance")]
+        let token = if payload.is_empty() {
+            TxToken::Control
+        } else {
+            match self.endpoint.acknowledged(core) {
+                Ok(start) => TxToken::data(core.index(), core.generation(), start, payload.len()),
+                Err(_) => TxToken::Invalid,
+            }
+        };
         if frame.len() < 60 {
             frame.resize(60, 0);
         }
         self.flush_fast_path_staged_only()?;
-        match self.io.transmit(frame) {
+        #[cfg(not(feature = "tx-acceptance"))]
+        let sent = self.io.transmit(frame);
+        #[cfg(feature = "tx-acceptance")]
+        let sent = self.io.transmit_tagged(frame, token);
+        match sent {
             Ok(TxOutcome::Submitted) => {
                 self.endpoint.fast_path_parked_sent(core_slot, len, timeout);
                 count_tcp_frame(&mut self.tx_submitted, &mut self.tcp_delta, 1);
@@ -7041,6 +7117,8 @@ impl<P: PacketIo> Network<P> {
         let outcome = {
             let host = &self.host;
             let io = &mut self.io;
+            #[cfg(feature = "tx-acceptance")]
+            let io = &mut FastPathTx { io, token: fresh_tx_token(&self.endpoint, core_slot, data.len()) };
             let fp = self.fast_path.as_deref_mut().unwrap();
             match self.endpoint.fast_path_tx_reply_with(
                 core_slot,
@@ -8001,7 +8079,10 @@ impl<P: PacketIo> Network<P> {
             return Ok(false);
         };
         let result = transmit_fast_path_frame_staged(
+            #[cfg(not(feature = "tx-acceptance"))]
             &mut self.io,
+            #[cfg(feature = "tx-acceptance")]
+            &mut FastPathTx { io: &mut self.io, token: TxToken::Control },
             &mut self.fast_path.as_deref_mut().unwrap().tx_ipv4_offload,
             prefix,
             prepared.ipv4_dst_be,
@@ -10376,6 +10457,8 @@ impl<P: PacketIo> Network<P> {
         let hdr_len = FAST_PATH_ETH_IPV4_LEN + tcp_len;
         let tx_res = {
             let io = &mut self.io;
+            #[cfg(feature = "tx-acceptance")]
+            let io = &mut FastPathTx { io, token: fresh_tx_token(&self.endpoint, core_slot, payload_len) };
             let fast_path = self.fast_path.as_ref().unwrap();
             let q = &fast_path.conn_unsent_tx[core_slot as usize];
             q.with_prefix_tx_parts(self.endpoint.tx_store(), payload_len, |parts| {
@@ -10555,7 +10638,13 @@ impl<P: PacketIo> Network<P> {
                     .expect("contiguous front span")
             };
             transmit_fast_path_frame_staged(
+                #[cfg(not(feature = "tx-acceptance"))]
                 &mut self.io,
+                #[cfg(feature = "tx-acceptance")]
+                &mut FastPathTx {
+                    io: &mut self.io,
+                    token: fresh_tx_token(&self.endpoint, core_slot, payload_slice.len()),
+                },
                 &mut ipv4_csum_offload,
                 prefix,
                 prepared.ipv4_dst_be,
@@ -10893,6 +10982,10 @@ impl<P: PacketIo> Network<P> {
         Ok(out)
     }
 }
+
+#[cfg(all(test, feature = "tx-acceptance"))]
+#[path = "fast_path_tx_acceptance_tests.rs"]
+mod tx_acceptance_tests;
 
 #[cfg(test)]
 mod tests {
@@ -16293,8 +16386,13 @@ mod tests {
                         tcp_hdr.write_into(
                             &mut ref_hdr[FAST_PATH_ETH_IPV4_LEN..FAST_PATH_ETH_IPV4_LEN + tcp_len],
                         );
+                        #[cfg(feature = "tx-acceptance")]
+                        let token = if payload.is_empty() { TxToken::Control } else { TxToken::Invalid };
                         let ref_res = transmit_fast_path_frame_staged(
+                            #[cfg(not(feature = "tx-acceptance"))]
                             &mut ref_io,
+                            #[cfg(feature = "tx-acceptance")]
+                            &mut FastPathTx { io: &mut ref_io, token },
                             &mut ref_ipv4_offload,
                             &prefix,
                             ipv4_dst_be,
@@ -16307,7 +16405,10 @@ mod tests {
                         let mut dir_io = DirectTxMockIo::new(mode);
                         let mut dir_ipv4_offload = true;
                         let dir_res = transmit_fast_path_frame_staged_direct(
+                            #[cfg(not(feature = "tx-acceptance"))]
                             &mut dir_io,
+                            #[cfg(feature = "tx-acceptance")]
+                            &mut FastPathTx { io: &mut dir_io, token },
                             &mut dir_ipv4_offload,
                             &prefix,
                             ipv4_dst_be,

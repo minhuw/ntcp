@@ -56,6 +56,9 @@ pub use native::{
     TxCopyRefusals, TxQueueStats,
 };
 
+#[cfg(feature = "tx-acceptance")]
+pub use native::tx_acceptance::{TxAcceptanceBatch, TxAcceptanceReader, TxAcceptanceSeal, TxAcceptedData};
+
 /// Compiled-in C compiler predefined macros captured when `src/shim.c` was
 /// compiled, or `None` when this crate was built without the `native` feature
 /// (in which case `shim.c` is neither compiled nor linked).

@@ -6,6 +6,10 @@ mod helpers;
 pub mod mem;
 mod ring;
 pub mod slab;
+#[cfg(feature = "tx-acceptance")]
+mod tx_acceptance;
+#[cfg(feature = "tx-acceptance")]
+pub use tx_acceptance::TxToken;
 pub use calibration::{
     CalibrationError, ClockCalibration, ClockFit, MAX_CALIBRATION_WINDOW, bracketed_reading,
 };
@@ -623,6 +627,26 @@ pub trait PacketIo {
     // scheduling errors are observations, not synchronous TX rejections.
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome>;
 
+    /// The next position in this queue's active TX acceptance recording.
+    /// `None` means unsupported or inactive. Require `Some` at setup. The
+    /// count starts at zero and advances only by the prefix the device
+    /// accepts. Each control or TSO aggregate counts once. Staging alone
+    /// never advances it. The count still advances after recording loss
+    /// and cannot certify a complete trace.
+    ///
+    /// An active recorder must handle all four tagged calls as described by
+    /// [`TxToken`]. Other backends retain their usual submission semantics.
+    #[cfg(feature = "tx-acceptance")]
+    fn tx_acceptance_position(&self) -> Option<u64> {
+        None
+    }
+
+    /// [`Self::transmit`] with a recording token for this call only.
+    #[cfg(feature = "tx-acceptance")]
+    fn transmit_tagged(&mut self, packet: &[u8], _token: TxToken) -> io::Result<TxOutcome> {
+        self.transmit(packet)
+    }
+
     fn tcp_segmentation_capabilities(&self) -> Option<TcpSegmentationCapabilities> {
         None
     }
@@ -889,6 +913,18 @@ pub trait PacketIo {
         transmit_contiguous(self, &contiguous, request)
     }
 
+    /// [`Self::transmit_packet`] with one token for the entire submission,
+    /// including a segmented aggregate. Supply it again on every retry.
+    #[cfg(feature = "tx-acceptance")]
+    fn transmit_packet_tagged(
+        &mut self,
+        packet: &TxPacket<'_>,
+        request: TransmitRequest,
+        _token: TxToken,
+    ) -> Result<TxOutcome, TransmitError> {
+        self.transmit_packet(packet, request)
+    }
+
     // Where an owner of this backend gets its transmit chunks: memory the
     // backend can give the device by reference. Called once per owner, and
     // to work out what an owner needs; the source and its chunks outlive any
@@ -969,6 +1005,18 @@ pub trait PacketIo {
         Err(TransmitError::Unsupported)
     }
 
+    /// [`Self::transmit_fast_path_copy_staged`] with a token for this frame.
+    #[cfg(feature = "tx-acceptance")]
+    fn transmit_fast_path_copy_staged_tagged(
+        &mut self,
+        header: &[u8],
+        payload: &[u8],
+        flags: FastPathTxFlags,
+        _token: TxToken,
+    ) -> Result<TxOutcome, TransmitError> {
+        self.transmit_fast_path_copy_staged(header, payload, flags)
+    }
+
     /// Whether this backend implements [`Self::transmit_fast_path_in_place_staged`]
     /// to write fast-path headers and small payloads directly into a backend-owned
     /// transmit slot (such as an mlx5 SQ Inline WQEBB) without an intermediate copy.
@@ -1001,6 +1049,22 @@ pub trait PacketIo {
         Self: Sized,
     {
         Err(TransmitError::Unsupported)
+    }
+
+    /// [`Self::transmit_fast_path_in_place_staged`] with a token for this
+    /// frame. The same restrictions on invoking `write` apply.
+    #[cfg(feature = "tx-acceptance")]
+    fn transmit_fast_path_in_place_staged_tagged(
+        &mut self,
+        len: usize,
+        flags: FastPathTxFlags,
+        _token: TxToken,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Result<TxOutcome, TransmitError>
+    where
+        Self: Sized,
+    {
+        self.transmit_fast_path_in_place_staged(len, flags, write)
     }
 
     // Flush staged RPC transmit frames to the device in one burst.
@@ -1052,10 +1116,20 @@ pub trait PacketIo {
     }
 }
 
+// Select the helper in ntcp-io. A wrapper expanding the macro may have
+// different features even when Cargo enabled recording for this crate.
+#[cfg(not(feature = "tx-acceptance"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __delegate_packet_io_tx_acceptance {
+    ($field:ident) => {};
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __delegate_packet_io_core {
     ($field:ident) => {
+        $crate::__delegate_packet_io_tx_acceptance!($field);
         #[inline] fn layer(&self) -> $crate::PacketLayer { self.$field.layer() }
         fn zero_copy_capabilities(&self) -> ::core::option::Option<$crate::ZeroCopyCapabilities> { self.$field.zero_copy_capabilities() }
         fn reclaim_transmit(&mut self, budget: usize) -> ::std::io::Result<usize> { self.$field.reclaim_transmit(budget) }

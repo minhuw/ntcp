@@ -12,10 +12,14 @@ use ntcp_io::{
     RxBurstSlot, RxChecksum, TcpSegmentationRequest, TimestampUnit, TransmitError, TransmitRequest,
     TxOutcome,
 };
+#[cfg(feature = "tx-acceptance")]
+use ntcp_io::TxToken;
 
 pub(super) struct PendingFrame {
     attempt: ntcp::TransmitAttempt,
     owner: Option<ntcp::ConnectionId>,
+    #[cfg(feature = "tx-acceptance")]
+    stream_start: Option<u64>,
     context: Option<EgressContext>,
     ticket: Option<SubmissionTicket>,
     ip_len: usize,
@@ -41,6 +45,8 @@ pub(super) struct TxSlot {
 
 struct RetainedEgress {
     context: EgressContext,
+    #[cfg(feature = "tx-acceptance")]
+    stream_start: Option<u64>,
     ip_len: usize,
     resident_ip_len: usize,
 }
@@ -59,6 +65,8 @@ impl TxSlot {
         self.pending = Some(PendingFrame {
             attempt,
             owner: Some(owner),
+            #[cfg(feature = "tx-acceptance")]
+            stream_start: egress.stream_start,
             context: Some(egress.context),
             ip_len: egress.ip_len,
             resident_ip_len: egress.resident_ip_len,
@@ -288,6 +296,40 @@ fn scalar_transmit_request(tcp_checksum_offload: bool) -> TransmitRequest {
     }
 }
 
+// Count only stream bytes. On a reserved scalar these are the shared bytes,
+// before Ethernet padding. The optional keepalive octet is resident in the header.
+#[cfg(feature = "tx-acceptance")]
+fn tx_token(owner: Option<ntcp::ConnectionId>, stream_start: Option<u64>, payload_len: usize) -> TxToken {
+    if payload_len == 0 {
+        return TxToken::Control;
+    }
+    match (owner, stream_start) {
+        (Some(core), Some(start)) => TxToken::data(core.index(), core.generation(), start, payload_len),
+        _ => TxToken::Invalid,
+    }
+}
+
+#[inline(always)]
+fn transmit_control<P: PacketIo>(io: &mut P, packet: &[u8]) -> io::Result<TxOutcome> {
+    #[cfg(feature = "tx-acceptance")]
+    { io.transmit_tagged(packet, TxToken::Control) }
+    #[cfg(not(feature = "tx-acceptance"))]
+    { io.transmit(packet) }
+}
+
+#[inline(always)]
+fn transmit_tcp<P: PacketIo>(
+    io: &mut P,
+    packet: &ntcp::TxPacket<'_>,
+    request: TransmitRequest,
+    #[cfg(feature = "tx-acceptance")] token: TxToken,
+) -> core::result::Result<TxOutcome, TransmitError> {
+    #[cfg(feature = "tx-acceptance")]
+    { io.transmit_packet_tagged(packet, request, token) }
+    #[cfg(not(feature = "tx-acceptance"))]
+    { io.transmit_packet(packet, request) }
+}
+
 fn transmit_slot_packet<P: PacketIo>(
     io: &mut P,
     header: &[u8],
@@ -295,6 +337,7 @@ fn transmit_slot_packet<P: PacketIo>(
     total_wire_len: usize,
     minimum: usize,
     request: TransmitRequest,
+    #[cfg(feature = "tx-acceptance")] token: TxToken,
 ) -> core::result::Result<TxOutcome, TransmitError> {
     if total_wire_len < minimum {
         debug_assert!(minimum <= 60);
@@ -311,13 +354,13 @@ fn transmit_slot_packet<P: PacketIo>(
             header: &padded[..minimum],
             payload: &[],
         };
-        io.transmit_packet(&packet, request)
+        transmit_tcp(io, &packet, request, #[cfg(feature = "tx-acceptance")] token)
     } else {
         let packet = ntcp::TxPacket {
             header,
             payload: parts,
         };
-        io.transmit_packet(&packet, request)
+        transmit_tcp(io, &packet, request, #[cfg(feature = "tx-acceptance")] token)
     }
 }
 /// Precomputed synchronous fresh GSO aggregate limits so hot-path TX never
@@ -1550,7 +1593,11 @@ impl<P: PacketIo> FreshEgress<'_, P> {
                     ..Default::default()
                 };
                 match group.with_tx_parts(|payload| {
-                    io.transmit_packet(&ntcp::TxPacket { header: wire_header, payload }, request)
+                    transmit_tcp(
+                        io, &ntcp::TxPacket { header: wire_header, payload }, request,
+                        #[cfg(feature = "tx-acceptance")]
+                        tx_token(Some(group.owner()), group.payload_stream_start(), payload_len),
+                    )
                 }) {
                     Ok(TxOutcome::Submitted) => Some(grant.receipt),
                     Ok(TxOutcome::WouldBlock) => { would_block = true; None }
@@ -1609,19 +1656,28 @@ impl<P: PacketIo> FreshEgress<'_, P> {
                     write_eth_prefix(selected.headroom(), config.link, ipv4);
                     data_in_device = track_completion && selected.carries_payload();
                     let req = scalar_transmit_request(config.tcp.connection.tcp_checksum_offload);
+                    #[cfg(feature = "tx-acceptance")]
+                    let stream_start = selected.packet().tx_timestamp.map(|token| token.stream_range().start);
+                    #[cfg(feature = "tx-acceptance")]
+                    let token = tx_token(selected.packet().connection, stream_start, selected.payload_len());
                     let submission = host.submit_fresh_tcp(
                         selected,
                         now,
                         offset,
                         if offset == 0 { 0 } else { 60 },
                         resolve,
-                        |pkt| tx_outcome_to_backend(io.transmit_packet(pkt, req), &mut failure),
+                        |pkt| tx_outcome_to_backend(
+                            transmit_tcp(io, pkt, req, #[cfg(feature = "tx-acceptance")] token),
+                            &mut failure,
+                        ),
                     )?;
                     match submission {
                         ntcp_host::FreshSubmission::Submitted(receipt) => Some(receipt),
                         ntcp_host::FreshSubmission::Retained { context, receipt, .. } => {
                             attempted = Some(RetainedEgress {
                                 context,
+                                #[cfg(feature = "tx-acceptance")]
+                                stream_start,
                                 ip_len: receipt.ip_packet_len as usize,
                                 resident_ip_len: selected.header_frame().len() - offset,
                             });
@@ -2520,7 +2576,7 @@ impl<P: PacketIo> Network<P> {
             if frame.encode(control).is_err() {
                 return ControlOutcome::Failed;
             }
-            match io.transmit(control) {
+            match transmit_control(io, control) {
                 Ok(TxOutcome::Submitted) => { sent += 1; ControlOutcome::Submitted }
                 Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => { blocked = true; ControlOutcome::Blocked }
                 Err(error) => { failure = Some(error); ControlOutcome::Uncertain }
@@ -2587,7 +2643,7 @@ impl<P: PacketIo> Network<P> {
                     frame.copy_from_slice(packet);
                     &*frame
                 };
-                match io.transmit(frame) {
+                match transmit_control(io, frame) {
                     Ok(TxOutcome::Submitted) => { sent += 1; BackendOutcome::Submitted }
                     Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => { blocked = true; BackendOutcome::WouldBlock }
                     Err(error) => { failure = Some(error); BackendOutcome::Unknown }
@@ -2679,7 +2735,7 @@ impl<P: PacketIo> Network<P> {
             self.control[12..14].copy_from_slice(&transmit.ethertype.to_be_bytes());
             self.control[end..].fill(0);
             let mut failure = None;
-            let outcome = match self.io.transmit(&self.control) {
+            let outcome = match transmit_control(&mut self.io, &self.control) {
                 Ok(TxOutcome::Submitted) => BackendOutcome::Submitted,
                 Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => BackendOutcome::WouldBlock,
                 Err(error) => {
@@ -5289,6 +5345,9 @@ impl<P: PacketIo> Network<P> {
         slot.pending = Some(PendingFrame {
             attempt,
             owner: packet.connection,
+            // Promotion replaces the attempt. The group keeps its start but has its own length.
+            #[cfg(feature = "tx-acceptance")]
+            stream_start: self.endpoint.transmit_attempt_stream_start(attempt),
             context: None,
             ticket: None,
             ip_len,
@@ -5343,6 +5402,8 @@ impl<P: PacketIo> Network<P> {
                         total_wire_len,
                         minimum,
                         request,
+                        #[cfg(feature = "tx-acceptance")]
+                        tx_token(pending.owner, pending.stream_start, shared_payload_len),
                     )
                 });
                 match result {
@@ -5512,7 +5573,11 @@ impl<P: PacketIo> Network<P> {
             shared_payload_len,
             |_, parts| {
                 tx_outcome_to_backend(
-                    transmit_slot_packet(io, header, parts, total_wire_len, minimum, request),
+                    transmit_slot_packet(
+                        io, header, parts, total_wire_len, minimum, request,
+                        #[cfg(feature = "tx-acceptance")]
+                        tx_token(pending.owner, pending.stream_start, shared_payload_len),
+                    ),
                     &mut failure,
                 )
             },
@@ -5652,7 +5717,13 @@ impl<P: PacketIo> Network<P> {
             |_, payload| {
                 let tx_packet = ntcp::TxPacket { header: wire_header, payload };
                 let tx_request = TransmitRequest { segmentation: Some(request), ..Default::default() };
-                match io.transmit_packet(&tx_packet, tx_request) {
+                #[cfg(feature = "tx-acceptance")]
+                let pending = slot.pending.as_ref().unwrap();
+                match transmit_tcp(
+                    io, &tx_packet, tx_request,
+                    #[cfg(feature = "tx-acceptance")]
+                    tx_token(pending.owner, pending.stream_start, payload_len),
+                ) {
                     Ok(TxOutcome::Submitted) => BackendOutcome::Submitted,
                     Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => BackendOutcome::WouldBlock,
                     Err(TransmitError::Unsupported | TransmitError::InvalidInput) => BackendOutcome::NotSubmitted,
@@ -6097,6 +6168,10 @@ impl<P: PacketIo> Network<P> {
         ports.give(port, binding);
     }
 }
+
+#[cfg(all(test, feature = "tx-acceptance"))]
+#[path = "tx_acceptance_tests.rs"]
+mod tx_acceptance_tests;
 
 #[cfg(test)]
 mod tests {

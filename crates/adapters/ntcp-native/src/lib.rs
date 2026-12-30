@@ -38,6 +38,8 @@ mod fast_path;
 mod fast_path_core;
 mod shared;
 mod toeplitz;
+#[cfg(feature = "tx-acceptance")]
+mod tx_base;
 mod types;
 #[cfg(feature = "arrival-log")]
 pub use arrival::{
@@ -55,6 +57,8 @@ pub use fast_path::{
     FastPathConnState, FastPathStats,
 };
 pub use shared::{SharedNeighborLimits, SharedNeighbors};
+#[cfg(feature = "tx-acceptance")]
+pub use tx_base::TxBase;
 pub use types::*;
 
 use ntcp::{Endpoint, EndpointError, StreamRead, StreamReadFrames, Tuple};
