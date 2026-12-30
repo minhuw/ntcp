@@ -1431,7 +1431,7 @@ impl Endpoint {
             if drs_grow_needed { self.fast_path_grow_window_in_place(idx, req_len); }
             if rcv_autotune_check {
                 let ts_ecr = ts_opt.map(|opt12| alt_ts_ecr.unwrap_or_else(|| be_u32(opt12, 8)));
-                self.fast_path_rcv_autotune_tick(idx, burst_now_us, req_len, ts_ecr, defer);
+                self.fast_path_rcv_autotune_tick(idx, burst_now_us, req_len, drs_grow_needed, ts_ecr, defer);
             }
         }
 
@@ -4322,10 +4322,15 @@ impl Endpoint {
         else { hot.hot_flags &= !FAST_PATH_FLAG_RCV_GROW_NEEDED; }
     }
 
+    #[inline]
+    fn fast_path_frame_truesize(&self, req_len: usize) -> usize {
+        (self.fast_path_rx_frame_truesize as usize).max(req_len)
+    }
+
     #[cold]
     #[inline(never)]
     fn fast_path_grow_window_in_place(&mut self, idx: usize, req_len: usize) {
-        let truesize = (self.fast_path_rx_frame_truesize as usize).max(req_len);
+        let truesize = self.fast_path_frame_truesize(req_len);
         let pressure = self.memory_pressure();
         let views = &mut self.fast_path_receive;
         let Some((new_cand, new_thresh, still_needed)) = self.slots.get_mut(idx).and_then(Option::as_mut).map(|s| {
@@ -4353,9 +4358,16 @@ impl Endpoint {
         idx: usize,
         burst_now_us: u32,
         req_len: usize,
+        grow_checked: bool,
         tsecr: Option<u32>,
         defer: impl FnOnce() -> bool,
     ) {
+        if !grow_checked && req_len >= 128
+            && let Some(s) = &self.slots[idx]
+            && s.connection.fast_path_frame_needs_growth(req_len, self.fast_path_frame_truesize(req_len))
+        {
+            self.fast_path_grow_window_in_place(idx, req_len);
+        }
         let hot = self.hot_fast_path[idx];
         // Pure ACKs do not move `enter_now_us64`. After 2^31 us without a data send it would put this segment
         // in the past, so the endpoint's time is the anchor if it is later.
@@ -4365,11 +4377,13 @@ impl Endpoint {
         let rx_delta = self.fast_path_cold_meta[idx].rx_bytes_delta(hot.rcv_nxt);
         let local_shift = (hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
         let rem_wnd = (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(self.fast_path_deficit(idx, &hot));
-        let views = &mut self.fast_path_receive;
-        let Some((grow_needed, threshold)) = self.slots.get_mut(idx).and_then(Option::as_mut)
-            .map(|s| s.connection.fast_path_check_rcv_autotune(now_inst, crate::seq::Seq(hot.rcv_nxt), rx_delta, rem_wnd, req_len, tsecr, defer, |view| views[idx] = view))
-        else { return };
-        Self::fast_path_set_wnd_flags(&mut self.hot_fast_path[idx], &mut self.fast_path_cold_meta[idx], threshold, grow_needed);
+        let Some(s) = &mut self.slots[idx] else { return };
+        if let Some((grow_needed, threshold)) = s.connection.fast_path_check_rcv_autotune(
+            now_inst, crate::seq::Seq(hot.rcv_nxt), rx_delta, rem_wnd, req_len, tsecr, defer,
+        ) {
+            self.fast_path_receive[idx] = s.connection.fast_path_receive_view();
+            Self::fast_path_set_wnd_flags(&mut self.hot_fast_path[idx], &mut self.fast_path_cold_meta[idx], threshold, grow_needed);
+        }
         debug_assert!(self.fast_path_receive_view_is_current(idx));
     }
 
@@ -7038,8 +7052,9 @@ mod tests {
 
     #[test]
     fn pipelined_drs_grow_window_in_place_and_asymmetric_mss_rx() {
+        const MAX: usize = 128 << 10;
         let mut s_cfg = fp_cfg(true, false);
-        (s_cfg.connection.receive_capacity, s_cfg.connection.receive_capacity_max) = (65_536, 32 << 20);
+        (s_cfg.connection.receive_capacity, s_cfg.connection.receive_capacity_max) = (65_536, MAX);
         let mut fx = Fx::new(fp_cfg(true, false), s_cfg);
         fx.srv.fast_path_set_rx_frame_truesize(2560);
         fx.t += 10_000;
@@ -7052,7 +7067,8 @@ mod tests {
         fx.t += 100;
         fx.arm(1, 1480);
 
-        let init_ssthresh = fx.conn().fast_path_test_window_state().3;
+        let (_, _, init_capacity, init_ssthresh) = fx.conn().fast_path_test_window_state();
+        assert!(init_capacity < MAX);
         let (mut saw_grow, mut last_srv_ts, mut hdr) = (false, 0u32, [0u8; 32]);
         for _ in 0..120 {
             if (fx.hot().hot_flags & FAST_PATH_FLAG_RCV_GROW_NEEDED) != 0 { saw_grow = true; }
@@ -7063,6 +7079,11 @@ mod tests {
             (fx.c_seq, fx.c_ack, fx.c_ts, fx.t) = (fx.c_seq.wrapping_add(1448), seq_end, fx.c_ts.wrapping_add(1), fx.t + 15);
         }
         assert!(saw_grow && fx.conn().fast_path_test_window_state().3 > init_ssthresh && fx.hot().fast_ok());
+
+        // The first frame set the scaling ratio, so reserving one such frame costs req.len() window bytes.
+        let (_, _, capacity, ssthresh) = fx.conn().fast_path_test_window_state();
+        assert_eq!((capacity, ssthresh as usize), (MAX, MAX - req.len()));
+        assert_eq!(fx.hot().hot_flags & FAST_PATH_FLAG_RCV_GROW_NEEDED, 0);
 
         for timestamps in [true, false] {
             let (exp_send, rcv_offer, jumbo_ts) = (if timestamps { 1448u16 } else { 1460 }, 8960u16, if timestamps { 8948usize } else { 8960 });

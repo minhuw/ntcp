@@ -23125,6 +23125,21 @@ impl Connection {
         (old_charge, self.buffer_charge(), init_ack_progress)
     }
 
+    /// At the previous frame's limit, a larger segment can change the measured MSS and scaling,
+    /// and a cheaper frame can leave room to grow.
+    #[inline]
+    pub(crate) fn fast_path_frame_needs_growth(&self, req_len: usize, truesize: usize) -> bool {
+        let room = self.receive_capacity.saturating_sub(self.rcv_ssthresh as usize);
+        if room == 0 {
+            return false;
+        }
+        let (len, memory) = self.rcv_scaling;
+        let frame = truesize.saturating_add(RX_ENTRY_TRUESIZE);
+        // Compare room > win_from_space(frame) before the integer division.
+        req_len > usize::from(self.received_mss.value(self.receive_mss()))
+            || room as u64 * u64::from(memory) > frame as u64 * u64::from(len)
+    }
+
     /// The window field for all of the window, the least step for a new edge, and whether there is
     /// more to grow. Calls `renew` with the new view if that has changed.
     #[cold]
@@ -23394,7 +23409,8 @@ impl Connection {
         }
     }
 
-    /// `defer` is that of [`crate::Endpoint::fast_path_rx_accept_queued`].
+    /// `defer` is that of [`crate::Endpoint::fast_path_rx_accept_queued`]. Only a capacity increase
+    /// can change the window flags after this frame's growth check.
     pub(crate) fn fast_path_check_rcv_autotune(
         &mut self,
         at: Instant,
@@ -23404,10 +23420,9 @@ impl Connection {
         req_len: usize,
         tsecr: Option<u32>,
         defer: impl FnOnce() -> bool,
-        mut renew: impl FnMut(crate::fast_path::FastPathReceiveView),
-    ) -> (bool, u32) {
+    ) -> Option<(bool, u32)> {
         if !self.receive_tuned {
-            return (false, self.window_threshold());
+            return None;
         }
         let prev_now = self.now;
         self.now = self.now.max(at);
@@ -23430,11 +23445,9 @@ impl Connection {
                 new_rcv_nxt.wrapping_add(remaining_wnd.max(self.promised_window(rx_bytes_delta)));
             self.rcv_rtt_time = Some(self.now);
         }
-        if self.receive_space_adjust_due() && !defer() && self.fast_path_measure(rx_bytes_delta, 0) {
-            renew(self.fast_path_receive_view());
-        }
+        let grew = self.receive_space_adjust_due() && !defer() && self.fast_path_measure(rx_bytes_delta, 0);
         self.now = prev_now;
-        ((self.rcv_ssthresh as usize) < self.receive_capacity, self.window_threshold())
+        grew.then(|| ((self.rcv_ssthresh as usize) < self.receive_capacity, self.window_threshold()))
     }
 
     /// Ends a measurement if one is due by `at`, after a read that left `adapter_unread` octets with
