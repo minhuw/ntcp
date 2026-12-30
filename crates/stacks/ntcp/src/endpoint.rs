@@ -8885,6 +8885,25 @@ impl Endpoint {
         Ok(self.slot(id)?.connection.peek_rx_timestamps(count)?)
     }
 
+    /// Copies retained timestamp spans for the next byte read, in storage order.
+    pub fn peek_rx_ranges(
+        &self,
+        id: ConnectionId,
+        capacity: usize,
+        ranges: &mut [RxReadTimestamps],
+    ) -> Result<usize, EndpointError> {
+        let slot = self.slot(id)?;
+        let ReadPrecheck::Ready { available, .. } = slot.precheck_read(self.now, self.is_output_reserved(id)) else {
+            return Ok(0);
+        };
+        let c = &slot.connection;
+        let count = c.urgent_read_limit(capacity).min(available);
+        if count == 0 {
+            return Ok(0);
+        }
+        c.peek_rx_ranges(count, ranges).ok_or(EndpointError::LimitReached)
+    }
+
     pub fn set_tx_timestamp_capacity(
         &mut self,
         id: ConnectionId,

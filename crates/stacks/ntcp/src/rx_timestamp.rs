@@ -155,6 +155,19 @@ impl RxTimestamps {
             .map_or(RxPacketTimestamps::default(), |range| range.timestamps)
     }
 
+    pub(crate) fn copy_ranges(&self, start: u64, end: u64, out: &mut [RxReadTimestamps]) -> Option<usize> {
+        let mut count = 0;
+        for mut range in self.ranges.iter().copied() {
+            range.start = range.start.max(start);
+            range.end = range.end.min(end);
+            if range.start < range.end {
+                *out.get_mut(count)? = range;
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+
     pub(crate) fn consumed(&mut self, end: u64) {
         self.ranges.retain_mut(|range| {
             range.start = range.start.max(end);

@@ -2379,6 +2379,29 @@ impl<P: PacketIo> Network<P> {
         })
     }
 
+    /// Reads as [`Self::try_read`], also returning the number of valid entries in `ranges`.
+    /// `ranges[..count]` holds retained timestamps sorted by absolute stream offset and
+    /// clipped to the bytes read. For a record ending at exclusive offset `E`, look up
+    /// the span containing `E - 1`. Gaps and missing hardware timestamps stay unstamped.
+    /// Returns [`Error::Capacity`] without consuming data if the spans do not fit.
+    pub fn try_read_with_rx_ranges(
+        &mut self,
+        id: ConnId,
+        out: &mut [u8],
+        ranges: &mut [RxReadTimestamps],
+    ) -> Result<(ReadOutcome, usize)> {
+        let count = if self.config.rx_timestamp_ranges != 0 && !out.is_empty() {
+            self.running()?;
+            let core = self.conn_open_mut(id)?.core;
+            self.endpoint.peek_rx_ranges(core, out.len(), ranges)?
+        } else {
+            0
+        };
+        let read = self.try_read(id, out)?;
+        ranges[..count].sort_unstable_by_key(|r| r.start);
+        Ok((read, count))
+    }
+
     /// Reads as `try_read`, returning copied bytes (`0` on EOF or empty `out`).
     #[inline]
     pub fn try_read_len(&mut self, id: ConnId, out: &mut [u8]) -> Result<usize> {

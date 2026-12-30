@@ -4264,6 +4264,11 @@ impl Connection {
         }
     }
 
+    pub(crate) fn peek_rx_ranges(&self, count: usize, ranges: &mut [RxReadTimestamps]) -> Option<usize> {
+        let end = self.received_read.saturating_add(count as u64);
+        self.cold.rx_timestamps.copy_ranges(self.received_read, end, ranges)
+    }
+
     pub(crate) fn peek_rx_timestamps(
         &self,
         count: usize,

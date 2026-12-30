@@ -776,6 +776,33 @@ fn scalar_read_and_rx_hardware_clock_metadata() {
 
     let (mut pair, client, server) = make_pair(false, false);
     pair.client.set_nodelay(client, true).unwrap();
+    for (data, hw) in [(b"abc", Some(clock)), (b"def", Some(clock)), (b"ghi", None)] {
+        pair.server_ctrl.lock().rx_hw_clock = hw;
+        assert_eq!(write_ok(&mut pair.client, client, data), data.len());
+        pair.step();
+    }
+    let mut ranges = [stamp; 2];
+    let (_, count) = pair.server.try_read_with_rx_ranges(server, &mut out[..1], &mut ranges[..1]).unwrap();
+    assert_eq!((out[0], count, ranges[0].start, ranges[0].end), (b'a', 1, 0, 1));
+    assert!(matches!(pair.server.try_read_with_rx_ranges(server, &mut out[..4], &mut ranges[..1]), Err(Error::Capacity)));
+    let (read, count) = pair.server.try_read_with_rx_ranges(server, &mut out[..4], &mut ranges).unwrap();
+    let ReadOutcome::Data { len, range, last_byte_timestamps: Some(last) } = read else { panic!("stamped") };
+    assert_eq!((len, &out[..len], range, count), (4, &b"bcde"[..], TxStreamRange { start: 1, end: 5 }, 2));
+    assert_eq!(ranges.map(|r| (r.start, r.end)), [(1, 3), (3, 5)]);
+    let tick_at_end = |spans: &[RxReadTimestamps], end: u64| {
+        spans.iter().find(|r| (r.start..r.end).contains(&(end - 1))).and_then(|r| r.timestamps.hardware).map(|hw| hw.value)
+    };
+    assert_eq!((tick_at_end(&ranges[..count], 3), tick_at_end(&ranges[..count], 4)), (Some(1), Some(2)));
+    assert_eq!(last.timestamps, ranges[1].timestamps);
+
+    let (read, count) = pair.server.try_read_with_rx_ranges(server, &mut out, &mut ranges).unwrap();
+    let ReadOutcome::Data { len, range, last_byte_timestamps: Some(last) } = read else { panic!("data") };
+    assert_eq!((len, &out[..len], range, count), (4, &b"fghi"[..], TxStreamRange { start: 5, end: 9 }, 1));
+    assert_eq!((ranges[0].start, ranges[0].end, tick_at_end(&ranges[..count], 6)), (5, 6, Some(2)));
+    assert_eq!((tick_at_end(&ranges[..count], 7), last.timestamps.hardware), (None, None));
+
+    let (mut pair, client, server) = make_pair(false, false);
+    pair.client.set_nodelay(client, true).unwrap();
     for epoch in 0..3 {
         let desc = ClockDescriptor { domain: ClockDomain::Device(17), unit: TimestampUnit::RawTicks { identity: 23 + epoch } };
         pair.server_ctrl.lock().rx_hw_clock = Some(desc);
