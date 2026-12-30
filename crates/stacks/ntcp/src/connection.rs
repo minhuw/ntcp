@@ -10375,7 +10375,7 @@ impl Connection {
     #[inline]
     fn rcv_rtt_measure(&mut self) {
         let next = self.receive.next();
-        if self.rcv_rtt_time.is_none() || !self.rcv_rtt_seq.after(next) {
+        if self.rcv_rtt_time.is_none() || next.after(self.rcv_rtt_seq) {
             self.start_rcv_rtt_measure(next);
         }
     }
@@ -10386,7 +10386,11 @@ impl Connection {
             let delta = self.config.timebase.us_from_ticks(self.now - time);
             self.rcv_rtt_update(delta.clamp(1, u64::from(u32::MAX)) as u32, true);
         }
-        self.rcv_rtt_seq = next.wrapping_add(self.receive_window());
+        // The peer needs no further ACK to reach this edge, so only data past it ends the measurement. An
+        // offer from before a memory shortage still counts, because we still accept that data.
+        // `received_total` counts newly contiguous data only later, so the promised edge may be too far
+        // ahead. That is conservative and can only lengthen the sample.
+        self.rcv_rtt_seq = next.wrapping_add(self.receive_window().max(self.promised_window(0)));
         self.rcv_rtt_time = Some(self.now);
     }
 
@@ -23413,7 +23417,7 @@ impl Connection {
         {
             self.rcv_rtt_measure_ts(echo, req_len);
         }
-        if self.rcv_rtt_time.is_none() || !self.rcv_rtt_seq.after(new_rcv_nxt) {
+        if self.rcv_rtt_time.is_none() || new_rcv_nxt.after(self.rcv_rtt_seq) {
             if let Some(time) = self.rcv_rtt_time {
                 let delta = self
                     .config
@@ -23421,7 +23425,9 @@ impl Connection {
                     .us_from_ticks(self.now.saturating_sub(time));
                 self.rcv_rtt_update(delta.clamp(1, u64::from(u32::MAX)) as u32, true);
             }
-            self.rcv_rtt_seq = new_rcv_nxt.wrapping_add(remaining_wnd);
+            // As in `start_rcv_rtt_measure`, but `rx_bytes_delta` already counts this segment.
+            self.rcv_rtt_seq =
+                new_rcv_nxt.wrapping_add(remaining_wnd.max(self.promised_window(rx_bytes_delta)));
             self.rcv_rtt_time = Some(self.now);
         }
         if self.receive_space_adjust_due() && !defer() && self.fast_path_measure(rx_bytes_delta, 0) {
@@ -24123,11 +24129,9 @@ impl Connection {
         }
         self.received_read = self.received_read.saturating_add(octets);
         self.received_total = self.received_total.saturating_add(octets);
-        if self.rcv_rtt_time.is_some()
-            && self.rcv_rtt_seq.distance_from(rcv_nxt) >= (1u32 << 30)
-        {
-            self.rcv_rtt_time = None;
-        }
+        // With receive tuning, the fast path checks `rcv_rtt_seq` at every 32 KiB crossing. An edge it has
+        // passed is thus less than 32 KiB behind `rcv_nxt` here, which is unambiguous even after a wrap.
+        // The measurement stays for the next timed data check, because `last_rx` may be the time of a send.
         self.last_received = self.last_received.max(self.now).max(last_rx);
         self.last_data_received = self.last_data_received.max(last_rx);
         if self.config.adaptive_ack {

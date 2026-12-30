@@ -4357,7 +4357,11 @@ impl Endpoint {
         defer: impl FnOnce() -> bool,
     ) {
         let hot = self.hot_fast_path[idx];
-        let now_inst = self.fast_path_cold_meta[idx].instant_from_us32(burst_now_us, self.config.connection.timebase);
+        // Pure ACKs do not move `enter_now_us64`. After 2^31 us without a data send it would put this segment
+        // in the past, so the endpoint's time is the anchor if it is later.
+        let tb = self.config.connection.timebase;
+        let anchor_us64 = tb.us_from_ticks(self.now).max(self.fast_path_cold_meta[idx].enter_now_us64);
+        let now_inst = tb.ticks_from_us(us64_from_us32_anchor(anchor_us64, burst_now_us));
         let rx_delta = self.fast_path_cold_meta[idx].rx_bytes_delta(hot.rcv_nxt);
         let local_shift = (hot.hot_flags >> FAST_PATH_LOCAL_SCALE_SHIFT) & 0xF;
         let rem_wnd = (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(self.fast_path_deficit(idx, &hot));
@@ -8591,6 +8595,162 @@ mod tests {
         assert!(fx.hot().fast_ok() && fx.srv.fast_path_receive_view_is_current(fx.slot as usize));
     }
 
+    /// A peer that sends without timestamps, over a path whose round trip takes `RTT_US`. It learns how far it may send
+    /// only from what the receiver sends.
+    struct WindowPeer {
+        fx: Fx,
+        /// Ticks in a microsecond.
+        us: u64,
+        /// Between two segments of a burst.
+        gap_us: u64,
+        start: Instant,
+        /// The right edge of the window that it was offered last.
+        edge: u32,
+    }
+
+    impl WindowPeer {
+        const RTT_US: u64 = 10_000;
+        const SEGMENT: u32 = 1_460;
+        /// Without timestamps, the fast path looks at its measurement only where a segment reaches or crosses a multiple of
+        /// 32 KiB. Any 23 segments do that at least once, and the one that uses up the window goes to the stack.
+        const FIRST_WINDOW: u32 = 24;
+        /// Whether on the fast path, the ticks in a microsecond, and the gap. A burst takes one tick or some microseconds.
+        const CASES: [(bool, u64, u64); 8] = [
+            (false, 1, 0), (false, 1, 1), (false, 1_000, 0), (false, 1_000, 1),
+            (true, 1, 0), (true, 1, 1), (true, 1_000, 0), (true, 1_000, 1),
+        ];
+
+        fn new(case: (bool, u64, u64)) -> Self { Self::with_window(Self::FIRST_WINDOW * Self::SEGMENT, case) }
+
+        fn with_window(window: u32, (fast, us, gap_us): (bool, u64, u64)) -> Self {
+            let mut cfg = fp_cfg(false, false);
+            (cfg.connection.timebase.units_per_second, cfg.connection.delayed_ack_us) = (1_000_000 * us, 0);
+            let peer = cfg.clone();
+            (cfg.connection.receive_capacity, cfg.connection.receive_capacity_max) = (window as usize, 1 << 20);
+            let mut fx = Fx::new(peer, cfg);
+            if fast { fx.arm(1, 1480); }
+            fx.t = Self::RTT_US * us;
+            // As the endpoint at the other end took it from the SYN-ACK.
+            let offered = fx.cli.slots[fx.cid.index()].as_ref().unwrap().connection.fast_path_test_snd_wnd();
+            Self { us, gap_us, start: fx.t, edge: fx.c_seq.wrapping_add(offered), fx }
+        }
+
+        fn estimate(&self) -> u64 { u64::from(self.fx.conn().receive_rtt_us()) }
+
+        /// The estimate, if there is one. No path is faster than itself, and nothing was sent before the first segment.
+        fn measured(&self) -> Option<u64> {
+            let (estimate, elapsed) = (self.estimate(), (self.fx.t - self.start) / self.us);
+            if estimate == 0 { return None; }
+            assert!((Self::RTT_US..=elapsed).contains(&estimate), "{estimate} us, {elapsed} us after the first segment");
+            Some(estimate)
+        }
+
+        /// A burst that ends `left` octets before the edge. Gives how many segments the fast path took.
+        fn send_all_but(&mut self, left: u32) -> u32 {
+            let (fx, end, mut fast) = (&mut self.fx, self.edge.wrapping_sub(left), 0);
+            assert!((1..1 << 31).contains(&end.wrapping_sub(fx.c_seq)), "the window did not open");
+            while fx.c_seq != end {
+                let len = end.wrapping_sub(fx.c_seq).min(Self::SEGMENT);
+                let segment = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, None, &vec![7; len as usize]);
+                match fx.srv.fast_path_rx_accept_pipelined(fx.slot, (fx.t / self.us) as u32, fx.key, &segment) {
+                    FastPathPipeRxOutcome::FastData { .. } => fast += 1,
+                    _ => { fx.srv.input(fx.t, c2s_ip(), &segment).unwrap(); }
+                }
+                fx.c_seq = fx.c_seq.wrapping_add(len);
+                fx.t += self.gap_us * self.us;
+            }
+            fast
+        }
+
+        /// The application reads all and the ACK leaves. What it allows arrives a round trip later.
+        fn round_trip(&mut self) {
+            let (fx, mut header) = (&mut self.fx, [0; 32]);
+            // What the fast path took counts as read.
+            if fx.srv.fast_path_slot_hot_if_ok(fx.slot).is_none() { assert_ne!(fx.srv.read(fx.sid, &mut [0; 1 << 16]).unwrap(), 0); }
+            let now_us = (fx.t / self.us) as u32;
+            let ack = match fx.srv.fast_path_tx_pure_ack_pipelined(fx.slot, now_us, now_us / 1_000, 0, 0, &mut header) {
+                FastPathPipeTxOutcome::Fast { .. } => header.to_vec(),
+                _ => drain_tx(&mut fx.srv, fx.t).pop().unwrap().1,
+            };
+            assert_eq!(be_u32(&ack, 8), fx.c_seq, "not all was received");
+            let scale = fx.srv.transport_info(fx.sid).unwrap().receive_window_scale;
+            self.edge = fx.c_seq.wrapping_add(u32::from(u16::from_be_bytes([ack[14], ack[15]])) << scale);
+            fx.t += Self::RTT_US * self.us;
+        }
+
+        /// Bursts a round trip apart, none of which uses up the window, until the receiver has measured one. Which octet
+        /// ends the measurement is left open.
+        fn measure(&mut self) -> u64 {
+            for _ in 0..8 {
+                self.send_all_but(2 * Self::SEGMENT);
+                if let Some(estimate) = self.measured() { return estimate; }
+                self.round_trip();
+            }
+            panic!("no round trip was measured");
+        }
+    }
+
+    /// The peer may send all of the first window at once, so the arrival of its last octet says nothing about the round
+    /// trip. The arrival of what a later ACK allowed does.
+    #[test]
+    fn a_first_window_in_one_burst_is_no_round_trip() {
+        let mut wrong = Vec::new();
+        for case in WindowPeer::CASES {
+            let mut peer = WindowPeer::new(case);
+            assert_eq!(peer.send_all_but(0), if case.0 { WindowPeer::FIRST_WINDOW - 1 } else { 0 });
+            if peer.estimate() != 0 { wrong.push((case, peer.estimate())); continue; }
+            peer.round_trip();
+            peer.measure();
+        }
+        assert!(wrong.is_empty(), "(fast, ticks/us, gap in us), and the estimate in us: {wrong:?}");
+    }
+
+    /// The burst that ends a measurement also begins the next one. It then goes on up to the edge that was offered
+    /// before it, which leaves the estimate as it is.
+    #[test]
+    fn the_rest_of_an_offered_window_does_not_replace_the_receive_rtt() {
+        let mut wrong = Vec::new();
+        for case in WindowPeer::CASES {
+            let mut peer = WindowPeer::new(case);
+            let estimate = peer.measure();
+            assert_eq!(peer.send_all_but(0), u32::from(case.0));
+            if peer.estimate() != estimate { wrong.push((case, estimate, peer.estimate())); }
+        }
+        assert!(wrong.is_empty(), "(fast, ticks/us, gap in us), and the estimate in us before and after: {wrong:?}");
+    }
+
+    /// Each window ends at a multiple of 8 KiB, so a multiple of 32 KiB is only ever reached by the last segment of one,
+    /// which goes to the stack. The fast path passes the end of a measurement without a look at it, and the stack has to
+    /// end that measurement instead of dropping it. Otherwise each of them is lost, and there is never an estimate.
+    #[test]
+    fn the_stack_ends_a_receive_rtt_measurement_that_the_fast_path_has_passed() {
+        const WINDOW: u32 = 8 << 10;
+        let mut unmeasured = Vec::new();
+        for us in [1, 1_000] {
+            let mut peer = WindowPeer::with_window(WINDOW, (true, us, 0));
+            // A first burst up to such a multiple brings the edge to the next one. With less than a segment to go, the
+            // window would not open again, so half a window is sent before that.
+            if peer.edge % WINDOW > WINDOW - WindowPeer::SEGMENT {
+                peer.send_all_but(WINDOW / 2);
+                peer.round_trip();
+            }
+            peer.send_all_but(peer.edge % WINDOW);
+            peer.round_trip();
+            let mut measured = None;
+            for _ in 0..3 {
+                assert_eq!((peer.edge % WINDOW, peer.edge.wrapping_sub(peer.fx.c_seq)), (0, WINDOW), "not a whole window up to a multiple");
+                // All but the last one, which is shorter.
+                assert_eq!(peer.send_all_but(0), WINDOW / WindowPeer::SEGMENT);
+                measured = peer.measured();
+                peer.round_trip();
+                assert!(peer.fx.hot().fast_ok(), "the connection did not return to the fast path");
+                if measured.is_some() { break; }
+            }
+            if measured.is_none() { unmeasured.push(us); }
+        }
+        assert!(unmeasured.is_empty(), "no round trip was measured with these ticks in a microsecond: {unmeasured:?}");
+    }
+
     /// A connection on the fast path has a segment unread in its reserve. Reading it gives the reserve back at once:
     /// if nothing more happens to the connection, nobody else does.
     #[test]
@@ -8611,6 +8771,50 @@ mod tests {
             let read = if as_frames { fx.srv.fast_path_read_unread_frames(fx.slot, &mut [None, None]).1 } else { fx.srv.fast_path_read_unread(fx.slot, &mut [0; 64]) };
             assert_eq!((read, fx.hot().fast_ok(), fx.conn().reserve_used, fx.srv.buffer_bytes()), (6, true, false, before), "as frames: {as_frames}");
         }
+    }
+
+    /// The fast path gets the time of a segment as 32 bits of microseconds, and only data that is sent renews what they
+    /// are counted from. Here a peer uploads for longer than half of their range, and only pure ACKs go back. No burst
+    /// uses up the window that was offered before it, so whatever ends a measurement comes a round trip after its start.
+    #[test]
+    fn an_upload_longer_than_half_of_the_32_bit_clock_keeps_the_receive_rtt() {
+        const RTT_US: u64 = 10_000;
+        const SEGMENT: u32 = 1_460;
+        let mut wrong = Vec::new();
+        for us in [1, 1_000] {
+            let mut cfg = fp_cfg(false, false);
+            (cfg.connection.timebase.units_per_second, cfg.connection.delayed_ack_us) = (1_000_000 * us, 0);
+            let peer = cfg.clone();
+            cfg.connection.receive_capacity_max = 2 * cfg.connection.receive_capacity;
+            let mut fx = Fx::new(peer, cfg);
+            fx.arm(1, 1480);
+            let scale = fx.srv.transport_info(fx.sid).unwrap().receive_window_scale;
+            let mut edge = fx.c_seq.wrapping_add(fx.cli.slots[fx.cid.index()].as_ref().unwrap().connection.fast_path_test_snd_wnd());
+            let (mut now_us, mut measured) = (RTT_US, 0);
+            // The last third is past half of the range, and brings many times the largest window.
+            while now_us < 3 << 30 {
+                fx.srv.on_timeout(now_us * us, 64).unwrap();
+                // Without timestamps, the fast path looks at its measurement at each multiple of 32 KiB. These reach one.
+                for _ in 0..23 {
+                    let segment = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, None, &[7; SEGMENT as usize]);
+                    let outcome = fx.srv.fast_path_rx_accept_pipelined(fx.slot, now_us as u32, fx.key, &segment);
+                    assert!(matches!(outcome, FastPathPipeRxOutcome::FastData { .. }), "{outcome:?}");
+                    fx.c_seq = fx.c_seq.wrapping_add(SEGMENT);
+                }
+                assert!((1..1 << 31).contains(&edge.wrapping_sub(fx.c_seq)), "the burst used up the window");
+                let estimate = u64::from(fx.conn().receive_rtt_us());
+                if measured == 0 { measured = estimate; }
+                if estimate != measured { wrong.push((us, now_us, measured, estimate)); break; }
+                let mut ack = [0; 32];
+                let outcome = fx.srv.fast_path_tx_pure_ack_pipelined(fx.slot, now_us as u32, (now_us / 1_000) as u32, 0, 0, &mut ack);
+                assert!(matches!(outcome, FastPathPipeTxOutcome::Fast { .. }) && be_u32(&ack, 8) == fx.c_seq, "{outcome:?}");
+                edge = fx.c_seq.wrapping_add(u32::from(u16::from_be_bytes([ack[14], ack[15]])) << scale);
+                // A longer round trip does not raise the estimate.
+                now_us += if measured == 0 { RTT_US } else { 30_000_000 };
+            }
+            assert!(measured >= RTT_US, "{measured} us, with {us} ticks in a microsecond");
+        }
+        assert!(wrong.is_empty(), "(ticks/us, time in us), and the estimate in us before and after: {wrong:?}");
     }
 
     #[test]
