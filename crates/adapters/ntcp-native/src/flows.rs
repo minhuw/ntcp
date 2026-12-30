@@ -947,6 +947,15 @@ struct Slot {
 }
 
 impl Slot {
+    fn wake_for_memory(&self, handoff: bool) {
+        if handoff {
+            self.handoff_memory_woken.store(true, Ordering::Release);
+        }
+        // Pair with Inlet::begin so a coalesced wake leaves the memory notification visible.
+        fence(Ordering::SeqCst);
+        self.wake.wake();
+    }
+
     #[inline]
     fn publish_counts(&self, redirected: &Redirected) {
         self.counts.store(
@@ -1717,11 +1726,8 @@ impl Shared {
         for (index, slot) in self.slots.iter().enumerate() {
             if Some(index) != but {
                 let handoff = self.memory.handoff_waiting(index);
-                if handoff {
-                    slot.handoff_memory_woken.store(true, Ordering::Release);
-                }
                 if handoff || self.memory.waiting(index) {
-                    slot.wake.wake();
+                    slot.wake_for_memory(handoff);
                 }
             }
         }
@@ -2588,6 +2594,12 @@ impl Member {
             self.shared.slots[self.index].handoff_memory_woken.store(false, Ordering::Relaxed);
         }
     }
+    pub(crate) fn arm_handoff_memory_wait(&self, endpoint: &ntcp::Endpoint, room: usize) {
+        self.set_handoff_memory_waiting(true);
+        if self.can_hand_off() && endpoint.buffer_room() > room {
+            self.shared.slots[self.index].wake_for_memory(true);
+        }
+    }
     #[inline]
     pub(crate) fn handoff_memory_woken(&self) -> bool {
         self.shared.slots[self.index]
@@ -3007,6 +3019,78 @@ mod tests {
             reader.read_to_end(&mut written).unwrap();
             assert_eq!(written.len(), 16);
         }
+    }
+
+    #[test]
+    fn handoff_memory_wakes_for_packet_credit_returned_before_or_after_arming() {
+        let flows = hashed(2, vec![0, 1]);
+        let [member, peer]: [Member; 2] = join_all(&flows, 2, 0).try_into().ok().unwrap();
+        let mut endpoint = ntcp::Endpoint::new(Default::default(), [1; 32], 0, |_| true).unwrap();
+        member.begin_sharing_buffer_memory(&mut endpoint).unwrap();
+        endpoint.finish_sharing_buffer_memory();
+        let memory = flows.buffer_memory();
+        let inlet = member.inlet();
+        #[cfg(unix)]
+        let reader = {
+            let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            member.set_wake(Arc::new(File::from(std::os::fd::OwnedFd::from(writer))));
+            reader
+        };
+        let check_wake = |woken: bool| {
+            assert_eq!(member.handoff_memory_woken(), woken);
+            assert_eq!(flows.woken(0), woken);
+            assert!(!memory.waiting(0) && !flows.woken(1));
+            #[cfg(unix)]
+            {
+                use std::io::{ErrorKind, Read};
+                let mut bytes = [0; 8];
+                if woken {
+                    (&reader).read_exact(&mut bytes).unwrap();
+                    assert_eq!(u64::from_ne_bytes(bytes), 1);
+                }
+                assert_eq!((&reader).read(&mut bytes).unwrap_err().kind(), ErrorKind::WouldBlock);
+            }
+        };
+
+        // The peer returns the packet between the room snapshot and registration.
+        let before = memory.buffer_bytes();
+        let full = endpoint.buffer_room();
+        let taken = memory.take_packet(MTU).unwrap();
+        let room = endpoint.buffer_room();
+        assert_eq!(room + MTU, full);
+        peer.shared.return_packet(taken);
+        peer.wake_memory_waiters();
+        assert_eq!(endpoint.buffer_room(), full);
+        assert!(!memory.handoff_waiting(0));
+        check_wake(false);
+        member.arm_handoff_memory_wait(&endpoint, room);
+        assert!(memory.handoff_waiting(0));
+        check_wake(true);
+
+        // A second arm with the same stale snapshot coalesces into the pending wake.
+        member.arm_handoff_memory_wait(&endpoint, room);
+        inlet.begin();
+        assert!(member.take_handoff_memory_woken());
+        assert!(!member.take_handoff_memory_woken());
+        check_wake(false);
+
+        // Neither unchanged nor reduced room warrants a retry. The next return does.
+        member.arm_handoff_memory_wait(&endpoint, full);
+        check_wake(false);
+        let taken = memory.take_packet(MTU).unwrap();
+        assert_eq!(endpoint.buffer_room(), room);
+        member.arm_handoff_memory_wait(&endpoint, full);
+        assert!(memory.handoff_waiting(0));
+        check_wake(false);
+        peer.shared.return_packet(taken);
+        peer.wake_memory_waiters();
+        check_wake(true);
+        inlet.begin();
+        member.set_handoff_memory_waiting(false);
+        assert!(!memory.handoff_waiting(0));
+        check_wake(false);
+        assert_eq!(memory.buffer_bytes(), before);
     }
 
     #[test]

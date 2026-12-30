@@ -2871,7 +2871,7 @@ impl<P: PacketIo> Network<P> {
             fp.handoff_retry_at.get_or_insert(retry_at);
         }
         if let Some(flows) = &self.flows {
-            flows.set_handoff_memory_waiting(true);
+            flows.arm_handoff_memory_wait(&self.endpoint, room);
         }
     }
 

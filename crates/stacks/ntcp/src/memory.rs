@@ -219,11 +219,17 @@ impl SharedBufferMemory {
         if (slot.waiting.load(Ordering::Relaxed) & Owner::HANDOFF != 0) != waiting {
             slot.set_waiting(Owner::HANDOFF, waiting);
         }
+        if waiting {
+            // A peer calls group.returned() with SeqCst before checking HANDOFF. Either it sees
+            // our registration or this load acquires the credit before we recheck room, even
+            // when HANDOFF was already set.
+            self.group.returns.load(Ordering::SeqCst);
+        }
     }
 
     #[doc(hidden)]
     pub fn handoff_waiting(&self, owner: usize) -> bool {
-        self.group.owners[owner].waiting.load(Ordering::Acquire) & Owner::HANDOFF != 0
+        self.group.owners[owner].waiting.load(Ordering::SeqCst) & Owner::HANDOFF != 0
     }
 
     /// Takes room for a packet of `bytes` that one owner hands to another. On its way it counts, but lies in no
