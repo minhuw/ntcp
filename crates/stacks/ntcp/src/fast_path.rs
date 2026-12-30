@@ -3182,7 +3182,7 @@ impl Endpoint {
         self.fast_path_stay_with_ranges(slot, unsent, |_| (0, 0))
     }
 
-    /// Only the first unsent range has to fit to start draining the queue.
+    /// A prefix of the first unsent range can start draining the queue when the window is short.
     /// Ask about flight storage only if an earlier refusal kept the sender here.
     #[doc(hidden)]
     #[cold]
@@ -3208,7 +3208,14 @@ impl Endpoint {
         let now_us = self.config.connection.timebase.us_from_ticks(self.now) as u32;
         let idle = fast_idle_restart_due(&hot, now_us);
         let refused = !parked && !idle && meta.pending_exit_reason == Some(FastPathExitReason::TxFallback);
-        let Some(neigh_id) = meta.neigh_id.filter(|_| !refused && fast_snd_wnd(&hot, meta) >= u32::from(hot.mss)) else {
+        let wnd = fast_snd_wnd(&hot, meta);
+        let Some(neigh_id) = meta.neigh_id.filter(|_| !refused && wnd >= u32::from(hot.mss)) else {
+            // Only the stack can override SWS avoidance. It can start with a prefix of the shared range.
+            if wnd != 0 && wnd < u32::from(hot.mss) {
+                let cost = self.slots[idx].as_ref().unwrap().connection.fast_path_unsent_min_cost(&self.tx_pool, unsent);
+                self.want(cost);
+                if cost <= self.room(false) { return Leaves; }
+            }
             self.fast_path_park_slot_sync_pending(idx, FastPathExitReason::MemoryPressure);
             return Waits;
         };

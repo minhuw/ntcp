@@ -23892,6 +23892,11 @@ impl Connection {
         self.storage_growth_cost(entries, wanted.min(limit), target.min(limit), chunk_cost).unwrap_or(usize::MAX)
     }
 
+    pub(crate) fn fast_path_unsent_min_cost(&self, pool: &TxPool, bytes: usize) -> usize {
+        let (_, chunk, entries, ledger) = self.one_segment(pool, bytes, SendWriteKind::Shared { new_entries: 1 });
+        self.storage_growth_cost(entries, ledger, ledger, chunk).unwrap_or(usize::MAX)
+    }
+
     /// Once the flights have been staged, each wire segment has a record. Each unsent
     /// range needs a send entry, but only the ring copies can need new chunks. As the
     /// ranges follow, an old list and its replacement may both be live.

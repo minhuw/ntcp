@@ -3696,6 +3696,55 @@ fn a_refused_hand_over_has_a_deadline_without_memory_for_a_slot() {
     }
 }
 
+#[test]
+fn a_sub_mss_window_gets_a_prefix_when_the_first_span_does_not_fit() {
+    const CHUNK: usize = 64 * 1024;
+    let (mut h, pairs, pool) = pairs_with_chunks(1, 8_218, CHUNK, |cfg| {
+        (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (2_304, 0);
+    }, full_budget);
+    let s = h.s;
+    let limits = h.server.endpoint.fast_path_tx_limits(h.server_core_slot(), h.now).unwrap();
+    let lead = limits.snd_wnd as usize - 1_000;
+    let data: Vec<_> = (0..).flat_map(u32::to_le_bytes).take(lead + CHUNK).collect();
+    send(&mut h, s, &data[..lead]);
+    let write = h.server.try_write(s, &data[lead..], WriteOptions::default()).unwrap();
+    assert_eq!(write.accepted, CHUNK);
+    assert_eq!(native_tx_queues(&h), (1, 0, CHUNK));
+
+    // The ACK clears the only flight and leaves too little window for a full segment.
+    let now = h.tick(100);
+    h.client.drive_step(now, BUDGET);
+    let window = {
+        let frames = h.to_server.borrow();
+        let frame = ntcp_ethernet::parse_ethernet(&frames[0]).unwrap();
+        let tcp = ntcp_ip::PlainTcp::parse_header_only(frame.payload).unwrap();
+        let ack = ntcp::wire::parse(tcp.ip(), tcp.payload()).unwrap();
+        usize::from(ack.header.window) << h.server.transport_info(s).unwrap().send_window_scale
+    };
+    assert!(window > 0 && window < usize::from(limits.mss) && window < limits.max_snd_wnd as usize / 2);
+    leave_room(&mut h, 4_096);
+    let limit = h.server.buffer_memory().high - h.server.buffer_reserve_bytes();
+    h.server.drive_step(now, BUDGET);
+    assert_eq!(acknowledged(&h, s), write.range.start);
+    assert!(h.server.stack_counters().buffer_bytes <= limit);
+
+    // Allow a handoff retry, the sender's SWS override and the ACK, without a read or more room.
+    for delay in [10_000, 500_000, 100] {
+        h.step(delay);
+        assert!(h.server.stack_counters().buffer_bytes <= limit);
+    }
+    let progress = h.server.send_progress(s).unwrap();
+    let acked = (progress.acknowledged - write.range.start) as usize;
+    assert!((1..=window).contains(&acked), "{acked} bytes acknowledged with {window} bytes of window");
+    assert_eq!(progress.queued_end, write.range.end);
+    assert_eq!(h.server.transport_info(s).unwrap().notsent_bytes, CHUNK - acked);
+
+    h.server.endpoint.set_embedding_charge(0);
+    finish(&mut h, &pairs, &data, vec![]);
+    assert_eq!(acknowledged(&h, s), write.range.end);
+    assert_eq!((unsent(&h, s), pool.live(), h.server.endpoint.tx_store().arena().chunk_bytes()), (0, 0, 0));
+}
+
 /// Pressure cuts the send buffer to the flights and a prefix of the first unsent range.
 /// Even when memory is plentiful again, the suffix waits for ACKs to make send space.
 #[test]
