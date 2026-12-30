@@ -6204,10 +6204,10 @@ mod tests {
     #[test]
     fn ordinary_ptb_reservation_order() {
         #[derive(Clone, Copy, Debug, PartialEq)]
-        enum Arrival { Unblocked, OnRelease, Retained, Split }
-        use Arrival::*;
+        enum PtbArrival { Unblocked, OnRelease, Retained, Split }
+        use PtbArrival::*;
 
-        fn check(arrival: Arrival, rx: usize, tx: usize, timestamps: bool, staged: bool, two: bool) -> Option<(u32, usize)> {
+        fn check(arrival: PtbArrival, rx: usize, tx: usize, timestamps: bool, staged: bool, two: bool) -> Option<(u32, usize)> {
             let case = (arrival, rx, tx, timestamps, staged, two);
             let builder = FastPathHarness::builder().burst(false).port(9128);
             let builder = if staged { builder.server_chunks(65_536, 64) } else { builder };
