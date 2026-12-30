@@ -714,6 +714,14 @@ unsafe fn epwait(epfd: i32, epoll: u64, p: *mut epoll_event, max: i32, timeout: 
         {
             count += n;
             heard |= rung;
+            // The edge-triggered bell alone can take the last slot ahead of a ready fd.
+            // Try once before leave can ring it again. After a visible kernel event,
+            // another wait could report the same level-triggered fd twice.
+            if rung && n == 0 && cap - count == 1
+                && let Ok((n, _)) = unsafe { kernel_wait(epfd, p.wrapping_add(count), 1, 0, ptr::null()) }
+            {
+                count += n;
+            }
         }
         bell.leave(seen.waiting, heard, seen.rings);
         if count != 0 { return Ok(count as i64); }
