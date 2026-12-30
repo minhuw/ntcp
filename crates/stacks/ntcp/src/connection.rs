@@ -10709,8 +10709,15 @@ impl Connection {
         let pruned = self
             .receive
             .prune_ofo(seq, self.receive_limit(), self.memory_pressure);
+        self.account_ofo_prune(pruned)
+    }
+
+    fn account_ofo_prune(&mut self, pruned: crate::rx_queue::Pruned) -> bool {
         if pruned.frames == 0 {
             return false;
+        }
+        if self.has_rx_timestamps {
+            self.cold.rx_timestamps.pruned(self.received_read.saturating_add(pruned.start_offset));
         }
         self.cold.set_rx_ooo_min(None);
         #[cfg(feature = "arrival-log")]
@@ -10771,17 +10778,9 @@ impl Connection {
     #[cold]
     pub(crate) fn prune_device_frames(&mut self, goal: usize) -> usize {
         let (pruned, freed) = self.receive.prune_ofo_device(goal);
-        if pruned.frames != 0 {
-            self.cold.set_rx_ooo_min(None);
+        if self.account_ofo_prune(pruned) {
             self.cold.receive_events.prune_called += 1;
-            #[cfg(feature = "arrival-log")]
-            { self.cold.pruned_from = Some(pruned.from); }
-            self.cold.receive_events.ofo_pruned += 1;
-            self.cold.receive_events.pruned_frames += u64::from(pruned.frames);
-            self.cold.receive_events.pruned_bytes += pruned.bytes as u64;
-            self.receive_used -= pruned.bytes;
             self.has_receive_events = true;
-            self.refresh_work = true;
         }
         freed
     }

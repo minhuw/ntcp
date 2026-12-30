@@ -1130,6 +1130,7 @@ impl Collapse {
 pub(crate) struct Pruned {
     pub frames: u32,
     pub bytes: usize,
+    pub start_offset: u64,
     #[cfg(feature = "arrival-log")]
     pub from: u32,
 }
@@ -1273,6 +1274,7 @@ impl RxQueue {
     fn prune_ofo_last(&mut self, pruned: &mut Pruned) -> bool {
         let (start, seg) = self.ofo.pop_last().unwrap();
         // Both pruners work down from the top until the next insertion.
+        pruned.start_offset = start - self.read;
         #[cfg(feature = "arrival-log")]
         { pruned.from = self.seq(start).0; }
         let heap = seg.frame.is_heap();

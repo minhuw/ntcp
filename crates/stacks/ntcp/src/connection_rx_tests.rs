@@ -15,6 +15,27 @@ fn rx_b(cfg: ConnectionConfig, iss: u32, cap: usize) -> Connection { let (_, mut
 fn pk(c: &Connection, n: usize) -> RxPacketTimestamps { c.peek_rx_timestamps(n).unwrap().unwrap().timestamps }
 
 #[test]
+fn retransmitted_ofo_tail_gets_fresh_rx_timestamps_after_prune() {
+    let mut b = rx_b(config(16, 8), 100, 4);
+    let (base, ack) = (b.receive.next(), b.snd_nxt);
+    let tail = base.wrapping_add(4);
+    // The two queued frames share one timestamp range. Only the second is pruned.
+    rx_in(&mut b, 40, base.wrapping_add(2), ack, ACK, None, b"cd", st(1));
+    rx_in(&mut b, 41, tail, ack, ACK, None, b"ef", st(1));
+    assert!(b.prune_ofo(tail));
+    rx_in(&mut b, 42, base, ack, ACK, None, b"ab", Default::default());
+    assert_eq!(b.readable_bytes(), 4);
+    rx_in(&mut b, 43, tail, ack, ACK, None, b"ef", st(2));
+
+    let span = |start, end, v| RxReadTimestamps { start, end, timestamps: st(v) };
+    let mut ranges = [span(0, 0, 0); 2];
+    assert_eq!(b.peek_rx_ranges(6, &mut ranges), Some(2));
+    ranges.sort_unstable_by_key(|r| r.start);
+    assert_eq!(pk(&b, 4), st(1));
+    assert_eq!((pk(&b, 6), ranges), (st(2), [span(2, 4, 1), span(4, 6, 2)]));
+}
+
+#[test]
 fn rx_timestamps_and_send_progress() {
     for iss in [100, u32::MAX - 3] {
         let mut b = rx_b(config(16, 8), iss, 8); let (base, ack, mut out) = (b.receive.next(), b.snd_nxt, [0; 10]);

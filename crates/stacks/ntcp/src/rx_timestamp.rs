@@ -175,6 +175,13 @@ impl RxTimestamps {
         });
     }
 
+    pub(crate) fn pruned(&mut self, start: u64) {
+        self.ranges.retain_mut(|range| {
+            range.end = range.end.min(start);
+            range.start < range.end
+        });
+    }
+
     pub(crate) fn lost(&mut self, bytes: u64) {
         self.lost_bytes = self.lost_bytes.saturating_add(bytes);
     }
