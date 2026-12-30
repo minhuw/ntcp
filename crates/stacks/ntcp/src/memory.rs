@@ -112,7 +112,8 @@ struct Departed {
 
 struct Owner {
     state: AtomicU8,
-    waiting: AtomicBool,
+    // The adapter may need room to hand flights to the stack even when no writer is blocked.
+    waiting: AtomicU8,
 }
 
 impl Owner {
@@ -120,6 +121,17 @@ impl Owner {
     /// The slot is exclusive during both construction and teardown. Neither permits advances.
     const TAKEN: u8 = 1;
     const READY: u8 = 2;
+
+    const WRITER: u8 = 1;
+    const HANDOFF: u8 = 2;
+
+    fn set_waiting(&self, reason: u8, waiting: bool) {
+        if waiting {
+            self.waiting.fetch_or(reason, Ordering::SeqCst);
+        } else {
+            self.waiting.fetch_and(!reason, Ordering::SeqCst);
+        }
+    }
 
     fn take(&self) -> bool {
         self.state.compare_exchange(Self::FREE, Self::TAKEN, Ordering::Acquire, Ordering::Relaxed).is_ok()
@@ -141,7 +153,7 @@ impl SharedBufferMemory {
         list.try_reserve_exact(owners).map_err(|_| crate::Error::NoMemory)?;
         list.resize_with(owners, || Owner {
             state: AtomicU8::new(Owner::FREE),
-            waiting: AtomicBool::new(false),
+            waiting: AtomicU8::new(0),
         });
         Ok(Self {
             group: Arc::new(Group {
@@ -197,7 +209,21 @@ impl SharedBufferMemory {
     }
 
     pub fn waiting(&self, owner: usize) -> bool {
-        self.group.owners.get(owner).is_some_and(|o| o.waiting.load(Ordering::SeqCst))
+        self.group.owners.get(owner).is_some_and(|o| o.waiting.load(Ordering::SeqCst) & Owner::WRITER != 0)
+    }
+
+    /// The adapter registers its own wait independently of the endpoint's writers.
+    #[doc(hidden)]
+    pub fn set_handoff_waiting(&self, owner: usize, waiting: bool) {
+        let slot = &self.group.owners[owner];
+        if (slot.waiting.load(Ordering::Relaxed) & Owner::HANDOFF != 0) != waiting {
+            slot.set_waiting(Owner::HANDOFF, waiting);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn handoff_waiting(&self, owner: usize) -> bool {
+        self.group.owners[owner].waiting.load(Ordering::Acquire) & Owner::HANDOFF != 0
     }
 
     /// Takes room for a packet of `bytes` that one owner hands to another. On its way it counts, but lies in no
@@ -1010,14 +1036,14 @@ impl Budget {
             && s.waiting != waiting
         {
             s.waiting = waiting;
-            s.group.owners[s.owner as usize].waiting.store(waiting, Ordering::SeqCst);
+            s.group.owners[s.owner as usize].set_waiting(Owner::WRITER, waiting);
         }
     }
 
     pub(crate) fn has_group_waiters(&self) -> bool {
         self.share.as_ref().is_some_and(|s| {
             if self.owns_share {
-                s.group.owners.iter().any(|o| o.waiting.load(Ordering::Relaxed))
+                s.group.owners.iter().any(|o| o.waiting.load(Ordering::Relaxed) != 0)
             } else {
                 s.waiting
             }
@@ -1049,7 +1075,7 @@ impl Budget {
         group.sockets.fetch_sub(self.sockets as usize, Ordering::Relaxed);
         (self.owns_share, self.freed) = (false, false);
         self.pressure_since = 0;
-        owner.waiting.store(false, Ordering::SeqCst);
+        owner.waiting.store(0, Ordering::SeqCst);
         let set_aside = group.reserved.load(Ordering::Relaxed);
         if group.allocated.load(Ordering::Relaxed).saturating_sub(set_aside) <= group.limits.low {
             group.leave(now);
@@ -1617,6 +1643,43 @@ mod tests {
         b.set_socket_reserve(socket_reserve);
         b.share(group, owner, 1).unwrap();
         b
+    }
+
+    #[test]
+    fn either_waiter_releases_a_small_advance_without_clearing_the_other() {
+        const HIGH: usize = 1 << 20;
+        for batch in [1, 4096] {
+            for pressure in [false, true] {
+                let limits = BufferMemory { low: 0, pressure: if pressure { 1 } else { HIGH }, high: HIGH };
+                for writer in [false, true] {
+                    for handoff in [false, true] {
+                        let group = SharedBufferMemory::new(2, limits, batch).unwrap();
+                        let mut a = owner_of(&group, 0, 0);
+                        let mut b = owner_of(&group, 1, 0);
+                        // Keep one byte charged so that releasing the batch cannot end pressure.
+                        let charged = batch + 1;
+                        assert!(a.take(charged, HIGH));
+                        a.settle(charged, (0, charged), 1, |b| b.ordinary_memory(limits));
+                        b.set_waiting(true);
+                        group.set_handoff_waiting(1, true);
+                        if !writer { b.set_waiting(false); }
+                        if !handoff { group.set_handoff_waiting(1, false); }
+                        assert_eq!((group.waiting(1), group.handoff_waiting(1)), (writer, handoff));
+                        a.reduce(batch, 3, 0);
+                        assert_eq!(a.under_pressure(), pressure);
+                        a.return_unused(HIGH, 3);
+                        let returned = pressure || writer || handoff;
+                        assert_eq!(a.take_returned(), returned);
+                        assert_eq!(group.buffer_bytes(), if returned { 1 } else { charged });
+                        assert!(b.leave_group(4));
+                        let mut next = owner_of(&group, 1, 0);
+                        assert!(!a.has_group_waiters() && !group.waiting(1) && !group.handoff_waiting(1));
+                        assert!(next.leave_group(5) && a.leave_group(5));
+                        assert_eq!(group.buffer_bytes(), 0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

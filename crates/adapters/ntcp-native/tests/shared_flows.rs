@@ -1615,6 +1615,82 @@ fn burst_stores(c: &NetworkConfig) -> usize { stores(c, &BurstWire::new(Queue::d
 /// What a Network of this group holds and sets aside beside its stores with `n` connections that have no data.
 fn at_rest(c: &NetworkConfig, n: usize) -> usize { c.buffer_budget(n, &BurstWire::new(Queue::default(), Queue::default(), 1500)).unwrap() - burst_stores(c) }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_small_return_wakes_a_member_waiting_only_for_handoff() {
+    use common::wake_fd::WakeFd;
+
+    let setup = |batch| {
+        let mut c = flow_cfg(ADDRESS, PORT_MAC, MEMBER_CONNS);
+        c.tcp.autocorking = false;
+        c.tcp.connection.adaptive_ack = false;
+        c.tcp.connection.delayed_ack_us = 0;
+        let high = 2 * at_rest(&c, 1) + (1 << 20);
+        let mut all = Sharers::new(2, sharing(2, high, high, batch), Dispatch::rss(2), c);
+        let first = all.open_from(0).unwrap();
+        let other = all.open_from(1).unwrap();
+        all.connect_all(&[first, other]);
+        let (a, id) = all.end(first, 0).unwrap();
+        a.set_nodelay(id, true).unwrap();
+        all.exchange(&[first], 4, SECOND, "warm up");
+        for _ in 0..3 { all.step(); }
+        let now = all.now;
+        let memory = all.memory().clone();
+        let wake = WakeFd::new();
+        let (a, id) = all.end(first, 0).unwrap();
+        a.set_neighbor_wake_fd(wake.clone_fd()).unwrap();
+        assert_eq!(a.write_turn(id, &[7; 1448], true, || now).unwrap().0, 1448);
+        // Leave the flight unacknowledged and charge all common room to a packet in transit.
+        let held = memory.take_packet(memory.buffer_memory().high - memory.buffer_bytes()).unwrap();
+        assert!(matches!(a.set_nodelay(id, true), Err(Error::NoMemory)));
+        assert!(!a.drive(now, BUDGET).unwrap().more_work);
+        assert!(a.next_deadline().unwrap() > now);
+        wake.poll_and_reset(0);
+        assert!(!memory.memory_pressure() && !memory.waiting(0) && !memory.waiting(1));
+        assert!(memory.handoff_waiting(0));
+        (all, first, other, wake, held)
+    };
+    for batch in [1, 4096] {
+        let (mut all, first, other, wake, held) = setup(batch);
+        let now = all.now;
+        let memory = all.memory().clone();
+        let (b, id) = all.end(other, 0).unwrap();
+        let before = (b.stack_counters().buffer_bytes, b.buffer_share());
+        b.abort(id).unwrap();
+        b.drive_step(now, BUDGET);
+        let freed = before.0 - b.stack_counters().buffer_bytes;
+        let returned = before.1 - b.buffer_share();
+        assert!(freed > 0 && freed < 4096 && !memory.memory_pressure());
+        assert!(wake.poll_and_reset(0), "batch {batch}, freed {freed}, returned {returned}");
+        assert!(returned >= freed);
+        let (a, id) = all.end(first, 0).unwrap();
+        assert_eq!(a.next_deadline(), Some(now));
+        // The wake is consumed once, even though this return alone cannot pay for the flight.
+        a.drive_step(now + TICK, BUDGET);
+        assert!(a.next_deadline().unwrap() > a.now() && memory.handoff_waiting(0));
+        memory.return_packet(held);
+        a.drive_step(now + 2 * TICK, BUDGET);
+        a.set_nodelay(id, true).unwrap();
+        assert!(!memory.handoff_waiting(0));
+        all.check();
+
+        let (mut all, first, _, _, held) = setup(batch);
+        let (a, id) = all.end(first, 0).unwrap();
+        a.close(id).unwrap();
+        assert!(all.memory().handoff_waiting(0));
+        all.end(first, 0).unwrap().0.abort(id).unwrap();
+        assert!(!all.memory().handoff_waiting(0));
+        all.memory().return_packet(held);
+        all.check();
+
+        let (mut all, _, _, _, held) = setup(batch);
+        all.memory().return_packet(held);
+        all.leave(0);
+        all.join(0).unwrap();
+        assert!(!all.memory().handoff_waiting(0) && !all.memory().waiting(0));
+    }
+}
+
 /// With the sum of what the members need each can open all of its connections: at once if nobody takes room in advance,
 /// and otherwise after the others were driven.
 #[test]

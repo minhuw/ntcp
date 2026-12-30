@@ -939,7 +939,6 @@ struct Slot {
     /// With each packet goes what it has taken of the shared memory.
     inbox: Inbox<(Handoff, usize)>,
     wake: Wake,
-    handoff_memory_waiting: AtomicBool,
     handoff_memory_woken: AtomicBool,
     /// The member's device holds chunks, and nobody was short of memory when the member last looked.
     asks_for_wake: AtomicBool,
@@ -1475,7 +1474,6 @@ impl SharedFlows {
                 redirected: Mutex::new(Redirected::new(limits.redirected_flows, pending_bound, limits.members)?),
                 inbox: Inbox::new(packets, bytes)?,
                 wake: Wake::default(),
-                handoff_memory_waiting: AtomicBool::new(false),
                 handoff_memory_woken: AtomicBool::new(false),
                 asks_for_wake: AtomicBool::new(false),
                 look: AtomicBool::new(false),
@@ -1718,7 +1716,7 @@ impl Shared {
     fn wake_memory_waiters(&self, but: Option<usize>) {
         for (index, slot) in self.slots.iter().enumerate() {
             if Some(index) != but {
-                let handoff = slot.handoff_memory_waiting.load(Ordering::Acquire);
+                let handoff = self.memory.handoff_waiting(index);
                 if handoff {
                     slot.handoff_memory_woken.store(true, Ordering::Release);
                 }
@@ -2585,10 +2583,9 @@ impl Member {
     }
     #[inline]
     pub(crate) fn set_handoff_memory_waiting(&self, waiting: bool) {
-        let slot = &self.shared.slots[self.index];
-        slot.handoff_memory_waiting.store(waiting, Ordering::Release);
+        self.shared.memory.set_handoff_waiting(self.index, waiting);
         if !waiting {
-            slot.handoff_memory_woken.store(false, Ordering::Relaxed);
+            self.shared.slots[self.index].handoff_memory_woken.store(false, Ordering::Relaxed);
         }
     }
     #[inline]
