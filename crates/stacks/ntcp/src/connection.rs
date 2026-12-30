@@ -10435,17 +10435,25 @@ impl Connection {
 
     #[inline(never)]
     fn receive_space_adjust(&mut self) {
-        let copied = (self.received_read - self.cold.rcvq_seq) as i64 - self.receive.readable() as i64;
-        let target = if copied > self.cold.rcvq_space as i64 {
+        self.receive_space_measured(self.received_read, self.receive.readable());
+    }
+
+    /// Ends a measurement as Linux's `tcp_rcv_space_adjust` does: the application has read up to `read`,
+    /// and `unread` octets after that wait for it. Whether the capacity grew.
+    fn receive_space_measured(&mut self, read: u64, unread: usize) -> bool {
+        debug_assert!(read >= self.cold.rcvq_seq, "{read} octets read, {} before", self.cold.rcvq_seq);
+        let copied = read.saturating_sub(self.cold.rcvq_seq).saturating_sub(unread as u64);
+        let target = if copied > self.cold.rcvq_space as u64 {
             self.rcvbuf_grow(copied as usize)
         } else {
             None
         };
-        self.cold.rcvq_seq = self.received_read;
+        self.cold.rcvq_seq = read;
         self.rcvq_time = self.now;
         if let Some(target) = target {
             self.raise_receive_clamp(target);
         }
+        target.is_some()
     }
 
     fn rcvbuf_grow(&mut self, copied: usize) -> Option<usize> {
@@ -23381,6 +23389,7 @@ impl Connection {
         }
     }
 
+    /// `defer` is that of [`crate::Endpoint::fast_path_rx_accept_queued`].
     pub(crate) fn fast_path_check_rcv_autotune(
         &mut self,
         at: Instant,
@@ -23389,6 +23398,7 @@ impl Connection {
         remaining_wnd: u32,
         req_len: usize,
         tsecr: Option<u32>,
+        defer: impl FnOnce() -> bool,
         mut renew: impl FnMut(crate::fast_path::FastPathReceiveView),
     ) -> (bool, u32) {
         if !self.receive_tuned {
@@ -23413,21 +23423,35 @@ impl Connection {
             self.rcv_rtt_seq = new_rcv_nxt.wrapping_add(remaining_wnd);
             self.rcv_rtt_time = Some(self.now);
         }
-        if self.receive_space_adjust_due() {
-            let live_read = self.received_read.saturating_add(rx_bytes_delta);
-            let copied = live_read.saturating_sub(self.cold.rcvq_seq) as usize;
-            let target = (copied > self.cold.rcvq_space)
-                .then(|| self.rcvbuf_grow(copied))
-                .flatten();
-            self.cold.rcvq_seq = live_read;
-            self.rcvq_time = self.now;
-            if let Some(target) = target {
-                self.raise_receive_clamp(target);
-                renew(self.fast_path_receive_view());
-            }
+        if self.receive_space_adjust_due() && !defer() && self.fast_path_measure(rx_bytes_delta, 0) {
+            renew(self.fast_path_receive_view());
         }
         self.now = prev_now;
         ((self.rcv_ssthresh as usize) < self.receive_capacity, self.window_threshold())
+    }
+
+    /// Ends a measurement if one is due by `at`, after a read that left `adapter_unread` octets with
+    /// the adapter. If the capacity grew, gives what `fast_path_check_rcv_autotune` does.
+    pub(crate) fn fast_path_measure_read(
+        &mut self,
+        at: Instant,
+        rx_bytes_delta: u64,
+        adapter_unread: usize,
+    ) -> Option<(bool, u32)> {
+        let prev_now = self.now;
+        self.now = self.now.max(at);
+        let grew = self.receive_space_adjust_due() && self.fast_path_measure(rx_bytes_delta, adapter_unread);
+        self.now = prev_now;
+        grew.then(|| ((self.rcv_ssthresh as usize) < self.receive_capacity, self.window_threshold()))
+    }
+
+    /// The fast path took `rx_bytes_delta` octets since the last sync, `adapter_unread` of them still
+    /// unread. What the stack holds unread is not in `received_read`.
+    fn fast_path_measure(&mut self, rx_bytes_delta: u64, adapter_unread: usize) -> bool {
+        let taken = self.received_read.saturating_add(rx_bytes_delta);
+        debug_assert!(adapter_unread as u64 <= taken, "{adapter_unread} octets unread of {taken}");
+        let read = taken.saturating_sub(adapter_unread as u64);
+        self.receive_space_measured(read, adapter_unread.saturating_add(self.receive.readable()))
     }
 
     #[inline]

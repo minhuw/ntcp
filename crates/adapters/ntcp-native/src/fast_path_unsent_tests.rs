@@ -4941,7 +4941,8 @@ fn fast_writers_under_pressure_get_their_share() {
 fn accepted_octets_leave_although_the_device_takes_no_staged_copy() {
     const LIMIT: usize = 211_616;
     for (port, len) in [(8_159, 131_072), (8_168, 1_157)] {
-        let (mut h, _) = pairs(1, port, |_| {}, |cfg| {
+        // The client reads only at the end, so it has room for all that the server can hold.
+        let (mut h, _) = pairs(1, port, |cfg| cfg.tcp.connection.receive_capacity = LIMIT, |cfg| {
             cfg.tcp.connection.send_capacity_max = 0;
             (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes, cfg.tcp.buffer_low_bytes) = (LIMIT, Some(LIMIT), Some(LIMIT - 1));
         });

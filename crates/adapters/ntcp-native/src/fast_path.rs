@@ -622,13 +622,13 @@ pub struct FastPathStats {
     pub flow_marks_installed: u64,
     /// Failed/refused `install_fast_path_flow_mark` attempts (fell back to software demux).
     pub flow_mark_failures: u64,
-    /// Per-reason `Endpoint::fast_path_rx_accept_pipelined` fallback counts, indexed by
+    /// Per-reason `Endpoint::fast_path_rx_accept_queued` fallback counts, indexed by
     /// [`FastPathRxFallbackReason::index`].
     pub rx_fallbacks: [u64; FastPathRxFallbackReason::COUNT],
     /// Per-reason `Endpoint::fast_path_tx_reply_pipelined` / `fast_path_tx_pure_ack_pipelined`
     /// fallback counts, indexed by [`FastPathTxFallbackReason::index`].
     pub tx_fallbacks: [u64; FastPathTxFallbackReason::COUNT],
-    /// Native-layer RX packets routed to slow path before `fast_path_rx_accept_pipelined`
+    /// Native-layer RX packets routed to slow path before `fast_path_rx_accept_queued`
     /// (ARP/IPv6/non-TCP, failed L3/L4 validation, or demux miss such as
     /// handshakes / cold connections).
     pub rx_native_non_fast: u64,
@@ -761,6 +761,17 @@ pub(crate) struct FastCoreMeta {
     pub(crate) held_tx_idx: Option<u8>,
 }
 
+/// Whether a [`FastNativeMeta`] maps a connection, and what its next read has to do.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FastNativeState {
+    Inactive,
+    Active,
+    /// Active, and the next read that takes something ends a measurement for the receive buffer. One
+    /// too many does no harm: the stack looks again whether a measurement is due.
+    MeasureRead,
+}
+
 /// Hot 32-byte mapping from native `conn_slot` to endpoint `core_slot`,
 /// deferred `read_cursor` / `tx_mark` updates, and active-burst index (A1 + A3).
 #[repr(C, align(32))]
@@ -770,7 +781,7 @@ pub(crate) struct FastNativeMeta {
     pub(crate) read_cursor_delta: u64,
     pub(crate) tx_mark: u64,
     pub(crate) core_slot: u32,
-    pub(crate) active: bool,
+    pub(crate) state: FastNativeState,
     pub(crate) fast_tx_dirty: bool,
     pub(crate) burst_idx: u8,
     /// Active slot in `FastPathState::pending_tx_{meta,bufs}` (`0..64`), or `u8::MAX`.
@@ -784,12 +795,17 @@ impl Default for FastNativeMeta {
             read_cursor_delta: 0,
             tx_mark: 0,
             core_slot: 0,
-            active: false,
+            state: FastNativeState::Inactive,
             fast_tx_dirty: false,
             burst_idx: u8::MAX,
             pending_tx_idx: u8::MAX,
         }
     }
+}
+
+impl FastNativeMeta {
+    #[inline(always)]
+    pub(crate) fn active(&self) -> bool { self.state != FastNativeState::Inactive }
 }
 
 /// Per-connection fast-path diagnostic snapshot.
@@ -2151,6 +2167,22 @@ impl FastPathState {
             .saturating_add(self.pending_fast_rx[conn_slot].truesize)
     }
 
+    /// Octets held here for `conn_slot`, of `generation`, that its application has not read.
+    pub(crate) fn unread_rx_bytes(&self, conn_slot: usize, generation: u64) -> usize {
+        let mut total = if self.pending_fast_rx_count != 0 {
+            self.conn_pending_rx_bytes(conn_slot)
+        } else {
+            0
+        };
+        if self.active_fast_rx_live != 0 {
+            let slot = self.fast_rx_slots[conn_slot];
+            if slot.is_active() && slot.generation == generation {
+                total += usize::from(slot.payload_len);
+            }
+        }
+        total
+    }
+
     /// Sends the next read of `conn_slot` the long way: its window was offered with data unread, so
     /// reading may call for an update, or the stack holds unread data, which comes first. The
     /// connection counts in `pending_fast_rx_count`, whose test the ordinary read does anyway.
@@ -2167,6 +2199,15 @@ impl FastPathState {
         if queue.long_read {
             queue.long_read = false;
             self.pending_fast_rx_count -= 1;
+        }
+    }
+
+    /// Leaves the end of a measurement for the receive buffer to the next read of `conn_slot`, if the
+    /// connection of `generation` is still there.
+    fn defer_measurement(&mut self, conn_slot: usize, generation: u64) {
+        let meta = &mut self.native_to_core[conn_slot];
+        if meta.state == FastNativeState::Active && meta.generation == generation {
+            meta.state = FastNativeState::MeasureRead;
         }
     }
 
@@ -2367,7 +2408,7 @@ pub(crate) fn clear_fast_path_reclaimed_slot<P: PacketIo>(
         ring.commit_detach_conn_fifo(fifo);
     }
     let generation = fast_path.native_to_core[conn_slot].generation;
-    fast_path.native_to_core[conn_slot].active = false;
+    fast_path.native_to_core[conn_slot].state = FastNativeState::Inactive;
     let cmeta = &mut fast_path.core_to_native[cidx];
     if cmeta.conn_slot == conn_slot as u32 && cmeta.generation == generation {
         cmeta.active = false;
@@ -2723,21 +2764,9 @@ impl<P: PacketIo> Network<P> {
     /// slot + overflow queue) for `Network::transport_info`.
     #[inline]
     pub(crate) fn fast_path_unread_rx_bytes(&self, conn_slot: usize) -> usize {
-        let Some(fast_path) = self.fast_path.as_ref() else {
-            return 0;
-        };
-        let mut total = if fast_path.pending_fast_rx_count != 0 {
-            fast_path.conn_pending_rx_bytes(conn_slot)
-        } else {
-            0
-        };
-        if fast_path.active_fast_rx_live != 0 {
-            let slot = fast_path.fast_rx_slots[conn_slot];
-            if slot.is_active() && slot.generation == self.connections[conn_slot].generation {
-                total += usize::from(slot.payload_len);
-            }
-        }
-        total
+        self.fast_path.as_ref().map_or(0, |fast_path| {
+            fast_path.unread_rx_bytes(conn_slot, self.connections[conn_slot].generation)
+        })
     }
 
     /// Internal: exact `(unread_rx_truesize, unread_rx_segs)` for `conn_slot`
@@ -3118,7 +3147,7 @@ impl<P: PacketIo> Network<P> {
             read_cursor_delta: 0,
             tx_mark: 0,
             core_slot,
-            active: true,
+            state: FastNativeState::Active,
             fast_tx_dirty: false,
             burst_idx: u8::MAX,
             pending_tx_idx: u8::MAX,
@@ -3158,18 +3187,37 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Internal: flush deferred fast-RX `read_cursor_delta` into cold `Connection`
-    /// before slow `read_into` inspects `c.read_cursor` (A1).
+    /// before slow `read_into` inspects `c.read_cursor` (A1). A whole read that took
+    /// something from the fast path ends here, however many frames it took.
     #[inline(always)]
     pub(crate) fn flush_fast_read_cursor(&mut self, conn_slot: usize) {
         let Some(fast_path) = self.fast_path.as_deref_mut() else {
             return;
         };
-        let delta = std::mem::take(&mut fast_path.native_to_core[conn_slot].read_cursor_delta);
+        let meta = &mut fast_path.native_to_core[conn_slot];
+        let delta = std::mem::take(&mut meta.read_cursor_delta);
+        let measures = meta.state == FastNativeState::MeasureRead;
         if delta != 0
             && let Some(c) = self.connections[conn_slot].value.as_mut()
         {
             c.read_cursor += delta;
+            if measures {
+                core::hint::cold_path();
+                self.end_deferred_measurement(conn_slot);
+            }
         }
+    }
+
+    /// Ends the measurement that an arrival left to this read of `conn_slot`.
+    #[cold]
+    #[inline(never)]
+    fn end_deferred_measurement(&mut self, conn_slot: usize) {
+        let fast_path = self.fast_path.as_deref_mut().unwrap();
+        let meta = &mut fast_path.native_to_core[conn_slot];
+        meta.state = FastNativeState::Active;
+        let (core_slot, generation) = (meta.core_slot, meta.generation);
+        let unread = fast_path.unread_rx_bytes(conn_slot, generation);
+        self.endpoint.fast_path_measure_read(core_slot, unread, self.now);
     }
 
     /// Outlined cold-path wrapper for `flush_fast_read_cursor` so `Network::read_into`
@@ -3181,7 +3229,9 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Internal: flush deferred fast-RX `read_cursor_delta` and fast-TX `tx_mark`
-    /// into cold `Connection` on cold-path transition (A1).
+    /// into cold `Connection` on cold-path transition (A1). A measurement left to the next read is
+    /// dropped, also if the hand-over then waits: the stack's own reads measure, and back on the fast
+    /// path, an arrival finds it still due.
     #[inline]
     fn flush_fast_conn_meta(&mut self, conn_slot: usize) {
         let Some(fast_path) = self.fast_path.as_deref_mut() else {
@@ -3192,6 +3242,9 @@ impl<P: PacketIo> Network<P> {
         let dirty_tx = meta.fast_tx_dirty;
         let tx_mark = meta.tx_mark;
         meta.fast_tx_dirty = false;
+        if meta.state == FastNativeState::MeasureRead {
+            meta.state = FastNativeState::Active;
+        }
         if (delta != 0 || dirty_tx)
             && let Some(c) = self.connections[conn_slot].value.as_mut()
         {
@@ -4224,7 +4277,7 @@ impl<P: PacketIo> Network<P> {
             if synced {
                 fast_path.mark_burst_conn_done(conn_slot);
                 let generation = fast_path.native_to_core[conn_slot].generation;
-                fast_path.native_to_core[conn_slot].active = false;
+                fast_path.native_to_core[conn_slot].state = FastNativeState::Inactive;
                 let cmeta = &mut fast_path.core_to_native[core_slot as usize];
                 if cmeta.conn_slot == conn_slot as u32 && cmeta.generation == generation {
                     cmeta.active = false;
@@ -5257,7 +5310,7 @@ impl<P: PacketIo> Network<P> {
         let Some(meta) = fast_path.native_to_core.get_mut(conn_slot) else {
             return Ok(None);
         };
-        if !meta.active || meta.generation != generation {
+        if !meta.active() || meta.generation != generation {
             return Ok(None);
         }
         if fast_path.pending_fast_rx_count != 0 {
@@ -5807,13 +5860,19 @@ impl<P: PacketIo> Network<P> {
                                     continue;
                                 }
                             } else {
+                                let (fast_path, generation) = (&mut self.fast_path, core_meta.generation);
+                                let defer = move || {
+                                    fast_path.as_deref_mut().unwrap().defer_measurement(conn_slot, generation);
+                                    true
+                                };
                                 let fast_accepted = match self
                                     .endpoint
-                                    .fast_path_rx_accept_pipelined(
+                                    .fast_path_rx_accept_queued(
                                         core_slot,
                                         now_us,
                                         key,
                                         l2l3.tcp_bytes,
+                                        defer,
                                     ) {
                                     FastPathPipeRxOutcome::FastData {
                                         slot: accepted_slot,
@@ -6193,7 +6252,7 @@ impl<P: PacketIo> Network<P> {
             return None;
         }
         let meta = fast_path.native_to_core.get_mut(conn_slot)?;
-        if !meta.active || meta.generation != generation {
+        if !meta.active() || meta.generation != generation {
             return None;
         }
 
@@ -8363,7 +8422,7 @@ impl<P: PacketIo> Network<P> {
         let (core_slot, pending_idx, has_unsent) = {
             let fast_path = self.fast_path.as_ref()?;
             let meta = fast_path.native_to_core.get(id.slot)?;
-            if !meta.active || meta.generation != id.generation {
+            if !meta.active() || meta.generation != id.generation {
                 return None;
             }
             (
@@ -8464,7 +8523,7 @@ impl<P: PacketIo> Network<P> {
         let core_slot = {
             let fast_path = self.fast_path.as_ref()?;
             let meta = fast_path.native_to_core.get(id.slot)?;
-            if !meta.active || meta.generation != id.generation {
+            if !meta.active() || meta.generation != id.generation {
                 return None;
             }
             meta.core_slot
@@ -8679,7 +8738,7 @@ impl<P: PacketIo> Network<P> {
         let (core_slot, pending_idx, has_unsent, is_handoff) = {
             let fast_path = self.fast_path.as_ref()?;
             let meta = fast_path.native_to_core.get(id.slot)?;
-            if !meta.active || meta.generation != id.generation {
+            if !meta.active() || meta.generation != id.generation {
                 return None;
             }
             (
@@ -9223,7 +9282,7 @@ impl<P: PacketIo> Network<P> {
             let Some(meta) = fast_path.native_to_core.get(conn_slot) else {
                 return FastWriteOutcome::FALLBACK;
             };
-            if !meta.active || meta.generation != generation {
+            if !meta.active() || meta.generation != generation {
                 return FastWriteOutcome::FALLBACK;
             }
             (
@@ -9658,7 +9717,7 @@ impl<P: PacketIo> Network<P> {
             return None;
         }
         let meta = fast_path.native_to_core.get(id.slot)?;
-        if !meta.active || meta.generation != id.generation {
+        if !meta.active() || meta.generation != id.generation {
             return None;
         }
         let core_slot = meta.core_slot;
@@ -15459,7 +15518,7 @@ mod tests {
             h.server.endpoint.set_embedding_charge(256 * 1024);
             h.server.close(h.s).unwrap();
             assert!(h.server.is_fast_path_handoff_pending(cs));
-            assert!(h.server.fast_path.as_ref().unwrap().native_to_core[h.s.slot()].active);
+            assert!(h.server.fast_path.as_ref().unwrap().native_to_core[h.s.slot()].active());
             assert!(h.server.fast_path.as_ref().unwrap().core_to_native[cs as usize].active);
 
             // Client receives the flight and sends an ACK back while OOM still holds;
@@ -15471,7 +15530,7 @@ mod tests {
             let now = h.tick(1_000);
             h.server.drive_step(now, BUDGET);
             assert!(!h.server.is_fast_path_handoff_pending(cs));
-            assert!(!h.server.fast_path.as_ref().unwrap().native_to_core[h.s.slot()].active);
+            assert!(!h.server.fast_path.as_ref().unwrap().native_to_core[h.s.slot()].active());
             assert!(!h.server.fast_path.as_ref().unwrap().core_to_native[cs as usize].active);
         }
 

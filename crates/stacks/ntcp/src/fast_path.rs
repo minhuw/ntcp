@@ -1053,6 +1053,7 @@ impl Endpoint {
     }
 
     /// Multi-in-flight pipelined RPC RX fast path (strictly 1-CL on 1-in-flight closed-loop hits).
+    /// What it accepts counts as read at once; see [`Self::fast_path_rx_accept_queued`].
     //= https://www.rfc-editor.org/rfc/rfc7323#section-5.6
     //= reason=Fast-path header prediction enforces H1 (PAWS timestamp check) and H2 (in-sequence header check with TS.Recent update) before accepting, falling back to slow-path H3 on any mismatch or special condition.
     //# H1)  Check timestamp (same as step R1 above).
@@ -1072,6 +1073,24 @@ impl Endpoint {
         burst_now_us: u32,
         key: FastPathDemuxKey,
         tcp_bytes: &[u8],
+    ) -> FastPathPipeRxOutcome {
+        self.fast_path_rx_accept_queued(slot, burst_now_us, key, tcp_bytes, || false)
+    }
+
+    /// [`Self::fast_path_rx_accept_pipelined`] for an adapter that queues what the application has not
+    /// read. Only a segment that finds a measurement for the receive buffer due calls `defer`. With
+    /// true, the adapter ends the measurement by [`Self::fast_path_measure_read`] after the next read,
+    /// as Linux does: during a burst, even a reader that keeps up has not read. Until then the
+    /// measurement stays due, and later segments may call `defer` again. With false, all that came
+    /// counts as read, and the measurement ends here.
+    #[inline]
+    pub fn fast_path_rx_accept_queued(
+        &mut self,
+        slot: u32,
+        burst_now_us: u32,
+        key: FastPathDemuxKey,
+        tcp_bytes: &[u8],
+        defer: impl FnOnce() -> bool,
     ) -> FastPathPipeRxOutcome {
         let idx = slot as usize;
         let Some(hot) = self.hot_fast_path.get_mut(idx) else {
@@ -1412,7 +1431,7 @@ impl Endpoint {
             if drs_grow_needed { self.fast_path_grow_window_in_place(idx, req_len); }
             if rcv_autotune_check {
                 let ts_ecr = ts_opt.map(|opt12| alt_ts_ecr.unwrap_or_else(|| be_u32(opt12, 8)));
-                self.fast_path_rcv_autotune_tick(idx, burst_now_us, req_len, ts_ecr);
+                self.fast_path_rcv_autotune_tick(idx, burst_now_us, req_len, ts_ecr, defer);
             }
         }
 
@@ -4328,7 +4347,14 @@ impl Endpoint {
 
     #[cold]
     #[inline(never)]
-    fn fast_path_rcv_autotune_tick(&mut self, idx: usize, burst_now_us: u32, req_len: usize, tsecr: Option<u32>) {
+    fn fast_path_rcv_autotune_tick(
+        &mut self,
+        idx: usize,
+        burst_now_us: u32,
+        req_len: usize,
+        tsecr: Option<u32>,
+        defer: impl FnOnce() -> bool,
+    ) {
         let hot = self.hot_fast_path[idx];
         let now_inst = self.fast_path_cold_meta[idx].instant_from_us32(burst_now_us, self.config.connection.timebase);
         let rx_delta = self.fast_path_cold_meta[idx].rx_bytes_delta(hot.rcv_nxt);
@@ -4336,10 +4362,27 @@ impl Endpoint {
         let rem_wnd = (u32::from(hot.rcv_wnd_wire) << local_shift).saturating_sub(self.fast_path_deficit(idx, &hot));
         let views = &mut self.fast_path_receive;
         let Some((grow_needed, threshold)) = self.slots.get_mut(idx).and_then(Option::as_mut)
-            .map(|s| s.connection.fast_path_check_rcv_autotune(now_inst, crate::seq::Seq(hot.rcv_nxt), rx_delta, rem_wnd, req_len, tsecr, |view| views[idx] = view))
+            .map(|s| s.connection.fast_path_check_rcv_autotune(now_inst, crate::seq::Seq(hot.rcv_nxt), rx_delta, rem_wnd, req_len, tsecr, defer, |view| views[idx] = view))
         else { return };
         Self::fast_path_set_wnd_flags(&mut self.hot_fast_path[idx], &mut self.fast_path_cold_meta[idx], threshold, grow_needed);
         debug_assert!(self.fast_path_receive_view_is_current(idx));
+    }
+
+    /// Ends the measurement that [`Self::fast_path_rx_accept_queued`] was told to defer. To call at
+    /// `now` when a whole read of the application is over, with the octets it left in the adapter;
+    /// [`Self::fast_path_unread`] is not among them. Does nothing if no measurement is due any more,
+    /// or off the fast path, where the reads of the stack end it.
+    #[cold]
+    #[inline(never)]
+    pub fn fast_path_measure_read(&mut self, slot: u32, adapter_unread: usize, now: Instant) {
+        let idx = slot as usize;
+        let Some(hot) = self.hot_fast_path.get(idx).filter(|hot| hot.fast_ok()) else { return };
+        let rx_delta = self.fast_path_cold_meta[idx].rx_bytes_delta(hot.rcv_nxt);
+        let Some((grow_needed, threshold)) = self.slots[idx].as_mut()
+            .and_then(|s| s.connection.fast_path_measure_read(now, rx_delta, adapter_unread))
+        else { return };
+        self.fast_path_renew_receive_view(idx);
+        Self::fast_path_set_wnd_flags(&mut self.hot_fast_path[idx], &mut self.fast_path_cold_meta[idx], threshold, grow_needed);
     }
 
     /// Takes the slot off the fast path. False if it is parked: what the general path has of the
@@ -8394,6 +8437,79 @@ mod tests {
                 assert_eq!((fx.srv.read(fx.sid, &mut got).unwrap(), &got[..4]), (4, &b"more"[..]));
             }
         }
+    }
+
+    /// A burst finds a measurement for the receive buffer due while octets wait unread in both places: in the stack,
+    /// where the adapter appended them, and in the adapter, where all that came after them has to stay. It ends with the
+    /// next read, here of a part of what the stack holds. What is left in either place is taken off once, and the next
+    /// one begins where the application stood.
+    #[test]
+    fn a_read_ends_a_deferred_measurement_with_octets_unread_in_both_places() {
+        const RTT: Instant = 10_000;
+        let mut cfg = fp_cfg(true, false);
+        let capacity = cfg.connection.receive_capacity;
+        cfg.connection.receive_capacity_max = 16 * capacity;
+        let mut fx = Fx::new(fp_cfg(true, false), cfg);
+        fx.arm(1, 1480);
+        // The most that a measurement has counted, and the capacity. Only one that counts more changes either.
+        let state = |fx: &Fx| (fx.conn().receive_space(), fx.conn().fast_path_test_window_state().2);
+        let seg = usize::from(fx.hot().mss);
+        let first = state(&fx).0 / seg;
+        assert_eq!(state(&fx), (first * seg, capacity));
+
+        // The echo of a reply gives the round trip.
+        fx.t = RTT;
+        let echo = ((fx.t / 1_000) as u32).wrapping_add(fx.hot().ts_offset);
+        fx.c_ack = fx.tx(64).1;
+        // A segment comes, for the adapter to keep. Whether it left a measurement that is due to the next read.
+        let arrive = |fx: &mut Fx, at: Instant| {
+            fx.t = at;
+            let ts = fx.ts_opt().map(|(value, _)| (value, echo));
+            let packet = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, ts, &vec![7; seg]);
+            let mut deferred = false;
+            let defer = || { deferred = true; true };
+            let outcome = fx.srv.fast_path_rx_accept_queued(fx.slot, at as u32, fx.key, &packet, defer);
+            assert!(matches!(outcome, FastPathPipeRxOutcome::FastData { .. }), "{outcome:?}");
+            fx.c_seq = fx.c_seq.wrapping_add(seg as u32);
+            deferred
+        };
+
+        // The read of this one ends the measurement that began with the connection.
+        let mut now = 2 * RTT;
+        assert!(arrive(&mut fx, now));
+        fx.srv.fast_path_measure_read(fx.slot, 0, now);
+        assert_eq!((fx.conn().receive_rtt_us(), state(&fx)), (RTT as u32, (first * seg, capacity)));
+
+        // The application reads `first + 3` more as they come. The next two go to the stack, and two come after them,
+        // when the round trip is over. Until something is read, the measurement stays due, and nothing changes.
+        for _ in 0..first + 3 + 2 {
+            now += 100;
+            assert!(!arrive(&mut fx, now));
+        }
+        let mut unread: Vec<_> = (0..2).map(|_| Some(crate::RxFrame::from_vec(vec![7; seg]))).collect();
+        assert_eq!(fx.srv.fast_path_inject_unread_rx_batch(fx.slot, &mut unread, 0, now), Done);
+        for _ in 0..2 { assert!(arrive(&mut fx, 3 * RTT)); }
+        assert!(fx.hot().fast_ok());
+        assert_eq!((fx.srv.fast_path_unread(fx.slot), state(&fx)), (2 * seg, (first * seg, capacity)));
+
+        // It reads one of the stack's, number `first + 4`, and leaves 1 there and 2 in the adapter.
+        now = 3 * RTT + 100;
+        assert_eq!(fx.srv.fast_path_read_unread(fx.slot, &mut vec![0; seg]), seg);
+        assert_eq!((fx.srv.fast_path_unread(fx.slot), state(&fx)), (seg, (first * seg, capacity)));
+        fx.srv.fast_path_measure_read(fx.slot, 2 * seg, now);
+        assert_eq!(state(&fx), ((first + 1) * seg, capacity));
+
+        // It reads those 3 and all that comes, `2 * first + 1` by the next measurement. That is due a round trip after
+        // the read, not after the burst.
+        assert_eq!(fx.srv.fast_path_read_unread(fx.slot, &mut vec![0; 2 * seg]), seg);
+        for i in 4..2 * first { assert!(!arrive(&mut fx, now + i as Instant * 100)); }
+        assert!(!arrive(&mut fx, now + RTT - 1));
+        assert!(arrive(&mut fx, now + RTT));
+        assert_eq!(state(&fx), ((first + 1) * seg, capacity));
+        fx.srv.fast_path_measure_read(fx.slot, 0, now + RTT);
+        let (counted, grown) = state(&fx);
+        assert!(counted == (2 * first + 1) * seg && grown > capacity, "{counted}, {grown}");
+        assert!(fx.hot().fast_ok() && fx.srv.fast_path_receive_view_is_current(fx.slot as usize));
     }
 
     /// A connection on the fast path has a segment unread in its reserve. Reading it gives the reserve back at once:

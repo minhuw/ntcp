@@ -3131,3 +3131,282 @@ fn a_connection_that_closes_makes_room_for_another_after_random_traffic() {
         open(&mut h);
     }
 }
+
+/// The receive capacity that a server which tunes it starts with.
+const TUNED_FROM: usize = 65_536;
+
+fn tuned_pair(timestamps: bool, port: u16) -> FastPathHarness {
+    FastPathHarness::graduated(
+        // Room for all it sends, so that only the windows hold the client back.
+        |cfg| (cfg.tcp.connection.timestamps, cfg.tcp.connection.send_capacity) = (timestamps, 8 * TUNED_FROM),
+        |cfg| {
+            cfg.tcp.connection.timestamps = timestamps;
+            (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (TUNED_FROM, 16 * TUNED_FROM);
+        },
+        false,
+        port,
+    )
+}
+
+/// Runs until the client has to wait for the application, which after each arrival has read `halves` halves of all
+/// that came. It reads in one call, as what is unread then counts. Returns the most octets that the server offered
+/// beyond what was read. `first` is the sequence number of the first octet.
+fn send_what_fits(h: &mut FastPathHarness, first: u32, got: &mut Vec<u8>, halves: usize, frames: bool) -> usize {
+    let mut offered = 0;
+    // Each step brings one of fewer than 200 segments, or waits for an ACK or a window.
+    for _ in 0..500 {
+        let now = h.tick(1_000);
+        h.server.drive_step(now, BUDGET);
+        for (edge, _) in edges_sent_by_server(h) {
+            offered = offered.max(edge.wrapping_sub(first) as usize - got.len());
+        }
+        let (read, unread) = (got.len(), h.server.transport_info(h.s).unwrap().receive_used);
+        let end = read.max((read + unread) * halves / 2);
+        if end > read && frames {
+            let mut out = [const { None }; BUDGET.receive];
+            assert!(matches!(h.server.try_read_frames(h.s, &mut out), Ok(crate::ReadFramesOutcome::Data { .. })));
+            out.iter().flatten().for_each(|frame| got.extend_from_slice(frame));
+        } else if end > read {
+            got.resize(end, 0);
+            assert_eq!(h.server.try_read_len(h.s, &mut got[read..]).unwrap(), end - read);
+        }
+        assert_eq!(got.len(), end);
+        let now = h.tick(1_000);
+        h.client.drive_step(now, BUDGET);
+        if h.to_server.borrow().is_empty() {
+            match h.server.next_deadline() {
+                Some(at) => h.now = h.now.max(at),
+                None => return offered,
+            }
+        }
+    }
+    panic!("no end after {} octets", got.len());
+}
+
+/// The client sends 4 times `TUNED_FROM` octets to an application that reads by each of `halves` in turn, and then
+/// the rest. Returns how many came before that, the receive capacity by then, and the most offered beyond what was read.
+fn tuned_transfer(h: &mut FastPathHarness, halves: &[usize], frames: bool) -> (usize, usize, usize) {
+    let left = |h: &FastPathHarness| (exits(h), h.server.fast_path_stats().rx_fallbacks);
+    let (data, mut got, now, left0) = (make_pattern(4 * TUNED_FROM, 7, 3), Vec::new(), h.now, left(h));
+    h.client.write_whole(h.c, &data, WriteOptions::default());
+    h.client.push_step(h.c, now);
+    let first = u32::from_be_bytes(h.to_server.borrow()[0][38..42].try_into().unwrap());
+    let offered = halves.iter().map(|&halves| send_what_fits(h, first, &mut got, halves, frames)).max().unwrap();
+    assert_eq!(left(h), left0, "left the fast path");
+    let info = h.server.transport_info(h.s).unwrap();
+    let came = got.len() + info.receive_used;
+    send_what_fits(h, first, &mut got, 2, frames);
+    assert!(got == data, "{} of {}", got.len(), data.len());
+    (came, info.receive_capacity, offered)
+}
+
+/// An application that never has read more than what it still has to gives no reason to offer the client more.
+fn capacity_stays(mut h: FastPathHarness, halves: &[usize]) {
+    let info = h.server.transport_info(h.s).unwrap();
+    let (came, capacity, offered) = tuned_transfer(&mut h, halves, false);
+    let case = format!("timestamps {}, halves read {halves:?}, {came} came, {offered} offered beyond", info.timestamps_negotiated);
+    assert!(came > TUNED_FROM - 1_460, "the client did not use the window: {case}");
+    assert_eq!(capacity, TUNED_FROM, "{case}");
+    // The window field counts units, and may round up.
+    assert!(offered < TUNED_FROM + (1 << info.receive_window_scale), "{case}");
+}
+
+#[test]
+fn unread_octets_leave_a_tuned_receive_capacity_alone() {
+    capacity_stays(tuned_pair(true, 7_730), &[0]);
+}
+
+#[test]
+fn a_reader_that_falls_behind_leaves_a_tuned_receive_capacity_alone() {
+    // It first reads when the window is used up, and then half of it at once.
+    for (i, timestamps) in [false, true].into_iter().enumerate() {
+        capacity_stays(tuned_pair(timestamps, 7_731 + i as u16), &[0, 1]);
+    }
+}
+
+#[test]
+fn unread_octets_leave_a_locked_receive_capacity_alone() {
+    for (i, halves) in [&[0][..], &[0, 1]].into_iter().enumerate() {
+        let mut h = tuned_pair(true, 7_733 + i as u16);
+        h.server.set_receive_buffer(h.s, TUNED_FROM).unwrap();
+        assert!(h.server_fast_ok());
+        capacity_stays(h, halves);
+    }
+}
+
+#[test]
+fn a_reader_that_keeps_up_raises_a_tuned_receive_capacity() {
+    for (i, (timestamps, frames)) in [(false, false), (false, true), (true, false), (true, true)].into_iter().enumerate() {
+        let (_, capacity, offered) = tuned_transfer(&mut tuned_pair(timestamps, 7_735 + i as u16), &[2], frames);
+        assert!(capacity > TUNED_FROM && offered > TUNED_FROM, "timestamps {timestamps}, frames {frames}: {capacity}, {offered}");
+    }
+}
+
+/// From when the client sends until it has the answer.
+const ROUND_US: u64 = 10_000;
+
+/// Payload lengths of the frames the client sent and the server has not taken.
+fn sizes_sent_by_client(h: &FastPathHarness) -> Vec<usize> {
+    let len = |f: &Vec<u8>| usize::from(u16::from_be_bytes([f[16], f[17]])) - 20 - usize::from(f[46] >> 4) * 4;
+    h.to_server.borrow().iter().map(len).collect()
+}
+
+/// The server's application takes the `len` octets of `segments` segments, which are all there is, in one read.
+fn read_at_once(h: &mut FastPathHarness, len: usize, segments: usize, frames: bool) -> Vec<u8> {
+    let mut got = vec![0; len];
+    if frames {
+        let mut out: Vec<_> = (0..segments).map(|_| None).collect();
+        let read = h.server.try_read_frames(h.s, &mut out);
+        assert!(matches!(read, Ok(crate::ReadFramesOutcome::Data { bytes, .. }) if bytes == len));
+        got.clear();
+        out.iter().flatten().for_each(|frame| got.extend_from_slice(frame));
+    } else {
+        assert_eq!(h.server.try_read_len(h.s, &mut got).unwrap(), len);
+    }
+    assert_eq!(unread_in(h), (0, 0));
+    got
+}
+
+/// The client sends `requests` of `size` octets at once, and the server takes, reads and answers one per drive.
+fn pipelined_requests(h: &mut FastPathHarness, requests: usize, size: usize) {
+    let (data, now) = (make_pattern(size, 7, 3), h.now);
+    for _ in 0..requests {
+        assert_eq!(h.client.write_turn(h.c, &data, true, || now).unwrap().0, size);
+    }
+    assert_eq!(sizes_sent_by_client(h), vec![size; requests], "not sent at once");
+    let now = h.tick(ROUND_US / 2);
+    for _ in 0..requests {
+        h.server.drive_step(now, WorkBudget::new(1, 64, 64, 64));
+        assert!(read_at_once(h, size, 1, false) == data);
+        assert_eq!(h.server.write_turn(h.s, b"ok", true, || now).unwrap().0, 2);
+    }
+    let now = h.tick(ROUND_US / 2);
+    h.client.drive_step(now, BUDGET);
+    assert_eq!(h.read_client_str().len(), 2 * requests);
+    // Its ACK of the answers goes ahead of what it sends next.
+    h.server.drive_step(now, BUDGET);
+    assert!(h.to_server.borrow().is_empty());
+}
+
+/// One round trip: the client sends a segment of each of `sizes` at once, the server takes all of them in one drive,
+/// on the fast path, and its application then reads all of it with one call. Returns the largest window offered.
+fn round_trip(h: &mut FastPathHarness, sizes: &[usize], reply: &[u8], frames: bool) -> usize {
+    let left = |h: &FastPathHarness| {
+        let stats = h.server.fast_path_stats();
+        (exits(h), stats.rx_fallbacks, stats.rx_native_non_fast, stats.rx_slot_fallback)
+    };
+    let (data, now, left0) = (make_pattern(sizes.iter().sum(), 7, 3), h.now, left(h));
+    let mut rest = &data[..];
+    for &size in sizes {
+        let (part, after) = rest.split_at(size);
+        assert_eq!(h.client.write_turn(h.c, part, true, || now).unwrap().0, size);
+        rest = after;
+    }
+    assert_eq!(sizes_sent_by_client(h), sizes, "not sent at once");
+    let now = h.tick(ROUND_US / 2);
+    h.server.drive_step(now, BUDGET);
+    assert_eq!((unread_in(h), left(h)), ((0, data.len()), left0), "not received on the fast path");
+    assert!(read_at_once(h, data.len(), sizes.len(), frames) == data);
+    if !reply.is_empty() {
+        assert_eq!(h.server.write_turn(h.s, reply, true, || now).unwrap().0, reply.len());
+    }
+    // What reading leaves to do, such as a window update, is due at once.
+    if h.server.next_deadline().is_some_and(|at| at <= now) {
+        h.server.drive_step(now, BUDGET);
+    }
+    assert!(h.server_fast_ok() && left(h) == left0);
+    let offered = windows_sent_by_server(h).into_iter().max().unwrap_or(0);
+    let now = h.tick(ROUND_US / 2);
+    h.client.drive_step(now, BUDGET);
+    assert_eq!(h.read_client_str(), reply);
+    offered as usize
+}
+
+/// A pair whose server tunes a receive capacity of `capacity`, and whose client has sent enough requests that it may
+/// send 32 KiB at once. The next octet it sends has a sequence number of `start` modulo 32 KiB: segments without
+/// timestamps, and small ones, are only looked at for tuning when they cross a multiple of that.
+fn pair_for_bursts(timestamps: bool, capacity: usize, start: u32, port: u16) -> FastPathHarness {
+    let mut wait = 4;
+    for _ in 0..2 {
+        let base = |cfg: &mut NetworkConfig| {
+            let c = &mut cfg.tcp.connection;
+            (c.timestamps, c.adaptive_ack, c.delayed_ack_us) = (timestamps, false, DELACK_US);
+        };
+        let mut h = FastPathHarness::builder().port(port).connect(false).build_with(
+            |cfg| {
+                base(cfg);
+                // Its congestion window opens although it sends less than that allows.
+                cfg.tcp.connection.congestion_algorithm = ntcp::CongestionAlgorithm::Reno;
+                cfg.tcp.connection.ratelimited_increase = false;
+            },
+            |cfg| {
+                base(cfg);
+                (cfg.tcp.connection.receive_capacity, cfg.tcp.connection.receive_capacity_max) = (capacity, 16 * capacity);
+            },
+        );
+        h.step(wait);
+        (h.c, h.s) = h.connect_extra();
+        h.exchange_transparent_rpc(b"init", b"rdy!");
+        // Less than what makes a receiver offer more: 10 segments per round trip.
+        for requests in [10, 3] {
+            pipelined_requests(&mut h, requests, if timestamps { 1_448 } else { 1_460 });
+        }
+        assert!(h.server_fast_ok());
+        assert_eq!(h.server.transport_info(h.s).unwrap().receive_capacity, capacity);
+        let next = h.server.endpoint.fast_path_slot_hot(h.server_core_slot()).unwrap().rcv_nxt;
+        let off = start.wrapping_sub(next) % 32_768;
+        if off == 0 {
+            return h;
+        }
+        // The first sequence number goes up by one every 4 us (RFC 9293, 3.4.1).
+        wait += 4 * u64::from(off);
+    }
+    panic!("the first sequence number does not follow the clock");
+}
+
+/// The client sends `segments`, (how many, of what size), once per round trip. They are more than the receiver has
+/// measured before, and the application leaves nothing unread, so the client is to be offered more than at first,
+/// whatever its sequence numbers are. Returns the cases where it is not.
+fn stuck_with_bursts(timestamps: bool, capacity: usize, segments: &[(usize, usize)], port: u16) -> Vec<String> {
+    let sizes: Vec<usize> = segments.iter().flat_map(|&(count, size)| vec![size; count]).collect();
+    let mut stuck = Vec::new();
+    for start in [0, 8_192, 16_384, 24_576] {
+        for frames in [false, true] {
+            let mut h = pair_for_bursts(timestamps, capacity, start, port);
+            for _ in 0..12 {
+                round_trip(&mut h, &sizes, b"", frames);
+            }
+            // By now no window update waits for more to be read.
+            let offered = round_trip(&mut h, &[100], b"ok", frames);
+            let info = h.server.transport_info(h.s).unwrap();
+            assert!(info.timestamps_negotiated == timestamps && info.rtt_us.is_some_and(|us| us != 0));
+            if info.receive_capacity <= capacity || offered <= capacity {
+                let now = info.receive_capacity;
+                stuck.push(format!("{segments:?} from {start}, frames {frames}: {now} of {capacity}, offered {offered}"));
+            }
+        }
+    }
+    stuck
+}
+
+#[test]
+fn a_few_full_segments_per_round_trip_raise_a_tuned_receive_capacity() {
+    // One segment more than the 10 that the receiver starts from.
+    let stuck = stuck_with_bursts(true, 32_768, &[(11, 1_448)], 7_740);
+    assert!(stuck.is_empty(), "{stuck:#?}");
+}
+
+#[test]
+fn bursts_of_32_kib_without_timestamps_raise_a_tuned_receive_capacity() {
+    let mut stuck = stuck_with_bursts(false, TUNED_FROM, &[(32, 1_024)], 7_741);
+    stuck.extend(stuck_with_bursts(false, TUNED_FROM, &[(64, 512)], 7_742));
+    assert!(stuck.is_empty(), "{stuck:#?}");
+}
+
+#[test]
+fn bursts_of_small_segments_raise_a_tuned_receive_capacity() {
+    let mut stuck = stuck_with_bursts(true, TUNED_FROM, &[(64, 512)], 7_743);
+    stuck.extend(stuck_with_bursts(true, TUNED_FROM, &[(62, 512), (1, 1_024)], 7_744));
+    stuck.extend(stuck_with_bursts(true, TUNED_FROM, &[(1, 1_024), (62, 512)], 7_745));
+    assert!(stuck.is_empty(), "{stuck:#?}");
+}
