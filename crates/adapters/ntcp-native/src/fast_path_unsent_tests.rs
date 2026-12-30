@@ -3792,6 +3792,89 @@ fn a_refused_hand_over_goes_through_as_the_send_buffer_empties() {
     assert!(h.now - start < us_to_ticks(&h.server, 5_000) && !news(&h), "{} of 10 ms", h.now - start);
 }
 
+#[test]
+fn a_timed_out_partial_hand_over_releases_its_wait() {
+    let data = make_pattern(196_608, 7, 3);
+    for n in [1, 2] {
+        let limits = group_beside_stores(SharedFlowLimits { memory_batch_bytes: 1, ..SharedFlowLimits::new(2, 64, 2_048, 64,
+            ntcp::BufferMemory { low: 6 * FULL, pressure: 7 * FULL, high: 8 * FULL }) });
+        let flows = SharedFlows::new(FlowOwnership::ByAddress, limits).unwrap();
+        let mut h = FastPathHarness::builder().connect(false).port(8_168).server_flows(Some(flows.clone()))
+            .server_tso(Some(default_bulk_tso_caps(true))).server_chunks(65_536, 4_096).build_with(
+                |cfg| (cfg.tcp.connection.adaptive_ack, cfg.tcp.connection.delayed_ack_us) = (false, 0),
+                |cfg| {
+                    cfg.tcp.max_buffer_bytes = 2 * FULL;
+                    cfg.tcp.connection.send_capacity = 262_144;
+                    cfg.tcp.connection.send_capacity_max = 4 << 20;
+                },
+            );
+        let pairs = h.connect_n(n, true);
+        let first = pairs[0].1;
+        let slot = core_slot(&h, first);
+        let io = TestIo::new(&Queue::default(), &Queue::default(), TestIoStats::new());
+        let config = NetworkConfig { local_address: [10, 99, 0, 3].into(), ..h.server.config.clone() };
+        let _other = Network::with_shared_flows(config, io, [5; 32], 0, None, &flows, 1).unwrap();
+        let memory = flows.buffer_memory();
+        for &(_, s) in &pairs { send(&mut h, s, &data); }
+
+        // Leave a page per connection for the flights. Under pressure only a prefix follows them.
+        let common = memory.buffer_memory().high - memory.buffer_bytes();
+        let held = memory.take_packet(common - n * 4_096).unwrap();
+        for &(_, s) in &pairs {
+            let core = h.server.connections[s.slot()].value.as_ref().unwrap().core;
+            let queued = unsent(&h, s);
+            assert!(!h.server.sync_fast_path_conn_to_cold(core));
+            let left = unsent(&h, s);
+            assert!(0 < left && left < queued && queued < data.len());
+            assert!(hand_over_waits(&h, s) && !h.server.fast_path_state_unsynced(core.index() as u32));
+            if s == first { h.server.endpoint.set_user_timeout(core, 5_000).unwrap(); }
+        }
+        assert!(memory.memory_pressure());
+        memory.return_packet(held);
+        let now = h.tick(100);
+        h.server.drive_step(now, BUDGET);
+        assert!(!memory.memory_pressure());
+        h.server.close(first).unwrap();
+        assert_eq!(waiting(&h, &pairs), n);
+        assert!(memory.handoff_waiting(0));
+
+        // Take the room back so the timeout frees less than would trigger a retry. Neither client answers.
+        let held = memory.take_packet(memory.buffer_memory().high - memory.buffer_bytes()).unwrap();
+        h.to_client.borrow_mut().clear();
+        let fp = h.server.fast_path.as_ref().unwrap();
+        let (retry_at, room) = (fp.handoff_retry_at.unwrap(), fp.handoff_blocked_room);
+        assert_ne!(room, usize::MAX);
+        let before = tries(&h);
+        let mut closed = 0;
+        while h.server.connections[first.slot()].value.is_some() {
+            let now = h.tick(1_000);
+            assert!(now < retry_at);
+            h.server.drive_step(now, BUDGET);
+            for event in drain_all_events(&mut h.server) {
+                if let Event::Closed { connection, reason } = event {
+                    assert_eq!((connection, reason), (first, Some(CloseReason::TimedOut)));
+                    closed += 1;
+                }
+            }
+        }
+        assert_eq!(closed, 1);
+        assert_eq!(tries(&h), before);
+        assert!(!h.server.is_fast_path_handoff_pending(slot));
+        if let Some(&(_, other)) = pairs.get(1) {
+            assert_eq!(h.server.connection_info(other).unwrap().state, State::Established);
+            assert!(hand_over_waits(&h, other) && memory.handoff_waiting(0));
+            let fp = h.server.fast_path.as_ref().unwrap();
+            assert_eq!((fp.handoff_retry_at, fp.handoff_blocked_room), (Some(retry_at), room));
+            h.server.abort(other).unwrap();
+        }
+        let fp = h.server.fast_path.as_ref().unwrap();
+        assert!(fp.handoff.is_empty());
+        assert!(!memory.handoff_waiting(0));
+        assert_eq!((fp.handoff_retry_at, fp.handoff_blocked_room), (None, usize::MAX));
+        memory.return_packet(held);
+    }
+}
+
 /// To hand a connection over takes a copy of each flight that lies in several chunks. While the budget has no room for
 /// them, none is made: neither for an ACK of its peer nor for a try after 10 ms.
 #[test]

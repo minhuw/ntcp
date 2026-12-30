@@ -2876,7 +2876,7 @@ impl<P: PacketIo> Network<P> {
     }
 
     #[inline]
-    fn sync_handoff_wait_state(&mut self) {
+    pub(crate) fn sync_handoff_wait_state(&mut self) {
         let empty = self
             .fast_path
             .as_ref()

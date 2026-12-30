@@ -6050,6 +6050,12 @@ impl<P: PacketIo> Network<P> {
                 }
             }
         }
+        // A timeout can reclaim the last pending handoff before its retry runs.
+        if self.reclaimed != reclaimed
+            && self.fast_path.as_ref().is_some_and(|fp| fp.handoff_retry_at.is_some())
+        {
+            self.sync_handoff_wait_state();
+        }
         self.reclaimed = reclaimed;
         self.return_unread();
         if !self.time_wait_flows.due.is_empty() {
