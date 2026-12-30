@@ -2918,13 +2918,22 @@ impl<P: PacketIo> Network<P> {
         self.now.max(now).saturating_add(ticks)
     }
 
+    /// Credit may come back between a refused cold attempt and the first look at room.
+    #[inline]
+    fn handoff_returns(&self) -> Option<u64> {
+        self.flows.as_ref()?.handoff_returns()
+    }
+
     /// A hand-over was refused. What the others wait for stays as it is: neither the memory that came back
     /// since they were refused nor their deadline may get lost.
     #[cold]
     #[inline(never)]
-    fn record_handoff_blocked(&mut self, now: Instant) {
+    fn record_handoff_blocked(&mut self, now: Instant, before: Option<u64>) {
         // Nothing of what was claimed for it is of use until the next try.
-        self.wake_members_for_memory();
+        let returned = self.endpoint.take_memory_returned();
+        if returned && let Some(flows) = &self.flows {
+            flows.wake_memory_waiters();
+        }
         let room = self.endpoint.buffer_room();
         let retry_at = self.next_handoff_retry(now);
         if let Some(fp) = self.fast_path.as_deref_mut() {
@@ -2932,7 +2941,7 @@ impl<P: PacketIo> Network<P> {
             fp.handoff_retry_at.get_or_insert(retry_at);
         }
         if let Some(flows) = &self.flows {
-            flows.arm_handoff_memory_wait(&self.endpoint, room);
+            flows.arm_handoff_memory_wait(&self.endpoint, room, before, returned);
         }
     }
 
@@ -3834,7 +3843,7 @@ impl<P: PacketIo> Network<P> {
         if !self.fast_path_has_handoff_pending() {
             self.sync_handoff_wait_state();
         } else if all {
-            self.record_handoff_blocked(effective_now);
+            self.record_handoff_blocked(effective_now, None);
         }
         Ok(completed)
     }
@@ -3867,7 +3876,7 @@ impl<P: PacketIo> Network<P> {
             fast_path.mark_handoff_pending(core_slot, true, false);
         }
         self.endpoint.fast_path_drop_pto(core_slot);
-        self.record_handoff_blocked(now);
+        self.record_handoff_blocked(now, None);
         Ok(false)
     }
 
@@ -3960,6 +3969,7 @@ impl<P: PacketIo> Network<P> {
         // connections, materialize any copybreak `small_rx` bytes onto the
         // front of `pending_fast_rx` so `sync_core_slot_to_cold_with_chunks`
         // injects all unread bytes atomically in strict FIFO order.
+        let before = self.handoff_returns();
         let (rx_conn_slot, had_live_pending_rx) = if let Some(conn_slot) = conn_slot_opt {
             let has_pending = self.fast_path.as_ref().unwrap().pending_fast_rx_count != 0
                 && self.fast_path.as_ref().unwrap().conn_has_pending_rx(conn_slot);
@@ -3976,8 +3986,7 @@ impl<P: PacketIo> Network<P> {
                             .unwrap()
                             .mark_handoff_pending(core_slot, false, false);
                         self.requeue_reader(conn_slot);
-                        self.spill_tx_slot(core_slot);
-                        self.record_handoff_blocked(now);
+                        self.spill_and_record_handoff_blocked(core_slot, now, before);
                         // Leave chunk-backed `conn_unsent_tx[core_slot]` intact in place!
                         return Ok((false, false));
                     }
@@ -4001,6 +4010,7 @@ impl<P: PacketIo> Network<P> {
 
         let in_slot = self.fast_path.as_ref().is_some_and(|r| r.has_tx_slot(core_slot));
         if !in_slot && self.stay_with_unsent(core_slot, now) {
+            self.record_handoff_blocked(now, before);
             return Ok((false, false));
         }
 
@@ -4051,8 +4061,7 @@ impl<P: PacketIo> Network<P> {
                 if had_live_pending_rx && let Some(conn_slot) = rx_conn_slot {
                     self.requeue_reader(conn_slot);
                 }
-                self.spill_tx_slot(core_slot);
-                self.record_handoff_blocked(now);
+                self.spill_and_record_handoff_blocked(core_slot, now, before);
                 // Edge case 4: keep chunk-backed `conn_unsent_tx[core_slot]` completely
                 // intact (and untouched in FIFO order) while cold handoff is blocked.
                 return Ok((false, false));
@@ -4130,14 +4139,12 @@ impl<P: PacketIo> Network<P> {
                 .as_deref_mut()
                 .unwrap()
                 .mark_handoff_pending(core_slot, false, false);
-            self.spill_tx_slot(core_slot);
-            self.record_handoff_blocked(now);
+            self.spill_and_record_handoff_blocked(core_slot, now, before);
             return Ok((false, promoted_in_sync));
         }
         if let Some((id, octets, len)) = self.take_tx_slot(core_slot)
             && !self.write_pending_tx_to_cold_or_spill(id, core_slot, &octets[..len])
         {
-            self.record_handoff_blocked(now);
             return Ok((false, promoted_in_sync));
         }
         // A call such as shutdown_write can return without another drive.
@@ -4197,7 +4204,6 @@ impl<P: PacketIo> Network<P> {
             }
             ntcp::FastPathUnsent::Waits => fast_path.mark_handoff_pending(core_slot, false, false),
         }
-        self.record_handoff_blocked(now);
         true
     }
 
@@ -4898,6 +4904,7 @@ impl<P: PacketIo> Network<P> {
                         count,
                     )
                 };
+                let before = self.handoff_returns();
                 if self.endpoint.fast_path_inject_flights(core_slot, reinject)
                     != ntcp::FastPathInjectOutcome::NoMemory
                 {
@@ -4929,7 +4936,7 @@ impl<P: PacketIo> Network<P> {
                         }
                     }
                     if heap_ok {
-                        self.record_handoff_blocked(self.now);
+                        self.record_handoff_blocked(self.now, before);
                     } else {
                         // True host-heap OOM alongside DMA-slab + BufferMemory exhaustion:
                         // abort this connection cleanly instead of panicking or leaving
@@ -7470,7 +7477,7 @@ impl<P: PacketIo> Network<P> {
                     if synced {
                         synced = self.write_pending_tx_to_cold_or_spill(id, core_slot, tail);
                     } else {
-                        self.spill_pending_fast_path_tx(id, core_slot, tail);
+                        self.spill_pending_fast_path_tx(id, core_slot, tail, None);
                     }
                 }
                 Ok(FastTxEmit::HandedOffToCold { emitted, synced })
@@ -7519,6 +7526,7 @@ impl<P: PacketIo> Network<P> {
                 .fast_path_conn_state(core)
                 .is_none_or(|core_state| !core_state.sync_pending)
         );
+        let before = self.handoff_returns();
         match self
             .endpoint
             .fast_path_inject_unsent(core, payload, crate::check_write_state)
@@ -7528,7 +7536,7 @@ impl<P: PacketIo> Network<P> {
                 if let Some(c) = self.connections[id.slot].value.as_mut() {
                     c.write_waiting = Some(crate::TxTimestampRequest::default());
                 }
-                self.spill_pending_fast_path_tx(id, core_slot, &payload[accepted..]);
+                self.spill_pending_fast_path_tx(id, core_slot, &payload[accepted..], before);
                 false
             }
             Err(Error::Tcp(
@@ -7538,7 +7546,7 @@ impl<P: PacketIo> Network<P> {
                 if let Some(c) = self.connections[id.slot].value.as_mut() {
                     c.write_waiting = Some(crate::TxTimestampRequest::default());
                 }
-                self.spill_pending_fast_path_tx(id, core_slot, payload);
+                self.spill_pending_fast_path_tx(id, core_slot, payload, before);
                 false
             }
             Err(_) => true,
@@ -7580,11 +7588,13 @@ impl<P: PacketIo> Network<P> {
 
     /// The hand-over of `core_slot` is refused: what it has in a slot leaves that to others, if the heap has a block.
     #[inline]
-    fn spill_tx_slot(&mut self, core_slot: u32) {
+    fn spill_and_record_handoff_blocked(&mut self, core_slot: u32, now: Instant, before: Option<u64>) {
         if self.fast_path.as_ref().is_some_and(|r| r.has_tx_slot(core_slot))
             && let Some((id, octets, len)) = self.take_tx_slot(core_slot)
         {
-            self.spill_pending_fast_path_tx(id, core_slot, &octets[..len]);
+            self.spill_pending_fast_path_tx(id, core_slot, &octets[..len], before);
+        } else {
+            self.record_handoff_blocked(now, before);
         }
     }
 
@@ -7592,7 +7602,7 @@ impl<P: PacketIo> Network<P> {
     /// come from a slot, or go behind such that do, so one is free.
     #[cold]
     #[inline(never)]
-    fn spill_pending_fast_path_tx(&mut self, id: ConnId, core_slot: u32, bytes: &[u8]) {
+    fn spill_pending_fast_path_tx(&mut self, id: ConnId, core_slot: u32, bytes: &[u8], before: Option<u64>) {
         let now = self.now;
         let fp = self.fast_path.as_deref_mut().unwrap();
         // Nothing goes past what is held already.
@@ -7600,7 +7610,7 @@ impl<P: PacketIo> Network<P> {
             let held = fp.hold_tx(id, core_slot, bytes);
             assert!(held, "the slot they come from is free");
         }
-        self.record_handoff_blocked(now);
+        self.record_handoff_blocked(now, before);
     }
 
     /// Expand `FastPathRetxRing`'s active window or evict an occupied target slot
@@ -9731,7 +9741,7 @@ impl<P: PacketIo> Network<P> {
                 let fully_synced = if synced {
                     self.write_pending_tx_to_cold_or_spill(id, core_slot, data)
                 } else {
-                    self.spill_pending_fast_path_tx(id, core_slot, data);
+                    self.spill_pending_fast_path_tx(id, core_slot, data, None);
                     false
                 };
                 self.finish_cold_handoff_push(

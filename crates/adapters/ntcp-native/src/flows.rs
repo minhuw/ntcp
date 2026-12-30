@@ -1725,8 +1725,8 @@ impl Shared {
     fn wake_memory_waiters(&self, but: Option<usize>) {
         for (index, slot) in self.slots.iter().enumerate() {
             if Some(index) != but {
-                let handoff = self.memory.handoff_waiting(index);
-                if handoff || self.memory.waiting(index) {
+                let (writer, handoff) = self.memory.memory_waiters(index);
+                if handoff || writer {
                     slot.wake_for_memory(handoff);
                 }
             }
@@ -2594,9 +2594,19 @@ impl Member {
             self.shared.slots[self.index].handoff_memory_woken.store(false, Ordering::Relaxed);
         }
     }
-    pub(crate) fn arm_handoff_memory_wait(&self, endpoint: &ntcp::Endpoint, room: usize) {
-        self.set_handoff_memory_waiting(true);
-        if self.can_hand_off() && endpoint.buffer_room() > room {
+    #[inline]
+    pub(crate) fn handoff_returns(&self) -> Option<u64> {
+        self.can_hand_off().then(|| self.shared.memory.handoff_returns())
+    }
+    pub(crate) fn arm_handoff_memory_wait(
+        &self, endpoint: &ntcp::Endpoint, room: usize, before: Option<u64>, returned: bool,
+    ) {
+        let (new, after) = self.shared.memory.arm_handoff_wait(self.index);
+        // A return can already be in the room sampled after refusal. Count even our own on
+        // first registration, since a peer may have returned memory too. On a rearm peers
+        // already see HANDOFF, so our own rollback must not keep us retrying.
+        let changed = before.is_some_and(|n| n != after) && (new || !returned);
+        if self.can_hand_off() && (endpoint.buffer_room() > room || changed) {
             self.shared.slots[self.index].wake_for_memory(true);
         }
     }
@@ -3064,23 +3074,23 @@ mod tests {
         assert_eq!(endpoint.buffer_room(), full);
         assert!(!memory.handoff_waiting(0));
         check_wake(false);
-        member.arm_handoff_memory_wait(&endpoint, room);
+        member.arm_handoff_memory_wait(&endpoint, room, None, false);
         assert!(memory.handoff_waiting(0));
         check_wake(true);
 
         // A second arm with the same stale snapshot coalesces into the pending wake.
-        member.arm_handoff_memory_wait(&endpoint, room);
+        member.arm_handoff_memory_wait(&endpoint, room, None, false);
         inlet.begin();
         assert!(member.take_handoff_memory_woken());
         assert!(!member.take_handoff_memory_woken());
         check_wake(false);
 
         // Neither unchanged nor reduced room warrants a retry. The next return does.
-        member.arm_handoff_memory_wait(&endpoint, full);
+        member.arm_handoff_memory_wait(&endpoint, full, member.handoff_returns(), false);
         check_wake(false);
         let taken = memory.take_packet(MTU).unwrap();
         assert_eq!(endpoint.buffer_room(), room);
-        member.arm_handoff_memory_wait(&endpoint, full);
+        member.arm_handoff_memory_wait(&endpoint, full, member.handoff_returns(), false);
         assert!(memory.handoff_waiting(0));
         check_wake(false);
         peer.shared.return_packet(taken);
@@ -3090,6 +3100,35 @@ mod tests {
         member.set_handoff_memory_waiting(false);
         assert!(!memory.handoff_waiting(0));
         check_wake(false);
+
+        // The peer returns the packet before we even sample room. On rearm let its scan
+        // come last, so only the changed counter can account for the immediate wake.
+        for armed in [false, true] {
+            let taken = memory.take_packet(MTU).unwrap();
+            let returns = member.handoff_returns();
+            peer.shared.return_packet(taken);
+            if !armed { peer.wake_memory_waiters(); }
+            let sampled = endpoint.buffer_room();
+            assert_eq!(sampled, full);
+            assert_eq!(memory.handoff_waiting(0), armed);
+            check_wake(false);
+            member.arm_handoff_memory_wait(&endpoint, sampled, returns, false);
+            check_wake(true);
+            if armed { peer.wake_memory_waiters(); }
+            inlet.begin();
+            assert!(member.take_handoff_memory_woken());
+            check_wake(false);
+        }
+
+        // Giving back our own charge on a retry must not schedule another retry.
+        let returns = member.handoff_returns();
+        endpoint.set_embedding_charge(MTU);
+        endpoint.set_embedding_charge(0);
+        let returned = endpoint.take_memory_returned();
+        assert!(returned && member.handoff_returns() != returns);
+        member.arm_handoff_memory_wait(&endpoint, full, returns, returned);
+        check_wake(false);
+        member.set_handoff_memory_waiting(false);
         assert_eq!(memory.buffer_bytes(), before);
     }
 

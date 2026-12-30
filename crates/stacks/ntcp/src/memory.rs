@@ -212,24 +212,49 @@ impl SharedBufferMemory {
         self.group.owners.get(owner).is_some_and(|o| o.waiting.load(Ordering::SeqCst) & Owner::WRITER != 0)
     }
 
+    /// The writer and handoff bits from the same observation of this owner.
+    #[doc(hidden)]
+    #[inline]
+    pub fn memory_waiters(&self, owner: usize) -> (bool, bool) {
+        let bits = self.group.owners[owner].waiting.load(Ordering::SeqCst);
+        (bits & Owner::WRITER != 0, bits & Owner::HANDOFF != 0)
+    }
+
+    /// Snapshot before a handoff attempt, for comparison with `arm_handoff_wait`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn handoff_returns(&self) -> u64 {
+        self.group.returns.load(Ordering::SeqCst)
+    }
+
     /// The adapter registers its own wait independently of the endpoint's writers.
     #[doc(hidden)]
     pub fn set_handoff_waiting(&self, owner: usize, waiting: bool) {
-        let slot = &self.group.owners[owner];
-        if (slot.waiting.load(Ordering::Relaxed) & Owner::HANDOFF != 0) != waiting {
-            slot.set_waiting(Owner::HANDOFF, waiting);
-        }
         if waiting {
-            // A peer calls group.returned() with SeqCst before checking HANDOFF. Either it sees
-            // our registration or this load acquires the credit before we recheck room, even
-            // when HANDOFF was already set.
-            self.group.returns.load(Ordering::SeqCst);
+            self.arm_handoff_wait(owner);
+        } else {
+            let slot = &self.group.owners[owner];
+            if slot.waiting.load(Ordering::Relaxed) & Owner::HANDOFF != 0 {
+                slot.set_waiting(Owner::HANDOFF, false);
+            }
         }
+    }
+
+    /// Whether this is a new registration, and the return count after registration.
+    #[doc(hidden)]
+    pub fn arm_handoff_wait(&self, owner: usize) -> (bool, u64) {
+        let slot = &self.group.owners[owner];
+        let new = slot.waiting.load(Ordering::Relaxed) & Owner::HANDOFF == 0;
+        if new { slot.set_waiting(Owner::HANDOFF, true); }
+        // A peer calls group.returned() with SeqCst before checking HANDOFF. Either it sees
+        // our registration or this load acquires the credit before we recheck room, even
+        // when HANDOFF was already set.
+        (new, self.handoff_returns())
     }
 
     #[doc(hidden)]
     pub fn handoff_waiting(&self, owner: usize) -> bool {
-        self.group.owners[owner].waiting.load(Ordering::SeqCst) & Owner::HANDOFF != 0
+        self.memory_waiters(owner).1
     }
 
     /// Takes room for a packet of `bytes` that one owner hands to another. On its way it counts, but lies in no
