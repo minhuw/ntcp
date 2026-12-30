@@ -675,6 +675,8 @@ def main():
     parser.add_argument("--group", action="append", default=[],
                         help="Case group to run (repeatable or comma-separated; default: all). "
                              f"Choices: {', '.join(VALID_GROUPS)} (alias: ndproxy)")
+    parser.add_argument("--no-build", action="store_true",
+                        help="Test the binaries already in the target directory")
     parser.add_argument("--in-namespace", help=argparse.SUPPRESS)
     args = parser.parse_args()
     set_profile(args.cargo_profile)
@@ -686,9 +688,10 @@ def main():
     command([sys.executable, "-B", "-m", "unittest", "discover", "-s", "integration/rfc_host", "-p", "test_*.py"])
     env = dict(os.environ)
     env["NTCP_CARGO_PROFILE"] = args.cargo_profile
-    build = cargo_build_command(args.cargo_profile, target_root())
-    p = subprocess.run(build, cwd=ROOT, env=env, timeout=600)
-    assert p.returncode == 0, dict(command=build, exit=p.returncode)
+    build = None if args.no_build else cargo_build_command(args.cargo_profile, target_root())
+    if build:
+        p = subprocess.run(build, cwd=ROOT, env=env, timeout=600)
+        assert p.returncode == 0, dict(command=build, exit=p.returncode)
     source = fingerprint()
     commit = command(["git", "rev-parse", "HEAD"]).strip()
     cases = matrix()
@@ -892,8 +895,9 @@ def main():
 
 
 if __name__ == "__main__":
-    # Raising on TERM runs the parent's group cleanup path.
-    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(InterruptedError("SIGTERM")))
+    # Raising on TERM runs the parent's group cleanup path. Not InterruptedError: selectors, and so
+    # Popen.communicate(), take that for EINTR and go on waiting.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("SIGTERM"))
     try:
         main()
     except Exception as e:

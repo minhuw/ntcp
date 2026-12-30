@@ -89,6 +89,8 @@ def main():
                         help='Run only entries containing this substring (repeatable)')
     parser.add_argument('--skip-netem', action='store_true',
                         help='Skip redis.py --netem bidirectional TUN+IFB chaos test')
+    parser.add_argument('--no-build', action='store_true',
+                        help='Test the libntcp_socket.so already in the target directory')
     args = parser.parse_args()
 
     prebuild, adapter = build_plan(skip_netem=args.skip_netem)
@@ -100,6 +102,8 @@ def main():
     started = time.monotonic()
     base_env = clean_env() | {'NTCP_CARGO_PROFILE': args.cargo_profile, 'PYTHONDONTWRITEBYTECODE': '1'}
     base_env.pop('NTCP_SKIP_BUILD', None)
+    if args.no_build:
+        base_env['NTCP_SKIP_BUILD'] = '1'
 
     results = []
     for script, label, extra_args, skip_note in selected_pre:
@@ -110,7 +114,7 @@ def main():
         lib = build_adapter(base_env, profile=args.cargo_profile)
         if not lib.is_file():
             raise RuntimeError(f'build did not produce {lib}')
-        print(f'=== built {lib} (profile={args.cargo_profile}, {time.monotonic() - t_build:.2f}s) ===', flush=True)
+        print(f'=== {"using" if args.no_build else "built"} {lib} (profile={args.cargo_profile}, {time.monotonic() - t_build:.2f}s) ===', flush=True)
         run_env = base_env | {'NTCP_SKIP_BUILD': '1'}
         for script, label, extra_args, skip_note in selected_adapter:
             results.append(run_entry(script, label, extra_args, run_env, skip_note))

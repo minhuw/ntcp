@@ -1,0 +1,37 @@
+name: deep
+
+on:
+  schedule:
+    - cron: "0 20 * * *" # 04:00 in UTC+8
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: Allow the wire suites' namespaces and qdiscs
+        run: |
+          uname -r
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # Ubuntu ships netem apart from the base kernel modules.
+          sudo modprobe sch_netem || {
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+          unshare --user --map-root-user --net true
+      - run: nix develop -i -c scripts/gate.sh deep
+
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - run: nix develop .#miri -c cargo miri test -p ntcp-buffer

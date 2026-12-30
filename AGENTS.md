@@ -13,14 +13,16 @@
 - Dev and test tools come from Nix; scripts must not use host-installed ones. The host provides only what Nix can't: KVM, VFIO/SR-IOV, hugepages, user namespaces, sudo, sysctls and the Docker daemon.
 - Give every checkout its own Cargo target directory and reuse it there. Two checkouts sharing one can link each other's libraries and fail falsely. Delete the build output and temporary files you or your tests created before you finish.
 
-## Rule 10: acceptance
-A change is done when it violates no RFC and the existing tests pass; behaviour need not match the old code. Verify a change set once, on the commit that gets pushed:
-- `cargo nextest run --workspace`
-- `cargo nextest run --workspace --cargo-profile test-release`
-- `cargo clippy --workspace --lib -- -D clippy::debug_assert_with_mut_call`
-- `cargo nextest run -p ntcp-io-dpdk --features test-pmd --cargo-profile test-release`
-- `python3 duvet/check_annotation_inventory.py --generate`
-- when `ntcp-socket` or wire behaviour changes: `crates/adapters/ntcp-socket/tests/run.py --cargo-profile test-release` and `integration/rfc_host/run.py --require-netns --cargo-profile test-release`
+## RFC annotations
+- Pay attention to the Duvet tests: `//=` / `//#` annotations and the `duvet/` ledgers are claims that must be accurate and true. When you change or delete RFC-annotated behaviour or its tests, update the annotations and their matching ledger entries in the same commit; never leave a claim about code that is gone. Duvet checks quotes and links, not whether a claim is true: read it against the code yourself.
+- When you touch RFC-facing code or tests, run `python3 duvet/check_annotation_inventory.py --generate`; the commit gate does not.
+
+## Acceptance
+A change is done when it violates no RFC and the existing tests pass; behaviour need not match the old code.
+- Run `nix develop -i -c scripts/gate.sh` once, on the commit that gets pushed. It builds in the checkout's own `target/gate` unless `CARGO_TARGET_DIR` is set.
+- `scripts/gate.sh deep` adds the `stateright` models, the seeded stress run, Duvet and the shipped release builds. `.github/workflows/deep.yml` runs it nightly; run it yourself before pinning a commit in another repository.
+- A commit-gate test finishes well within 60 seconds, where it is killed, and waits for observable state instead of sleeping. Slower tests belong in the deep gate: exclude them in `.config/nextest.toml`, don't delete them.
+- The gates run on any Linux host with Nix: no host names, host paths or host timers.
 
 Report raw totals, with skips and failures that existed before listed separately. Don't add twin-connection tests, shadow comparisons or debug checks that recompute the old path, unless they are the cheapest way to find a real bug.
 
