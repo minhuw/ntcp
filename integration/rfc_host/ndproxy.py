@@ -164,7 +164,7 @@ def setup(command, scenario, r_pid, p_pid):
         (to_destination, to_native, back)
     router_sysctls = {path: sysctl(in_r, path) for path in (
         "net/ipv6/conf/all/forwarding", f"net/ipv6/conf/{ROUTER_UP}/forwarding",
-        f"net/ipv6/conf/{ROUTER_UP}/proxy_ndp", f"net/ipv6/neigh/{ROUTER_UP}/proxy_delay",
+        f"net/ipv6/conf/{ROUTER_UP}/proxy_ndp",
         "net/ipv6/icmp/ratelimit", "net/ipv6/icmp/ratemask")}
     return dict(scenario=scenario, destination=destination, native=NATIVE, macs=MACS,
                 router_addresses=json.loads(in_r("ip", "-j", "-6", "addr", "show")),
@@ -172,7 +172,7 @@ def setup(command, scenario, r_pid, p_pid):
                 router_routes=json.loads(in_r("ip", "-j", "-6", "route", "show")),
                 peer_routes=json.loads(in_p("ip", "-j", "-6", "route", "show")),
                 router_to_destination=to_destination, router_to_native=to_native, peer_to_native=back,
-                router_sysctls=router_sysctls, proxy_delay_changed=False,
+                router_sysctls=router_sysctls,
                 mtus=dict(native=native_link["mtu"], downstream_initial=FIRST_HOP, downstream_lowered=DOWNSTREAM),
                 namespaces=dict(router=os.stat(f"/proc/{r_pid}/ns/net").st_ino,
                                 peer=os.stat(f"/proc/{p_pid}/ns/net").st_ino),

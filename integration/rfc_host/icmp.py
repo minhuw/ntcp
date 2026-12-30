@@ -92,10 +92,10 @@ SILENCE_WAIT = 30
 STAGED_PORT = 18082
 ACK_DELAY_MS = 200
 # Router ICMP generation must not be rate limited: every oversized original
-# needs its own PTB. Linux 6.12 already exempts IPv4 fragmentation-needed from
-# the ratemask and the IPv6 default mask excludes type 2; both are recorded.
-ROUTER_ICMP_SYSCTLS = (("net/ipv4/icmp_ratelimit", "0"), ("net/ipv4/icmp_msgs_per_sec", "100000"),
-                       ("net/ipv4/icmp_msgs_burst", "100000"), ("net/ipv6/icmp/ratelimit", "0"),
+# needs its own PTB. Linux applies neither the per-destination nor the global
+# limit to IPv4 fragmentation-needed or to types outside the ratemasks, and the
+# IPv6 default mask excludes type 2; both masks are recorded.
+ROUTER_ICMP_SYSCTLS = (("net/ipv4/icmp_ratelimit", "0"), ("net/ipv6/icmp/ratelimit", "0"),
                        # Default 6168 without bit 3 (destination unreachable).
                        ("net/ipv4/icmp_ratemask", "6160"), ("net/ipv6/icmp/ratemask", "0-1,3-127"))
 # tun_echo's consumed per-flow UdpEvent::PacketTooBig: remote, dropped size, MTU.

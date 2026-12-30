@@ -579,13 +579,7 @@ def child(case):
                     emit("T5_NETWORK_ROTATION", dict(case=case, server="Linux kernel", **rotation))
                     old = exchange("kernel-old-key-revoked", "msg", False, "rejected")
                     assert old["synack"]["cookie"] != cold["synack"]["cookie"], old
-                    # Real native per-service negative caching lasts 60s after
-                    # rejected committed SYN data; preserve that production policy.
-                    cooldown_start = time.monotonic_ns()
-                    time.sleep(61)
-                    emit("T5_NETWORK_DEADLINE", dict(case=case, wait_ns=time.monotonic_ns() - cooldown_start,
-                                                    reason="native service negative-cache expiry", policy_us=60_000_000))
-                    exchange("replacement-after-cooldown", "deferred", True, "warm")
+                    exchange("replacement", "deferred", True, "warm")
                 else:
                     # Real kernel client cache is opaque. Revoke the listener's
                     # actual key through its supported socket API in the driver.
