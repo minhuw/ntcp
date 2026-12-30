@@ -2888,131 +2888,630 @@ impl Drop for Seed {
     }
 }
 
-/// One of the connections of `sixty_four_connections_share_three_segments`: what each end has written and read.
-struct Both { ends: [ConnId; 2], sent: [usize; 2], got: [usize; 2], shut: [bool; 2] }
+/// One of the connections of the randomized multi-connection traffic test: what each end has written, read, and closed.
+struct Both {
+    ends: [ConnId; 2],
+    client_port: u16,
+    sent: [usize; 2],
+    got: [usize; 2],
+    shut: [bool; 2],
+    closed: [bool; 2],
+    server_acked_last: bool,
+    ack_due: Option<u64>,
+}
+
+/// Fixed overrides for `run_random_traffic`; `None` fields are drawn from the seed.
+#[derive(Clone, Copy, Default)]
+struct TrafficOverrides {
+    n_conns: Option<usize>,
+    tight: Option<bool>,
+    lossy: Option<bool>,
+    concurrent_peer: bool,
+}
+
+/// Runs one randomized `1..=64`-connection traffic simulation seeded by `seed`, drawing memory regime (tight vs ample),
+/// packet loss (`0` vs `1/16`), TCP timestamps, SACK, autocorking, device frames vs heap copies, TSO/chunk pool,
+/// TX ring backpressure, shared memory group, and connection count from `seed`.
+fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
+    let _seed = Seed(seed);
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    state = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    state = (state ^ (state >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    state = (state ^ (state >> 31)) | 1;
+    let mut random = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % n
+    };
+    let tight = ov.tight.unwrap_or_else(|| random(2) == 0);
+    let lossy = ov.lossy.unwrap_or_else(|| random(2) == 0);
+    let timestamps = random(2) == 0;
+    let sack = random(2) == 0;
+    let autocorking = random(2) == 0;
+    let frames = random(2) == 0;
+    let tso = ov.tight.is_none() && random(2) == 0;
+    let chunk_size = [4_096, 16_384, 65_536][random(3)];
+    let chunk_limit = 2 + random(4);
+    let pressure_band = random(2) == 0;
+    let backpressure = ov.tight.is_none() && random(2) == 0;
+    let retained_cap = (backpressure && random(2) == 0).then(|| 1 + random(4));
+    let send_cap = [16_384, 65_536, 131_072][random(3)];
+    let fixed_sndbuf = ov.tight.is_none() && random(2) == 0;
+    let shared = ov.tight.is_none() && tight && random(2) == 0;
+    let extra_frac = if ov.tight.is_none() { random(400) } else { 0 };
+    let n_conns = ov.n_conns.unwrap_or_else(|| match random(3) {
+        0 => 1 + random(4),
+        1 => 1 + random(16),
+        _ => 1 + random(64),
+    });
+
+    let build = |limit: Option<(usize, usize, usize)>, flows: Option<crate::SharedFlows>| {
+        let b = FastPathHarness::builder().port(8_170).connect(false).server_flows(flows);
+        let b = if frames { b.server_rx_truesize(FRAME) } else { b };
+        let b = if tso {
+            b.server_tso(Some(crate::test_support::default_bulk_tso_caps(true))).server_chunks(chunk_size, chunk_limit)
+        } else { b };
+        let apply = |cfg: &mut NetworkConfig| {
+            cfg.tcp.max_connections = n_conns + 8;
+            cfg.tcp.autocorking = autocorking;
+            cfg.tcp.connection.timestamps = timestamps;
+            cfg.tcp.connection.sack = sack;
+            cfg.tcp.connection.rack &= sack;
+            cfg.tcp.connection.tlp &= sack;
+            cfg.tcp.connection.send_capacity = send_cap;
+            if fixed_sndbuf { cfg.tcp.connection.send_capacity_max = 0; }
+            cfg.tcp.connection.delayed_ack_us = 1_000;
+            cfg.tcp.connection.nagle = false;
+        };
+        b.build_with(apply, |cfg| {
+            apply(cfg);
+            if let Some(cap) = retained_cap { cfg.retained_receive_packets = Some(cap); }
+            let Some((limit, low, pressure)) = limit else { return };
+            cfg.tcp.max_buffer_bytes = limit;
+            (cfg.tcp.buffer_low_bytes, cfg.tcp.buffer_pressure_bytes) = (Some(low), Some(pressure));
+        })
+    };
+    let (limit, flows) = if tight {
+        let probe = build(None, None);
+        let chunk = probe.server.io.tx_chunk_source().chunk_size();
+        let extra = 3 * probe.server.config.rx_frame_charge(&probe.server.io) + chunk * extra_frac / 100;
+        let base = probe.budget_beside_stores(n_conns);
+        let limit = base + extra;
+        let (low, pressure) = if pressure_band { (limit - 1, limit) } else { (base + extra * 3 / 4, limit) };
+        let flows = shared.then(|| {
+            let stores = probe.server.config.fixed_stores(&probe.server.io).unwrap();
+            let mk = |extra_group: usize| {
+                let high = limit + stores + extra_group;
+                let mem = ntcp::BufferMemory {
+                    low: if pressure_band { high - 1 } else { stores + extra_group + low },
+                    pressure: if pressure_band { high } else { stores + extra_group + pressure },
+                    high,
+                };
+                let limits = crate::SharedFlowLimits {
+                    memory_batch_bytes: 1,
+                    ..crate::SharedFlowLimits::new(2, 4, 2_048, 4, mem)
+                };
+                crate::SharedFlows::new(crate::FlowOwnership::ByAddress, limits).unwrap()
+            };
+            let group_overhead = mk(1 << 20).buffer_memory().buffer_bytes();
+            mk(group_overhead)
+        });
+        (Some((limit, low, pressure)), flows)
+    } else {
+        (None, None)
+    };
+    let mut h = build(limit, flows.clone());
+    let peer = flows.as_ref().map(|f| f.join(1, std::net::IpAddr::from([10, 99, 0, 3]), 1500, 0).unwrap());
+    let max_charged = limit.map_or_else(
+        || h.server.config.tcp.max_buffer_bytes - h.server.config.fixed_stores(&h.server.io).unwrap(),
+        |(lim, _, _)| lim,
+    );
+
+    // Peer thread coordination for SharedFlows (used only when `ov.concurrent_peer` is true;
+    // commit seeds stay single-threaded and deterministic). `peer_stop` is separate from `peer_phase`
+    // so an unwinding panic can never race with the peer thread resetting `peer_phase` to idle.
+    let peer_stop = std::sync::atomic::AtomicBool::new(false);
+    let peer_phase = std::sync::atomic::AtomicU8::new(0);
+    let peer_returned = std::sync::atomic::AtomicU64::new(0);
+    let peer_span_ns = std::sync::atomic::AtomicU64::new(20_000);
+    let peer_drive_ns = std::cell::Cell::new(50_000u64);
+    let peer_sync_ns = std::cell::Cell::new(5_000u64);
+    let peer_pkt = if tso { chunk_size.min(16_384) } else { FRAME as usize };
+    let det_held = std::cell::RefCell::new(Vec::new());
+    let with_peer = |h: &mut FastPathHarness,
+                     random: &mut dyn FnMut(usize) -> usize,
+                     active: bool,
+                     is_sync_op: bool,
+                     op: &mut dyn FnMut(&mut FastPathHarness)| {
+        if !active {
+            op(h);
+            return;
+        }
+        if !ov.concurrent_peer {
+            if let (Some(f), Some(p)) = (&flows, &peer) {
+                let mut held = det_held.borrow_mut();
+                let want = random(8);
+                while held.len() < want {
+                    match f.buffer_memory().take_packet(peer_pkt) {
+                        Some(t) => held.push(t),
+                        None => break,
+                    }
+                }
+                op(h);
+                if random(2) == 0 {
+                    let mut n = 0usize;
+                    while let Some(t) = held.pop() {
+                        f.buffer_memory().return_packet(t);
+                        n += 1;
+                    }
+                    if n != 0 { p.wake_memory_waiters(); }
+                }
+            } else {
+                op(h);
+            }
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        let had_pending = h.server.fast_path.as_ref().is_some_and(|fp| !fp.handoff.is_empty());
+        let span_cell = if is_sync_op { &peer_sync_ns } else { &peer_drive_ns };
+        peer_span_ns.store(span_cell.get(), Ordering::Relaxed);
+        peer_phase.store(1, Ordering::Release);
+        while peer_phase.load(Ordering::Acquire) != 2 { std::hint::spin_loop(); }
+        peer_returned.store(0, Ordering::Release);
+        peer_phase.store(3, Ordering::Release);
+        let t0 = std::time::Instant::now();
+        op(h);
+        let dt = (t0.elapsed().as_nanos() as u64).clamp(500, 5_000_000);
+        span_cell.set(dt);
+        let _ = peer_phase.compare_exchange(3, 5, Ordering::AcqRel, Ordering::Acquire);
+        while peer_phase.load(Ordering::Acquire) != 0 { std::hint::spin_loop(); }
+        if peer_returned.load(Ordering::Acquire) != 0
+            && let Some(fp) = h.server.fast_path.as_ref()
+            && !fp.handoff.is_empty()
+        {
+            let woken = h.server.flows.as_ref().is_some_and(|fl| fl.handoff_memory_woken());
+            if is_sync_op && !had_pending && h.server.endpoint.buffer_room() > fp.handoff_blocked_room {
+                assert!(woken, "lost handoff memory wake: peer returned credit between room sample and wait registration");
+            }
+            if !woken && h.server.endpoint.buffer_room() <= fp.handoff_blocked_room {
+                let pending: Vec<ntcp::ConnectionId> = fp
+                    .handoff
+                    .pending_slots()
+                    .iter()
+                    .filter_map(|&core_slot| {
+                        let cmeta = fp.core_to_native.get(core_slot as usize)?;
+                        cmeta.active.then(|| h.server.connections.get(cmeta.conn_slot as usize)?.value.as_ref().map(|c| c.core))?
+                    })
+                    .collect();
+                for core in pending {
+                    assert!(
+                        !h.server.sync_fast_path_conn_to_cold(core),
+                        "lost handoff memory wake: peer returned credit during server op without waking server"
+                    );
+                }
+            }
+        }
+    };
+    let step = |h: &mut FastPathHarness,
+                all: &mut [Both],
+                random: &mut dyn FnMut(usize) -> usize,
+                us,
+                drop_pkts: bool,
+                drive_peer: bool| {
+        let now = h.tick(us);
+        if drop_pkts { h.to_server.borrow_mut().retain(|_| random(16) != 0); }
+        if !all.is_empty() {
+            for f in h.to_server.borrow().iter() {
+                if f.len() >= 54 {
+                    let ip_len = usize::from(u16::from_be_bytes([f[16], f[17]]));
+                    let hdr = 20 + usize::from(f[46] >> 4) * 4;
+                    if ip_len > hdr {
+                        let sport = u16::from_be_bytes([f[34], f[35]]);
+                        if let Some(b) = all.iter_mut().find(|b| b.client_port == sport) {
+                            b.server_acked_last = false;
+                        }
+                    }
+                }
+            }
+        }
+        let tx0 = h.to_client.borrow().len();
+        with_peer(h, random, drive_peer, false, &mut |h| { h.server.drive_step(now, BUDGET); });
+        if !all.is_empty() {
+            for f in h.to_client.borrow().iter().skip(tx0) {
+                if f.len() >= 54 && (f[47] & (0x10 | 0x04)) != 0 {
+                    let dport = u16::from_be_bytes([f[36], f[37]]);
+                    if let Some(b) = all.iter_mut().find(|b| b.client_port == dport) {
+                        b.server_acked_last = true;
+                        b.ack_due = None;
+                    }
+                }
+            }
+        }
+        if drop_pkts { h.to_client.borrow_mut().retain(|_| random(16) != 0); }
+        h.client.drive_step(now, BUDGET);
+        drain_all_events(&mut h.client);
+        drain_all_events(&mut h.server);
+    };
+    let read = |h: &mut FastPathHarness, b: &mut Both, end: usize, most: usize| {
+        if b.closed[end] { return 0; }
+        let net = if end == 0 { &mut h.client } else { &mut h.server };
+        let mut out = vec![0; most];
+        match net.try_read_len(b.ends[end], &mut out) {
+            Ok(n) => {
+                assert!(out[..n] == data[b.got[end]..][..n], "wrong octets behind {}", b.got[end]);
+                b.got[end] += n;
+                n
+            }
+            Err(Error::WouldBlock(_)) => 0,
+            Err(e) => panic!("unexpected read error on end {end}: {e:?}"),
+        }
+    };
+    // What the others hold may leave no room for its reserve. Then it's refused, and counted.
+    let open = |h: &mut FastPathHarness, all: &mut [Both], random: &mut dyn FnMut(usize) -> usize| {
+        let c = h.client.connect(h.peer_addr).unwrap();
+        let client_port = h.client.connection_info(c).unwrap().local.port();
+        let refused = h.server.stack_counters().memory_refused_opens;
+        for _ in 0..5_000 {
+            step(h, all, random, 1_000, false, false);
+            if let Ok(s) = h.server.accept(h.listener) {
+                return Some(Both {
+                    ends: [c, s], client_port, sent: [0; 2], got: [0; 2],
+                    shut: [false; 2], closed: [false; 2], server_acked_last: true, ack_due: None,
+                });
+            }
+            if h.server.stack_counters().memory_refused_opens != refused {
+                h.client.abort(c).unwrap();
+                return None;
+            }
+        }
+        panic!("neither opened nor refused");
+    };
+
+    let empty = h.server.endpoint.buffer_bytes();
+    let mut all: Vec<Both> = Vec::with_capacity(n_conns);
+    for _ in 0..n_conns {
+        let new = open(&mut h, &mut all, &mut random).expect("the limit is for all of them");
+        all.push(new);
+    }
+    let mut block_steps = 0usize;
+    let mut no_progress_retried = 0u64;
+    struct PeerStop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for PeerStop<'_> {
+        fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Release); }
+    }
+    std::thread::scope(|scope| {
+        let _stop_peer = PeerStop(&peer_stop);
+        if ov.concurrent_peer && let (Some(f), Some(p)) = (&flows, &peer) {
+            let stop = &peer_stop;
+            let phase = &peer_phase;
+            let returned = &peer_returned;
+            let span_ns = &peer_span_ns;
+            let mut pstate = seed.wrapping_mul(0x517c_c1b7_2722_0a95) | 1;
+            scope.spawn(move || {
+                use std::sync::atomic::Ordering;
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    match phase.load(Ordering::Acquire) {
+                        1 => {
+                            pstate ^= pstate << 13; pstate ^= pstate >> 7; pstate ^= pstate << 17;
+                            let want = 1 + ((pstate >> 33) as usize % 32);
+                            while held.len() < want && !stop.load(Ordering::Acquire) {
+                                match f.buffer_memory().take_packet(peer_pkt) {
+                                    Some(t) => held.push(t),
+                                    None => break,
+                                }
+                            }
+                            phase.store(2, Ordering::Release);
+                        }
+                        3 => {
+                            pstate ^= pstate << 13; pstate ^= pstate >> 7; pstate ^= pstate << 17;
+                            let span = span_ns.load(Ordering::Relaxed).max(500);
+                            let wait_ns = (pstate >> 33) % span;
+                            let t0 = std::time::Instant::now();
+                            while (t0.elapsed().as_nanos() as u64) < wait_ns {
+                                if stop.load(Ordering::Acquire) || phase.load(Ordering::Acquire) != 3 { break; }
+                                std::hint::spin_loop();
+                            }
+                            if !stop.load(Ordering::Acquire) && phase.load(Ordering::Acquire) == 3 {
+                                let mut n = 0u64;
+                                while let Some(t) = held.pop() {
+                                    f.buffer_memory().return_packet(t);
+                                    n += 1;
+                                }
+                                if n != 0 {
+                                    p.wake_memory_waiters();
+                                    returned.fetch_add(n, Ordering::Release);
+                                }
+                            }
+                            phase.store(0, Ordering::Release);
+                        }
+                        5 => {
+                            phase.store(0, Ordering::Release);
+                        }
+                        _ => std::hint::spin_loop(),
+                    }
+                }
+                for t in held { f.buffer_memory().return_packet(t); }
+                p.wake_memory_waiters();
+            });
+        }
+        for _ in 0..200 {
+            // Handle newly-arrived server reads before new writes (like an event loop draining Readable events).
+            for b in &mut all {
+                if !b.closed[1] && !b.server_acked_last && random(2) == 0 {
+                    let got_now = read(&mut h, b, 1, 8_192);
+                    if got_now != 0 && b.got[1] == b.sent[0] && b.sent[1] != 0 && random(3) == 0 {
+                        let s = b.ends[1];
+                        with_peer(&mut h, &mut random, flows.is_some(), true, &mut |h| { h.server.close(s).unwrap(); });
+                        b.shut[1] = true;
+                        b.closed[1] = true;
+                        b.shut[0] = true;
+                        if block_steps == 0 && b.sent[0] != 0
+                            && h.client.transport_info(b.ends[0]).is_ok_and(|ti| ti.send_used != 0)
+                        {
+                            b.ack_due = Some(h.now + us_to_ticks(&h.server, 5_000));
+                        }
+                    }
+                }
+            }
+            for _ in 0..1 + random(24) {
+                if all.is_empty() { break; }
+                let (k, end) = (random(all.len()), random(2));
+                let b = &mut all[k];
+                if b.closed[end] { continue; }
+                match random(8) {
+                    0..=3 if !b.shut[end] => {
+                        // Occasionally send a streaming burst (several short segments then fill send buffer until WouldBlock).
+                        let burst = random(6) == 0;
+                        let writes = if burst { 64 } else { 1 };
+                        let mut hit_full = false;
+                        for w_idx in 0..writes {
+                            let most = if burst && w_idx < 4 { 200 } else { [200, 1_448, 6_000, 16_384][random(4)] };
+                            let len = (1 + random(most)).min(data.len() - b.sent[end]);
+                            if len == 0 { break; }
+                            let ti = (end == 1).then(|| h.server.transport_info(b.ends[1]).unwrap());
+                            let idle = ti.is_some_and(|ti| ti.send_used == 0 && (ov.tight.is_some() || (!shared && ti.receive_used == 0)));
+                            let net = if end == 0 { &mut h.client } else { &mut h.server };
+                            let taken = net.try_write(b.ends[end], &data[b.sent[end]..][..len], WriteOptions::default());
+                            assert!(!idle || taken.is_ok(), "nothing queued, but {taken:?}");
+                            match taken {
+                                Ok(w) => {
+                                    b.sent[end] += w.accepted;
+                                    if burst && w_idx < 4 || random(2) == 0 { let _ = net.push(b.ends[end], h.now); }
+                                    if w.accepted < len { hit_full = true; break; }
+                                }
+                                Err(Error::WouldBlock(_)) => { hit_full = true; break; }
+                                Err(e) => panic!("unexpected write error on end {end}: {e:?}"),
+                            }
+                        }
+                        if burst && hit_full {
+                            if end == 1 && backpressure && block_steps == 0 && random(2) == 0 {
+                                block_steps = if !lossy && !tight { 1 + random(2) } else { 2 + random(3) };
+                                h.server_stats.tx_blocked.set(true);
+                                h.server_stats.fast_path_tx_block_remaining.set(1 + random(8));
+                            }
+                            if random(2) == 0 {
+                                let net = if end == 0 { &mut h.client } else { &mut h.server };
+                                net.shutdown_write(b.ends[end]).unwrap();
+                                b.shut[end] = true;
+                            }
+                        }
+                    }
+                    4..=6 => {
+                        let most = if random(2) == 0 { 8_192 } else { 1 + random(4_000) };
+                        let got_now = read(&mut h, b, end, most);
+                        // Server-initiated close right after reading a client request (still on fast path, before client FIN)
+                        // or closing right after reading the peer's final bytes.
+                        let ready_close = (b.shut[1 - end] && b.got[end] == b.sent[1 - end] && random(3) == 0)
+                            || (end == 1 && got_now != 0 && b.got[1] == b.sent[0] && b.sent[1] != 0 && random(2) == 0);
+                        if ready_close {
+                            if end == 0 {
+                                h.client.close(b.ends[0]).unwrap();
+                            } else {
+                                let s = b.ends[1];
+                                with_peer(&mut h, &mut random, flows.is_some(), true, &mut |h| { h.server.close(s).unwrap(); });
+                            }
+                            b.shut[end] = true;
+                            b.closed[end] = true;
+                            if end == 1 {
+                                // Client sends no further data after server-initiated close (avoids normal TCP RST).
+                                b.shut[0] = true;
+                                if !b.server_acked_last && block_steps == 0 && b.sent[0] != 0
+                                    && h.client.transport_info(b.ends[0]).is_ok_and(|ti| ti.send_used != 0)
+                                {
+                                    b.ack_due = Some(h.now + us_to_ticks(&h.server, 5_000));
+                                }
+                            }
+                        }
+                    }
+                    7 if random(3) == 0 && !b.shut[end] => {
+                        if end == 0 {
+                            h.client.shutdown_write(b.ends[0]).unwrap();
+                        } else {
+                            let s = b.ends[1];
+                            with_peer(&mut h, &mut random, flows.is_some(), true, &mut |h| { h.server.shutdown_write(s).unwrap(); });
+                        }
+                        b.shut[end] = true;
+                    }
+                    _ => {}
+                }
+                assert!(h.charged() <= max_charged);
+            }
+            h.server.assert_charge_balanced();
+            if backpressure && block_steps == 0 && random(8) == 0 {
+                block_steps = if !lossy && !tight { 1 + random(2) } else { 2 + random(3) };
+                h.server_stats.tx_blocked.set(true);
+                h.server_stats.fast_path_tx_block_remaining.set(1 + random(8));
+            }
+            if block_steps != 0 { for b in &mut all { b.ack_due = None; } }
+            let us = [50, 250, 1_000][random(3)];
+            let (ht0, room0, waiting0) = (
+                h.server.fast_path.as_ref().map_or(0, |fp| fp.handoff_tries),
+                h.server.endpoint.buffer_room(),
+                h.server.fast_path.as_ref().map_or(0, |fp| fp.handoff.pending_slots().len()),
+            );
+            step(&mut h, &mut all, &mut random, us, lossy, flows.is_some());
+            let ht1 = h.server.fast_path.as_ref().map_or(0, |fp| fp.handoff_tries);
+            if waiting0 >= 2 && room0 == 0 && h.server.endpoint.buffer_room() == 0 && us < 5_000 && ht1 > ht0 + 2 * waiting0 as u64 {
+                no_progress_retried += 1;
+            }
+            if block_steps != 0 {
+                block_steps -= 1;
+                if block_steps == 0 {
+                    h.server_stats.tx_blocked.set(false);
+                    h.server_stats.fast_path_tx_block_remaining.set(0);
+                }
+            }
+            if block_steps == 0 {
+                for b in &mut all {
+                    if let Some(due) = b.ack_due && !b.closed[0] {
+                        if h.client.transport_info(b.ends[0]).unwrap().send_used == 0 {
+                            b.ack_due = None;
+                        } else if h.now >= due {
+                            panic!("RFC 9293 MUST-40: data already read by server went unacked >5ms after close");
+                        }
+                    }
+                }
+            }
+            while let Some(k) = all.iter().position(|b| b.shut == [true; 2] && b.got == [b.sent[1], b.sent[0]] && b.ack_due.is_none()) {
+                let b = all.swap_remove(k);
+                if !b.closed[0] { h.client.close(b.ends[0]).unwrap(); }
+                if !b.closed[1] { h.server.close(b.ends[1]).unwrap(); }
+            }
+            if all.len() < n_conns && block_steps == 0 && random(4) == 0 && let Some(new) = open(&mut h, &mut all, &mut random) {
+                all.push(new);
+            }
+        }
+    });
+    if let (Some(f), Some(p)) = (&flows, &peer) {
+        for t in det_held.borrow_mut().drain(..) { f.buffer_memory().return_packet(t); }
+        p.wake_memory_waiters();
+    }
+    assert!(no_progress_retried <= 20, "blocked handoffs spun without new room ({no_progress_retried} drives)");
+    h.server_stats.tx_blocked.set(false);
+    h.server_stats.tx_block_remaining.set(0);
+    h.server_stats.fast_path_tx_block_remaining.set(0);
+    // Nothing is lost any more, and all is read. Nobody stands still.
+    let mut last_progress = h.now;
+    let mut last_got: usize = all.iter().map(|b| b.got[0] + b.got[1]).sum();
+    let mut drain_steps = 0usize;
+    while all.iter().any(|b| b.got != [b.sent[1], b.sent[0]]) {
+        drain_steps += 1;
+        assert!(drain_steps <= 50_000, "drain exceeded step ceiling (ts={timestamps} sack={sack} tight={tight} lossy={lossy})");
+        let us = if h.to_server.borrow().is_empty() && h.to_client.borrow().is_empty() {
+            let dl = [h.client.next_deadline(), h.server.next_deadline()].into_iter().flatten().min();
+            dl.map(|at| at.saturating_sub(h.now).max(1_000)).unwrap_or(10_000)
+        } else {
+            1_000
+        };
+        step(&mut h, &mut all, &mut random, us, false, false);
+        for b in &mut all { for end in 0..2 { while read(&mut h, b, end, 8_192) != 0 {} } }
+        let got: usize = all.iter().map(|b| b.got[0] + b.got[1]).sum();
+        if got != last_got { (last_got, last_progress) = (got, h.now); }
+        assert!(
+            h.now - last_progress < us_to_ticks(&h.server, 120_000_000),
+            "stands still (ts={timestamps} sack={sack} tight={tight} lossy={lossy} bp={backpressure}): {:?}",
+            all.iter().filter(|b| b.got != [b.sent[1], b.sent[0]]).map(|b| (b.sent, b.got)).collect::<Vec<_>>()
+        );
+    }
+    if !lossy {
+        let (cc, sc) = (h.client.stack_counters(), h.server.stack_counters());
+        let resource_drops = |c: &Counters| {
+            c.drops[ntcp::DropReason::ProtoMem]
+                + c.drops[ntcp::DropReason::MemoryRefused]
+                + c.drops[ntcp::DropReason::SocketRcvbuff]
+                + c.drops[ntcp::DropReason::SocketBacklog]
+                + c.drops[ntcp::DropReason::FastPathSyncPending]
+                + c.drops[ntcp::DropReason::FastPathRxRewind]
+                + c.drops[ntcp::DropReason::TcpOfoQueuePrune]
+        };
+        if !tight && retained_cap.is_none() {
+            assert_eq!(
+                (resource_drops(&cc), resource_drops(&sc)),
+                (0, 0),
+                "clean ample link dropped packets for memory/backlog: client={} server={}",
+                resource_drops(&cc), resource_drops(&sc)
+            );
+        }
+        if resource_drops(&cc) == 0 {
+            assert_eq!(
+                (sc.timeouts, sc.retransmitted_segments, sc.sack_recoveries + sc.reno_recoveries),
+                (0, 0, 0),
+                "lossless link server stalled (ts={timestamps} sack={sack} tight={tight} cork={autocorking} frames={frames} n={n_conns}): \
+                 client=(to={}, retx={}, tlp={}) server=(to={}, retx={}, tlp={})",
+                cc.timeouts, cc.retransmitted_segments, cc.loss_probes,
+                sc.timeouts, sc.retransmitted_segments, sc.loss_probes
+            );
+        }
+        if resource_drops(&sc) == 0 {
+            assert_eq!(
+                (cc.timeouts, cc.retransmitted_segments, cc.sack_recoveries + cc.reno_recoveries),
+                (0, 0, 0),
+                "lossless link client stalled (ts={timestamps} sack={sack} tight={tight} cork={autocorking} frames={frames} n={n_conns}): \
+                 client=(to={}, retx={}, tlp={}) server=(to={}, retx={}, tlp={})",
+                cc.timeouts, cc.retransmitted_segments, cc.loss_probes,
+                sc.timeouts, sc.retransmitted_segments, sc.loss_probes
+            );
+        }
+    }
+    // All that they held comes back with them.
+    for b in &all {
+        if !b.closed[0] {
+            if b.closed[1] { h.client.close(b.ends[0]).unwrap(); } else { h.client.abort(b.ends[0]).unwrap(); }
+        }
+        if !b.closed[1] {
+            if b.closed[0] { h.server.close(b.ends[1]).unwrap(); } else { h.server.abort(b.ends[1]).unwrap(); }
+        }
+    }
+    for _ in 0..200 { step(&mut h, &mut all, &mut random, 1_000_000, false, false); }
+    assert_eq!((h.server.endpoint.buffer_bytes(), h.server.buffer_reserve_bytes()), (empty, 0));
+}
 
 /// The server has the reserves of 64 connections and three segments for all of them together. They write, read, shut
 /// down, close and are replaced at random, and frames are lost. The charge never passes the limit, a connection that
 /// has nothing queued always takes a write, and all that was accepted arrives.
 #[test]
 fn sixty_four_connections_share_three_segments() {
-    const N: usize = 64;
     let data = make_pattern(1 << 20, 13, 7);
-    // Device frames, or copies on the heap.
-    let build = |seed: u64, limit: Option<usize>| {
-        let b = FastPathHarness::builder().port(8_170).connect(false);
-        let b = if seed % 2 == 0 { b.server_rx_truesize(FRAME) } else { b };
-        b.build_with(|cfg| cfg.tcp.max_connections = N + 8, |cfg| {
-            (cfg.tcp.max_connections, cfg.tcp.connection.nagle) = (N + 8, false);
-            let Some(limit) = limit else { return };
-            cfg.tcp.max_buffer_bytes = limit;
-            if seed % 4 < 2 {
-                (cfg.tcp.buffer_low_bytes, cfg.tcp.buffer_pressure_bytes) = (Some(limit - 1), Some(limit));
-            }
-        })
-    };
-    let limits = [0, 1].map(|seed| {
-        let h = build(seed, None);
-        h.budget_beside_stores(N) + 3 * h.server.config.rx_frame_charge(&h.server.io)
-    });
+    let ov = TrafficOverrides { n_conns: Some(64), tight: Some(true), lossy: Some(true), concurrent_peer: false };
     for seed in 1..=200u64 {
-        let _seed = Seed(seed);
-        let limit = limits[seed as usize % 2];
-        let mut h = build(seed, Some(limit));
-        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mut random = move |n: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 33) as usize % n
-        };
-        let step = |h: &mut FastPathHarness, random: &mut dyn FnMut(usize) -> usize, us, lossy: bool| {
-            let now = h.tick(us);
-            h.client.drive_step(now, BUDGET);
-            if lossy { h.to_server.borrow_mut().retain(|_| random(16) != 0); }
-            h.server.drive_step(now, BUDGET);
-            if lossy { h.to_client.borrow_mut().retain(|_| random(16) != 0); }
-            drain_all_events(&mut h.client);
-            drain_all_events(&mut h.server);
-        };
-        let read = |h: &mut FastPathHarness, b: &mut Both, end: usize, most: usize| {
-            let net = if end == 0 { &mut h.client } else { &mut h.server };
-            let mut out = vec![0; most];
-            let Ok(n) = net.try_read_len(b.ends[end], &mut out) else { return 0 };
-            assert!(out[..n] == data[b.got[end]..][..n], "wrong octets behind {}", b.got[end]);
-            b.got[end] += n;
-            n
-        };
-        // What the others hold may leave no room for its reserve. Then it's refused, and counted.
-        let open = |h: &mut FastPathHarness, random: &mut dyn FnMut(usize) -> usize| {
-            let c = h.client.connect(h.peer_addr).unwrap();
-            let refused = h.server.stack_counters().memory_refused_opens;
-            for _ in 0..5_000 {
-                step(h, random, 1_000, false);
-                if let Ok(s) = h.server.accept(h.listener) {
-                    return Some(Both { ends: [c, s], sent: [0; 2], got: [0; 2], shut: [false; 2] });
-                }
-                if h.server.stack_counters().memory_refused_opens != refused {
-                    h.client.abort(c).unwrap();
-                    return None;
-                }
-            }
-            panic!("neither opened nor refused");
-        };
-        let empty = h.server.endpoint.buffer_bytes();
-        let mut all: Vec<_> = (0..N).map(|_| open(&mut h, &mut random).expect("the limit is for all of them")).collect();
-        for _ in 0..200 {
-            for _ in 0..1 + random(24) {
-                let (k, end) = (random(all.len()), random(2));
-                let b = &mut all[k];
-                match random(8) {
-                    0..=3 if !b.shut[end] => {
-                        let most = [200, 1_448, 6_000][random(3)];
-                        let len = 1 + random(most);
-                        let idle = end == 1 && h.server.transport_info(b.ends[1]).unwrap().send_used == 0;
-                        let net = if end == 0 { &mut h.client } else { &mut h.server };
-                        let taken = net.try_write(b.ends[end], &data[b.sent[end]..][..len], WriteOptions::default());
-                        assert!(!idle || taken.is_ok(), "nothing queued, but {taken:?}");
-                        b.sent[end] += taken.map_or(0, |w| w.accepted);
-                    }
-                    4..=6 => { read(&mut h, b, end, 1 + random(4_000)); }
-                    7 if random(6) == 0 && !b.shut[end] => {
-                        let net = if end == 0 { &mut h.client } else { &mut h.server };
-                        net.shutdown_write(b.ends[end]).unwrap();
-                        b.shut[end] = true;
-                    }
-                    _ => {}
-                }
-                assert!(h.charged() <= limit);
-            }
-            h.server.assert_charge_balanced();
-            let us = [50, 1_000, 5_000][random(3)];
-            step(&mut h, &mut random, us, true);
-            while let Some(k) = all.iter().position(|b| b.shut == [true; 2] && b.got == [b.sent[1], b.sent[0]]) {
-                let b = all.swap_remove(k);
-                h.client.close(b.ends[0]).unwrap();
-                h.server.close(b.ends[1]).unwrap();
-            }
-            if all.len() < N && random(4) == 0 && let Some(new) = open(&mut h, &mut random) {
-                all.push(new);
-            }
-        }
-        // Nothing is lost any more, and all is read. Nobody stands still.
-        let start = h.now;
-        while all.iter().any(|b| b.got != [b.sent[1], b.sent[0]]) {
-            step(&mut h, &mut random, 10_000, false);
-            for b in &mut all { for end in 0..2 { while read(&mut h, b, end, 8_192) != 0 {} } }
-            assert!(h.now - start < us_to_ticks(&h.server, 120_000_000), "stands still: {:?}",
-                all.iter().filter(|b| b.got != [b.sent[1], b.sent[0]]).map(|b| (b.sent, b.got)).collect::<Vec<_>>());
-        }
-        // All that they held comes back with them.
-        for b in &all {
-            h.client.abort(b.ends[0]).unwrap();
-            h.server.abort(b.ends[1]).unwrap();
-        }
-        for _ in 0..200 { step(&mut h, &mut random, 1_000_000, false); }
-        assert_eq!((h.server.endpoint.buffer_bytes(), h.server.buffer_reserve_bytes()), (empty, 0));
+        run_random_traffic(seed, &data, ov);
     }
+}
+
+/// Commit-gate fixed-seed slices of the randomized traffic simulation (~15 s CPU total across the four).
+fn random_traffic_slice(seeds: std::ops::RangeInclusive<u64>) {
+    let data = make_pattern(1 << 20, 13, 7);
+    for seed in seeds {
+        run_random_traffic(seed, &data, TrafficOverrides::default());
+    }
+}
+
+#[test] fn random_traffic_1() { random_traffic_slice(1..=8); }
+#[test] fn random_traffic_2() { random_traffic_slice(9..=16); }
+#[test] fn random_traffic_3() { random_traffic_slice(17..=24); }
+#[test] fn random_traffic_4() { random_traffic_slice(25..=32); }
+
+/// Deep-only fresh-seed search over randomized settings; runs for `NTCP_RANDOM_TRAFFIC_SECS` seconds (default 10 s).
+#[test]
+#[ignore = "deep random traffic search"]
+fn random_traffic_search() {
+    let secs: u64 = std::env::var("NTCP_RANDOM_TRAFFIC_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
+    let mut seed: u64 = std::env::var("NTCP_RANDOM_TRAFFIC_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+        use std::hash::{BuildHasher, Hasher};
+        std::collections::hash_map::RandomState::new().build_hasher().finish().max(1)
+    });
+    let data = make_pattern(1 << 20, 13, 7);
+    let ov = TrafficOverrides { concurrent_peer: true, ..TrafficOverrides::default() };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut runs = 0u64;
+    while runs == 0 || std::time::Instant::now() < deadline {
+        run_random_traffic(seed, &data, ov);
+        seed = seed.wrapping_add(1).max(1);
+        runs += 1;
+    }
+    eprintln!("random_traffic_search: {runs} seeds passed in {secs}s");
 }
 
 /// Bursts that are read whole before the next drive leave nothing behind that a later read, in the middle of

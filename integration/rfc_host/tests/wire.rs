@@ -14,7 +14,8 @@ const ISOLATED: [&str; 8] =
 const SOCKET: &[&str] = &[
     "test_socket_config", "boundary_mask", "redis::self-check", "preload", "descriptors", "socket_features",
     "stream_controls", "large_write", "file_transfer", "linux_boundary", "abi_safety", "pacing", "egress", "gso",
-    "pmtud_live", "timestamping", "timestamping_phases::backend::tun", AF_PACKET_TX_IDS, "redis", "redis::netem",
+    "pmtud_live", "timestamping", "timestamping_phases::backend::tun", AF_PACKET_TX_IDS, "churn", "redis",
+    "redis::netem",
 ];
 /// Linux has the explicit IDs that this one needs since 6.13. Before, it is listed as ignored.
 const AF_PACKET_TX_IDS: &str = "timestamping_phases::backend::af-packet";

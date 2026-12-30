@@ -937,7 +937,6 @@ impl PacketIo for TestIo {
         if !self.tx_stage.is_empty() && self.flush_fast_path_staged().map_err(TransmitError::Other)? != 0 {
             return Ok(TxOutcome::WouldBlock);
         }
-        assert!(packet.payload.len() <= MAX_FAST_PATH_TX_PARTS);
         inc(&self.stats.tx_packet_calls, 1);
         let (mut has_chunk, mut foreign) = (false, false);
         for part in packet.payload {
@@ -958,8 +957,8 @@ impl PacketIo for TestIo {
                 has_chunk = true;
             }
         }
-        if foreign {
-            // As on iavf and mlx5, copy aggregates into a device chunk. A frame has its own buffer.
+        if foreign || packet.payload.len() > MAX_FAST_PATH_TX_PARTS {
+            // As on iavf and mlx5, copy aggregates into a device chunk when parts are foreign or exceed SGE limit.
             let pool = self.chunk_pool.as_ref().unwrap();
             if request.segmentation.is_some() {
                 let Some(copy) = pool.try_alloc_chunk() else { return Err(TransmitError::Unsupported) };
