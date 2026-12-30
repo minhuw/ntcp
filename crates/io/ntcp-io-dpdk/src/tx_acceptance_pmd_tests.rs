@@ -116,15 +116,7 @@ unsafe fn prepare_and_retry(mut io: Dpdk) {
     assert!(reader.read().is_none());
     assert_eq!(
         reader.seal().unwrap(),
-        TxAcceptanceSeal {
-            appended: 5,
-            accepted: 3,
-            discarded: 2,
-            positive_bursts: 2,
-            stats_packets: 3,
-            stats_positive_bursts: 2,
-            lost: true,
-        }
+        TxAcceptanceSeal { packets: 3, batches: 2, lost: true }
     );
 }
 
@@ -152,9 +144,7 @@ unsafe fn reject_last_in_full_stage(mut io: Dpdk) {
         assert_eq!(batch.data, expected);
     }
     assert!(reader.read().is_none() && unsafe { TestTx::dequeue() }.is_none());
-    let seal = reader.seal().unwrap();
-    assert_eq!((seal.appended, seal.accepted, seal.discarded, seal.lost), (32, 31, 1, true));
-    assert_eq!((seal.positive_bursts, seal.stats_packets, seal.stats_positive_bursts), (5, 31, 5));
+    assert_eq!(reader.seal().unwrap(), TxAcceptanceSeal { packets: 31, batches: 5, lost: true });
 }
 
 unsafe fn prepare_on_append(mut io: Dpdk) {
@@ -179,8 +169,7 @@ unsafe fn prepare_on_append(mut io: Dpdk) {
     }
     let batch = reader.read().unwrap();
     assert_eq!(batch.data, &[data(3, 6), data(BASE, 10)]);
-    let seal = reader.seal().unwrap();
-    assert_eq!((seal.appended, seal.accepted, seal.discarded), (4, 2, 2));
+    assert_eq!(reader.seal().unwrap(), TxAcceptanceSeal { packets: 2, batches: 1, lost: true });
 }
 
 unsafe fn external_and_fallback(mut io: Dpdk) {

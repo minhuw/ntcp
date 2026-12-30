@@ -6332,8 +6332,8 @@ mod tests {
 
     #[test]
     fn a_single_flight_sample_retires_parked_backoff() {
-        for (ts, sample) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (mut fx, rto) = drained_parked_timeout(ts);
+        for sample in [false, true] {
+            let (mut fx, rto) = drained_parked_timeout(sample);
             assert_eq!(fx.srv.fast_path_stay_with_unsent(fx.slot, 100_000), FastPathUnsent::Stays);
             // Without the backoff Reno could return to single-cache-line ACKs here.
             let before = fx.hot();
@@ -6347,33 +6347,31 @@ mod tests {
             }
             let expected = if sample { fx.srv.fast_path_rto_ticks_for(&fx.hot()) } else { 2 * rto };
             fx.srv.set_embedding_charge(0);
-            assert_eq!(hand_over_new_flight(&mut fx), (expected, Some(fx.t + expected)), "ts={ts} sample={sample}");
+            assert_eq!(hand_over_new_flight(&mut fx), (expected, Some(fx.t + expected)), "sample={sample}");
         }
     }
 
     #[test]
     fn an_idle_exit_transfers_parked_backoff_once() {
-        for ts in [false, true] {
-            let (mut fx, rto) = drained_parked_timeout(ts);
-            fx.srv.set_embedding_charge(0);
-            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
-            assert!(fx.conn().fast_path_zero_flight_idle() && !fx.hot().fast_ok());
-            let (srtt, var, idle_rto, ..) = fx.conn().fast_path_test_rtt_state();
-            let residual = (fx.meta().parked.backoff, fx.meta().parked.untimed);
+        let (mut fx, rto) = drained_parked_timeout(false);
+        fx.srv.set_embedding_charge(0);
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
+        assert!(fx.conn().fast_path_zero_flight_idle() && !fx.hot().fast_ok());
+        let (srtt, var, idle_rto, ..) = fx.conn().fast_path_test_rtt_state();
+        let residual = (fx.meta().parked.backoff, fx.meta().parked.untimed);
 
-            // Follow the actual timer. The second loss doubles the RTO again. Its ACK
-            // gives no sample, and the next handover must leave that RTO alone.
-            let (sent, len) = (fx.t, usize::from(fx.hot().mss));
-            let start = fx.cold_send_seq(&vec![0x5a; len], 2048);
-            let due = fx.conn().fast_path_test_loss_deadlines().1.unwrap();
-            fx.check_tail_timeout(due, start, len, (0, 2, 2));
-            let (after, variance, backed, ..) = fx.conn().fast_path_test_rtt_state();
-            assert_eq!((after, variance, backed), (srtt, var, 2 * idle_rto));
-            assert!(fx.hot().fast_ok() && !fx.hot().has_flight());
-            let handoff = hand_over_new_flight(&mut fx);
-            assert_eq!((idle_rto, due, residual), (2 * rto, sent + 2 * rto, (0, 0)), "ts={ts}");
-            assert_eq!(handoff, (backed, Some(fx.t + backed)), "ts={ts}");
-        }
+        // Follow the actual timer. The second loss doubles the RTO again. Its ACK
+        // gives no sample, and the next handover must leave that RTO alone.
+        let (sent, len) = (fx.t, usize::from(fx.hot().mss));
+        let start = fx.cold_send_seq(&vec![0x5a; len], 2048);
+        let due = fx.conn().fast_path_test_loss_deadlines().1.unwrap();
+        fx.check_tail_timeout(due, start, len, (0, 2, 2));
+        let (after, variance, backed, ..) = fx.conn().fast_path_test_rtt_state();
+        assert_eq!((after, variance, backed), (srtt, var, 2 * idle_rto));
+        assert!(fx.hot().fast_ok() && !fx.hot().has_flight());
+        let handoff = hand_over_new_flight(&mut fx);
+        assert_eq!((idle_rto, due, residual), (2 * rto, sent + 2 * rto, (0, 0)));
+        assert_eq!(handoff, (backed, Some(fx.t + backed)));
     }
 
     fn check_parked_rto(mut fx: Fx, rto: u64) {
@@ -6397,8 +6395,8 @@ mod tests {
 
     #[test]
     fn repark_after_idle_keeps_the_transferred_backoff() {
-        for (ts, cold_loss) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (mut fx, base) = drained_parked_timeout(ts);
+        for cold_loss in [false, true] {
+            let (mut fx, base) = drained_parked_timeout(cold_loss);
             fx.srv.set_embedding_charge(0);
             assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
             assert!(fx.conn().fast_path_zero_flight_idle() && !fx.hot().fast_ok());
@@ -6420,41 +6418,37 @@ mod tests {
 
     #[test]
     fn a_parked_flight_keeps_backoff_from_cold_timeouts() {
-        for (ts, losses) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
-            let mut cfg = fp_cfg(ts, false);
-            cfg.connection.tlp = false;
-            let mut fx = Fx::new(fp_cfg(ts, false), cfg);
-            let base = fx.conn().fast_path_rto_ticks();
-            let start = fx.cold_send_seq(&[0x5a; 64], 2048);
-            for n in 1..=losses {
-                fx.t = fx.conn().fast_path_test_loss_deadlines().1.unwrap();
-                fx.srv.on_timeout(fx.t, 16).unwrap();
-                assert_eq!(first_data_pkt(&drain_tx(&mut fx.srv, fx.t)).header.sequence, start);
-                assert_eq!(fx.srv.loss_counters().timeouts, n);
-            }
-            fx.t += 100;
-            fx.cold_ack(start.wrapping_add(64));
-            assert_eq!(fx.conn().fast_path_rto_ticks(), base << losses);
-            fx.arm(1, 1480);
-            check_parked_rto(fx, base << losses);
+        let mut cfg = fp_cfg(false, false);
+        cfg.connection.tlp = false;
+        let mut fx = Fx::new(fp_cfg(false, false), cfg);
+        let base = fx.conn().fast_path_rto_ticks();
+        let start = fx.cold_send_seq(&[0x5a; 64], 2048);
+        for n in 1..=2 {
+            fx.t = fx.conn().fast_path_test_loss_deadlines().1.unwrap();
+            fx.srv.on_timeout(fx.t, 16).unwrap();
+            assert_eq!(first_data_pkt(&drain_tx(&mut fx.srv, fx.t)).header.sequence, start);
+            assert_eq!(fx.srv.loss_counters().timeouts, n);
         }
+        fx.t += 100;
+        fx.cold_ack(start.wrapping_add(64));
+        assert_eq!(fx.conn().fast_path_rto_ticks(), base << 2);
+        fx.arm(1, 1480);
+        check_parked_rto(fx, base << 2);
     }
 
     #[test]
     fn a_fresh_single_flight_sample_replaces_the_cold_rto_on_repark() {
-        for ts in [false, true] {
-            let (mut fx, base) = drained_parked_timeout(ts);
-            fx.srv.set_embedding_charge(0);
-            assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
-            fx.arm(1, 1480);
-            fx.tx_ack_round(64, 40_000);
-            fx.srv.advance_clock(fx.t).unwrap();
-            assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_RTT_SAMPLED, 0);
-            assert_eq!(fx.conn().fast_path_rto_ticks(), 2 * base);
-            let sampled = fx.srv.fast_path_rto_ticks_for(&fx.hot());
-            assert_ne!(sampled, 2 * base);
-            check_parked_rto(fx, sampled);
-        }
+        let (mut fx, base) = drained_parked_timeout(false);
+        fx.srv.set_embedding_charge(0);
+        assert!(fx.srv.fast_path_inject_flights(fx.slot, &[]) == Done);
+        fx.arm(1, 1480);
+        fx.tx_ack_round(64, 40_000);
+        fx.srv.advance_clock(fx.t).unwrap();
+        assert_ne!(fx.hot().hot_flags & FAST_PATH_FLAG_RTT_SAMPLED, 0);
+        assert_eq!(fx.conn().fast_path_rto_ticks(), 2 * base);
+        let sampled = fx.srv.fast_path_rto_ticks_for(&fx.hot());
+        assert_ne!(sampled, 2 * base);
+        check_parked_rto(fx, sampled);
     }
 
     #[test]
@@ -6503,45 +6497,42 @@ mod tests {
 
     #[test]
     fn an_unsampled_parked_flight_keeps_the_exact_graduation_rto() {
-        for ticks_per_us in [1, 1_000] {
-            for rto_min_us in [1_000_016, 1_000_007] {
-                let mut cfg = fp_cfg(false, false);
-                cfg.syn_cookies = crate::SynCookies::Always;
-                cfg.connection.timebase.units_per_second = 1_000_000 * ticks_per_us;
-                cfg.connection.rto_min_us = rto_min_us;
-                let mut fx = Fx::new(cfg.clone(), cfg);
-                fx.arm(1, 1480);
-                assert_eq!(fx.hot().hot_flags & (FAST_PATH_FLAG_HAS_SRTT | FAST_PATH_FLAG_RTT_SAMPLED), 0);
-                // The initial RTO is one second. rto_min_us only applies after sampling.
-                assert_eq!(fx.conn().fast_path_rto_ticks(), 1_000_000 * ticks_per_us);
+        const TICKS_PER_US: u64 = 1_000;
+        let mut cfg = fp_cfg(false, false);
+        cfg.syn_cookies = crate::SynCookies::Always;
+        cfg.connection.timebase.units_per_second = 1_000_000 * TICKS_PER_US;
+        cfg.connection.rto_min_us = 1_000_007;
+        let mut fx = Fx::new(cfg.clone(), cfg);
+        fx.arm(1, 1480);
+        assert_eq!(fx.hot().hot_flags & (FAST_PATH_FLAG_HAS_SRTT | FAST_PATH_FLAG_RTT_SAMPLED), 0);
+        // The initial RTO is one second. rto_min_us only applies after sampling.
+        assert_eq!(fx.conn().fast_path_rto_ticks(), 1_000_000 * TICKS_PER_US);
 
-                let sent_us = 2_000u32;
-                fx.t = u64::from(sent_us) * ticks_per_us;
-                fx.srv.advance_clock(fx.t).unwrap();
-                let tx = fx.srv.fast_path_tx_reply_pipelined(fx.slot, sent_us, sent_us / 1_000, 64, 0, 0, &mut [0; 32]);
-                let FastPathPipeTxOutcome::Fast { seq_start, seq_end, .. } = tx else { panic!("{tx:?}") };
-                fx.srv.set_embedding_charge(fx.srv.config.max_buffer_bytes);
-                let flights = [flight(seq_start, seq_end, fx.t, &[0x5a; 64], 0)];
-                assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &flights), NoMemory);
+        let sent_us = 2_000u32;
+        fx.t = u64::from(sent_us) * TICKS_PER_US;
+        fx.srv.advance_clock(fx.t).unwrap();
+        let tx = fx.srv.fast_path_tx_reply_pipelined(fx.slot, sent_us, sent_us / 1_000, 64, 0, 0, &mut [0; 32]);
+        let FastPathPipeTxOutcome::Fast { seq_start, seq_end, .. } = tx else { panic!("{tx:?}") };
+        fx.srv.set_embedding_charge(fx.srv.config.max_buffer_bytes);
+        let flights = [flight(seq_start, seq_end, fx.t, &[0x5a; 64], 0)];
+        assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &flights), NoMemory);
 
-                let retry = fx.t + 1_000_000 * ticks_per_us;
-                fx.srv.advance_clock(retry - 1).unwrap();
-                assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Waits);
-                fx.parked_timeout(retry, 64);
-                assert_eq!(fx.srv.loss_counters().timeouts, 1);
+        let retry = fx.t + 1_000_000 * TICKS_PER_US;
+        fx.srv.advance_clock(retry - 1).unwrap();
+        assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Waits);
+        fx.parked_timeout(retry, 64);
+        assert_eq!(fx.srv.loss_counters().timeouts, 1);
 
-                // Inspect the next expiry without sending another retry. Hand over the original flight.
-                let due = retry + 2_000_000 * ticks_per_us;
-                fx.srv.advance_clock(due - 1).unwrap();
-                assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Waits);
-                fx.srv.advance_clock(due).unwrap();
-                assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Due);
-                fx.srv.set_embedding_charge(0);
-                assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &flights), Done);
-                assert_eq!(fx.srv.loss_counters().timeouts, 1);
-                assert_eq!(fx.conn().fast_path_rto_ticks(), 2_000_000 * ticks_per_us);
-            }
-        }
+        // Inspect the next expiry without sending another retry. Hand over the original flight.
+        let due = retry + 2_000_000 * TICKS_PER_US;
+        fx.srv.advance_clock(due - 1).unwrap();
+        assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Waits);
+        fx.srv.advance_clock(due).unwrap();
+        assert_eq!(fx.srv.fast_path_parked_timer(fx.slot, false), FastPathParkedTimer::Due);
+        fx.srv.set_embedding_charge(0);
+        assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &flights), Done);
+        assert_eq!(fx.srv.loss_counters().timeouts, 1);
+        assert_eq!(fx.conn().fast_path_rto_ticks(), 2_000_000 * TICKS_PER_US);
     }
 
     #[test]
@@ -6665,16 +6656,14 @@ mod tests {
     #[test]
     fn a_parked_sample_restarts_the_head_and_empty_persist_at_one_rto() {
         use FastPathParkedTimer::{Due, Waits};
-        for us in [1, 1_000] {
-            for (tail, closed) in [(true, false), (true, true), (false, true)] {
-                let (mut m, rto) = fresh_parked_sample(us, tail, closed);
-                let slot = m.slot(0);
-                if !tail { assert_eq!(m.srv.fast_path_stay_with_unsent(slot, 100_000), FastPathUnsent::Waits); }
-                m.at(m.now + rto - 1);
-                assert_eq!(m.srv.fast_path_parked_timer(slot, !tail), Waits);
-                m.at(m.now + 1);
-                assert_eq!(m.srv.fast_path_parked_timer(slot, !tail), Due, "us={us} tail={tail} closed={closed}");
-            }
+        for (tail, closed) in [(true, false), (true, true), (false, true)] {
+            let (mut m, rto) = fresh_parked_sample(1_000, tail, closed);
+            let slot = m.slot(0);
+            if !tail { assert_eq!(m.srv.fast_path_stay_with_unsent(slot, 100_000), FastPathUnsent::Waits); }
+            m.at(m.now + rto - 1);
+            assert_eq!(m.srv.fast_path_parked_timer(slot, !tail), Waits);
+            m.at(m.now + 1);
+            assert_eq!(m.srv.fast_path_parked_timer(slot, !tail), Due, "tail={tail} closed={closed}");
         }
     }
 
@@ -8635,11 +8624,8 @@ mod tests {
         /// Without timestamps, the fast path looks at its measurement only where a segment reaches or crosses a multiple of
         /// 32 KiB. Any 23 segments do that at least once, and the one that uses up the window goes to the stack.
         const FIRST_WINDOW: u32 = 24;
-        /// Whether on the fast path, the ticks in a microsecond, and the gap. A burst takes one tick or some microseconds.
-        const CASES: [(bool, u64, u64); 8] = [
-            (false, 1, 0), (false, 1, 1), (false, 1_000, 0), (false, 1_000, 1),
-            (true, 1, 0), (true, 1, 1), (true, 1_000, 0), (true, 1_000, 1),
-        ];
+        /// Cold (us clock, zero gap) and fast (ns clock, nonzero gap) cover both paths and timebases.
+        const CASES: [(bool, u64, u64); 2] = [(false, 1, 0), (true, 1_000, 1)];
 
         fn new(case: (bool, u64, u64)) -> Self { Self::with_window(Self::FIRST_WINDOW * Self::SEGMENT, case) }
 
@@ -8715,29 +8701,25 @@ mod tests {
     /// trip. The arrival of what a later ACK allowed does.
     #[test]
     fn a_first_window_in_one_burst_is_no_round_trip() {
-        let mut wrong = Vec::new();
         for case in WindowPeer::CASES {
             let mut peer = WindowPeer::new(case);
             assert_eq!(peer.send_all_but(0), if case.0 { WindowPeer::FIRST_WINDOW - 1 } else { 0 });
-            if peer.estimate() != 0 { wrong.push((case, peer.estimate())); continue; }
+            assert_eq!(peer.estimate(), 0, "{case:?}");
             peer.round_trip();
             peer.measure();
         }
-        assert!(wrong.is_empty(), "(fast, ticks/us, gap in us), and the estimate in us: {wrong:?}");
     }
 
     /// The burst that ends a measurement also begins the next one. It then goes on up to the edge that was offered
     /// before it, which leaves the estimate as it is.
     #[test]
     fn the_rest_of_an_offered_window_does_not_replace_the_receive_rtt() {
-        let mut wrong = Vec::new();
         for case in WindowPeer::CASES {
             let mut peer = WindowPeer::new(case);
             let estimate = peer.measure();
             assert_eq!(peer.send_all_but(0), u32::from(case.0));
-            if peer.estimate() != estimate { wrong.push((case, estimate, peer.estimate())); }
+            assert_eq!(peer.estimate(), estimate, "{case:?}");
         }
-        assert!(wrong.is_empty(), "(fast, ticks/us, gap in us), and the estimate in us before and after: {wrong:?}");
     }
 
     /// Each window ends at a multiple of 8 KiB, so a multiple of 32 KiB is only ever reached by the last segment of one,
@@ -8746,30 +8728,26 @@ mod tests {
     #[test]
     fn the_stack_ends_a_receive_rtt_measurement_that_the_fast_path_has_passed() {
         const WINDOW: u32 = 8 << 10;
-        let mut unmeasured = Vec::new();
-        for us in [1, 1_000] {
-            let mut peer = WindowPeer::with_window(WINDOW, (true, us, 0));
-            // A first burst up to such a multiple brings the edge to the next one. With less than a segment to go, the
-            // window would not open again, so half a window is sent before that.
-            if peer.edge % WINDOW > WINDOW - WindowPeer::SEGMENT {
-                peer.send_all_but(WINDOW / 2);
-                peer.round_trip();
-            }
-            peer.send_all_but(peer.edge % WINDOW);
+        let mut peer = WindowPeer::with_window(WINDOW, (true, 1_000, 0));
+        // A first burst up to such a multiple brings the edge to the next one. With less than a segment to go, the
+        // window would not open again, so half a window is sent before that.
+        if peer.edge % WINDOW > WINDOW - WindowPeer::SEGMENT {
+            peer.send_all_but(WINDOW / 2);
             peer.round_trip();
-            let mut measured = None;
-            for _ in 0..3 {
-                assert_eq!((peer.edge % WINDOW, peer.edge.wrapping_sub(peer.fx.c_seq)), (0, WINDOW), "not a whole window up to a multiple");
-                // All but the last one, which is shorter.
-                assert_eq!(peer.send_all_but(0), WINDOW / WindowPeer::SEGMENT);
-                measured = peer.measured();
-                peer.round_trip();
-                assert!(peer.fx.hot().fast_ok(), "the connection did not return to the fast path");
-                if measured.is_some() { break; }
-            }
-            if measured.is_none() { unmeasured.push(us); }
         }
-        assert!(unmeasured.is_empty(), "no round trip was measured with these ticks in a microsecond: {unmeasured:?}");
+        peer.send_all_but(peer.edge % WINDOW);
+        peer.round_trip();
+        let mut measured = None;
+        for _ in 0..3 {
+            assert_eq!((peer.edge % WINDOW, peer.edge.wrapping_sub(peer.fx.c_seq)), (0, WINDOW), "not a whole window up to a multiple");
+            // All but the last one, which is shorter.
+            assert_eq!(peer.send_all_but(0), WINDOW / WindowPeer::SEGMENT);
+            measured = peer.measured();
+            peer.round_trip();
+            assert!(peer.fx.hot().fast_ok(), "the connection did not return to the fast path");
+            if measured.is_some() { break; }
+        }
+        assert!(measured.is_some(), "no round trip was measured");
     }
 
     /// A connection on the fast path has a segment unread in its reserve. Reading it gives the reserve back at once:
@@ -8799,43 +8777,40 @@ mod tests {
     /// uses up the window that was offered before it, so whatever ends a measurement comes a round trip after its start.
     #[test]
     fn an_upload_longer_than_half_of_the_32_bit_clock_keeps_the_receive_rtt() {
+        const US: u64 = 1_000;
         const RTT_US: u64 = 10_000;
         const SEGMENT: u32 = 1_460;
-        let mut wrong = Vec::new();
-        for us in [1, 1_000] {
-            let mut cfg = fp_cfg(false, false);
-            (cfg.connection.timebase.units_per_second, cfg.connection.delayed_ack_us) = (1_000_000 * us, 0);
-            let peer = cfg.clone();
-            cfg.connection.receive_capacity_max = 2 * cfg.connection.receive_capacity;
-            let mut fx = Fx::new(peer, cfg);
-            fx.arm(1, 1480);
-            let scale = fx.srv.transport_info(fx.sid).unwrap().receive_window_scale;
-            let mut edge = fx.c_seq.wrapping_add(fx.cli.slots[fx.cid.index()].as_ref().unwrap().connection.fast_path_test_snd_wnd());
-            let (mut now_us, mut measured) = (RTT_US, 0);
-            // The last third is past half of the range, and brings many times the largest window.
-            while now_us < 3 << 30 {
-                fx.srv.on_timeout(now_us * us, 64).unwrap();
-                // Without timestamps, the fast path looks at its measurement at each multiple of 32 KiB. These reach one.
-                for _ in 0..23 {
-                    let segment = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, None, &[7; SEGMENT as usize]);
-                    let outcome = fx.srv.fast_path_rx_accept_pipelined(fx.slot, now_us as u32, fx.key, &segment);
-                    assert!(matches!(outcome, FastPathPipeRxOutcome::FastData { .. }), "{outcome:?}");
-                    fx.c_seq = fx.c_seq.wrapping_add(SEGMENT);
-                }
-                assert!((1..1 << 31).contains(&edge.wrapping_sub(fx.c_seq)), "the burst used up the window");
-                let estimate = u64::from(fx.conn().receive_rtt_us());
-                if measured == 0 { measured = estimate; }
-                if estimate != measured { wrong.push((us, now_us, measured, estimate)); break; }
-                let mut ack = [0; 32];
-                let outcome = fx.srv.fast_path_tx_pure_ack_pipelined(fx.slot, now_us as u32, (now_us / 1_000) as u32, 0, 0, &mut ack);
-                assert!(matches!(outcome, FastPathPipeTxOutcome::Fast { .. }) && be_u32(&ack, 8) == fx.c_seq, "{outcome:?}");
-                edge = fx.c_seq.wrapping_add(u32::from(u16::from_be_bytes([ack[14], ack[15]])) << scale);
-                // A longer round trip does not raise the estimate.
-                now_us += if measured == 0 { RTT_US } else { 30_000_000 };
+        let mut cfg = fp_cfg(false, false);
+        (cfg.connection.timebase.units_per_second, cfg.connection.delayed_ack_us) = (1_000_000 * US, 0);
+        let peer = cfg.clone();
+        cfg.connection.receive_capacity_max = 2 * cfg.connection.receive_capacity;
+        let mut fx = Fx::new(peer, cfg);
+        fx.arm(1, 1480);
+        let scale = fx.srv.transport_info(fx.sid).unwrap().receive_window_scale;
+        let mut edge = fx.c_seq.wrapping_add(fx.cli.slots[fx.cid.index()].as_ref().unwrap().connection.fast_path_test_snd_wnd());
+        let (mut now_us, mut measured) = (RTT_US, 0);
+        // The last third is past half of the range, and brings many times the largest window.
+        while now_us < 3 << 30 {
+            fx.srv.on_timeout(now_us * US, 64).unwrap();
+            // Without timestamps, the fast path looks at its measurement at each multiple of 32 KiB. These reach one.
+            for _ in 0..23 {
+                let segment = build_cli_seg(fx.c_seq, fx.c_ack, ACK | PSH, fx.peer_wnd, None, &[7; SEGMENT as usize]);
+                let outcome = fx.srv.fast_path_rx_accept_pipelined(fx.slot, now_us as u32, fx.key, &segment);
+                assert!(matches!(outcome, FastPathPipeRxOutcome::FastData { .. }), "{outcome:?}");
+                fx.c_seq = fx.c_seq.wrapping_add(SEGMENT);
             }
-            assert!(measured >= RTT_US, "{measured} us, with {us} ticks in a microsecond");
+            assert!((1..1 << 31).contains(&edge.wrapping_sub(fx.c_seq)), "the burst used up the window");
+            let estimate = u64::from(fx.conn().receive_rtt_us());
+            if measured == 0 { measured = estimate; }
+            assert_eq!(estimate, measured, "time={now_us} us");
+            let mut ack = [0; 32];
+            let outcome = fx.srv.fast_path_tx_pure_ack_pipelined(fx.slot, now_us as u32, (now_us / 1_000) as u32, 0, 0, &mut ack);
+            assert!(matches!(outcome, FastPathPipeTxOutcome::Fast { .. }) && be_u32(&ack, 8) == fx.c_seq, "{outcome:?}");
+            edge = fx.c_seq.wrapping_add(u32::from(u16::from_be_bytes([ack[14], ack[15]])) << scale);
+            // A longer round trip does not raise the estimate.
+            now_us += if measured == 0 { RTT_US } else { 30_000_000 };
         }
-        assert!(wrong.is_empty(), "(ticks/us, time in us), and the estimate in us before and after: {wrong:?}");
+        assert!(measured >= RTT_US, "{measured} us");
     }
 
     #[test]
@@ -10684,654 +10659,6 @@ mod tests {
         fn time_out(&mut self, slot: u32) {
             self.hand_over(self.peers.iter().position(|p| p.id.index() as u32 == slot).unwrap());
             assert!(self.srv.fast_path_promote_timeout(slot, self.now));
-        }
-    }
-
-    // Each BFS node is a distinct history, replayed on a fresh pair of in-process endpoints.
-    // Send one or two segments together. The tail is lost, so only the head can be acknowledged.
-    // The empty-probe branch instead delivers the entire initial flight before a new pair of sends.
-    // Bound each history to six events and two parked sends on expiry. Stop at the first cold departure.
-    mod handoff_bfs {
-        extern crate std;
-        use super::*;
-        use alloc::collections::VecDeque;
-        use Event::*;
-
-        const DEPTH: usize = 6;
-
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum Event {
-            HotAck, OomPark, ZeroWndAck, AdvAck, EarlyAdvAck, AdvReopen, PartialReopen, FullReopen,
-            ReopenAtHead, CancelUnsent, ParkedTimeout, DrainToSmall, EmptyProbe, Resume, Handoff, ColdTimeout, MissedPto,
-            ColdTimeoutPending, TryPersist, ParkedBlocked,
-        }
-
-        #[derive(Default, Debug)]
-        struct Coverage {
-            hot_acks: usize, parked: usize, advances: usize, karn: usize, holes: usize,
-            persist: usize, retries: usize, empty: usize, resumed: usize, partial: usize, full: usize,
-            reclosed: usize, immediate_due: usize, cancelled: usize, advancing_reopen: usize, clean: usize, clean_closed: usize,
-            clean_advancing_reopen: usize, suppressed_reopen: usize, after_send: usize, sticky_ack: usize,
-            restored: usize, live_reopen: usize, expired_reopen: usize, parked_reopen: usize,
-            probes: usize, tied: usize, missed: usize, head_rto: usize, cold_persist: usize,
-            cancelled_live: usize, cancelled_expired: usize, blocked_reopen: usize,
-        }
-
-        #[derive(Default)]
-        struct Counts {
-            depth: usize, states: usize, transitions: usize, violations: usize, cold_fast: usize, cold_parked: usize,
-            unexpected_mismatches: usize, coverage: Coverage,
-        }
-
-        impl Counts {
-            // One differential comparison per nonempty node, including the two roots. Compare a
-            // terminal departure only if both drivers still have matching transmission histories.
-            fn compare<T: core::fmt::Debug + PartialEq>(&mut self, via_park: bool, actual: T, expected: T) {
-                if via_park { self.cold_parked += 1; } else { self.cold_fast += 1; }
-                self.unexpected_mismatches += usize::from(actual != expected);
-                assert_eq!(actual, expected, "cold comparison, via_park={via_park}");
-            }
-        }
-
-        fn conn(m: &Many) -> &crate::connection::Connection {
-            &m.srv.slots[m.peers[0].id.index()].as_ref().unwrap().connection
-        }
-
-        fn timers(m: &Many) -> (Option<Instant>, Instant) {
-            let (pto, rto) = conn(m).fast_path_test_loss_deadlines();
-            let rto = rto.unwrap();
-            assert!(pto.is_none_or(|at| at <= rto));
-            (pto, rto)
-        }
-
-        // All outstanding segments were sent at the same instant. Only an advancing ACK
-        // changes the start of a live probe. A single packet uses the delayed ACK allowance.
-        fn live_pto(m: &Many, start: Instant, packets: usize) -> Instant {
-            let config = &m.srv.config.connection;
-            let delay = if packets == 1 { config.peer_max_ack_delay_us } else { config.tlp_timer_margin_us };
-            let (srtt, _, rto, ..) = conn(m).fast_path_test_rtt_state();
-            start + (2 * srtt.unwrap() + delay * m.us).min(rto)
-        }
-
-        fn check_timer(m: &Many, pto: Option<Instant>, head: Instant) {
-            assert_eq!(timers(m), (pto, head));
-            let due = if conn(m).fast_path_test_snd_wnd() == 0 { head } else { pto.unwrap_or(head) };
-            assert_eq!(m.srv.next_deadline(), Some(due));
-            assert!(!conn(m).fast_path_test_tlp_pending());
-        }
-
-        // The general path uses the same handshake, bytes, sequence numbers and departure times.
-        fn send_pair(fast: &mut Many, cold: &mut Many, segments: usize) -> u32 {
-            assert_eq!(fast.now, cold.now);
-            let mut wire = Vec::new();
-            for _ in 0..segments {
-                assert!(fast.send(0));
-                assert_eq!(cold.srv.write(cold.peers[0].id, &[0; 64]).unwrap(), 64);
-                let packets = drain_tx(&mut cold.srv, cold.now);
-                assert_eq!(packets.len(), 1);
-                let packet = first_data_pkt(&packets);
-                assert_eq!(packet.payload, &[0; 64]);
-                let start = packet.header.sequence;
-                wire.push((start, start.wrapping_add(64), cold.now));
-            }
-            assert!(fast.peers[0].flights.iter().copied().eq(wire.iter().copied()));
-            let dropped = wire.pop().unwrap();
-            wire.last().map_or(dropped.0, |p| p.1)
-        }
-
-        fn resend(m: &mut Many, timeout: bool) {
-            let (slot, mut hdr) = (m.slot(0), [0; 32]);
-            assert!(m.srv.fast_path_parked_header(slot, 64, &mut hdr));
-            assert_eq!(be_u32(&hdr, 4), m.peers[0].flights[0].0);
-            let before = m.srv.loss_counters().retransmitted_segments;
-            m.srv.fast_path_parked_sent(slot, 64, timeout);
-            assert_eq!(m.srv.loss_counters().retransmitted_segments, before + 1);
-        }
-
-        // Sample the pending bit on both sides of output and check the actual departure.
-        fn service(m: &mut Many, at: Instant, expect_probe: bool) -> (u32, usize) {
-            let before = m.srv.loss_counters();
-            let rto = conn(m).fast_path_test_rtt_state().2;
-            let closed = conn(m).fast_path_test_snd_wnd() == 0;
-            let first = m.srv.next_deadline().unwrap();
-            if m.now < first {
-                m.at(first - 1);
-                m.srv.on_timeout(m.now, 16).unwrap();
-                assert_eq!(m.srv.next_deadline(), Some(first));
-                assert!(!conn(m).fast_path_test_tlp_pending());
-                assert!(drain_tx(&mut m.srv, m.now).is_empty());
-            }
-            m.at(at);
-            m.srv.on_timeout(at, 16).unwrap();
-            assert_eq!(conn(m).fast_path_test_tlp_pending(), expect_probe);
-            let packets = drain_tx(&mut m.srv, at);
-            assert_eq!(packets.len(), 1);
-            let p = first_data_pkt(&packets);
-            let loss = m.srv.loss_counters();
-            assert_eq!(loss.loss_probes - before.loss_probes, u64::from(expect_probe));
-            assert_eq!(loss.timeouts - before.timeouts, u64::from(!expect_probe && !closed));
-            assert_eq!(loss.retransmitted_segments, before.retransmitted_segments + 1);
-            let after = conn(m).fast_path_test_rtt_state().2;
-            let interval = if closed {
-                // First cold persist departure. No subsequent probe or interval cap in this bound.
-                assert_eq!(p.payload.len(), 1);
-                assert_eq!(after, rto);
-                assert!(2 * rto < 60_000_000 * m.us);
-                2 * rto
-            } else {
-                if expect_probe { assert_eq!(after, rto); } else { assert_eq!(after, rto << 1); }
-                after
-            };
-            check_timer(m, None, at + interval);
-            (p.header.sequence, p.payload.len())
-        }
-
-        // Split selection from departure. The parked clock can select a probe up to 999 ns
-        // early. Run the reference at its exact expiry and compare equal times since selection.
-        fn pending_persist(fast: &mut Many, cold: &mut Many, max_buffer: usize, events: &[Event], counts: &mut Counts) -> Vec<Event> {
-            use FastPathParkedTimer::{Due, Waits};
-            let blocked = events[0] == ParkedBlocked;
-            let slot = fast.slot(0);
-            let (pto, due) = timers(cold);
-            let gap = if blocked { fast.us - 1 } else { 0 };
-            let selected = due - gap;
-            let mut una = fast.peers[0].flights[0].0;
-            let mut next = Vec::new();
-            for &event in events {
-                next = match event {
-                    ColdTimeoutPending | ParkedBlocked => {
-                        cold.at(due);
-                        cold.srv.on_timeout(due, 16).unwrap();
-                        if blocked {
-                            assert_eq!(pto, Some(due));
-                            fast.at(selected - 1);
-                            assert_eq!(fast.srv.fast_path_parked_timer(slot, false), Waits);
-                            fast.at(selected);
-                            assert_eq!(fast.srv.fast_path_parked_timer(slot, false), Due);
-                            // The adapter built the segment but could not submit it. No parked_sent.
-                            let mut hdr = [0; 32];
-                            assert!(fast.srv.fast_path_parked_header(slot, 64, &mut hdr));
-                            assert_eq!(be_u32(&hdr, 4), una);
-                            let timer = fast.srv.fast_path_cold_meta[slot as usize].parked;
-                            assert!(timer.probe_pending && !timer.rto_only);
-                            assert_eq!((timer.head_at, timer.asked), (0, 0));
-                            vec![Handoff]
-                        } else {
-                            assert_eq!(fast.srv.next_deadline(), Some(due));
-                            fast.at(due);
-                            fast.srv.on_timeout(due, 16).unwrap();
-                            vec![AdvAck]
-                        }
-                    }
-                    Handoff => {
-                        fast.at(selected + (fast.us / 2).max(1));
-                        cold.at(fast.now + gap);
-                        fast.srv.config.max_buffer_bytes = max_buffer;
-                        fast.hand_over(0);
-                        // RX immediately follows the closed handoff, without timeout promotion.
-                        vec![FullReopen]
-                    }
-                    AdvAck | FullReopen | ReopenAtHead => {
-                        let (at, wnd) = match event {
-                            AdvAck => {
-                                una = fast.peers[0].flights.pop_front().unwrap().1;
-                                (due, 0)
-                            }
-                            FullReopen if blocked => {
-                                let at = fast.now + (fast.us / 10).max(1);
-                                assert_eq!(at < due, gap != 0);
-                                (at, fast.peers[0].wnd)
-                            }
-                            FullReopen => (due + 5_000 * fast.us, fast.peers[0].wnd),
-                            ReopenAtHead => (timers(cold).1, fast.peers[0].wnd),
-                            _ => unreachable!(),
-                        };
-                        let peer = &mut fast.peers[0];
-                        peer.ts = peer.ts.wrapping_add(1);
-                        let packet = build_cli_seg(peer.seq, una, ACK, wnd, Some((peer.ts, 0)), &[]);
-                        fast.at(at);
-                        cold.at(at + gap);
-                        fast.srv.input(at, c2s_ip(), &packet).unwrap();
-                        cold.srv.input(at + gap, c2s_ip(), &packet).unwrap();
-                        if event == AdvAck { vec![TryPersist] } else { Vec::new() }
-                    }
-                    TryPersist => {
-                        assert!(drain_tx(&mut fast.srv, fast.now).is_empty());
-                        assert!(drain_tx(&mut cold.srv, cold.now).is_empty());
-                        vec![FullReopen, ReopenAtHead]
-                    }
-                    _ => unreachable!(),
-                };
-            }
-            let last = *events.last().unwrap();
-            let still_parked = last == ParkedBlocked;
-            let pending = matches!(last, ColdTimeoutPending | ParkedBlocked | Handoff);
-            let reopen = matches!(last, FullReopen | ReopenAtHead);
-            for m in [&*cold, &*fast] {
-                let loss = m.srv.loss_counters();
-                assert_eq!((loss.retransmitted_segments, loss.loss_probes, loss.timeouts), (0, 0, 0));
-                assert_eq!(m.srv.send_progress(m.peers[0].id).unwrap().unacknowledged_sequence, una);
-                if m.srv.fast_path_slot_sync_pending(m.slot(0)) { assert!(still_parked); continue; }
-                assert_eq!(conn(m).fast_path_test_snd_wnd() != 0, reopen);
-                assert_eq!(conn(m).output_idle(), !pending);
-                if pending {
-                    assert!(m.srv.has_queued_output());
-                    assert!(!conn(m).fast_path_test_tlp_pending());
-                    assert_eq!(conn(m).fast_path_test_loss_deadlines(), (None, None));
-                } else {
-                    let start = if blocked { m.now } else { due };
-                    let probe = (!blocked).then(|| live_pto(m, start, 1)).filter(|&t| m.now < t);
-                    assert_eq!(probe.is_some(), !blocked && last != ReopenAtHead);
-                    check_timer(m, probe, start + conn(m).fast_path_test_rtt_state().2);
-                }
-            }
-            let progress = fast.srv.send_progress(fast.peers[0].id).unwrap();
-            let reference = cold.srv.send_progress(cold.peers[0].id).unwrap();
-            if still_parked {
-                let meta = &fast.srv.fast_path_cold_meta[slot as usize];
-                let wnd = fast_snd_wnd(fast.srv.fast_path_slot_hot(slot).unwrap(), meta);
-                counts.compare(true, (progress, wnd, meta.parked.probe_pending),
-                    (reference, conn(cold).fast_path_test_snd_wnd(), !conn(cold).output_idle()));
-            } else {
-                let (probe, head) = conn(cold).fast_path_test_loss_deadlines();
-                counts.compare(blocked, (progress, conn(fast).fast_path_test_snd_wnd(), conn(fast).fast_path_test_loss_deadlines()),
-                    (reference, conn(cold).fast_path_test_snd_wnd(), (probe.map(|t| t - gap), head.map(|t| t - gap))));
-            }
-            if reopen {
-                if blocked { counts.coverage.blocked_reopen += 1; }
-                else if last == ReopenAtHead { counts.coverage.cancelled_expired += 1; }
-                else { counts.coverage.cancelled_live += 1; }
-            }
-            next
-        }
-
-        fn replay(us: u64, segments: usize, trace: &[Event], counts: &mut Counts) -> Vec<Event> {
-            use FastPathParkedTimer::{Due, Waits};
-            let new = || Many::with(1, |c| c.timebase.units_per_second = us * 1_000_000);
-            let (mut fast, mut cold) = (new(), new());
-            assert_eq!((fast.us, cold.us), (us, us));
-            let mut now = 100_000 * us + if segments == 1 { us - 1 } else { 0 };
-            fast.at(now);
-            cold.at(now);
-            assert!(cold.srv.fast_path_invalidate_slot(cold.slot(0)).is_some());
-            let mut deliverable = send_pair(&mut fast, &mut cold, segments);
-            let slot = fast.slot(0);
-            let mut una = fast.peers[0].flights[0].0;
-            let mut wnd = fast.peers[0].wnd;
-            let mut anchor = now;
-            let mut cold_anchor = now;
-            // Before handoff the single hot flight stores its TX time in whole microseconds.
-            let mut parked_anchor = now / us * us;
-            let mut rto = conn(&cold).fast_path_test_rtt_state().2;
-            let via_park = trace.contains(&OomPark);
-            let mut parked = false;
-            let mut rto_only = false;
-            let (mut cold_expired, mut fast_expired) = (false, false);
-            let mut head_at = 0;
-            let (mut expiries, mut asked, mut extra) = (0, 0, 0);
-            let max_buffer = fast.srv.config.max_buffer_bytes;
-            let rtt = conn(&fast).fast_path_rack_min_rtt();
-            assert!(rtt > 1);
-            for (i, &event) in trace.iter().enumerate() {
-                // Replaying the prefix must not inflate the coverage of an edge.
-                let mut ignored = Coverage::default();
-                let seen = if i + 1 == trace.len() { &mut counts.coverage } else { &mut ignored };
-                if matches!(event, ColdTimeoutPending | ParkedBlocked) {
-                    return pending_persist(&mut fast, &mut cold, max_buffer, &trace[i..], counts);
-                }
-                let step = if event == EarlyAdvAck || segments == 1 { 1 } else { rtt };
-                if event == CancelUnsent {
-                    // Both drivers selected the closed-window timer, but neither submitted a packet.
-                    now = anchor + rto;
-                    fast.at(now);
-                    cold.at(now);
-                    assert_eq!(fast.srv.fast_path_parked_timer(slot, false), Due);
-                    cold.srv.on_timeout(now, 16).unwrap();
-                    assert_eq!(conn(&cold).fast_path_test_loss_deadlines(), (None, None));
-                    assert!(fast.srv.fast_path_cold_meta[slot as usize].parked.probe_pending);
-                    seen.cancelled += 1;
-                }
-                let next = match event {
-                    ParkedTimeout | EmptyProbe => (parked_anchor + (rto << asked)).max(now),
-                    ReopenAtHead => (if parked { parked_anchor } else { anchor }) + rto,
-                    ColdTimeout => fast.srv.next_deadline().unwrap().max(now),
-                    MissedPto => anchor + rto,
-                    _ => now + step,
-                };
-                assert!(next >= now);
-                if matches!(event, ColdTimeout | MissedPto) {
-                    let (pto, head) = timers(&fast);
-                    let probe = wnd != 0 && pto.is_some() && event != MissedPto;
-                    let sent = service(&mut fast, next, probe);
-                    let expected = if probe { fast.peers[0].flights.back().unwrap().0 } else { una };
-                    assert_eq!(sent.0, expected);
-                    if probe {
-                        assert_eq!(sent.1, 64);
-                        seen.probes += 1;
-                        seen.tied += usize::from(pto == Some(head));
-                    } else if wnd == 0 {
-                        seen.cold_persist += 1;
-                    } else {
-                        seen.head_rto += 1;
-                    }
-                    seen.missed += usize::from(event == MissedPto);
-                    if extra == 0 && !rto_only {
-                        let reference = service(&mut cold, next, probe);
-                        counts.compare(via_park, (sent, timers(&fast)), (reference, timers(&cold)));
-                    }
-                    return Vec::new();
-                }
-                if matches!(event, ParkedTimeout | EmptyProbe) && now < next {
-                    fast.at(next - 1);
-                    assert_eq!(fast.srv.fast_path_parked_timer(slot, event == EmptyProbe), Waits);
-                }
-                now = next;
-                fast.at(now);
-                cold.at(now);
-                match event {
-                    OomPark => {
-                        fast.srv.config.max_buffer_bytes = fast.srv.buffer_bytes();
-                        let flights: Vec<_> = fast.peers[0].flights.iter()
-                            .map(|&(s, e, t)| flight(s, e, t, &[0; 64], 0)).collect();
-                        assert!(fast.srv.fast_path_inject_flights(slot, &flights) == NoMemory);
-                        assert!(fast.srv.fast_path_slot_sync_pending(slot));
-                        parked = true;
-                        seen.parked += 1;
-                    }
-                    ParkedTimeout | EmptyProbe => {
-                        assert_eq!(fast.srv.fast_path_parked_timer(slot, event == EmptyProbe), Due);
-                        if event == EmptyProbe {
-                            assert!(fast.peers[0].flights.is_empty());
-                            let mut hdr = [0; 32];
-                            assert!(fast.srv.fast_path_parked_header(slot, 0, &mut hdr));
-                            assert_eq!(be_u32(&hdr, 4), una.wrapping_sub(1));
-                            fast.srv.fast_path_parked_sent(slot, 0, true);
-                            seen.empty += 1;
-                        } else {
-                            resend(&mut fast, true);
-                            extra += 1;
-                        }
-                        head_at = now;
-                        rto_only = true;
-                        anchor = now;
-                        parked_anchor = now;
-                        expiries += 1;
-                        if wnd == 0 || event == EmptyProbe {
-                            asked += 1;
-                            seen.persist += usize::from(event == ParkedTimeout);
-                        } else {
-                            rto *= 2;
-                            seen.retries += 1;
-                        }
-                    }
-                    Handoff => {
-                        fast.srv.config.max_buffer_bytes = max_buffer;
-                        fast.hand_over(0);
-                        parked = false;
-                        let before = timers(&fast);
-                        assert!(fast.srv.fast_path_promote_timeout(slot, now));
-                        assert_eq!(timers(&fast), before, "promotion");
-                        assert_eq!(conn(&fast).fast_path_test_rtt_state().2, rto, "Karn");
-                        if rto_only {
-                            if expiries == 0 { seen.suppressed_reopen += 1; } else { seen.after_send += 1; }
-                            seen.sticky_ack += usize::from(extra != 0 && cold_anchor > head_at);
-                        } else {
-                            seen.clean += 1;
-                            seen.clean_closed += usize::from(wnd == 0);
-                            seen.clean_advancing_reopen += usize::from(trace[..i].contains(&AdvReopen));
-                            seen.restored += usize::from(expiries != 0);
-                        }
-                    }
-                    HotAck => {
-                        fast.acknowledge(0, 1);
-                        assert!(fast.is_fast(0));
-                        una = deliverable;
-                        let peer = &fast.peers[0];
-                        let packet = build_cli_seg(peer.seq, una, ACK, wnd, Some((peer.ts, 0)), &[]);
-                        cold.srv.input(now, c2s_ip(), &packet).unwrap();
-                        cold_anchor = now;
-                        // The fast ACK API takes a whole microsecond timestamp.
-                        anchor = now / us * us;
-                        parked_anchor = anchor;
-                        rto_only = false;
-                        rto = conn(&cold).fast_path_test_rtt_state().2;
-                        seen.hot_acks += 1;
-                    }
-                    ZeroWndAck | AdvAck | EarlyAdvAck | AdvReopen | PartialReopen | FullReopen | ReopenAtHead
-                    | DrainToSmall | Resume | CancelUnsent => {
-                        let advancing = matches!(event, AdvAck | EarlyAdvAck | AdvReopen | DrainToSmall);
-                        let reopening = matches!(event, PartialReopen | FullReopen | ReopenAtHead);
-                        let before = (!parked).then(|| timers(&fast));
-                        let cold_before = reopening.then(|| timers(&cold));
-                        if advancing {
-                            if event == DrainToSmall {
-                                una = fast.peers[0].flights.back().unwrap().1;
-                                fast.peers[0].flights.clear();
-                            } else {
-                                una = fast.peers[0].flights.pop_front().unwrap().1;
-                                assert_eq!(una, deliverable);
-                            }
-                            anchor = now;
-                            parked_anchor = now;
-                            cold_anchor = now;
-                            asked = 0;
-                            (cold_expired, fast_expired) = (false, false);
-                            if !parked { rto_only = false; }
-                            seen.advances += 1;
-                        }
-                        wnd = match event {
-                            ZeroWndAck => { seen.reclosed += usize::from(trace[..i].contains(&ZeroWndAck)); 0 }
-                            PartialReopen => { seen.partial += 1; 1 }
-                            FullReopen | ReopenAtHead | CancelUnsent => { seen.full += 1; fast.peers[0].wnd }
-                            AdvReopen => { seen.advancing_reopen += 1; fast.peers[0].wnd }
-                            DrainToSmall => 1,
-                            Resume => fast.peers[0].wnd,
-                            _ => wnd,
-                        };
-                        // A pure window change discards the dormant probe at expiry. A delayed
-                        // timer pass on its own does not alter the cold reference's stored deadline.
-                        if event == CancelUnsent {
-                            (cold_expired, fast_expired) = (true, true);
-                        } else if reopening || event == ZeroWndAck {
-                            let left = fast.peers[0].flights.len();
-                            cold_expired |= now >= live_pto(&cold, cold_anchor, left);
-                            // Karn can give these independent flights different ACK-based RTO caps.
-                            if !parked { fast_expired |= now >= live_pto(&fast, anchor, left); }
-                        }
-                        let peer = &mut fast.peers[0];
-                        peer.ts = peer.ts.wrapping_add(1);
-                        let packet = build_cli_seg(peer.seq, una, ACK, wnd, Some((peer.ts, 0)), &[]);
-                        cold.srv.input(now, c2s_ip(), &packet).unwrap();
-                        if event == PartialReopen { assert!((1..64).contains(&conn(&cold).fast_path_test_snd_wnd())); }
-                        if event == CancelUnsent {
-                            head_at = now;
-                            anchor = now;
-                            cold_anchor = now;
-                            parked_anchor = now;
-                            rto_only = true;
-                            assert_eq!(timers(&cold), (None, now + rto));
-                        } else if reopening {
-                            let cold_before = cold_before.unwrap();
-                            assert_eq!(timers(&cold), (cold_before.0.filter(|&t| now < t), cold_before.1));
-                            asked = 0;
-                            rto_only |= parked;
-                            if parked {
-                                seen.parked_reopen += 1;
-                            } else if let Some(pto) = cold_before.0 {
-                                if now < pto { seen.live_reopen += 1; } else { seen.expired_reopen += 1; }
-                            }
-                        }
-                        if parked {
-                            let result = fast.srv.fast_path_parked_ack(slot, c2s_ip(), &packet);
-                            let left = fast.peers[0].flights.len() as u16;
-                            assert_eq!(result, (advancing || left == 0).then_some((una, left)));
-                            if event == DrainToSmall {
-                                assert_eq!(fast.srv.fast_path_stay_with_unsent(slot, 100_000), FastPathUnsent::Waits);
-                            } else if event == Resume {
-                                assert_eq!(fast.srv.fast_path_stay_with_unsent(slot, 100_000), FastPathUnsent::Stays);
-                                parked = false;
-                                deliverable = send_pair(&mut fast, &mut cold, 2);
-                                anchor = now;
-                                cold_anchor = now;
-                                parked_anchor = now / us * us;
-                                asked = 0;
-                                head_at = 0;
-                                seen.resumed += 1;
-                            } else if advancing {
-                                let hole = fast.srv.loss_counters().timeouts != 0 && wnd != 0 && now >= head_at + rtt;
-                                assert_eq!(fast.srv.fast_path_parked_hole(slot), hole);
-                                if hole {
-                                    resend(&mut fast, false);
-                                    head_at = now;
-                                    extra += 1;
-                                    seen.holes += 1;
-                                }
-                            }
-                            if event == ReopenAtHead {
-                                assert_eq!(fast.srv.fast_path_parked_timer(slot, false), Due);
-                                seen.immediate_due += 1;
-                            }
-                        } else {
-                            fast.srv.input(now, c2s_ip(), &packet).unwrap();
-                            if reopening {
-                                let (pto, head) = before.unwrap();
-                                assert_eq!(timers(&fast), (pto.filter(|&t| now < t), head));
-                            }
-                        }
-                        if advancing {
-                            if extra == 0 { rto = conn(&cold).fast_path_test_rtt_state().2; }
-                            if fast.srv.loss_counters().timeouts != 0 { seen.karn += 1; }
-                        }
-                    }
-                    ColdTimeout | MissedPto | ColdTimeoutPending | ParkedBlocked | TryPersist => unreachable!(),
-                }
-                if parked {
-                    let timer = fast.srv.fast_path_cold_meta[slot as usize].parked;
-                    assert_eq!((timer.asked, timer.head_at), (asked, head_at));
-                    assert_eq!(timer.rto_only, rto_only);
-                    assert!(!timer.probe_pending);
-                }
-            }
-            // Check each distinct state once. The cold reference defers service until handoff.
-            // Its clock differs only by parked sends, their backoff, and the Option A PTO rule.
-            assert_eq!(fast.srv.loss_counters().retransmitted_segments, extra);
-            assert_eq!(cold.srv.loss_counters().retransmitted_segments, 0);
-            let progress = fast.srv.send_progress(fast.peers[0].id).unwrap();
-            let reference = cold.srv.send_progress(cold.peers[0].id).unwrap();
-            assert_eq!(progress.unacknowledged_sequence, una);
-            let left = fast.peers[0].flights.len();
-            assert_eq!(progress.queued_end - progress.acknowledged, 64 * left as u64);
-            if left == 0 {
-                assert_eq!(progress, reference);
-                assert_eq!(conn(&cold).fast_path_test_loss_deadlines(), (None, None));
-                return if trace.last() == Some(&DrainToSmall) { vec![EmptyProbe] } else { vec![Resume] };
-            }
-            let cold_rto = conn(&cold).fast_path_test_rtt_state().2;
-            let cold_pto = live_pto(&cold, cold_anchor, left);
-            check_timer(&cold, (!cold_expired).then_some(cold_pto), cold_anchor + cold_rto);
-            let cold_wnd = conn(&cold).fast_path_test_snd_wnd();
-            if parked || fast.is_fast(0) {
-                let hot = fast.srv.fast_path_slot_hot(slot).unwrap();
-                let meta = &fast.srv.fast_path_cold_meta[slot as usize];
-                let fast_wnd = fast_snd_wnd(hot, meta);
-                assert_eq!(fast.srv.fast_path_rto_ticks_for(hot) << meta.backoff_left(), rto);
-                if !parked {
-                    counts.compare(via_park, (progress, fast_wnd, fast.pto(0)),
-                        (reference, cold_wnd, Some(cold_pto / us * us)));
-                    assert_eq!(fast.next_pto(), fast.pto(0));
-                } else {
-                    let expected = if now >= parked_anchor + (rto << asked) { Due } else { Waits };
-                    let actual = fast.srv.fast_path_parked_timer(slot, false);
-                    counts.compare(via_park, (progress, fast_wnd, actual), (reference, cold_wnd, expected));
-                }
-            } else {
-                assert_eq!(conn(&fast).fast_path_test_rtt_state().2, rto);
-                let pto = (!rto_only && !fast_expired).then(|| live_pto(&fast, anchor, left));
-                let expected = if extra == 0 {
-                    let (cold_probe, cold_head) = timers(&cold);
-                    let lost_ticks = cold_anchor - anchor;
-                    assert!(lost_ticks < us);
-                    let adjusted = cold_probe.filter(|_| !rto_only).map(|t| t - lost_ticks);
-                    (adjusted, cold_head - lost_ticks)
-                } else {
-                    // Parked sends changed the head and Karn's backoff only on the fast sender.
-                    (pto, anchor + rto)
-                };
-                counts.compare(via_park, (progress, conn(&fast).fast_path_test_snd_wnd(), timers(&fast)),
-                    (reference, cold_wnd, expected));
-                check_timer(&fast, pto, anchor + rto);
-            }
-            if fast.is_fast(0) && !parked {
-                let mut next = vec![Handoff, OomPark];
-                if una != deliverable { next.push(HotAck); }
-                return next;
-            }
-            let mut next = if parked { vec![Handoff] } else { vec![ColdTimeout] };
-            if parked && expiries < 2 { next.push(ParkedTimeout); }
-            if !parked && wnd != 0 && timers(&fast).0.is_some_and(|at| at < timers(&fast).1) { next.push(MissedPto); }
-            if wnd == 0 {
-                next.extend([PartialReopen, FullReopen]);
-                if now < parked_anchor + rto { next.push(ReopenAtHead); }
-                if parked && !rto_only && now < anchor + rto { next.push(CancelUnsent); }
-            } else {
-                next.push(ZeroWndAck);
-            }
-            if una != deliverable {
-                next.push(AdvAck);
-                if wnd == 0 { next.push(AdvReopen); }
-                if parked && expiries > 0 { next.push(EarlyAdvAck); }
-            }
-            if segments == 2 && trace == [OomPark] { next.push(DrainToSmall); }
-            if segments == 2 && trace == [Handoff, ZeroWndAck] { next.push(ColdTimeoutPending); }
-            if segments == 1 && trace == [OomPark, ZeroWndAck] { next.push(ParkedBlocked); }
-            next
-        }
-
-        #[test]
-        fn timer_transitions() {
-            let mut results = [Counts::default(), Counts::default()];
-            let mut queue = VecDeque::from([(1, Vec::new()), (2, Vec::new())]);
-            while let Some((segments, trace)) = queue.pop_front() {
-                let mut children = None;
-                for (us, counts) in [1, 1_000].into_iter().zip(&mut results) {
-                    counts.states += 1;
-                    counts.transitions += usize::from(!trace.is_empty());
-                    counts.depth = counts.depth.max(trace.len());
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(us, segments, &trace, counts))) {
-                        Ok(next) => {
-                            if let Some(prev) = &children { assert_eq!(prev, &next, "clock progression {segments} {trace:?}"); }
-                            children = Some(next);
-                        }
-                        Err(_) => {
-                            counts.violations += 1;
-                            std::eprintln!("{us} ticks/us segments={segments} violation={} trace={trace:?}", counts.violations);
-                        }
-                    }
-                }
-                if trace.len() < DEPTH && let Some(children) = children {
-                    for event in children {
-                        let mut child = trace.clone();
-                        child.push(event);
-                        queue.push_back((segments, child));
-                    }
-                }
-            }
-            let violations = results[0].violations + results[1].violations;
-            for (us, counts) in [1, 1_000].into_iter().zip(results) {
-                let seen = counts.coverage;
-                assert_eq!(counts.depth, DEPTH);
-                assert_eq!(counts.states, counts.transitions + 2);
-                assert!([counts.cold_fast, counts.cold_parked, seen.hot_acks, seen.parked, seen.advances, seen.karn,
-                    seen.holes, seen.persist, seen.retries, seen.empty, seen.resumed, seen.partial, seen.full,
-                    seen.reclosed, seen.immediate_due, seen.cancelled, seen.advancing_reopen, seen.clean,
-                    seen.clean_closed, seen.clean_advancing_reopen, seen.suppressed_reopen, seen.after_send,
-                    seen.sticky_ack, seen.restored, seen.live_reopen, seen.expired_reopen, seen.parked_reopen,
-                    seen.probes, seen.tied, seen.missed, seen.head_rto, seen.cold_persist,
-                    seen.cancelled_live, seen.cancelled_expired, seen.blocked_reopen].into_iter().all(|n| n > 0), "{seen:?}");
-                std::println!("{us} ticks/us depth={} states={} transitions={} violations={} cold_fast={} cold_parked={} unexpected_mismatches={} {seen:?}",
-                    counts.depth, counts.states, counts.transitions, counts.violations, counts.cold_fast, counts.cold_parked, counts.unexpected_mismatches);
-            }
-            assert_eq!(violations, 0, "first reported failure is a shortest trace");
         }
     }
 

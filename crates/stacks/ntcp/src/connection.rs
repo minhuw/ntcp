@@ -24456,8 +24456,6 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn fast_path_test_loss_deadlines(&self) -> (Option<Instant>, Option<Instant>) { (self.tlp_deadline, self.rto_deadline) }
     #[cfg(test)]
-    pub(crate) fn fast_path_test_tlp_pending(&self) -> bool { self.tlp_pending }
-    #[cfg(test)]
     pub(crate) fn fast_path_test_ack_quick(&self) -> u8 { self.ack_quick }
     #[cfg(test)]
     pub(crate) fn fast_path_test_rack_shape(&self) -> (usize, usize, u32, u32) {

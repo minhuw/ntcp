@@ -67,7 +67,7 @@ fn full_width_core_keys_and_absolute_intervals_at_pmd_acceptance() {
     let batch = invalid.read().unwrap();
     assert_eq!((batch.count, batch.data_mask, batch.data.len()), (1, 0, 0));
     let seal = invalid.seal().unwrap();
-    assert_eq!((seal.appended, seal.accepted, seal.discarded), (1, 1, 0));
-    assert!(seal.lost && !seal.matches(1, 1));
+    assert_eq!((seal.packets, seal.batches, seal.lost), (1, 1, true));
+    assert!(!seal.matches(1, 1));
     assert_eq!(pools(), (0, 0));
 }

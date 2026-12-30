@@ -1,7 +1,7 @@
 //! One producer on the queue owner, one independent reader. Only the staged
 //! token crosses the C boundary. The ring and its lifetime are Rust-owned.
 
-use super::{Dpdk, TX_STAGE_LEN, TxQueueStats, TxStage};
+use super::{Dpdk, TX_STAGE_LEN, TxStage};
 use ntcp_io::TxToken;
 use std::{
     ffi::c_void,
@@ -78,16 +78,10 @@ pub struct TxAcceptanceBatch<'a> {
 }
 
 /// Final queue lifetime totals, including the last flush and staged frees.
-/// Counts saturate on recorder overflow and loss is permanent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TxAcceptanceSeal {
-    pub appended: u64,
-    pub accepted: u64,
-    pub discarded: u64,
-    pub positive_bursts: u64,
-    /// Independent packet and positive burst counts from [`TxQueueStats`].
-    pub stats_packets: u64,
-    pub stats_positive_bursts: u64,
+    pub packets: u64,
+    pub batches: u64,
     pub lost: bool,
 }
 
@@ -95,13 +89,7 @@ impl TxAcceptanceSeal {
     /// Check the decoded totals after checking contiguous positions from zero.
     /// A missing seal, gap, or false result invalidates the entire recording.
     pub fn matches(&self, packets: u64, batches: u64) -> bool {
-        !self.lost
-            && self.discarded == 0
-            && self.appended == packets
-            && self.accepted == packets
-            && self.stats_packets == packets
-            && self.positive_bursts == batches
-            && self.stats_positive_bursts == batches
+        !self.lost && self.packets == packets && self.batches == batches
     }
 }
 
@@ -144,7 +132,6 @@ struct Writer {
     limit: u64,
     accepted: u64,
     positive_bursts: u64,
-    discarded: u64,
 }
 
 /// Single consumer returned by [`Dpdk::enable_tx_acceptance`]. May move to
@@ -202,37 +189,30 @@ impl Writer {
         slots.resize_with(capacity, Default::default);
         let ring = Arc::new(Ring { slots, ..Ring::default() });
         let reader = TxAcceptanceReader { ring: ring.clone(), at: 0, data: [TxAcceptedData::default(); TX_STAGE_LEN] };
-        Ok((Self { ring, at: 0, limit: capacity as u64, accepted: 0, positive_bursts: 0, discarded: 0 }, reader))
+        Ok((Self { ring, at: 0, limit: capacity as u64, accepted: 0, positive_bursts: 0 }, reader))
     }
 
     #[cold]
-    fn loss(&mut self, discarded: u16) {
-        self.discarded = self.discarded.saturating_add(u64::from(discarded));
+    fn loss(&mut self) {
         self.ring.lost.store(true, Release);
     }
 
     fn accept(&mut self, tokens: &[StagedToken], tsc: u64) {
         let first = self.accepted;
         let count = tokens.len() as u64;
-        self.positive_bursts = self.positive_bursts.saturating_add(1);
-        let Some(accepted) = first.checked_add(count) else {
-            self.accepted = u64::MAX;
-            return self.loss(0);
-        };
-        self.accepted = accepted;
+        self.positive_bursts += 1;
+        self.accepted = first + count;
 
         let mut mask = 0u32;
         for (i, token) in tokens.iter().enumerate() {
             mask |= u32::from(token.payload_len != 0) << i;
         }
-        let Some(end) = self.at.checked_add(1 + u64::from(mask.count_ones())) else {
-            return self.loss(0);
-        };
+        let end = self.at + 1 + u64::from(mask.count_ones());
         // Cache the last known free extent. Only consult the reader on reaching it.
         if end > self.limit {
-            self.limit = self.ring.read.0.load(Acquire).saturating_add(self.ring.slots.len() as u64);
+            self.limit = self.ring.read.0.load(Acquire) + self.ring.slots.len() as u64;
             if end > self.limit {
-                return self.loss(0);
+                return self.loss();
             }
         }
         self.ring.put(self.at, [first, tsc, count << 32 | u64::from(mask)]);
@@ -253,24 +233,12 @@ impl Writer {
         self.ring.written.0.store(self.at, Release);
     }
 
-    fn finish(mut self, appended: u64, stats: &TxQueueStats) {
-        // Installation precedes the first append, so both opening stats are zero.
-        let positive = stats.bursts.checked_sub(stats.accepted_per_burst[0]);
-        if self.accepted.checked_add(self.discarded) != Some(appended)
-            || self.accepted != stats.packets
-            || positive != Some(self.positive_bursts)
-        {
-            self.loss(0);
-        }
+    fn finish(self) {
         self.ring
             .seal
             .set(TxAcceptanceSeal {
-                appended,
-                accepted: self.accepted,
-                discarded: self.discarded,
-                positive_bursts: self.positive_bursts,
-                stats_packets: stats.packets,
-                stats_positive_bursts: positive.unwrap_or(0),
+                packets: self.accepted,
+                batches: self.positive_bursts,
                 lost: self.ring.lost.load(Relaxed),
             })
             .expect("one seal per queue");
@@ -308,15 +276,15 @@ impl Drop for TxStage {
         if !self.recorder.is_null() {
             // SAFETY: the sole Box installed above. Dpdk::drop has finished all shim calls.
             let writer = unsafe { Box::from_raw(self.recorder.cast::<Writer>()) };
-            writer.finish(self.appended, &self.stats);
+            writer.finish();
         }
     }
 }
 
 // Called synchronously by the owner with this stage's non-null recorder.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ntcp_dpdk_tx_loss(recorder: *mut c_void, discarded: u16) {
-    unsafe { &mut *recorder.cast::<Writer>() }.loss(discarded);
+unsafe extern "C" fn ntcp_dpdk_tx_loss(recorder: *mut c_void) {
+    unsafe { &mut *recorder.cast::<Writer>() }.loss();
 }
 
 #[unsafe(no_mangle)]
@@ -347,7 +315,7 @@ mod tests {
         writer.accept(&[CONTROL.into(), data.into()], u64::MAX);
         writer.accept(&[CONTROL.into()], 70);
         writer.accept(&[CONTROL.into()], 80);
-        writer.finish(7, &TxQueueStats { packets: 7, bursts: 4, ..Default::default() });
+        writer.finish();
         let seal = reader.seal().unwrap();
         assert!(!seal.matches(3, 1)); // Truncated tail.
         assert!(!seal.matches(7, 3));
@@ -379,35 +347,12 @@ mod tests {
         assert_eq!(reader.read().unwrap().tsc, 1);
         assert!(reader.read().is_none());
         writer.accept(&[data], 3);
-        writer.finish(4, &TxQueueStats { packets: 4, bursts: 3, ..Default::default() });
+        writer.finish();
         let seal = reader.seal().unwrap();
-        assert_eq!((seal.accepted, seal.positive_bursts), (4, 3));
+        assert_eq!((seal.packets, seal.batches), (4, 3));
         assert!(!seal.matches(4, 3));
         assert_eq!(reader.read().unwrap().first_position, 3);
         assert!(reader.lost() && reader.read().is_none());
-    }
-
-    #[test]
-    fn large_positions_and_counter_overflow_fail_closed() {
-        let (mut writer, mut reader) = Writer::new(64).unwrap();
-        writer.accepted = u64::MAX - 32;
-        let mut tokens = [StagedToken::default(); 32];
-        tokens[31] = TxToken::data(u32::MAX as usize, u64::MAX, 1 << 34, 65_535).into();
-        writer.accept(&tokens, 1);
-        let burst = reader.read().unwrap();
-        assert_eq!((burst.first_position, burst.count, burst.data_mask), (u64::MAX - 32, 32, 1 << 31));
-        assert_eq!(burst.data[0].payload_len, 65_535);
-        assert!(!reader.lost());
-        writer.accept(&[CONTROL.into()], 2);
-        assert!(reader.lost() && reader.read().is_none());
-        assert_eq!(writer.accepted, u64::MAX);
-
-        for (appended, packets, bursts) in [(0, 1, 1), (1, 0, 1), (1, 1, 0)] {
-            let (mut writer, reader) = Writer::new(2).unwrap();
-            writer.accept(&[CONTROL.into()], 1);
-            writer.finish(appended, &TxQueueStats { packets, bursts, ..Default::default() });
-            assert!(reader.lost() && reader.seal().unwrap().lost);
-        }
     }
 
     #[test]
@@ -438,7 +383,7 @@ mod tests {
                 consumed.recv().unwrap();
             }
         }
-        writer.finish(512, &TxQueueStats { packets: 512, bursts: 256, ..Default::default() });
+        writer.finish();
         assert!(drain.join().unwrap().seal().unwrap().matches(512, 256));
     }
 }

@@ -684,8 +684,8 @@ mod acceptance {
         for marker in 1..=3 { take(&mut io, marker); }
         drop(io);
         let seal = reader.seal().unwrap();
-        assert_eq!((seal.appended, seal.accepted, seal.discarded, seal.positive_bursts), (3, 3, 0, 3));
-        assert!(seal.lost && !seal.matches(3, 3));
+        assert_eq!((seal.packets, seal.batches, seal.lost), (3, 3, true));
+        assert!(!seal.matches(3, 3));
         assert_eq!(reader.read().unwrap().first_position, 2);
         assert!(reader.read().is_none());
     }
@@ -754,10 +754,7 @@ mod acceptance {
         let seal = reader.seal().unwrap();
         let accepted = (initial + 5).min(7);
         let bursts = if initial == 4 { 2 } else { 1 };
-        assert_eq!((seal.appended, seal.accepted, seal.discarded),
-            ((initial + 5).into(), accepted.into(), (initial + 5 - accepted).into()));
-        assert_eq!((seal.stats_packets, seal.stats_positive_bursts, seal.positive_bursts), (accepted.into(), bursts, bursts));
-        assert_eq!(seal.lost, initial != 0);
+        assert_eq!((seal.packets, seal.batches, seal.lost), (accepted.into(), bursts, initial != 0));
         let batch = reader.read().unwrap();
         assert_eq!((batch.count, batch.data_mask), (if initial == 0 { 5 } else { initial }, 0));
         assert!(reader.read().is_none());

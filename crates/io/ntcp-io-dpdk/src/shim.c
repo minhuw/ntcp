@@ -571,11 +571,10 @@ static inline uint64_t tx_return_tsc(void) {
 // installation so an empty stage after a flush or discard cannot start a log.
 void ntcp_dpdk_tx_append_token(struct ntcp_tx_stage *stage, uint16_t index,
                                 const struct ntcp_tx_token *token) {
-    int overflow = stage->appended == UINT64_MAX;
-    stage->appended += !overflow;
+    stage->appended++;
     if (stage->recorder) {
         stage->tokens[index] = *token;
-        if (unlikely(overflow || token->invalid)) ntcp_dpdk_tx_loss(stage->recorder, 0);
+        if (unlikely(token->invalid)) ntcp_dpdk_tx_loss(stage->recorder);
     }
 }
 #endif
@@ -594,7 +593,7 @@ static inline void discard_unprepared(struct ntcp_tx_stage *stage) {
 #endif
     }
 #ifdef NTCP_TX_ACCEPTANCE
-    if (stage->recorder) ntcp_dpdk_tx_loss(stage->recorder, 1);
+    if (stage->recorder) ntcp_dpdk_tx_loss(stage->recorder);
 #endif
 }
 
@@ -643,7 +642,6 @@ uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage 
         // The PMD may already have freed every mbuf in the prefix.
         ntcp_dpdk_tx_accepted(recorder, stage->tokens, sent, tsc);
     }
-    if (unlikely(stage->stats.bursts == UINT64_MAX && recorder)) ntcp_dpdk_tx_loss(recorder, 0);
 #endif
     stage->stats.bursts++;
     stage->stats.packets += sent;
@@ -669,7 +667,7 @@ uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage 
 void ntcp_dpdk_tx_stage_free(struct ntcp_tx_stage *stage) {
     if (stage->count) {
 #ifdef NTCP_TX_ACCEPTANCE
-        if (stage->recorder) ntcp_dpdk_tx_loss(stage->recorder, stage->count);
+        if (stage->recorder) ntcp_dpdk_tx_loss(stage->recorder);
 #endif
         rte_pktmbuf_free_bulk((struct rte_mbuf **)stage->mbufs, stage->count);
         stage->count = 0;

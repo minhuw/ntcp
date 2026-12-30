@@ -78,7 +78,7 @@ struct ntcp_tx_stage {
 #ifdef NTCP_TX_ACCEPTANCE
 void ntcp_dpdk_tx_append_token(struct ntcp_tx_stage *stage, uint16_t index,
                                 const struct ntcp_tx_token *token);
-void ntcp_dpdk_tx_loss(void *recorder, uint16_t discarded);
+void ntcp_dpdk_tx_loss(void *recorder);
 void ntcp_dpdk_tx_accepted(void *recorder, const struct ntcp_tx_token *tokens,
                            uint16_t sent, uint64_t tsc);
 #endif
