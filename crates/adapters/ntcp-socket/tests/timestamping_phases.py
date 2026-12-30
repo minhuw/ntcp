@@ -14,7 +14,7 @@ def main():
     backends = ['tun', 'af-packet'] if args.backend == 'both' else [args.backend]
     if 'af-packet' in backends and tuple(map(int, platform.release().split('.')[:2])) < (6, 13):
         parser.error('AF_PACKET explicit TX IDs require Linux >=6.13; run in the modern-kernel VM')
-    build_adapter(locked=True)
+    build_adapter()
     with tempfile.TemporaryDirectory(prefix='ntcp-timestamp-phases-') as directory:
         binary = Path(directory) / 'timestamping-phases'
         compile_c(Path(__file__).with_suffix('.c'), binary)

@@ -1434,7 +1434,7 @@ def child(case, proof, binary, Peer, command, emit, staged_binary=None, driver_b
                 except Exception as e:
                     errors.append(f"{type(e).__name__}: {e}")
         if errors:
-            emit("T9_ICMP_CLEANUP", dict(case=case, errors=errors))
+            emit("CLEANUP", dict(case=case, errors=errors))
             if not primary:
                 raise RuntimeError(errors)
     return evidence

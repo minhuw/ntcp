@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The acceptance gate: every step runs even after another failed, except the wire suites, which
+# The acceptance gate: every step runs even after another failed, except the wire cases, which
 # need their build. Commit mode compiles one debug feature set once; deep mode tests what ships.
 set -euo pipefail
 
@@ -43,16 +43,19 @@ step() {
     fi
 }
 
+# Each wire case mostly waits, so more run than a small host has CPUs. They also measure time, which
+# too many at once disturb on any host.
 wire() {
-    step socket python3 crates/adapters/ntcp-socket/tests/run.py --cargo-profile "$1" --no-build || :
-    step rfc python3 integration/rfc_host/run.py --require-netns --cargo-profile "$1" --no-build || :
+    local jobs=$((2 * $(nproc)))
+    step wire cargo nextest run --locked "$@" -E 'binary(wire)' -j "$((jobs < 8 ? jobs : 8))" || :
 }
 
 commit() {
+    local scope=(--workspace --lib --bins --tests --features "$features" -P commit)
     step clippy cargo clippy --locked --workspace --lib --features "$features" -- \
         -D clippy::debug_assert_with_mut_call || :
-    step unit cargo nextest run --locked --workspace --lib --bins --tests --features "$features" -P commit || :
-    step build cargo build --locked --workspace --lib --bins --features "$features" && wire debug
+    step unit cargo nextest run --locked "${scope[@]}" -E 'not binary(wire)' || :
+    step build cargo build --locked --workspace --lib --bins --features "$features" && wire "${scope[@]}"
 }
 
 duvet() {
@@ -72,11 +75,13 @@ release() {
 }
 
 deep() {
-    step unit cargo nextest run --locked --workspace --cargo-profile test-release -P deep || :
+    step unit cargo nextest run --locked --workspace --cargo-profile test-release -P deep \
+        -E 'not binary(wire)' || :
     step pmd cargo nextest run --locked -p ntcp-io-dpdk --features test-native-tx-acceptance \
         --cargo-profile test-release -P deep || :
     step duvet duvet || :
-    step build release && wire release
+    step build release &&
+        wire -p ntcp-rfc-host -p ntcp-path-control --test wire --cargo-profile release -P deep
 }
 
 "$mode" || :

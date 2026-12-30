@@ -20,7 +20,7 @@
 ## Acceptance
 A change is done when it violates no RFC and the existing tests pass; behaviour need not match the old code.
 - Run `nix develop -i -c scripts/gate.sh` once, on the commit that gets pushed. It builds in the checkout's own `target/gate` unless `CARGO_TARGET_DIR` is set.
-- `scripts/gate.sh deep` adds the `stateright` models, the seeded stress run, Duvet and the shipped release builds. `.github/workflows/deep.yml` runs it nightly; run it yourself before pinning a commit in another repository.
+- `scripts/gate.sh deep` adds the `stateright` models, the seeded stress run, Duvet and the shipped release builds. It runs nightly on GitHub Actions and before freezing a version for a formal measurement (one green GitHub Actions `deep.yml` run on that SHA covers all downstream repos; routine stream pins do not block on `deep`).
 - A commit-gate test finishes well within 60 seconds, where it is killed, and waits for observable state instead of sleeping. Slower tests belong in the deep gate: exclude them in `.config/nextest.toml`, don't delete them.
 - The gates run on any Linux host with Nix: no host names, host paths or host timers.
 

@@ -4,28 +4,14 @@ from pathlib import Path
 from socket_config import config_env
 
 ROOT = Path(__file__).resolve().parents[4]
-VALID_PROFILES = ('debug', 'test-release', 'release')
 BACKEND_PEER_LABELS = {
     'tun': 'linux-tun',          # Real Linux kernel TCP peer <-> ntcp over TUN (ntcp0)
     'af-packet': 'ntcp-loopback',  # Userspace ntcp <-> ntcp loopback over veth (NOT a Linux peer)
 }
 
 
-def resolve_profile(profile=None):
-    chosen = profile or os.environ.get('NTCP_CARGO_PROFILE', 'debug')
-    if chosen not in VALID_PROFILES:
-        raise ValueError(f'unsupported NTCP_CARGO_PROFILE={chosen!r}; expected one of {VALID_PROFILES}')
-    return chosen
-
-
-def target_dir(env=None):
-    source = os.environ if env is None else env
-    raw = source.get('CARGO_TARGET_DIR')
-    return Path(raw) if raw else (ROOT / 'target')
-
-
-def library_path(profile=None, env=None):
-    return target_dir(env) / resolve_profile(profile) / 'libntcp_socket.so'
+def library_path():
+    return Path(os.environ.get('NTCP_BIN_DIR', ROOT / 'target/debug')) / 'libntcp_socket.so'
 
 
 LIBRARY = library_path()
@@ -44,24 +30,13 @@ def clean_env():
 environment = clean_env
 
 
-def build_adapter(env=None, *, locked=False, profile=None):
-    build_env = dict(env or clean_env())
-    chosen = resolve_profile(profile or build_env.get('NTCP_CARGO_PROFILE'))
-    lib = library_path(chosen, build_env)
-    if build_env.get('NTCP_SKIP_BUILD') == '1':
-        if not lib.is_file():
-            raise FileNotFoundError(f'NTCP_SKIP_BUILD=1 set, but {lib} does not exist')
-        return lib
-    if chosen == 'debug':
-        args = ['cargo', 'build', *(['--locked'] if locked else []), '-p', 'ntcp-socket']
-    elif chosen == 'test-release':
-        args = ['cargo', 'build', *(['--locked'] if locked else []), '--profile', 'test-release', '-p', 'ntcp-socket']
-    else:
-        # Production release uses fat LTO; cdylib must be selected alone (see ntcp-socket/Cargo.toml).
-        args = ['cargo', 'rustc', *(['--locked'] if locked else []), '--release', '-p', 'ntcp-socket',
-                '--lib', '--crate-type', 'cdylib']
-    subprocess.run(args, cwd=ROOT, env=build_env, check=True, timeout=300)
-    return lib
+def build_adapter(env=None):
+    """Builds the library, unless NTCP_BIN_DIR says where one is, as for the cases of rfc_host's tests/wire.rs."""
+    if 'NTCP_BIN_DIR' not in os.environ:
+        subprocess.run(['cargo', 'build', '--locked', '--target-dir', ROOT / 'target', '-p', 'ntcp-socket'],
+                       cwd=ROOT, env=env or clean_env(), check=True, timeout=300)
+    assert LIBRARY.is_file(), f'{LIBRARY} is missing: build ntcp-socket'
+    return LIBRARY
 
 
 def compile_c(src, out, *, extra=(), env=None):
@@ -347,7 +322,7 @@ def setup_backend(backend, directory, settings=None, env=None):
     if backend not in BACKEND_PEER_LABELS:
         raise ValueError(f'unknown backend: {backend!r}')
     env = env or clean_env()
-    lib = str(library_path(env=env))
+    lib = str(library_path())
     cfg = {'io_address': '10.73.0.2', **(settings or {})}
     if backend == 'tun':
         setup_tun(env)
@@ -372,7 +347,7 @@ def setup_backend(backend, directory, settings=None, env=None):
 def preload_env(directory, *, virtual=False, preload=False, **settings):
     env = clean_env()
     if virtual or preload:
-        env['LD_PRELOAD'] = str(library_path(env=env))
+        env['LD_PRELOAD'] = str(library_path())
     if virtual:
         env.update(config_env(directory, io_interface='ntcp0', io_address='10.73.0.2', **settings))
     return env

@@ -23,9 +23,18 @@ fn index(name: &str) -> u32 {
     unsafe { libc::if_nametoindex(name.as_ptr()) }
 }
 
-fn assert_isolated_netns() {
-    let parent: u64 = std::env::var("NTCP_IO_PARENT_NETNS").expect("namespace launcher required").parse().unwrap();
-    assert_ne!(std::fs::metadata("/proc/self/ns/net").unwrap().ino(), parent, "refusing host interface changes");
+/// Runs the calling test, `name`, again in user and network namespaces of its own, and is true there.
+fn in_namespace(name: &str) -> bool {
+    let current = std::fs::metadata("/proc/self/ns/net").unwrap().ino();
+    if let Ok(parent) = std::env::var("NTCP_IO_PARENT_NETNS") {
+        assert_ne!(current, parent.parse::<u64>().unwrap(), "refusing host interface changes");
+        return true;
+    }
+    let status = Command::new("unshare").args(["--user", "--map-root-user", "--net"])
+        .arg(std::env::current_exe().unwrap()).args([name, "--exact", "--nocapture"])
+        .env("NTCP_IO_PARENT_NETNS", current.to_string()).status().unwrap();
+    assert!(status.success(), "{name}: {status}");
+    false
 }
 
 fn test_frame() -> [u8; 64] {
@@ -69,9 +78,8 @@ fn checksum(bytes: &[u8]) -> u16 {
 }
 
 #[test]
-#[ignore = "run via tests/namespace.py in an isolated user+net namespace"]
 fn isolated_roundtrips() {
-    assert_isolated_netns();
+    if !in_namespace("isolated_roundtrips") { return; }
     ip(&["link", "set", "lo", "up"]);
     ip(&["link", "add", "nio-a", "type", "veth", "peer", "name", "nio-b"]);
     ip(&["link", "set", "nio-a", "up"]);
@@ -81,9 +89,6 @@ fn isolated_roundtrips() {
     assert_eq!((a.local_ip_mtu().unwrap(), a.max_packet_len()), (Some(1500), None));
     ip(&["link", "set", "nio-a", "mtu", "1400"]);
     assert_eq!(a.local_ip_mtu().unwrap(), Some(1400));
-    ip(&["link", "set", "nio-a", "name", "nio-renamed"]);
-    assert_eq!(a.local_ip_mtu().unwrap(), Some(1400));
-    ip(&["link", "set", "nio-renamed", "name", "nio-a"]);
     ip(&["link", "set", "nio-a", "mtu", "1500"]);
     assert_eq!(a.local_ip_mtu().unwrap(), Some(1500));
 
@@ -166,8 +171,10 @@ fn isolated_roundtrips() {
 
     ip(&["link", "add", "nio-gone", "type", "dummy"]);
     let gone = AfPacket::bind(index("nio-gone"), 0x88b5).unwrap();
-    assert!(gone.local_ip_mtu().unwrap().is_some());
-    ip(&["link", "del", "nio-gone"]);
+    // An interface that is down: before Linux 6.2 only those can get another name.
+    ip(&["link", "set", "nio-gone", "mtu", "1400", "name", "nio-renamed"]);
+    assert_eq!(gone.local_ip_mtu().unwrap(), Some(1400));
+    ip(&["link", "del", "nio-renamed"]);
     assert_eq!(gone.local_ip_mtu().unwrap_err().raw_os_error(), Some(libc::ENODEV));
 
     assert!(Tun::open("nio-missing").is_err() && index("nio-missing") == 0 && Tun::open("nio-a").is_err());
@@ -222,9 +229,8 @@ fn isolated_roundtrips() {
 }
 
 #[test]
-#[ignore = "run via tests/namespace.py in an isolated user+net namespace"]
 fn isolated_software_timestamps() {
-    assert_isolated_netns();
+    if !in_namespace("isolated_software_timestamps") { return; }
     ip(&["link", "add", "nio-ts-a", "type", "veth", "peer", "name", "nio-ts-b"]);
     ip(&["link", "set", "nio-ts-a", "up"]);
     ip(&["link", "set", "nio-ts-b", "up"]);
@@ -312,9 +318,8 @@ fn isolated_software_timestamps() {
 fn raw_error<T: std::fmt::Debug>(result: io::Result<T>) -> Option<i32> { result.unwrap_err().raw_os_error() }
 
 #[test]
-#[ignore = "run via tests/namespace.py in an isolated user+net namespace"]
 fn isolated_link_down_is_waited_out_and_a_removed_interface_is_not() {
-    assert_isolated_netns();
+    if !in_namespace("isolated_link_down_is_waited_out_and_a_removed_interface_is_not") { return; }
     let (frame, mut out) = (test_frame(), [0; 2048]);
     let mut slots = [RxBurstSlot::default(); 8];
     let packet = TxPacket { header: &frame, payload: &[] };

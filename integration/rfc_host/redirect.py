@@ -549,7 +549,7 @@ def child(case, proof, binary, pathctl, Peer, command):
                 evidence.setdefault("failure_frames", {})[name] = [summary(e) for e in capture.since(0)[-90:]]
             except Exception as e:
                 evidence.setdefault("failure_frames", {})[name] = str(e)
-        print("T19_REDIRECT_FAILURE " + json.dumps(evidence, sort_keys=True, default=str), flush=True)
+        print("FAILURE " + json.dumps(evidence, sort_keys=True, default=str), flush=True)
         raise
     finally:
         primary = sys.exc_info()[0] is not None

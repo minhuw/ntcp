@@ -46,7 +46,7 @@
       "section": "5",
       "quote": "This uses an ECN field in the IP header with two bits, making four ECN codepoints, '00' to '11'. The ECN-Capable Transport (ECT) codepoints '10' and '01' are set by the data sender to indicate that the end-points of the transport protocol are ECN-capable; we call them ECT(0) and ECT(1) respectively.",
       "status": "covered",
-      "reason": "IPv4 (crates/stacks/ntcp-ip/src/lib.rs:499,534) and IPv6 (crates/stacks/ntcp-ip6/src/lib.rs) validate and encode the 2-bit ECN field 0..=3 into bits 6-7 of TOS/Traffic Class; TCP emits ECT(0) (0b10 = 2) on eligible ECN fresh data (connection.rs:18885) and host reassembly distinguishes Not-ECT (0), ECT(1) (1), ECT(0) (2), and CE (3) (ntcp-host/src/reassembly.rs:565-569). Verified across all four codepoints '00'..'11' in examples/tun_echo.rs (ipv4_dscp_and_ecn_are_independent L946-953 loops dscp 0..64 x ecn 0..4; ipv6_base_header_matrix_and_rejections L601), ntcp-ip6/tests/codec.rs (base_header_fields_and_checked_quotes L296-308 / L407), ntcp-host/src/tests/reassembly.rs:208, and endpoint_tests.rs:916.",
+      "reason": "IPv4 (crates/stacks/ntcp-ip/src/lib.rs:499,534) and IPv6 (crates/stacks/ntcp-ip6/src/lib.rs) validate and encode the 2-bit ECN field 0..=3 into bits 6-7 of TOS/Traffic Class; TCP emits ECT(0) (0b10 = 2) on eligible ECN fresh data (connection.rs:18885) and host reassembly distinguishes Not-ECT (0), ECT(1) (1), ECT(0) (2), and CE (3) (ntcp-host/src/reassembly.rs:565-569). Verified across all four codepoints '00'..'11' in examples/tun_echo.rs (ipv4_dscp_and_ecn_are_independent L946-953 loops dscp 0..64 x ecn 0..4; ipv6_base_header_matrix_and_rejections L601), ntcp-ip6/tests/all/codec.rs (base_header_fields_and_checked_quotes L296-308 / L407), ntcp-host/src/tests/reassembly.rs:208, and endpoint_tests.rs:916.",
       "target": "https://www.rfc-editor.org/rfc/rfc3168#section-5",
       "evidence": [
         "crates/stacks/ntcp-ip/src/lib.rs::out[1] = (header.dscp << 2) | (header.ecn & 3);",
@@ -340,7 +340,7 @@
       "section": "5.3",
       "quote": "ECN-capable packets MAY have the DF (Don't Fragment) bit set.",
       "status": "covered",
-      "reason": "IPv4 atomic packet encoder (crates/stacks/ntcp-ip/src/lib.rs:514) sets DF (0x4000) by default on outgoing IPv4 packets including ECN-capable TCP data; verified in examples/tun_echo.rs::ipv4_dscp_and_ecn_are_independent and ntcp-ip/tests/codec.rs.",
+      "reason": "IPv4 atomic packet encoder (crates/stacks/ntcp-ip/src/lib.rs:514) sets DF (0x4000) by default on outgoing IPv4 packets including ECN-capable TCP data; verified in examples/tun_echo.rs::ipv4_dscp_and_ecn_are_independent and ntcp-ip/tests/all/codec.rs.",
       "target": "https://www.rfc-editor.org/rfc/rfc3168#section-5.3",
       "evidence": [
         "crates/stacks/ntcp-ip/src/lib.rs::out[4..8].copy_from_slice(&[0, 0, 0x40, 0]);",

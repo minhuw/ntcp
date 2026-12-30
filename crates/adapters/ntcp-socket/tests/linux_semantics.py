@@ -9,6 +9,8 @@ SOURCE = Path(__file__).with_suffix('.c')
 CASES = re.findall(r'^    \{"(\w+)", ', SOURCE.read_text().split(' CASES[] = {')[1], re.M)
 # What a case needs beside the default configuration of ntcp.
 SETTINGS = {'many_waiters': {'tcp_max_connections': 1300}}
+# The kernel leg checks the cases themselves; the preloaded one that ntcp leaves the kernel's sockets alone.
+LEGS = ('kernel', 'preloaded', 'ntcp')
 
 
 class Peer:
@@ -113,33 +115,37 @@ def run_case(executable, case, env, kernel):
         assert status == 0 and finished and peer.error is None and not unfinished, (case, status, peer.error, unfinished)
 
 
-def isolated(executable, cases):
+def isolated(executable, only, cases):
     setup_tun()
     files = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     resource.setrlimit(resource.RLIMIT_NOFILE, (files, files))
     failed = []
     for case in cases:
-        ntcp = preload_env(Path(executable).parent, virtual=True, **SETTINGS.get(case, {}))
-        legs = (('kernel', clean_env(), True), ('kernel, preloaded', preload_env(None, preload=True), True), ('ntcp', ntcp, False))
-        for leg, env, kernel in legs:
+        for leg in only.split(','):
+            env = {'kernel': clean_env, 'preloaded': lambda: preload_env(None, preload=True),
+                   'ntcp': lambda: preload_env(Path(executable).parent, virtual=True, **SETTINGS.get(case, {}))}[leg]()
             start = time.monotonic()
-            try: run_case(executable, case, env, kernel); result = 'PASS'
+            try: run_case(executable, case, env, leg != 'ntcp'); result = 'PASS'
             except AssertionError as error: result = f'FAIL {error}'; failed.append((case, leg))
             print(f'{result} [{leg}] {case} ({time.monotonic() - start:.2f}s)', flush=True)
     assert not failed, failed
 
 
 def main():
-    if sys.argv[1:2] == ['--isolated']: isolated(sys.argv[2], sys.argv[3:]); return
+    if sys.argv[1:2] == ['--isolated']: isolated(sys.argv[2], sys.argv[3], sys.argv[4:]); return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cases', nargs='*', metavar='case', help=f'default: all of {", ".join(CASES)}')
-    cases = parser.parse_args().cases or CASES
+    parser.add_argument('--leg', choices=LEGS, help='default: all')
+    parser.add_argument('--list', action='store_true', help='print the names of the cases')
+    args = parser.parse_args()
+    if args.list: print(*CASES, sep='\n'); return
+    cases = args.cases or CASES
     assert set(cases) <= set(CASES), f'unknown: {set(cases) - set(CASES)}'
     build_adapter()
     with tempfile.TemporaryDirectory(prefix='ntcp-semantics-') as directory:
         exe = Path(directory) / 'linux_semantics'
         compile_c(SOURCE, exe, extra=('-pthread',))
-        unshare_run(__file__, '--isolated', exe, *cases, timeout=60 + 200 * len(cases))
+        unshare_run(__file__, '--isolated', exe, args.leg or ','.join(LEGS), *cases, timeout=60 + 200 * len(cases))
 
 
 if __name__ == '__main__': main()

@@ -219,13 +219,12 @@
             # Source snapshots (rfc_host, check_mac_cost).
             pkgs.git
             # Namespace tests: ip and tc (iproute2); unshare, nsenter, mount (util-linux);
-            # offload control (ethtool); rfc_host's ICMP filters (nftables); the peer's
-            # sysctls in linux_tun.py (procps); host_veth.py's ping (iputils).
+            # offload control (ethtool); rfc_host's ICMP filters (nftables);
+            # host_veth.py's ping (iputils).
             pkgs.iproute2
             pkgs.util-linux
             pkgs.ethtool
             pkgs.nftables
-            pkgs.procps
             pkgs.iputils
             # ntcp-io-af-xdp/tests/run-native.sh pins and attaches its XDP program.
             pkgs.bpftools

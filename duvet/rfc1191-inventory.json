@@ -376,7 +376,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-3.1",
       "evidence": [
         "crates/stacks/ntcp/src/connection.rs::    fn compute_receive_mss_offer(",
-        "crates/stacks/ntcp-ip/tests/receive_mss_locality.rs::fn equivalent_local_and_routed_peers_keep_active_and_passive_receive_mss()"
+        "crates/stacks/ntcp-ip/tests/all/receive_mss_locality.rs::fn equivalent_local_and_routed_peers_keep_active_and_passive_receive_mss()"
       ]
     },
     {
@@ -619,7 +619,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.1",
       "evidence": [
         "crates/stacks/ntcp-path/src/service/cache.rs::    pub fn mms_s(",
-        "crates/stacks/ntcp-path/tests/lifecycle.rs::fn independent_clients_share_network_decreases_and_coalesce_without_consuming_reads("
+        "crates/stacks/ntcp-path/tests/all/lifecycle.rs::fn independent_clients_share_network_decreases_and_coalesce_without_consuming_reads("
       ]
     },
     {
@@ -631,7 +631,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.2",
       "evidence": [
         "crates/stacks/ntcp-path/src/service/cache.rs::    pub fn trusted_decrease(",
-        "crates/stacks/ntcp-path/tests/lifecycle.rs::fn cached_estimates_are_isolated_by_source_dscp_destination_and_ecn_is_excluded("
+        "crates/stacks/ntcp-path/tests/all/lifecycle.rs::fn cached_estimates_are_isolated_by_source_dscp_destination_and_ecn_is_excluded("
       ]
     },
     {
@@ -650,7 +650,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.2",
       "evidence": [
         "crates/stacks/ntcp-path/src/service/cache.rs::    pub fn acquire(",
-        "crates/stacks/ntcp-path/tests/lifecycle.rs::fn active_pinning_full_cache_atomic_rebind_idle_eviction_and_stale_handles("
+        "crates/stacks/ntcp-path/tests/all/lifecycle.rs::fn active_pinning_full_cache_atomic_rebind_idle_eviction_and_stale_handles("
       ]
     },
     {
@@ -834,7 +834,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-6.3",
       "evidence": [
         "crates/stacks/ntcp-path/src/service/cache.rs::    pub(super) fn commit_revision(",
-        "crates/stacks/ntcp-path/tests/lifecycle.rs::fn every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes("
+        "crates/stacks/ntcp-path/tests/all/lifecycle.rs::fn every_route_mutation_reconsiders_pinned_paths_including_live_shadowed_routes("
       ]
     },
     {
@@ -1079,7 +1079,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc1191#section-7",
       "evidence": [
         "crates/stacks/ntcp-path/src/service.rs::    pub fn set_ipv4_plateaus(",
-        "crates/stacks/ntcp-path/tests/lifecycle.rs::fn live_policy_replacement_notifies_ipv4_only_and_preserves_all_learned_estimates("
+        "crates/stacks/ntcp-path/tests/all/lifecycle.rs::fn live_policy_replacement_notifies_ipv4_only_and_preserves_all_learned_estimates("
       ]
     },
     {

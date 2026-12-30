@@ -20,3 +20,7 @@ ntcp-io = { path = "../../crates/io/ntcp-io" }
 ntcp-io-tun = { path = "../../crates/io/ntcp-io-tun" }
 ntcp-ip = { path = "../../crates/stacks/ntcp-ip" }
 ntcp-ip6 = { path = "../../crates/stacks/ntcp-ip6" }
+
+[[test]]
+name = "wire"
+harness = false

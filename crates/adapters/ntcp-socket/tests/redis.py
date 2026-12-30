@@ -274,4 +274,6 @@ def main():
 
 
 if __name__ == '__main__':
+    # Exiting on TERM runs bounded_group's cleanup.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit('SIGTERM'))
     main()

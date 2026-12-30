@@ -40,7 +40,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-1",
       "evidence": [
         "crates/adapters/ntcp-socket/src/runtime.rs::    pub(super) fn sync_ipv6_mtu_discover(",
-        "crates/stacks/ntcp-ip6/tests/disabled_pmtud.rs::fn disabled_ipv6_codec_peer_boundaries_options_loss_and_output_modes()"
+        "crates/stacks/ntcp-ip6/tests/all/disabled_pmtud.rs::fn disabled_ipv6_codec_peer_boundaries_options_loss_and_output_modes()"
       ]
     },
     {
@@ -576,7 +576,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc8201#section-5.2",
       "evidence": [
         "crates/stacks/ntcp-ip-common/src/ipv6.rs::    pub fn final_destination(",
-        "crates/stacks/ntcp-icmp/tests/extension_quote.rs::fn routed_quotes_correlate_with_the_type_specific_final_destination()"
+        "crates/stacks/ntcp-icmp/tests/all/extension_quote.rs::fn routed_quotes_correlate_with_the_type_specific_final_destination()"
       ]
     },
     {

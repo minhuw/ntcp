@@ -363,7 +363,7 @@ def child(case, proof, binary, pathctl_binary, Peer, command, emit):
                 pass
         os.rmdir(directory)
         if errors:
-            emit("T12_ADMIN_CLEANUP", dict(case=case, errors=errors))
+            emit("CLEANUP", dict(case=case, errors=errors))
             if not primary:
                 raise RuntimeError(errors)
     return evidence
@@ -465,7 +465,7 @@ def refuse_child(case, proof, binary, pathctl_binary, Peer, command, emit):
             pass
         os.rmdir(directory)
         if errors:
-            emit("T12_ADMIN_CLEANUP", dict(case=case, errors=errors))
+            emit("CLEANUP", dict(case=case, errors=errors))
             if not primary:
                 raise RuntimeError(errors)
     return evidence
@@ -686,7 +686,7 @@ def reenable_child(case, proof, binary, pathctl_binary, Peer, command, emit):
             pass
         os.rmdir(directory)
         if errors:
-            emit("T12_ADMIN_CLEANUP", dict(case=case, errors=errors))
+            emit("CLEANUP", dict(case=case, errors=errors))
             if not primary:
                 raise RuntimeError(errors)
     return evidence

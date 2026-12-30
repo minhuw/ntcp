@@ -184,7 +184,7 @@ If the calling process is not authorized to use this connection, an error is ret
 
 [[exception]]
 target = "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2"
-reason = "Deliberate RFC 1191 / Section 3.7.2 PMTUD departure for code 4: Feedback::ipv4_network_error classifies IPv4 Destination Unreachable codes 2 (Protocol Unreachable) and 3 (Port Unreachable) as HardUnreachable (aborting the connection per SHLD-26, tested in ntcp-icmp/tests/codec.rs and runtime_icmp_tests.rs), whereas code 4 (Fragmentation Needed and DF Set) is classified as FeedbackKind::PacketTooBig (ipv4_network_error() returns None) so Host::dispatch_icmp lowers PMTU and retransmits under RFC 1191 rather than aborting the connection as a hard error."
+reason = "Deliberate RFC 1191 / Section 3.7.2 PMTUD departure for code 4: Feedback::ipv4_network_error classifies IPv4 Destination Unreachable codes 2 (Protocol Unreachable) and 3 (Port Unreachable) as HardUnreachable (aborting the connection per SHLD-26, tested in ntcp-icmp/tests/all/codec.rs and runtime_icmp_tests.rs), whereas code 4 (Fragmentation Needed and DF Set) is classified as FeedbackKind::PacketTooBig (ipv4_network_error() returns None) so Host::dispatch_icmp lowers PMTU and retransmits under RFC 1191 rather than aborting the connection as a hard error."
 quote = '''
 For ICMP these include Destination Unreachable -- codes 2-4.
 '''

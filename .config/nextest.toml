@@ -2,17 +2,23 @@
 # the children some ntcp-socket tests re-run the test binary as, stays with that test.
 # Doc-tests are not run by nextest: run them with `cargo test --doc`.
 
+# The wire cases (integration/rfc_host/tests/wire.rs) need more than cargo builds for them.
+[profile.default]
+default-filter = "not binary(wire)"
+
 # scripts/gate.sh. The stateright modules and the 64-connection stress test run in
-# `gate.sh deep`. A test that takes 60 seconds is killed and fails; none is retried.
+# `gate.sh deep`, as do the wire cases that test Linux alone. A test that takes 60 seconds is
+# killed and fails; none is retried.
 [profile.commit]
 fail-fast = false
-default-filter = "not (test(stateright) | test(sixty_four_connections))"
+default-filter = "not (test(stateright) | test(sixty_four_connections) | test(kernel_leg))"
 slow-timeout = { period = "30s", terminate-after = 2 }
 status-level = "slow"
 
 # scripts/gate.sh deep: every test, each killed after 40 minutes.
 [profile.deep]
 fail-fast = false
+default-filter = "all()"
 slow-timeout = { period = "60s", terminate-after = 40 }
 status-level = "slow"
 

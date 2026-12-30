@@ -159,7 +159,7 @@ class PmtudInventory(unittest.TestCase):
                          "Nodes not implementing Path MTU Discovery must use the IPv6 minimum link MTU defined in [RFC8200] as the maximum packet size. In most cases, this will result in the use of smaller packets than necessary, because most paths have a PMTU greater than the IPv6 minimum link MTU. A node sending packets much smaller than the Path MTU allows is wasting network resources and probably getting suboptimal throughput.")
         self.assertEqual(disabled["evidence"], [
             "crates/adapters/ntcp-socket/src/runtime.rs::    pub(super) fn sync_ipv6_mtu_discover(",
-            "crates/stacks/ntcp-ip6/tests/disabled_pmtud.rs::fn disabled_ipv6_codec_peer_boundaries_options_loss_and_output_modes()",
+            "crates/stacks/ntcp-ip6/tests/all/disabled_pmtud.rs::fn disabled_ipv6_codec_peer_boundaries_options_loss_and_output_modes()",
         ])
         # The creation profile is not the path control: the owner's flag on
         # a path closes 8201-082 with its own source and test evidence.
@@ -356,7 +356,7 @@ class PmtudInventory(unittest.TestCase):
         self.assertEqual(plateau["status"], "covered")
         self.assertEqual(plateau["evidence"], [
             "crates/stacks/ntcp-path/src/service.rs::    pub fn set_ipv4_plateaus(",
-            "crates/stacks/ntcp-path/tests/lifecycle.rs::fn live_policy_replacement_notifies_ipv4_only_and_preserves_all_learned_estimates(",
+            "crates/stacks/ntcp-path/tests/all/lifecycle.rs::fn live_policy_replacement_notifies_ipv4_only_and_preserves_all_learned_estimates(",
         ])
         self.assertIn("AWS EC2 and Google VPC", plateau["reason"])
         self.assertIn("historical defaults and Error compatibility", plateau["reason"])
@@ -385,7 +385,7 @@ class PmtudInventory(unittest.TestCase):
             self.assertEqual(row["status"], "covered", key)
             self.assertEqual(len(row["evidence"]), 2, key)
             self.assertIn("ntcp-path/src/service/cache.rs::", row["evidence"][0])
-            self.assertIn("ntcp-path/tests/lifecycle.rs::", row["evidence"][1])
+            self.assertIn("ntcp-path/tests/all/lifecycle.rs::", row["evidence"][1])
         for key in ("1191-021", "1191-056"):
             self.assertEqual(rows[key]["status"], "covered", key)
             self.assertIn("ntcp-host/src/lib.rs::", rows[key]["evidence"][0])
@@ -464,7 +464,7 @@ class PmtudInventory(unittest.TestCase):
                 "crates/stacks/ntcp/src/pmtud_ipv6_evidence_tests.rs": ["TEST"]},
             ("1191-074", rows["1191-074"]["target"]): {
                 "crates/stacks/ntcp-path/src/service/cache.rs": ["CITATION"],
-                "crates/stacks/ntcp-path/tests/lifecycle.rs": ["TEST"],
+                "crates/stacks/ntcp-path/tests/all/lifecycle.rs": ["TEST"],
                 "crates/stacks/ntcp-host/src/tests/redirect.rs": ["TEST"]},
         }
         for (key, target), expected in expected_copies.items():
@@ -740,7 +740,7 @@ class PmtudInventory(unittest.TestCase):
                  "the native runtime's endpoint case makes TCP progress through Linux's own SR endpoint")),
             "8201-060": ("7dca119cc6ea95fe712577b228622de5bb9f0d416be441d22afb128c32f551df", [
                 "crates/stacks/ntcp-ip-common/src/ipv6.rs::    pub fn final_destination(",
-                "crates/stacks/ntcp-icmp/tests/extension_quote.rs::"
+                "crates/stacks/ntcp-icmp/tests/all/extension_quote.rs::"
                 "fn routed_quotes_correlate_with_the_type_specific_final_destination()"],
                 ("Segments Left equal to zero, the Destination Address field", "decision A, D8",
                  "last address Address[n]", "Segment List[0]", "declines attribution",

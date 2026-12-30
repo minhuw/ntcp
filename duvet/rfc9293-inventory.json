@@ -285,7 +285,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.1",
       "evidence": [
         "crates/stacks/ntcp/src/wire.rs::pub(crate) fn new(ip: IpMetadata) -> Result<Self, WireError> {",
-        "crates/stacks/ntcp-ip6/tests/codec.rs::fn fragmentation_opacity_and_srh()"
+        "crates/stacks/ntcp-ip6/tests/all/codec.rs::fn fragmentation_opacity_and_srh()"
       ]
     },
     {
@@ -2116,7 +2116,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.8.1",
       "evidence": [
         "crates/stacks/ntcp/src/wire.rs::pub struct IpMetadata",
-        "crates/stacks/ntcp-ip/tests/codec.rs::fn atomic_identification_is_arbitrary_and_ignored()"
+        "crates/stacks/ntcp-ip/tests/all/codec.rs::fn atomic_identification_is_arbitrary_and_ignored()"
       ]
     },
     {
@@ -4035,7 +4035,7 @@
       "section": "3.9.2",
       "quote": "When received options are passed up to TCP from the IP layer, a TCP implementation MUST ignore options that it does not understand (MUST-50).",
       "status": "covered",
-      "reason": "Preserved MUST-50 obligation: ntcp_ip::parse / Ipv4Options::parse preserve unknown syntactically valid IPv4 options as opaque metadata without rejecting the packet, and Endpoint processes TCP handshake and payload normally (also verified end-to-end in ntcp-ip/tests/option_handoff.rs and endpoint_tests.rs:966-981).",
+      "reason": "Preserved MUST-50 obligation: ntcp_ip::parse / Ipv4Options::parse preserve unknown syntactically valid IPv4 options as opaque metadata without rejecting the packet, and Endpoint processes TCP handshake and payload normally (also verified end-to-end in ntcp-ip/tests/all/option_handoff.rs and endpoint_tests.rs:966-981).",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2",
       "evidence": [
         "crates/stacks/ntcp-ip/src/lib.rs::let ipv4_options = Ipv4Options::parse(&bytes[20..header], source_routes_enabled).map_err(|_| Error::Options)?;",
@@ -4119,11 +4119,11 @@
       "section": "3.9.2.2",
       "quote": "The necessary demultiplexing information can be found in the IP header contained within the ICMP message.",
       "status": "covered",
-      "reason": "ntcp_icmp::quote parses the embedded quoted IP header and first 8+ bytes of TCP header (source/destination IP, protocol=6, source/destination ports, sequence number) and Host::dispatch_icmp demultiplexes the error to the matching live TCP connection, verified in ntcp-icmp/tests/codec.rs::icmp_quotes_tcp_udp_other_and_validation and ntcp-host/src/tests/dispatch.rs::correlated_errors_source_quench_and_reserved_replay.",
+      "reason": "ntcp_icmp::quote parses the embedded quoted IP header and first 8+ bytes of TCP header (source/destination IP, protocol=6, source/destination ports, sequence number) and Host::dispatch_icmp demultiplexes the error to the matching live TCP connection, verified in ntcp-icmp/tests/all/codec.rs::icmp_quotes_tcp_udp_other_and_validation and ntcp-host/src/tests/dispatch.rs::correlated_errors_source_quench_and_reserved_replay.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2",
       "evidence": [
         "crates/stacks/ntcp-icmp/src/lib.rs::fn quote(b: &[u8], ipv6: bool) -> Result<Quote, Error> {",
-        "crates/stacks/ntcp-icmp/tests/codec.rs::fn icmp_quotes_tcp_udp_other_and_validation() {"
+        "crates/stacks/ntcp-icmp/tests/all/codec.rs::fn icmp_quotes_tcp_udp_other_and_validation() {"
       ]
     },
     {
@@ -4173,7 +4173,7 @@
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2",
       "evidence": [
         "crates/stacks/ntcp-icmp/src/lib.rs::pub fn ipv4_network_error(self) -> Option<ntcp::NetworkError> {",
-        "crates/stacks/ntcp-icmp/tests/codec.rs::fn source_route_and_ipv4_error_classification() {"
+        "crates/stacks/ntcp-icmp/tests/all/codec.rs::fn source_route_and_ipv4_error_classification() {"
       ]
     },
     {
@@ -4212,7 +4212,7 @@
       "section": "3.9.2.2",
       "quote": "For ICMP these include Destination Unreachable -- codes 2-4.",
       "status": "exception",
-      "reason": "Deliberate RFC 1191 / Section 3.7.2 PMTUD departure for code 4: Feedback::ipv4_network_error classifies IPv4 Destination Unreachable codes 2 (Protocol Unreachable) and 3 (Port Unreachable) as HardUnreachable (aborting the connection per SHLD-26, tested in ntcp-icmp/tests/codec.rs and runtime_icmp_tests.rs), whereas code 4 (Fragmentation Needed and DF Set) is classified as FeedbackKind::PacketTooBig (ipv4_network_error() returns None) so Host::dispatch_icmp lowers PMTU and retransmits under RFC 1191 rather than aborting the connection as a hard error.",
+      "reason": "Deliberate RFC 1191 / Section 3.7.2 PMTUD departure for code 4: Feedback::ipv4_network_error classifies IPv4 Destination Unreachable codes 2 (Protocol Unreachable) and 3 (Port Unreachable) as HardUnreachable (aborting the connection per SHLD-26, tested in ntcp-icmp/tests/all/codec.rs and runtime_icmp_tests.rs), whereas code 4 (Fragmentation Needed and DF Set) is classified as FeedbackKind::PacketTooBig (ipv4_network_error() returns None) so Host::dispatch_icmp lowers PMTU and retransmits under RFC 1191 rather than aborting the connection as a hard error.",
       "target": "https://www.rfc-editor.org/rfc/rfc9293#section-3.9.2.2"
     },
     {
