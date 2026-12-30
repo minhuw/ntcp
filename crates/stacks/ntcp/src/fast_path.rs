@@ -2630,8 +2630,9 @@ impl Endpoint {
         Some(tlp_dl.min(rto_from.saturating_add(rto)))
     }
 
-    /// No RTO is shorter, in microseconds. Before the first RTT sample it is kept in units of 16 us.
-    fn fast_path_min_rto_us(c: &crate::ConnectionConfig) -> u64 { c.rto_min_us / 16 * 16 }
+    /// No RTO is shorter, in microseconds. Before the first RTT sample it is a second, however long
+    /// `rto_min_us` is, and kept in units of 16 us.
+    fn fast_path_min_rto_us(c: &crate::ConnectionConfig) -> u64 { c.rto_min_us.min(1_000_000) / 16 * 16 }
 
     pub(crate) fn compute_fast_path_min_rto(c: &crate::ConnectionConfig) -> u64 {
         c.timebase.ticks_from_us(Self::fast_path_min_rto_us(c))
@@ -6522,6 +6523,84 @@ mod tests {
                 assert_eq!(fx.srv.loss_counters().timeouts, 1);
                 assert_eq!(fx.conn().fast_path_rto_ticks(), 2_000_000 * ticks_per_us);
             }
+        }
+    }
+
+    #[test]
+    fn an_unsampled_fast_flight_times_out_one_second_after_its_first_send() {
+        for us in [1, 1_000] {
+            // The tail's PTO ends before rto_min_us after the head, then after it.
+            for gap_us in [16, 60_000] {
+                let mut cfg = fp_cfg(false, false);
+                cfg.syn_cookies = crate::SynCookies::Always;
+                cfg.connection.timebase.units_per_second = 1_000_000 * us;
+                cfg.connection.rto_min_us = 1_048_560;
+                let mut fx = Fx::new(cfg.clone(), cfg);
+                fx.arm(1, 1480);
+                assert_eq!(fx.hot().hot_flags & (FAST_PATH_FLAG_HAS_SRTT | FAST_PATH_FLAG_RTT_SAMPLED), 0);
+
+                let first_tx = 2_000 * us;
+                let flights = [first_tx, first_tx + gap_us * us].map(|at| {
+                    fx.srv.advance_clock(at).unwrap();
+                    let now_us = (at / us) as u32;
+                    let tx = fx.srv.fast_path_tx_reply_pipelined(fx.slot, now_us, now_us / 1_000, 64, 0, 0, &mut [0; 32]);
+                    let FastPathPipeTxOutcome::Fast { seq_start, seq_end, .. } = tx else { panic!("{tx:?}") };
+                    flight(seq_start, seq_end, at, &[0x5a; 64], 0)
+                });
+
+                // The initial RTO is one second, and a later send does not restart it.
+                let due = first_tx + 1_000_000 * us;
+                fx.srv.advance_clock(due - 1).unwrap();
+                assert_eq!(fx.srv.fast_path_due_pto(due - 1), None, "us={us} gap_us={gap_us}");
+                fx.srv.advance_clock(due).unwrap();
+                assert_eq!(fx.srv.fast_path_due_pto(due), Some(fx.slot), "us={us} gap_us={gap_us}");
+                assert_eq!(fx.srv.fast_path_inject_flights(fx.slot, &flights), Done);
+                assert!(fx.srv.fast_path_promote_timeout(fx.slot, due));
+                fx.srv.on_timeout(due, 16).unwrap();
+                assert_eq!(first_data_pkt(&drain_tx(&mut fx.srv, due)).header.sequence, flights[0].seq_start);
+                assert_eq!(fx.srv.loss_counters().timeouts, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unsampled_grown_window_restarts_after_one_idle_second() {
+        for us in [1, 1_000] {
+            let mut cfg = fp_cfg(false, false);
+            cfg.syn_cookies = crate::SynCookies::Always;
+            cfg.connection.timebase.units_per_second = 1_000_000 * us;
+            cfg.connection.rto_min_us = 1_048_560;
+            let mut fx = Fx::new(cfg.clone(), cfg);
+            let mss = 1_460u16;
+            let body = vec![0x5a; 6 * usize::from(mss)];
+
+            // A host suspend voids the RTT sample of the first flight, so its ACKs only grow the window.
+            let last_tx = 2_000 * us;
+            fx.t = last_tx;
+            fx.srv.advance_clock(fx.t).unwrap();
+            let start = fx.cold_send_seq(&body[..3 * usize::from(mss)], 2048);
+            fx.t += 1_000 * us;
+            fx.srv.resume(fx.t, 500 * us).unwrap();
+            for n in 1..=3 { fx.cold_ack_wnd(start.wrapping_add(n * u32::from(mss)), u16::MAX); }
+            let info = fx.conn().transport_info();
+            assert_eq!((info.cwnd, info.unacked), (6 * u32::from(mss), 0));
+            fx.arm(1, 1480);
+            assert_eq!(fx.hot().hot_flags & (FAST_PATH_FLAG_HAS_SRTT | FAST_PATH_FLAG_RTT_SAMPLED), 0);
+
+            let due = last_tx + 1_000_000 * us;
+            for (at, fallback) in [(due - 1, None), (due, Some(FastPathTxFallbackReason::IdleRestart))] {
+                fx.srv.advance_clock(at).unwrap();
+                let now_us = (at / us) as u32;
+                let tx = fx.srv.fast_path_tx_reply_prepare_pipelined(fx.slot, now_us, now_us / 1_000, mss, 0, 0, &mut [0; 32]);
+                assert_eq!(tx.err(), fallback, "us={us} at={at}");
+            }
+
+            // The stack then sends the initial window of three segments, not the six that the ACKs had allowed.
+            assert!(fx.srv.fast_path_sync_to_cold_slot(fx.sid.index()).is_some());
+            assert_eq!(fx.srv.write(fx.sid, &body).unwrap(), body.len());
+            let packets = drain_tx(&mut fx.srv, due);
+            let sent: usize = packets.iter().map(|(ip, b)| wire::parse_unchecked(*ip, b).unwrap().payload.len()).sum();
+            assert_eq!(sent, 3 * usize::from(mss));
         }
     }
 

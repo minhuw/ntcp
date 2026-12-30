@@ -22931,7 +22931,8 @@ impl Connection {
             )
             .ok()?;
         let timebase = self.config.timebase;
-        let rto_16us = (e.rto_us.max(self.config.rto_min_us) / 16).clamp(1, u64::from(u16::MAX)) as u16;
+        // `rto_min_us` is part of the RTO once there is an RTT sample, and does not apply before.
+        let rto_16us = (e.rto_us / 16).clamp(1, u64::from(u16::MAX)) as u16;
         let window_threshold = self.window_threshold();
         let (eff_local_scale, eff_peer_scale) = if self.scaling {
             (self.local_scale, self.peer_scale)
