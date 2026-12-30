@@ -124,11 +124,23 @@ impl ClockFit {
 /// deviations, at least one caller tick), then least squares refines over the
 /// inliers. Degenerate windows (too few samples or inliers, non-positive
 /// rate) have no fit, so `to_caller` returns None rather than a guess.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClockCalibration {
     window: usize,
     samples: VecDeque<(u64, u64)>,
     fit: Option<ClockFit>,
+    points: Vec<(f64, f64)>,
+    scratch: Vec<f64>,
+}
+
+impl fmt::Debug for ClockCalibration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClockCalibration")
+            .field("window", &self.window)
+            .field("samples", &self.samples)
+            .field("fit", &self.fit)
+            .finish()
+    }
 }
 
 impl ClockCalibration {
@@ -140,6 +152,9 @@ impl ClockCalibration {
             window,
             samples: VecDeque::with_capacity(window),
             fit: None,
+            points: Vec::with_capacity(window),
+            // With window >= 3, the slope buffer also fits all intercepts or deviations.
+            scratch: Vec::with_capacity(window * (window - 1) / 2),
         })
     }
 
@@ -172,7 +187,7 @@ impl ClockCalibration {
             self.samples.pop_front();
         }
         self.samples.push_back((caller_now, device_ticks));
-        self.fit = fit(&self.samples);
+        self.fit = fit(&self.samples, &mut self.points, &mut self.scratch);
         Ok(())
     }
 
@@ -200,47 +215,46 @@ fn median(values: &mut [f64]) -> f64 {
     (lower + upper) / 2.0
 }
 
-fn fit(samples: &VecDeque<(u64, u64)>) -> Option<ClockFit> {
+fn fit(
+    samples: &VecDeque<(u64, u64)>,
+    points: &mut Vec<(f64, f64)>,
+    scratch: &mut Vec<f64>,
+) -> Option<ClockFit> {
     if samples.len() < MIN_FIT_SAMPLES {
         return None;
     }
     let &(anchor_caller, anchor_device) = samples.back()?;
-    let points: Vec<(f64, f64)> = samples
-        .iter()
-        .map(|&(caller, device)| {
-            (
-                (i128::from(device) - i128::from(anchor_device)) as f64,
-                (i128::from(caller) - i128::from(anchor_caller)) as f64,
-            )
-        })
-        .collect();
-    let mut slopes = Vec::with_capacity(points.len() * (points.len() - 1) / 2);
+    points.clear();
+    points.extend(samples.iter().map(|&(caller, device)| {
+        (
+            (i128::from(device) - i128::from(anchor_device)) as f64,
+            (i128::from(caller) - i128::from(anchor_caller)) as f64,
+        )
+    }));
+    scratch.clear();
     for (i, &(xi, yi)) in points.iter().enumerate() {
         for &(xj, yj) in &points[i + 1..] {
             // Device ticks strictly increase, so xj > xi.
-            slopes.push((yj - yi) / (xj - xi));
+            scratch.push((yj - yi) / (xj - xi));
         }
     }
-    let robust_rate = median(&mut slopes);
-    let mut intercepts: Vec<f64> = points.iter().map(|&(x, y)| y - robust_rate * x).collect();
-    let robust_offset = median(&mut intercepts);
-    let deviations: Vec<f64> = points
-        .iter()
-        .map(|&(x, y)| (y - robust_offset - robust_rate * x).abs())
-        .collect();
+    let robust_rate = median(scratch);
+    scratch.clear();
+    scratch.extend(points.iter().map(|&(x, y)| y - robust_rate * x));
+    let robust_offset = median(scratch);
+    let deviation = |&(x, y): &(f64, f64)| (y - robust_offset - robust_rate * x).abs();
     // 1.4826 * MAD estimates a normal standard deviation. Integer caller ticks
     // make anything below one tick quantization, not evidence of an outlier.
     let threshold = if points.len() < MIN_ROBUST_SAMPLES {
         f64::INFINITY
     } else {
-        (3.0 * 1.4826 * median(&mut deviations.clone())).max(1.0)
+        scratch.clear();
+        scratch.extend(points.iter().map(deviation));
+        (3.0 * 1.4826 * median(scratch)).max(1.0)
     };
-    let inliers: Vec<(f64, f64)> = points
-        .iter()
-        .zip(&deviations)
-        .filter(|&(_, &deviation)| deviation <= threshold)
-        .map(|(&point, _)| point)
-        .collect();
+    // Median selection permutes the deviations. Recompute them in sample order.
+    points.retain(|point| deviation(point) <= threshold);
+    let inliers = points.as_slice();
     let count = inliers.len();
     if count < MIN_FIT_SAMPLES {
         return None;
@@ -271,7 +285,7 @@ fn fit(samples: &VecDeque<(u64, u64)>) -> Option<ClockFit> {
         max_residual,
         rate_stderr: residual_rms / sxx.sqrt(),
         inliers: count,
-        outliers: points.len() - count,
+        outliers: samples.len() - count,
     })
 }
 
