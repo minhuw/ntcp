@@ -10709,10 +10709,6 @@ impl Connection {
         let pruned = self
             .receive
             .prune_ofo(seq, self.receive_limit(), self.memory_pressure);
-        self.account_ofo_prune(pruned)
-    }
-
-    fn account_ofo_prune(&mut self, pruned: crate::rx_queue::Pruned) -> bool {
         if pruned.frames == 0 {
             return false;
         }
@@ -10764,25 +10760,9 @@ impl Connection {
         false
     }
 
-    pub(crate) fn collapse_device_frames(&mut self, room: usize) -> u32 {
-        self.receive.collapse_device(room)
-    }
-
     #[cfg(debug_assertions)]
     pub(crate) fn release_receive_frames(&mut self) {
         self.receive = RxQueue::new(Seq(0));
-    }
-
-    // Device frames collapse left behind, reneged as prune_ofo does; counted
-    // as its prunes are, which the endpoint turns into TcpOfoQueuePrune drops.
-    #[cold]
-    pub(crate) fn prune_device_frames(&mut self, goal: usize) -> usize {
-        let (pruned, freed) = self.receive.prune_ofo_device(goal);
-        if self.account_ofo_prune(pruned) {
-            self.cold.receive_events.prune_called += 1;
-            self.has_receive_events = true;
-        }
-        freed
     }
 
     fn clamp_window(&mut self) {

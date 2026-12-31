@@ -286,37 +286,22 @@ fn dsack_first_duplicate_region_and_containing_full_range() {
     }
 }
 
-// An output that never left gives back what it took, but not a report of what was pruned while it waited.
 #[test]
-fn an_output_taken_back_reports_only_what_is_still_held() {
+fn undo_restores_pending_sack_and_dsack_reports() {
     for start in [Seq(1000), Seq(u32::MAX - 12)] {
-        // What came last: a segment, a second copy of it, or the end of it again; `held` octets survive.
-        for (again, held) in [(None, 0), (Some((20, 4)), 0), (Some((20, 4)), 2), (Some((22, 2)), 2), (Some((10, 4)), 0), (Some((0, 4)), 0)] {
+        for again in [None, Some((20, 4)), Some((22, 2)), Some((10, 4)), Some((0, 4))] {
             let mut r = Window::new(start, 64);
             let at = |o: u32| start.wrapping_add(o);
             for (o, len) in [(0, 4), (10, 4), (20, 2), (22, 2)] { r.insert(at(o), &[b'x'; 4][..len], false); }
             if let Some((o, len)) = again { r.record_duplicate(at(o), len); }
             let before = (r.sack_blocks(4), r.reported, r.dsack, r.report_debt, r.pending_first, r.anchors.clone());
             let undo = r.output_undo();
-            let send = |r: &mut Window| { let first = r.sack_blocks(4)[0].unwrap(); r.commit_sack(first); r.commit_report(); };
-            send(&mut r);
+            let first = r.sack_blocks(4)[0].unwrap();
+            r.commit_sack(first);
+            r.commit_report();
             r.restore_output(undo);
             r.debug_check();
             assert_eq!((r.sack_blocks(4), r.reported, r.dsack, r.report_debt, r.pending_first, r.anchors.clone()), before);
-
-            send(&mut r);
-            assert_eq!(r.prune_ofo_device(0).0.frames, 0);
-            for _ in 0..if held == 2 { 1 } else { 2 } { let mut p = Pruned::default(); r.prune_ofo_last(&mut p); r.finish_prune(p); }
-            r.restore_output(undo);
-            r.debug_check();
-            let has = |o: u32| o < 4 || (10..14).contains(&o) || (20..20 + held).contains(&o);
-            for (l, u) in r.sack_blocks(4).into_iter().flatten() {
-                let (l, u) = (Seq(l).distance_from(start), Seq(u).distance_from(start));
-                assert!((l..u).all(has), "{again:?}, {held} octets left: {l}..{u} is not held");
-            }
-            // All that is left is told, and then the ACKs end.
-            for _ in 0..8 { r.commit_report(); r.debug_check(); }
-            assert!(!r.has_pending_report() && r.pending_first.is_none());
         }
     }
 }

@@ -450,7 +450,11 @@ fn early_cut_by_window() {
     assert_eq!(log.recorder.words()[1] >> 48, 8);
 }
 
-fn pruned(mut log: Log, first: Vec<u8>, early: Vec<u8>) {
+#[test]
+fn early_pruned_for_receive_memory() {
+    let (mut log, first, early) = early_pair();
+    log.deliver(vec![early.clone()]);
+    log.h.server.endpoint.set_embedding_charge(log.h.server.config.tcp.max_buffer_bytes);
     let base = log.h.server.arrival_base(log.h.s).unwrap();
     let seq = data(&early).unwrap().seq;
     log.deliver(vec![first]);
@@ -462,39 +466,6 @@ fn pruned(mut log: Log, first: Vec<u8>, early: Vec<u8>) {
     log.h.server.endpoint.set_embedding_charge(0);
     log.deliver(vec![early]);
     assert_eq!(log.h.read_server_str().len(), 2896);
-}
-
-#[test]
-fn early_pruned_for_receive_memory() {
-    let (mut log, first, early) = early_pair();
-    log.deliver(vec![early.clone()]);
-    log.h.server.endpoint.set_embedding_charge(log.h.server.config.tcp.max_buffer_bytes);
-    pruned(log, first, early);
-}
-
-#[test]
-fn early_pruned_for_device_frames() {
-    let (mut log, first, early) = early_pair();
-    // TestIo normally returns heap frames. Give the same bytes a device's lifetime instead.
-    static DEVICE: ntcp_io::RxFrameVtable = ntcp_io::RxFrameVtable { release: |_, _| {} };
-    let bytes = early.clone().leak();
-    let len = bytes.len();
-    #[allow(unsafe_code)]
-    // SAFETY: only the frame can reach the leaked bytes, and they remain valid forever.
-    let frame = unsafe { ntcp_io::RxFrame::from_raw_parts(
-        std::ptr::NonNull::from(bytes).cast(), len as u32, 2048, &DEVICE, std::ptr::null_mut(), 0,
-    ) };
-    let server = &mut log.h.server;
-    // TestIo has no frame budget. Model an empty two-frame pool so the driver can retain this one frame.
-    let budget = (server.frame_threshold, server.frame_target, server.frame_slack);
-    (server.frame_threshold, server.frame_target, server.frame_slack) = (Some(1), 1, 1);
-    server.arrival.set_stamp(Some(1));
-    server.deliver_promoted_frame(server.now(), &ReceivedPacket { len, ..Default::default() }, frame, 0).unwrap();
-    assert_eq!(server.endpoint.prune_device_frames(1), 1);
-    (server.frame_threshold, server.frame_target, server.frame_slack) = budget;
-    log.h.server_stats.next_stamp.set(Some(2));
-    log.stamp = 2;
-    pruned(log, first, early);
 }
 
 /// Full segments of one write that come in one burst reach the stack merged into one packet.
@@ -543,17 +514,6 @@ fn a_retained_frame_keeps_its_poll_stamp_on_replay() {
     replay_frame(&mut log);
     assert_eq!(kinds(&log.recorder.seen()), [(123, false, true)]);
     assert_eq!(TSC.get(), 125);
-}
-
-#[test]
-fn a_retained_frame_loses_its_stamp_when_the_poll_clock_changes() {
-    let mut log = Log::new(FastPathHarness::builder().burst(false).build(), 64);
-    log.poll_clock(|| 111);
-    retain_frame(&mut log);
-    log.poll_clock(|| panic!("replay sampled the replacement clock"));
-    replay_frame(&mut log);
-    assert_eq!(kinds(&log.recorder.seen()), [(0, false, true)]);
-    assert_eq!(log.counts().unstamped, 1);
 }
 
 fn retain_frame(log: &mut Log) {

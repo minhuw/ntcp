@@ -1635,11 +1635,10 @@ impl FastPathState {
     }
 
     /// Copies a small payload behind what `conn_slot` holds unread, where
-    /// [`Self::try_copybreak_small_rx`] has no place for it. Payloads that wait share a heap chunk,
-    /// instead of each keeping its device frame, which a full pool would have to copy later on. No
-    /// chunk is larger than a device frame, and all of it is charged: the window counts no more for
-    /// waiting payloads than it would for their frames, and no less than the memory they take. False
-    /// if there is no memory.
+    /// [`Self::try_copybreak_small_rx`] has no place for it. Waiting payloads share a heap chunk
+    /// no larger than a device frame. The whole chunk is charged, so the window counts no more
+    /// for waiting payloads than it would for their frames, and no less than the memory they take.
+    /// False if there is no memory.
     #[inline]
     fn append_small_rx(&mut self, conn_slot: usize, bytes: &[u8]) -> bool {
         let was_active = self.conn_has_pending_rx(conn_slot);
@@ -5412,34 +5411,6 @@ impl<P: PacketIo> Network<P> {
             }
             Err(error) => Err(self.stop_with_error(error)),
         }
-    }
-
-    /// Copy device frames parked unread in `pending_fast_rx` to the heap until
-    /// `goal` are released (the receive queues' collapse does not reach them).
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn collapse_pending_fast_rx(&mut self, goal: usize) -> usize {
-        let Some(fast_path) = self.fast_path.as_deref_mut() else {
-            return 0;
-        };
-        let mut freed = 0;
-        if fast_path.pending_fast_rx_count != 0 {
-            // A copy is made before its frame goes, one at a time.
-            let copy = fast_path.rx_frame_charge as usize;
-            for queue in &mut fast_path.pending_fast_rx {
-                if freed == goal {
-                    break;
-                }
-                if queue.is_empty() { continue; }
-                let memory = queue.memory();
-                self.endpoint.fast_path_charge_unread(core::mem::replace(&mut queue.charged, memory), memory);
-                let Some(taken) = self.endpoint.take_first(copy) else { break };
-                freed += queue.collapse_device(goal - freed);
-                let memory = queue.memory();
-                self.endpoint.settle(taken, core::mem::replace(&mut queue.charged, memory), memory);
-            }
-        }
-        freed
     }
 
     /// `materialize_small_rx_front`, with the room for the frame taken first. A small request takes none until

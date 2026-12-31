@@ -6579,29 +6579,6 @@ impl Endpoint {
         )
     }
 
-    pub fn collapse_device_frames(&mut self, goal: usize) -> usize {
-        debug_assert!(self.ingress.is_none());
-        #[cfg(debug_assertions)]
-        assert!(self.ingress_bytes.is_none());
-        let mut freed = 0;
-        let mut next = self.occupied.first();
-        while freed < goal
-            && let Some(index) = next
-        {
-            next = self.occupied.next_of(index);
-            if self.slots[index].is_none() { continue; }
-            // A copy is made before what it's made of goes. With no other room there is the reserve's one chunk.
-            self.want_rest(self.slots[index].as_ref().unwrap().connection.receive_charged_overhead_bound());
-            let room = self.room(true);
-            let taken = self.take_rest(true);
-            let slot = self.slots[index].as_mut().unwrap();
-            freed += slot.connection.collapse_device_frames(room) as usize;
-            let (old, new) = slot.connection.settle_receive_charge().unwrap_or_default();
-            self.settle_taken::<false>(taken, old, new);
-        }
-        freed
-    }
-
     // Drops every frame the connections received and still hold, for a
     // holder about to go that checks its backend got its frames back.
     #[cfg(debug_assertions)]
@@ -6609,38 +6586,6 @@ impl Endpoint {
         for slot in self.slots.iter_mut().flatten() {
             slot.connection.release_receive_frames();
         }
-    }
-
-    // After collapse, out-of-order device frames it could not copy are
-    // reneged until `goal` are gone, as Linux's tcp_prune_queue prunes the
-    // out-of-order queue once collapsing has not brought memory back: each
-    // goes as a TcpOfoQueuePrune drop, and the connection is refreshed so
-    // its next ACK reports only what it still holds.
-    #[cold]
-    pub fn prune_device_frames(&mut self, goal: usize) -> usize {
-        debug_assert!(self.ingress.is_none());
-        let mut freed = 0;
-        let mut next = self.occupied.first();
-        while freed < goal
-            && let Some(index) = next
-        {
-            next = self.occupied.next_of(index);
-            let Some(slot) = self.slots[index].as_mut() else { continue };
-            let released = slot.connection.prune_device_frames(goal - freed);
-            if released == 0 {
-                continue;
-            }
-            freed += released;
-            slot.connection.has_receive_events = false;
-            let events = core::mem::take(&mut slot.connection.cold.receive_events);
-            let (tuple, charge) = (slot.connection.scoped_tuple(), slot.connection.settle_receive_charge());
-            self.receive_memory_events(events, tuple);
-            if let Some((old, new)) = charge {
-                self.recharge(old, new);
-            }
-            self.refresh(index);
-        }
-        freed
     }
 
     pub fn input_frame(

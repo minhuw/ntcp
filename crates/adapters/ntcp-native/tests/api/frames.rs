@@ -74,7 +74,7 @@ fn a_stalled_reader_holds_three_quarters_and_later_arrivals_are_copied() {
         most = most.max(held); assert!(held <= budget * 3 / 4, "{held}");
     }
     let stalled = pair.server.counters().unwrap();
-    assert_eq!((stalled.rx_frames_held, stalled.rx_frames_collapsed), (budget * 3 / 4, 0));
+    assert_eq!(stalled.rx_frames_held, budget * 3 / 4);
     assert!(stalled.rx_frames_copied > 0 && stalled.rx_missed == Measurement::Measured(0) && POOL_ELEMENT * most <= stalled.buffer_bytes);
     let mut read = read_all(&mut pair.server, server);
     for _ in 0..2000 {
@@ -104,7 +104,7 @@ fn a_stalled_reader_holds_three_quarters_and_later_arrivals_are_copied() {
         assert_eq!(got, req, "round {round}");
     }
     let beside = pair.server.stack_counters();
-    assert_eq!((beside.rx_frames_held, beside.rx_frames_copied - before.rx_frames_copied, beside.rx_frames_collapsed), (budget * 3 / 4, 64, 0));
+    assert_eq!((beside.rx_frames_held, beside.rx_frames_copied - before.rx_frames_copied), (budget * 3 / 4, 64));
     let mut read = read_all(&mut pair.server, stalled_id);
     for _ in 0..4000 {
         if read.len() == bulk.len() { break; }
@@ -175,14 +175,14 @@ fn unread_fast_path_frames_leave_room_for_a_resend() {
     }
     assert!(to_server.is_empty());
     let c = server.stack_counters();
-    assert!(c.rx_frames_held == threshold && c.rx_frames_copied > 0 && c.rx_frames_collapsed == 0);
+    assert!(c.rx_frames_held == threshold && c.rx_frames_copied > 0);
 
     // Nothing arrives for many polls.
     for _ in 0..64 { now += MS; server.drive_step(now, BUDGET64); }
     // The first idle poll also settles the last borrowed slot.
     let idle = server.counters().unwrap();
     assert_eq!(idle.rx_missed, Measurement::Measured(0));
-    assert_eq!((idle.rx_frames_held, idle.rx_frames_copied, idle.rx_frames_collapsed), (threshold, (held_a + more - threshold) as u64, 0));
+    assert_eq!((idle.rx_frames_held, idle.rx_frames_copied), (threshold, (held_a + more - threshold) as u64));
 
     // A's lost segment is retransmitted and now gets a buffer: both requests complete before either
     // reader reads, and read back whole.
@@ -195,8 +195,7 @@ fn unread_fast_path_frames_leave_room_for_a_resend() {
     assert_eq!(client.transport_info(ca).unwrap().unacked, 0, "no progress past A's hole");
     assert_eq!((written_b, client.transport_info(cb).unwrap().unacked), (req_b.len(), 0));
     assert_eq!((read_all(&mut server, sa), read_all(&mut server, sb)), (req_a, req_b));
-    let c = server.stack_counters();
-    assert_eq!((c.rx_frames_held, c.rx_frames_collapsed), (0, 0));
+    assert_eq!(server.stack_counters().rx_frames_held, 0);
 }
 
 // A network dropped while it holds unread and out-of-order frames, in the receive queues or the fast

@@ -574,18 +574,11 @@ impl RxQueue {
         }
     }
 
-    /// Gives back what an output took that never left. While it waited a prune can have dropped what it
-    /// reports, so a note or a D-SACK comes back only if the queue still holds what it tells of.
     pub(crate) fn restore_output(&mut self, undo: RxOutputUndo) -> bool {
-        (self.reported, self.report_debt) = (undo.reported, undo.report_debt);
-        let edge = self.read + self.readable as u64;
-        self.dsack = undo.dsack.filter(|&(left, right)| {
-            self.offset(left).is_none_or(|o| o < edge) || self.block_at(left).is_some_and(|(_, end)| !right.after(end))
-        });
-        let noted = undo.anchor.filter(|&a| self.run_at(a).is_some() && !self.noted(a))
-            .is_some_and(|a| { self.rooted = true; self.anchors.insert(a | UNSETTLED) });
-        self.pending_first = undo.pending_first.filter(|&s| self.pending(s)).or_else(|| self.find_pending(self.read));
-        noted
+        (self.reported, self.dsack, self.report_debt, self.pending_first) =
+            (undo.reported, undo.dsack, undo.report_debt, undo.pending_first);
+        undo.anchor.filter(|&a| !self.noted(a))
+            .is_some_and(|a| { self.rooted = true; self.anchors.insert(a | UNSETTLED) })
     }
 
     pub(crate) fn commit_sack(&mut self, first: (u32, u32)) {
@@ -1073,11 +1066,10 @@ struct Collapse {
     left: usize,
     chunk: Option<(u64, alloc::vec::Vec<u8>, bool)>,
     freed: u32,
-    device_freed: u32,
 }
 
 impl Collapse {
-    fn new(room: usize) -> Self { Self { room, left: 0, chunk: None, freed: 0, device_freed: 0 } }
+    fn new(room: usize) -> Self { Self { room, left: 0, chunk: None, freed: 0 } }
 
     /// Looks how many of `frames` the room is enough for, each paid by those that went before it.
     fn plan<'a>(&mut self, frames: impl Iterator<Item = &'a RxFrame>) {
@@ -1118,7 +1110,6 @@ impl Collapse {
         }
         self.room = self.room.saturating_add(frame.truesize());
         self.freed += 1;
-        self.device_freed += u32::from(!frame.is_heap());
     }
 
     fn finish(&mut self, put: &mut impl FnMut(u64, RxFrame, bool)) {
@@ -1210,20 +1201,6 @@ impl RxQueue {
         collapse.freed
     }
 
-    pub(crate) fn collapse_device(&mut self, room: usize) -> u32 {
-        self.assert_lend_untaken();
-        let mut collapse = Collapse::new(room);
-        let first = self.inorder.iter().position(|f| !f.is_heap());
-        if let Some(first) = first { self.collapse_inorder_from(first, &mut collapse); }
-        let mut at = 0;
-        while let Some((&start, &end)) = self.runs.range(at..).next() {
-            at = end;
-            let Some(from) = self.ofo.range(start..end).find(|(_, s)| !s.frame.is_heap()).map(|(&k, _)| k) else { continue };
-            self.collapse_ofo_range(from, end, &mut collapse);
-        }
-        collapse.device_freed
-    }
-
     //= https://www.rfc-editor.org/rfc/rfc2018#section-8
     //= reason=Reneging as Linux's tcp_prune_ofo_queue: past the receive memory limit, after collapse, out-of-order frames already reported in SACK blocks are dropped from the top (DropReason::TcpOfoQueuePrune, OfoPruned).
     //# The data receiver MAY elect not to keep data which it has reported in a SACK
@@ -1255,29 +1232,11 @@ impl RxQueue {
         self.finish_prune(pruned)
     }
 
-    // The same reneging when the device pool, not the receive limit, is what
-    // runs short and collapse could not copy every device frame out (the
-    // allocator refused): out-of-order frames go from the top, as above,
-    // until `goal` device frames are gone or none is left in the queue.
-    // Returns what went and how many of those were device frames.
-    pub(crate) fn prune_ofo_device(&mut self, goal: usize) -> (Pruned, usize) {
-        self.assert_lend_untaken();
-        let (mut pruned, mut freed) = (Pruned::default(), 0);
-        let mut left = self.ofo.values().filter(|s| !s.frame.is_heap()).count();
-        while freed < goal && left != 0 {
-            if !self.prune_ofo_last(&mut pruned) { (freed, left) = (freed + 1, left - 1); }
-        }
-        (self.finish_prune(pruned), freed)
-    }
-
-    // Drops the highest out-of-order segment; returns whether it was a heap frame.
-    fn prune_ofo_last(&mut self, pruned: &mut Pruned) -> bool {
+    fn prune_ofo_last(&mut self, pruned: &mut Pruned) {
         let (start, seg) = self.ofo.pop_last().unwrap();
-        // Both pruners work down from the top until the next insertion.
         pruned.start_offset = start - self.read;
         #[cfg(feature = "arrival-log")]
         { pruned.from = self.seq(start).0; }
-        let heap = seg.frame.is_heap();
         pruned.frames += 1;
         pruned.bytes += seg.frame.len();
         self.ofo_bytes -= seg.frame.len();
@@ -1286,7 +1245,6 @@ impl RxQueue {
         if run == start { self.runs.remove(&run); } else { self.rooted = true; self.runs.insert(run, start); }
         while let Some(&note) = self.anchors.last() && note >= start | UNSETTLED { self.anchors.pop_last(); }
         while let Some(&note) = self.anchors.range(start..UNSETTLED).next_back() { self.anchors.remove(&note); }
-        heap
     }
 
     fn finish_prune(&mut self, pruned: Pruned) -> Pruned {
@@ -1443,6 +1401,23 @@ mod tests {
                 assert!(frame[..] == *expected);
             }
         }
+    }
+
+    #[test]
+    fn collapse_keeps_the_frame_tail_when_the_second_allocation_fails() {
+        let bytes: [u8; COLLAPSE_CHUNK + 1] = core::array::from_fn(|i| (i % 251) as u8);
+        let mut q = Counted::new(Seq(0));
+        let frame = heap_frame(&bytes, bytes.len());
+        assert_eq!(q.insert(Seq(0), frame, false, false, Seq(bytes.len() as u32)).new_bytes, bytes.len());
+        let (held, rmem) = (q.queue.storage(), q.queue.rmem());
+        let freed = q.with(|q| fail_after(1, || q.collapse_inorder(bytes.len(), |space| space / 2)));
+        assert_eq!(freed, 0);
+        assert_eq!((q.queue.storage(), q.queue.rmem()), (held + COLLAPSE_CHUNK, rmem + COLLAPSE_CHUNK + RX_ENTRY_TRUESIZE));
+        q.check();
+        let mut out = [0; COLLAPSE_CHUNK + 1];
+        assert_eq!(q.read(&mut out), bytes.len());
+        assert!(out == bytes);
+        q.check();
     }
 
     /// Whatever the frames and the room: the allocator never has more than `room` beside what was held, less is

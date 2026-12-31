@@ -641,7 +641,7 @@
       "section": "8",
       "quote": "Note that the data receiver is permitted to discard data in its queue that has not been acknowledged to the data sender, even if the data has already been reported in a SACK option. Such discarding of SACKed packets is discouraged, but may be used if the receiver runs out of buffer space.",
       "status": "context",
-      "reason": "Explanatory note introducing the receiver reneging permission normatively dispositioned immediately below in 2018-8-receiver-may-renege (ntcp only invokes prune_ofo after collapse when receive memory or device buffer space is exhausted, verified in receive_memory_tests.rs)."
+      "reason": "Explanatory note introducing the receiver reneging permission normatively dispositioned immediately below in 2018-8-receiver-may-renege (ntcp invokes prune_ofo under receive memory pressure, verified in receive_memory_tests.rs)."
     },
     {
       "id": "2018-8-receiver-may-renege",

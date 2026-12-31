@@ -176,11 +176,10 @@ fn unread_fast_path_frames_stop_at_three_quarters_of_the_budget() {
     r.send(ca, FRAMES / 2, FRAMES / 2);
     let rep = r.server.drive(r.now, BUDGET).unwrap();
     assert!(rep.received >= FRAMES / 2 || rep.more_work, "no more work after {} frames", rep.received);
-    assert_eq!(r.server.stack_counters().rx_frames_collapsed, 0);
     // Finish the ring and settle the last borrowed slot before reading.
     for _ in 0..3 { r.server.drive_step(r.now, BUDGET); }
     let c = r.server.stack_counters();
-    assert_eq!((c.rx_frames_held, c.rx_frames_copied - start.rx_frames_copied, c.rx_frames_collapsed), (12, (FRAMES - 12) as u64, 0));
+    assert_eq!((c.rx_frames_held, c.rx_frames_copied - start.rx_frames_copied), (12, (FRAMES - 12) as u64));
 
     assert_eq!(r.read_all(sa, FRAMES * MSG), messages(0, FRAMES));
     let _ = (r.client.close(ca), r.server.close(sa));

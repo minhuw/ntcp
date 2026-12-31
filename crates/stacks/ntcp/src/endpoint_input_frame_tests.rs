@@ -94,7 +94,7 @@ fn faulty_duplex(seed: u64, mode: Mode) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
-fn frame_copy_equivalence_lifecycle_collapse_and_lent_refusals() {
+fn frame_copy_equivalence_lifecycle_and_lent_refusals() {
     let copy = faulty_duplex(1, Mode::Copy);
     for spare in [0, 2304 - 64 - 52] { assert_eq!((faulty_duplex(1, Mode::Frame(spare)), LIVE.get()), (copy.clone(), 0)); }
 
@@ -114,9 +114,8 @@ fn frame_copy_equivalence_lifecycle_collapse_and_lent_refusals() {
     let data: Vec<u8> = (0..640).map(|i| (i % 251) as u8).collect(); a.write(c, &data).unwrap();
     let mut segs = packets(&mut a, 0); let first = segs.remove(0);
     for (ip, bytes) in &segs { input(&mut b, mode, 0, *ip, bytes).unwrap(); }
-    assert_eq!((LIVE.get(), b.collapse_device_frames(1), LIVE.get()), (segs.len() as isize, segs.len(), 0));
-    input(&mut b, mode, 0, first.0, &first.1).unwrap(); let charged = held(&b, s);
-    assert!(LIVE.get() == 1 && (b.collapse_device_frames(usize::MAX), b.collapse_device_frames(usize::MAX), LIVE.get()) == (1, 0, 0) && held(&b, s) < charged);
+    assert_eq!(LIVE.get(), segs.len() as isize);
+    input(&mut b, mode, 0, first.0, &first.1).unwrap();
     let (mut out, mut read) = ([0; 640], 0); while let Ok(n) = b.read(s, &mut out[read..]) { if n == 0 { break; } read += n; }
     assert_eq!((read, &out[..read]), (64 * (segs.len() + 1), &data[..read])); packets(&mut b, 0); assert_eq!(held(&b, s), 0);
 
@@ -180,62 +179,6 @@ fn frame_copy_equivalence_lifecycle_collapse_and_lent_refusals() {
     let seg = unsafe { a.lend_ingress(frame(&bytes, 64)) };
     a.input(0, ip, seg).unwrap(); assert_eq!(LIVE.get(), live + 1);
     let back = a.end_ingress().unwrap(); assert_eq!(&back[..], &bytes[..]); drop(back); assert_eq!(LIVE.get(), live);
-}
-
-#[test]
-fn device_frames_collapse_cannot_copy_are_pruned_from_the_top_and_resent() {
-    let mode = Mode::Frame(2000);
-    let (mut a, mut b, l, c) = endpoints_with(16 * 2304); pump(&mut a, &mut b, mode, 0); let s = b.accept(l).unwrap();
-    let data: Vec<u8> = (0..640).map(|i| (i % 251) as u8).collect(); a.write(c, &data).unwrap();
-    let mut segs = packets(&mut a, 0); let first = segs.remove(0);
-    for (i, (ip, bytes)) in segs.iter().enumerate() { input(&mut b, if i == 0 { Mode::Heap(0) } else { mode }, 0, *ip, bytes).unwrap(); }
-    let device = segs.len() as isize - 1;
-    assert_eq!((LIVE.get(), crate::allocation_tests::fail_after(0, || b.collapse_device_frames(usize::MAX)), LIVE.get()), (device, 0, device));
-    let pruned = |b: &Endpoint| b.drop_counts()[DropReason::TcpOfoQueuePrune];
-    assert!(device >= 2);
-    assert_eq!((b.prune_device_frames(1), LIVE.get(), pruned(&b)), (1, device - 1, 1));
-    assert_eq!((b.prune_device_frames(usize::MAX), LIVE.get(), pruned(&b)), (device as usize - 1, 0, device as u64));
-    assert_eq!((b.prune_device_frames(usize::MAX), pruned(&b), b.slot(s).unwrap().connection.receive_queue().reset_start_predicates().1), (0, device as u64, 64));
-    assert_eq!(b.transport_info(s).unwrap().receive_used, b.readable_bytes(s).unwrap() + 64);
-    input(&mut b, mode, 0, first.0, &first.1).unwrap();
-    let mut now = 0;
-    while a.acknowledged(c).unwrap() < data.len() as u64 {
-        now += 10_000; a.on_timeout(now, 32).unwrap(); b.on_timeout(now, 32).unwrap(); pump(&mut a, &mut b, mode, now);
-        assert!(now < 100_000_000, "reneged data was not resent");
-    }
-    let (mut out, mut read) = ([0; 640], 0); while let Ok(n) = b.read(s, &mut out[read..]) { if n == 0 { break; } read += n; }
-    assert_eq!((&out[..read], LIVE.get()), (&data[..], 0));
-}
-
-// The FIN waits in the adapter with the report of the segment beyond the gap, the device's frames run
-// short, and the FIN is given back unsent. What it reported is gone then, and nothing may ask for it.
-#[test]
-fn an_output_given_back_after_a_prune_brings_no_report_of_what_was_pruned() {
-    let mode = Mode::Frame(2000);
-    for sack in [true, false] {
-        let cfg = EndpointConfig { max_connections: 8, max_listeners: 2, connection: ConnectionConfig { mss: 64, sack, send_capacity: 1024, receive_capacity: 16 * 2304, nagle: false, ..Default::default() }, ..Default::default() };
-        let (mut a, mut b) = (make_endpoint(cfg.clone(), 1, 0), make_endpoint(cfg, 2, 0));
-        b.enable_output_reservations_with_packet_bytes(8, 1480, None).unwrap();
-        let (l, c) = (b.listen(addr4(2, 8080), 4).unwrap(), a.connect(0, addr4(1, 40000), addr4(2, 8080)).unwrap());
-        pump(&mut a, &mut b, mode, 0); let s = b.accept(l).unwrap();
-        let data: Vec<u8> = (0..640).map(|i| (i % 251) as u8).collect(); a.write(c, &data).unwrap();
-        let segs = packets(&mut a, 0);
-        input(&mut b, mode, 0, segs[2].0, &segs[2].1).unwrap();
-        b.shutdown(s).unwrap();
-        let mut header = [0; 256];
-        let fin = loop { match b.poll_transmit_attempt(1, &mut header, 16, None).unwrap() { (_, Some(attempt)) => break attempt, (true, None) => {}, _ => panic!("no FIN") } };
-        assert_eq!((header[13] & 1, b.prune_device_frames(1), LIVE.get()), (1, 1, 0));
-        assert!(b.discard_unsubmitted(1, fin, None, DropReason::NeighFailed).unwrap());
-        b.slot(s).unwrap().connection.receive_queue().debug_check();
-        for i in [3, 0] { input(&mut b, mode, 2, segs[i].0, &segs[i].1).unwrap(); }
-        let mut now = 0;
-        while a.acknowledged(c).unwrap() < data.len() as u64 || a.state(c).unwrap() != State::CloseWait {
-            now += 10_000; a.on_timeout(now, 32).unwrap(); b.on_timeout(now, 32).unwrap(); pump(&mut a, &mut b, mode, now);
-            assert!(now < 100_000_000, "the exchange doesn't go on, SACK {sack}");
-        }
-        let (mut out, mut read) = ([0; 640], 0); while read < 640 { read += b.read(s, &mut out[read..]).unwrap(); }
-        assert_eq!((&out[..], LIVE.get()), (&data[..], 0));
-    }
 }
 
 struct ManagedPair { a: Endpoint, b: Endpoint, paths: SimpleProvider, l: ListenerId, client: ConnectionId, mode: Mode }

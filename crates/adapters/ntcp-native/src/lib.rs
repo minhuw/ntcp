@@ -538,15 +538,10 @@ pub struct Network<P: PacketIo> {
     fast_path_write_grad_candidates: u32,
     failure: Option<io::Error>,
     frame_threshold: Option<usize>,
-    frame_target: usize,
     // Frames that may still be taken before the held count is looked at
     // again; none while a check found it at or over the threshold, and
     // never zero without a budget.
     frame_slack: usize,
-    // The held count the last release_held_frames left. Keyed on the count
-    // alone: a count that returns to this value with other frames held is
-    // not retried until an arrival or promotion moves it.
-    frame_release_seen: u32,
     // Device frames that left ntcp: read out by try_read_frames, handed to
     // another member.
     #[cfg(debug_assertions)]
@@ -1051,9 +1046,7 @@ impl<P: PacketIo> Network<P> {
         )?;
         let segmentation = gso.and(io.tcp_segmentation_capabilities());
         let tx_completion = io.tx_completion();
-        let frame_budget = config.frame_budget(&io)?;
-        let frame_threshold = frame_budget.map(|b| b * 3 / 4);
-        let frame_target = frame_budget.map_or(0, |b| b / 2);
+        let frame_threshold = config.frame_budget(&io)?.map(|b| b * 3 / 4);
         let aggregate_max_len = segmentation.map_or(0, |c| {
             c.max_aggregate_len
                 .min(config.link.offset() + 65535 + if local.is_ipv4() { 0 } else { 40 })
@@ -1229,9 +1222,7 @@ impl<P: PacketIo> Network<P> {
             fast_path_write_grad_candidates: 0,
             failure: None,
             frame_threshold,
-            frame_target,
             frame_slack: if frame_threshold.is_some() { 0 } else { usize::MAX },
-            frame_release_seen: u32::MAX,
             #[cfg(debug_assertions)]
             frames_handed_out: 0,
             fast_path,

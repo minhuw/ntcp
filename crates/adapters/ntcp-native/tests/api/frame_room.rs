@@ -195,21 +195,21 @@ fn arrivals_reuse_returned_buffers_before_copying_again() {
     let (mut h, [idle, busy], mut kept) = Ends::holding(None, (false, 0), 1_500, card);
     let data = pattern(h.segment);
     let send = |h: &mut Ends<_>, c, count| for _ in 0..count { assert_eq!(write_all(&mut h.client, c, &data), data.len()); h.step(); };
-    let state = |h: &Ends<_>| { let c = h.server.stack_counters(); (c.rx_frames_held, c.rx_frames_copied, c.rx_frames_collapsed) };
+    let state = |h: &Ends<_>| { let c = h.server.stack_counters(); (c.rx_frames_held, c.rx_frames_copied) };
     send(&mut h, busy.0, 1);
-    let (held, copied, _) = state(&h);
+    let (held, copied) = state(&h);
     kept.truncate(10);
     let free = held - state(&h).0;
     assert!(held == 27 && free >= 10, "{held} held, {free} given back");
     send(&mut h, idle.0, free);
-    assert_eq!(state(&h), (held, copied, 0));
+    assert_eq!(state(&h), (held, copied));
     send(&mut h, idle.0, 65);
-    assert_eq!(state(&h), (held, copied + 65, 0));
+    assert_eq!(state(&h), (held, copied + 65));
     drop(kept.pop().unwrap());
     send(&mut h, idle.0, 1);
-    assert_eq!(state(&h), (held, copied + 65, 0));
+    assert_eq!(state(&h), (held, copied + 65));
     send(&mut h, idle.0, 1);
-    assert_eq!(state(&h), (held, copied + 66, 0));
+    assert_eq!(state(&h), (held, copied + 66));
     assert_eq!(read_all(&mut h.server, idle.1), data.repeat(1 + free + 65 + 2));
     assert_eq!(read_all(&mut h.server, busy.1), data);
 }
@@ -242,7 +242,7 @@ fn a_partial_fast_read_copies_the_unread_tail_at_the_limit() {
         if copy { assert_eq!(read_all(&mut h.server, idle.1), load); }
     }
     let c = h.server.counters().unwrap();
-    assert_eq!((c.rx_missed, c.rx_frames_held, c.rx_frames_collapsed), (ntcp_io::Measurement::Measured(0), 0, 0));
+    assert_eq!((c.rx_missed, c.rx_frames_held), (ntcp_io::Measurement::Measured(0), 0));
 }
 
 /// Eight connections send 100,000 octets each way through a card with 16 buffers, with room for three segments beside what

@@ -80,8 +80,7 @@ pub struct ArrivalWriter {
 impl ArrivalWriter {
     /// Use the low 32 bits of `clock` in place of hardware stamps. Read it once per
     /// nonempty receive burst or individually received packet, before any handoff.
-    /// Share the same stable callback across owners. A delayed stamp from a different
-    /// callback counts as unstamped.
+    /// Use the same clock across owners.
     pub fn with_poll_clock(mut self, clock: fn() -> u64) -> Self {
         self.poll_clock = Some(clock);
         self
@@ -278,7 +277,7 @@ pub struct ArrivalCounts {
 #[derive(Clone, Copy)]
 pub(crate) enum SavedStamp {
     Hardware(u32),
-    Poll { value: u32, clock: fn() -> u64 },
+    Poll(u32),
 }
 
 /// The [`Network`]'s part.
@@ -325,13 +324,13 @@ impl Arrivals {
     }
 
     pub(crate) fn saved_poll_stamp(&self) -> Option<SavedStamp> {
-        Some(SavedStamp::Poll { value: self.poll_stamp?, clock: self.poll_clock()? })
+        self.poll_stamp.map(SavedStamp::Poll)
     }
 
     pub(crate) fn retained_stamp(&self) -> Option<SavedStamp> {
         let value = self.stamp?;
         Some(match self.poll_clock() {
-            Some(clock) => SavedStamp::Poll { value, clock },
+            Some(_) => SavedStamp::Poll(value),
             None => SavedStamp::Hardware(value),
         })
     }
@@ -347,10 +346,7 @@ impl Arrivals {
     pub(crate) fn restore_stamp(&mut self, saved: Option<SavedStamp>) {
         let active = self.poll_clock();
         self.stamp = match (saved, active) {
-            (Some(SavedStamp::Hardware(value)), None) => Some(value),
-            (Some(SavedStamp::Poll { value, clock }), Some(current)) => {
-                std::ptr::fn_addr_eq(clock, current).then_some(value)
-            }
+            (Some(SavedStamp::Hardware(value)), None) | (Some(SavedStamp::Poll(value)), Some(_)) => Some(value),
             _ => None,
         };
         self.poll_stamp = active.and(self.stamp);
