@@ -7650,30 +7650,51 @@ impl<P: PacketIo> Network<P> {
                 .is_none_or(|core_state| !core_state.sync_pending)
         );
         let before = self.handoff_returns();
-        match self
+        let rest = match self
             .endpoint
             .fast_path_inject_unsent(core, payload, crate::check_write_state)
         {
-            Ok(accepted) if accepted == payload.len() => true,
-            Ok(accepted) => {
-                if let Some(c) = self.connections[id.slot].value.as_mut() {
-                    c.write_waiting = Some(crate::TxTimestampRequest::default());
-                }
-                self.spill_pending_fast_path_tx(id, core_slot, &payload[accepted..], before);
-                false
-            }
+            Ok(accepted) if accepted == payload.len() => return true,
+            Ok(accepted) => &payload[accepted..],
             Err(Error::Tcp(
                 ntcp::EndpointError::Connection(ntcp::Error::WouldBlock | ntcp::Error::NoMemory)
                 | ntcp::EndpointError::FastPathPending,
-            )) => {
-                if let Some(c) = self.connections[id.slot].value.as_mut() {
-                    c.write_waiting = Some(crate::TxTimestampRequest::default());
-                }
-                self.spill_pending_fast_path_tx(id, core_slot, payload, before);
-                false
+            )) => payload,
+            Err(_) => return true,
+        };
+        // `fast_path_inject_unsent` (`SendWriteKind::Copy`) may refuse or take only a prefix when
+        // `tx_pool` has no open tail and `buffer_room()` is smaller than a full chunk or under
+        // memory pressure, whereas `push_unsent_tx_cold_spill` can charge an exact-sized heap
+        // `TxChunk` for `rest`. Once `rest` lives in `conn_unsent_tx` as a paid `ChunkRef`,
+        // `drain_unsent_tx_to_cold` (`SendWriteKind::Shared { new_entries: 1 }`) may accept it
+        // immediately without needing any further `BufferMemory` room, so try it before parking
+        // the connection in `handoff_pending`.
+        let spilled_to_chunk = {
+            let fp = self.fast_path.as_deref_mut().unwrap();
+            fp.held_tx_slot(core_slot).is_none()
+                && fp.push_unsent_tx_cold_spill(id, core_slot, rest, &mut self.endpoint).is_ok()
+        };
+        if spilled_to_chunk {
+            if self.drain_unsent_tx_to_cold(core_slot) {
+                let _ = self
+                    .fast_path
+                    .as_deref_mut()
+                    .unwrap()
+                    .clear_handoff_pending(core_slot);
+                self.sync_handoff_wait_state();
+                self.wake_members_for_memory();
+                return true;
             }
-            Err(_) => true,
+            self.record_handoff_blocked(self.now, before, 0);
+            return false;
         }
+        if let Some(c) = self.connections[id.slot].value.as_mut() {
+            c.write_waiting = Some(crate::TxTimestampRequest::default());
+        }
+        let held = self.fast_path.as_deref_mut().unwrap().hold_tx(id, core_slot, rest);
+        assert!(held, "the slot they come from is free");
+        self.record_handoff_blocked(self.now, before, rest.len());
+        false
     }
 
     /// Cold fallback when coalesced bytes cannot emit on the fast path: syncs flights and appends `payload`
@@ -13738,8 +13759,9 @@ mod tests {
             let base = h.server.endpoint.buffer_bytes();
             let shared = tight_buffer_memory(h.server.endpoint.reserve_bytes(), base / 2, base, base + chunk.len() + tail.len());
             h.server.endpoint.share_buffer_memory(&shared, 0).unwrap();
-            // B stops at the flights. C gets as far as copying the slot and is refused one segment.
-            // In both cases the entire slot spills into one heap chunk before the next push.
+            // B stops at the flights. C gets as far as copying the slot, is refused one segment,
+            // spills the slot into one heap chunk, and immediately drains the prefix that fits in
+            // the remaining send space before parking the suffix.
             let refused = refuse::during(|n| n == 1_448, || {
                 assert!(!h.server.sync_conn_fast_state_to_cold_with_reason(cs1, h.now, FastPathExitReason::TxFallback).unwrap());
             });
@@ -13760,15 +13782,14 @@ mod tests {
                 assert_eq!(spans[0].bytes(h.server.endpoint.tx_store()), suffix);
                 assert_eq!(h.server.send_progress(h.s).unwrap(), buffered);
             };
-            check_spill(&h, 0);
-
-            // With the flights in the stack, a reference to the spill can fill the remaining send space.
+            // With the flights in the stack, a reference to the spill immediately fills the remaining send space.
             let prefix = if refuse_flight_sync { 0 } else {
                 let info = h.server.endpoint.transport_info(core1).unwrap();
-                let room = info.send_space - info.send_used;
-                assert!((1..chunk.len()).contains(&room));
-                room
+                assert_eq!(info.send_used, info.send_space);
+                assert!((1..chunk.len()).contains(&info.notsent_bytes));
+                info.notsent_bytes
             };
+            check_spill(&h, prefix);
             let refused = refuse::during(|n| n == 1_448, || {
                 let pr = h.server.push(h.s, h.now).unwrap();
                 assert!(pr.tx_blocked && pr.more_work && h.server.is_fast_path_handoff_pending(cs1));
