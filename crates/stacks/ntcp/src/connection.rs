@@ -10792,8 +10792,8 @@ impl Connection {
             && self.receive_capacity < self.cold.receive_max
         {
             let (len, truesize) = self.rcv_limit_scaling;
-            let held = ((self.receive.rmem() as u64 * u64::from(len) / u64::from(truesize))
-                as usize)
+            let held = ((self.receive.rmem() as u64 * u64::from(len))
+                .div_ceil(u64::from(truesize)) as usize)
                 .min(self.cold.receive_max);
             self.receive_capacity = self.receive_capacity.max(held);
         }

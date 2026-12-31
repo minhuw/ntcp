@@ -891,3 +891,75 @@ fn the_exact_check_admits_a_frame_that_grows_the_ring_at_the_limit() {
         }
     }
 }
+
+/// When `clamp_window` raises `receive_capacity` under ample memory (`!memory_pressure &&
+/// receive_memory_low`) to cover held device frames, it must round up so `receive_limit()` covers
+/// `receive.rmem()`; truncating division leaves `receive_limit() < rmem` by 1 byte and falsely
+/// drops an unbloated in-order segment with `DropReason::ProtoMem`.
+#[test]
+fn clamp_window_rounds_up_receive_capacity_to_cover_held_rmem() {
+    const MSS: usize = 1_460;
+    const MEASURE_CAP: usize = 49_152;
+    const SEG_LEN: usize = 10;
+    const RCV_CAP: usize = 16_384;
+    let t_measure = MEASURE_CAP + RX_ENTRY_TRUESIZE;
+    // Largest per-frame truesize that is still NOT considered bloated by `collapse_inorder`:
+    // `floor(t_seg * MSS / t_measure) <= SEG_LEN`. Its ratio exceeds `t_measure / MSS` by ~9.8%,
+    // so unbloated in-order frames cross `receive_limit()` well before RCV.WND closes.
+    let t_seg = ((SEG_LEN + 1) * t_measure - 1) / MSS;
+    let seg_cap = t_seg - RX_ENTRY_TRUESIZE;
+    assert!(seg_cap >= 60 + SEG_LEN);
+    assert_eq!(t_seg * MSS / t_measure, SEG_LEN);
+
+    let mut srv = cfg(RCV_CAP, true);
+    srv.connection.receive_capacity_max = 1 << 20;
+    srv.max_buffer_bytes = 64 << 20;
+    let (mut a, mut b, client, server) = establish_endpoints(cfg(1 << 20, true), srv, 0);
+    let peer = RawPeer::new(&mut a, client);
+    let mut seq_off = 0usize;
+    let mut send_frame = |b: &mut Endpoint, len: usize, cap: usize| {
+        let header = wire::Header { sequence: peer.header.sequence.wrapping_add(seq_off as u32), ..peer.header };
+        let payload = std::vec![0xABu8; len];
+        let mut bytes = Vec::with_capacity(cap);
+        bytes.resize(60 + len, 0);
+        let n = wire::encode(peer.ip, header, &[], &payload, &mut bytes).unwrap();
+        bytes.truncate(n);
+        assert_eq!(bytes.capacity(), cap);
+        b.input_frame(0, peer.ip, 0, Default::default(), device_frame(bytes), Default::default()).unwrap();
+        seq_off += len;
+        drain_endpoint(b, 0);
+    };
+
+    // Measure `rcv_limit_scaling = (MSS, t_measure)` on one full-MSS frame, then drain it.
+    send_frame(&mut b, MSS, MEASURE_CAP);
+    assert_eq!(b.slot(server).unwrap().connection.receive_limit(), RCV_CAP * t_measure / MSS);
+    let mut sink = [0u8; MSS];
+    assert_eq!(b.read(server, &mut sink), Ok(MSS));
+    drain_endpoint(&mut b, 0);
+
+    let mut pruned_called = false;
+    for _ in 0..1_550 {
+        let before_rmem = b.slot(server).unwrap().connection.receive_queue().rmem();
+        let before_limit = b.slot(server).unwrap().connection.receive_limit();
+        send_frame(&mut b, SEG_LEN, seg_cap);
+        if counters(&b).prune_called != 0 {
+            assert!(before_rmem > before_limit);
+            assert_ne!((before_rmem * MSS) % t_measure, 0, "remainder must be non-zero to test div_ceil");
+            pruned_called = true;
+            assert_eq!(counters(&b).rcv_collapsed, 0, "unbloated frames must not collapse");
+            assert_eq!(
+                (b.drop_counts()[crate::DropReason::ProtoMem], counters(&b).rcv_pruned, counters(&b).rcv_queue_drops),
+                (0, 0, 0),
+                "clamp_window under-rounded receive_capacity leaving rmem > receive_limit()"
+            );
+            let c = &b.slot(server).unwrap().connection;
+            assert!(before_rmem <= c.receive_limit());
+            assert_eq!(c.receive_queue().rmem(), before_rmem + t_seg);
+            break;
+        }
+    }
+    assert!(pruned_called, "test must exercise prune_queue -> clamp_window");
+    assert_eq!(b.readable_bytes(server), Ok(seq_off - MSS));
+    assert_eq!(b.drop_counts()[crate::DropReason::ProtoMem], 0);
+    b.assert_charge_balanced(0, false);
+}

@@ -1626,11 +1626,12 @@ fn after_a_prune_the_offered_window_keeps_the_connection_off_for_a_while() {
     );
     h.graduate_adaptive_ack();
     let small = |h: &FastPathHarness| h.server.fast_path_stats().graduate_reject_count(FastPathGraduateRejectReason::WindowOrCwndSmall);
-    let prunes = |h: &FastPathHarness| h.server.stack_counters().prune_called;
+    let collapsed = |h: &FastPathHarness| h.server.stack_counters().rcv_collapsed;
     leave(&mut h);
     let (mut data, mut sent) = (Vec::new(), 0);
-    // Small requests, whose buffers fill the receive memory long before the window.
-    while prunes(&h) == 0 {
+    // Small requests, whose buffers fill receive memory past `receive_capacity_max` long before
+    // the window, so `clamp_window` hits `receive_max`, clamps `rcv_ssthresh`, and collapses.
+    while collapsed(&h) == 0 {
         let part = make_pattern(64, 3, sent);
         data.extend_from_slice(&part);
         unread_request(&mut h, &part);
