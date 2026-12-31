@@ -5385,11 +5385,9 @@ impl<P: PacketIo> Network<P> {
     fn promote_fast_rx_slot_frame(&mut self, slot: FastRxSlot) -> Result<RxFrame> {
         let payload_len = usize::from(slot.payload_len);
         let payload_off = usize::from(slot.frame_payload_off);
-        match self.io.promote_rx_slot(slot.slot_token) {
+        let promoted = if self.reserve_burst_frame() { self.io.promote_rx_slot(slot.slot_token) } else { Ok(None) };
+        match promoted {
             Ok(Some(mut promoted)) => {
-                // Held past the burst like an arrival, so it spends slack
-                // too: a poll that drains the device then looks again.
-                self.frame_slack = self.frame_slack.saturating_sub(1);
                 if payload_off + payload_len <= promoted.len() {
                     promoted.advance(payload_off);
                     promoted.truncate(payload_len);
@@ -5407,7 +5405,7 @@ impl<P: PacketIo> Network<P> {
             Ok(None) => {
                 #[allow(unsafe_code)]
                 // SAFETY: `slot.payload_ptr` is valid inside the active burst
-                // because `promote_rx_slot` did not take ownership of the slot.
+                // because the backend still owns the slot.
                 // What was promised for the segment pays for the copy.
                 let bytes = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
                 Ok(RxFrame::copy_from_slice(bytes))
@@ -6720,18 +6718,17 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// Promote the unread tail `[consumed..]` of a partially-read active burst
-    /// `FastRxSlot` into an owned `RxFrame`, zero-copy preserving DPDK mbuf
-    /// truesize on fixed-pool backends and exact payload truesize on copy backends.
+    /// `FastRxSlot` into an owned `RxFrame`. Keep a device frame when there is room,
+    /// otherwise use the payload copy covered by the burst's promise.
     #[cold]
     #[inline(never)]
     fn promote_partial_fast_rx_frame(&mut self, slot: FastRxSlot, consumed: usize) -> Option<RxFrame> {
         let payload_len = usize::from(slot.payload_len);
         let payload_off = usize::from(slot.frame_payload_off);
         debug_assert!(consumed < payload_len);
-        if self.io.rx_frame_truesize().is_some() {
+        if self.io.rx_frame_truesize().is_some() && self.reserve_burst_frame() {
             match self.io.promote_rx_slot(slot.slot_token) {
                 Ok(Some(mut frame)) => {
-                    self.frame_slack = self.frame_slack.saturating_sub(1);
                     if payload_off + payload_len <= frame.len() {
                         frame.advance(payload_off + consumed);
                         frame.truncate(payload_len - consumed);
@@ -6760,9 +6757,7 @@ impl<P: PacketIo> Network<P> {
         // SAFETY: `slot.payload_ptr` is valid inside the active burst and was
         // not freed above. What was promised for the segment pays for the copy.
         let src = unsafe { core::slice::from_raw_parts(slot.payload_ptr, payload_len) };
-        let mut tail = RxFrame::copy_from_slice(src);
-        tail.advance(consumed);
-        Some(tail)
+        Some(RxFrame::copy_from_slice(&src[consumed..]))
     }
 
     #[inline(always)]
@@ -8443,8 +8438,8 @@ impl<P: PacketIo> Network<P> {
     ///   atomic refcount churn (`#341`).
     /// - Payloads `<= 256 B` that find no place there are copied into the heap
     ///   chunk at the tail of `pending_fast_rx[conn_slot]`.
-    /// - Larger payloads (or a refused allocation) fall back to zero-copy
-    ///   `promote_rx_slot` into `pending_fast_rx[conn_slot]`.
+    /// - Larger payloads (or a refused allocation) go into `pending_fast_rx[conn_slot]`
+    ///   by promotion while the frame budget permits, otherwise by copy.
     #[inline(never)]
     fn move_active_fast_rx_to_pending(&mut self, conn_slot: usize) -> Result<()> {
         let slot = {
@@ -11773,7 +11768,9 @@ mod tests {
             let tcp = 14 + usize::from(frame[14] & 0x0f) * 4;
             u16::from_be_bytes([frame[tcp + 14], frame[tcp + 15]])
         };
-        for (req_len, pre_read, expected_wnd) in [(64usize, 0usize, 2047u16), (1448, 0, 2036), (1448, 1000, 2036)] {
+        // Charging only the 448-byte tail leaves room to round the old window up to
+        // ceil((262144 - 1448) / 128) = 2037. Charging the whole frame gave 2036.
+        for (req_len, pre_read, expected_wnd) in [(64usize, 0usize, 2047u16), (1448, 0, 2036), (1448, 1000, 2037)] {
             let mut h = FastPathHarness::builder().build_with(
                 |_| {},
                 |cfg| {

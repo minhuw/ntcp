@@ -2908,12 +2908,9 @@ impl<P: PacketIo> Network<P> {
             self.counters.rx_frames_copied += 1;
         } else if self.frame_slack != 0 {
             self.frame_slack -= 1;
-        } else if let Some(mut out) = self.io.rx_frames_outstanding() {
-            if out > threshold && self.collapse_due(out) {
-                self.collapse_held_frames(out - self.frame_target);
-                out = self.io.rx_frames_outstanding().unwrap_or(0);
-                (self.frame_collapse_left, self.frame_collapse_since) = (out as u32, 0);
-            }
+        } else if let Some(out) = self.io.rx_frames_outstanding() {
+            // The backend already counts this frame. Leave older frames alone so one arrival
+            // never has to copy whole receive queues before the next poll.
             self.frame_slack = threshold.saturating_sub(out);
             if out > threshold {
                 self.counters.rx_frames_copied += 1;
@@ -2923,11 +2920,23 @@ impl<P: PacketIo> Network<P> {
         true
     }
 
-    /// A collapse walks over all connections. After one that freed too few of the `held` frames the next is worth it
-    /// if more are held by now, or after a burst: there may be room to copy by then, or others may be held.
-    fn collapse_due(&mut self, held: usize) -> bool {
-        self.frame_collapse_since += 1;
-        held > self.frame_collapse_left as usize || usize::from(self.frame_collapse_since) > RX_BURST_MAX
+    /// A borrowed burst slot only enters the held count on promotion. Take its place first so
+    /// the caller can still copy from the slot when three quarters of the pool budget are held.
+    #[inline]
+    pub(crate) fn reserve_burst_frame(&mut self) -> bool {
+        if self.frame_slack == 0 {
+            core::hint::cold_path();
+            let (Some(threshold), Some(out)) = (self.frame_threshold, self.io.rx_frames_outstanding()) else {
+                return true;
+            };
+            if out >= threshold {
+                self.counters.rx_frames_copied += 1;
+                return false;
+            }
+            self.frame_slack = threshold - out;
+        }
+        self.frame_slack -= 1;
+        true
     }
 
     // Copies held device frames to the heap until `goal` are released: the
@@ -2942,13 +2951,11 @@ impl<P: PacketIo> Network<P> {
         self.counters.rx_frames_collapsed += freed as u64;
     }
 
-    // The check above runs only as a frame arrives. Once held frames empty
-    // the pool, the device posts no descriptor, nothing arrives, and frames
-    // held behind a hole wait for a segment that cannot come in. So a poll
-    // that drains the device with no slack left releases them itself, in
-    // tcp_prune_queue's order: collapse down to the target, then, if still
-    // over the threshold, renege out-of-order frames collapse could not
-    // copy. It works again only once the held count has moved.
+    // Frames held behind a hole must leave the device room to receive the resend.
+    // A poll that drains the device with no slack checks the count again. If still
+    // over the threshold, follow tcp_prune_queue's order: collapse down to the
+    // target, then renege out-of-order frames if necessary. Retry only once the
+    // held count has moved.
     #[cold]
     #[inline(never)]
     fn release_held_frames(&mut self) {

@@ -153,32 +153,34 @@ fn unaligned_burst_room_reports_more_work_until_the_ring_is_empty() {
     r.finish(name);
 }
 
-// c93's release runs on a poll that finds the device empty with no frame slack left. Held frames past the
-// threshold and 20 more on the ring: a drive that took 16 of them must not collapse what is held.
+// Hold at most 12 of the 16 frames, both one packet per poll and with 20 on the ring. A drive
+// that takes only part of the ring must still report more work.
 #[test]
-fn held_frames_are_released_only_once_the_ring_is_empty() {
+fn unread_fast_path_frames_stop_at_three_quarters_of_the_budget() {
     let name = "net_ring_c97b";
-    // Threshold 12, target 8.
     let mut r = Rig::new(name, Some(16));
     let (ca, sa) = r.connect();
     r.warm_up(ca, sa);
-    assert_eq!(r.server.stack_counters().rx_frames_held, 0);
+    let start = r.server.stack_counters();
+    assert_eq!(start.rx_frames_held, 0);
 
-    // Taken a frame a drive, no poll finds the device empty: each in-order frame waiting for the reader is
-    // held past its burst, the slack runs out and the held count passes the threshold.
     r.send(ca, 0, FRAMES / 2);
     for _ in 0..FRAMES / 2 {
         r.now += 10;
         r.server.drive_step(r.now, WorkBudget::new(1, 64, 64, 64));
+        assert!(r.server.stack_counters().rx_frames_held <= 12);
     }
-    let held = r.server.stack_counters().rx_frames_held;
-    assert!(held > 12, "{held} frames held, not past the threshold");
+    let held = r.server.stack_counters();
+    assert!(held.rx_frames_held == 12 && held.rx_frames_copied > start.rx_frames_copied);
 
     r.send(ca, FRAMES / 2, FRAMES / 2);
-    let collapsed = r.server.stack_counters().rx_frames_collapsed;
     let rep = r.server.drive(r.now, BUDGET).unwrap();
-    let released = r.server.stack_counters().rx_frames_collapsed - collapsed;
-    assert!(rep.received >= FRAMES / 2 || (released == 0 && rep.more_work), "{released} frames collapsed, more_work {}, after {} of {} frames", rep.more_work, rep.received, FRAMES / 2);
+    assert!(rep.received >= FRAMES / 2 || rep.more_work, "no more work after {} frames", rep.received);
+    assert_eq!(r.server.stack_counters().rx_frames_collapsed, 0);
+    // Finish the ring and settle the last borrowed slot before reading.
+    for _ in 0..3 { r.server.drive_step(r.now, BUDGET); }
+    let c = r.server.stack_counters();
+    assert_eq!((c.rx_frames_held, c.rx_frames_copied - start.rx_frames_copied, c.rx_frames_collapsed), (12, (FRAMES - 12) as u64, 0));
 
     assert_eq!(r.read_all(sa, FRAMES * MSG), messages(0, FRAMES));
     let _ = (r.client.close(ca), r.server.close(sa));

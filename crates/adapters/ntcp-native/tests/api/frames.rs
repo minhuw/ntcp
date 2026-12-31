@@ -12,7 +12,7 @@ fn pool_pair(pool: Option<(usize, usize)>) -> Pair {
     pair
 }
 
-// 1. Zero-copy RX frame pool accounting, collapse, and budget validation.
+// 1. Zero-copy RX frame pool accounting, retention, and budget validation.
 
 #[test]
 fn frames_by_reference_match_copying_wire_and_retain_frames_across_backpressure() {
@@ -63,7 +63,7 @@ fn frames_by_reference_match_copying_wire_and_retain_frames_across_backpressure(
 }
 
 #[test]
-fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
+fn a_stalled_reader_holds_three_quarters_and_later_arrivals_are_copied() {
     let (elements, budget) = (64, 32);
     let mut pair = pool_pair(Some((elements, budget)));
     let ((client, server), bulk) = (pair.connect(), pattern(1 << 20));
@@ -74,7 +74,8 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
         most = most.max(held); assert!(held <= budget * 3 / 4, "{held}");
     }
     let stalled = pair.server.counters().unwrap();
-    assert!(most >= budget / 2 && stalled.rx_frames_collapsed > 0 && stalled.rx_missed == Measurement::Measured(0) && POOL_ELEMENT * budget / 2 <= stalled.buffer_bytes);
+    assert_eq!((stalled.rx_frames_held, stalled.rx_frames_collapsed), (budget * 3 / 4, 0));
+    assert!(stalled.rx_frames_copied > 0 && stalled.rx_missed == Measurement::Measured(0) && POOL_ELEMENT * most <= stalled.buffer_bytes);
     let mut read = read_all(&mut pair.server, server);
     for _ in 0..2000 {
         if read.len() == bulk.len() { break; }
@@ -93,7 +94,8 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
         pair.step(); assert!(pair.server.stack_counters().rx_frames_held <= budget * 3 / 4);
     }
     let before = pair.server.stack_counters();
-    assert!(before.rx_frames_collapsed > 0);
+    assert_eq!(before.rx_frames_held, budget * 3 / 4);
+    assert!(before.rx_frames_copied > 0);
     for round in 0..64 {
         let req = pattern(100 + round);
         write_ok(&mut pair.client, ac, &req);
@@ -101,7 +103,8 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
         for _ in 0..8 { pair.step(); got.extend(read_all(&mut pair.server, active)); if got.len() == req.len() { break; } }
         assert_eq!(got, req, "round {round}");
     }
-    assert!(pair.server.stack_counters().rx_frames_copied - before.rx_frames_copied < 8);
+    let beside = pair.server.stack_counters();
+    assert_eq!((beside.rx_frames_held, beside.rx_frames_copied - before.rx_frames_copied, beside.rx_frames_collapsed), (budget * 3 / 4, 64, 0));
     let mut read = read_all(&mut pair.server, stalled_id);
     for _ in 0..4000 {
         if read.len() == bulk.len() { break; }
@@ -111,13 +114,10 @@ fn stalled_holders_collapse_at_three_quarters_and_active_arrivals_stay_held() {
     assert!(read == bulk && pair.server.stack_counters().rx_frames_held == 0);
 }
 
-// The c93 wedge. Connection A holds out-of-order frames behind a lost segment, admitted under the
-// threshold; connection B's in-order fast-path frames, unread until its whole request is in, are kept
-// past their burst with no arrival-time check and take the pool over the threshold and dry. The device
-// then posts no buffer, nothing arrives, the arrival-time check never runs again, and A's retransmitted
-// segment finds no buffer. Polls that find the device empty must release the held frames themselves.
+// In c93, A's lost segment could never get a buffer when B's unread fast-path frames exhausted
+// the pool. Leave room for the resend even before a poll finds the device empty.
 #[test]
-fn drained_polls_release_frames_held_behind_a_hole() {
+fn unread_fast_path_frames_leave_room_for_a_resend() {
     const OOO: usize = 8;
     const POOL: usize = OOO + 10;
     const MTU: usize = 1500;
@@ -163,19 +163,26 @@ fn drained_polls_release_frames_held_behind_a_hole() {
     let held_a = server.stack_counters().rx_frames_held;
     assert!(held_a == OOO && held_a <= threshold, "{held_a}");
 
-    // B's initial window arrives in order and its reader waits for the rest: taken a packet a poll,
-    // so that no poll finds the device empty, every frame is kept past its burst and the pool runs dry.
+    // Take B's initial window one packet per poll. All of it has to wait for the reader.
     let mut written_b = write_all(&mut client, cb, &req_b);
     client.drive_step(now, BUDGET64);
     to_server.drain().into_iter().filter(|f| seq(f) != hole).for_each(|f| to_server.push(f));
-    while !to_server.is_empty() { now += MS; server.drive_step(now, WorkBudget::new(1, 64, 64, 64)); }
-    let over = server.stack_counters().rx_frames_held;
-    assert!(over > threshold, "B's window took {over} frames, not past {threshold}");
+    let more = to_server.len();
+    assert!(held_a + more > budget);
+    for _ in 0..more {
+        now += MS; server.drive_step(now, WorkBudget::new(1, 64, 64, 64));
+        assert!(server.stack_counters().rx_frames_held <= threshold);
+    }
+    assert!(to_server.is_empty());
+    let c = server.stack_counters();
+    assert!(c.rx_frames_held == threshold && c.rx_frames_copied > 0 && c.rx_frames_collapsed == 0);
 
     // Nothing arrives for many polls.
     for _ in 0..64 { now += MS; server.drive_step(now, BUDGET64); }
-    let idle = server.stack_counters().rx_frames_held;
-    assert!(idle <= threshold, "{idle} frames still held after the device stayed empty");
+    // The first idle poll also settles the last borrowed slot.
+    let idle = server.counters().unwrap();
+    assert_eq!(idle.rx_missed, Measurement::Measured(0));
+    assert_eq!((idle.rx_frames_held, idle.rx_frames_copied, idle.rx_frames_collapsed), (threshold, (held_a + more - threshold) as u64, 0));
 
     // A's lost segment is retransmitted and now gets a buffer: both requests complete before either
     // reader reads, and read back whole.
@@ -183,11 +190,13 @@ fn drained_polls_release_frames_held_behind_a_hole() {
         if written_b == req_b.len() && [ca, cb].iter().all(|&c| client.transport_info(c).unwrap().unacked == 0) { break; }
         if written_b < req_b.len() { written_b += write_all(&mut client, cb, &req_b[written_b..]); }
         now += 10 * MS; client.drive_step(now, BUDGET64); server.drive_step(now, BUDGET64);
+        assert!(server.stack_counters().rx_frames_held <= threshold);
     }
     assert_eq!(client.transport_info(ca).unwrap().unacked, 0, "no progress past A's hole");
     assert_eq!((written_b, client.transport_info(cb).unwrap().unacked), (req_b.len(), 0));
     assert_eq!((read_all(&mut server, sa), read_all(&mut server, sb)), (req_a, req_b));
-    assert_eq!(server.stack_counters().rx_frames_held, 0);
+    let c = server.stack_counters();
+    assert_eq!((c.rx_frames_held, c.rx_frames_collapsed), (0, 0));
 }
 
 // A network dropped while it holds unread and out-of-order frames, in the receive queues or the fast

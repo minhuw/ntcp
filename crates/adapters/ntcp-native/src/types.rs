@@ -430,9 +430,12 @@ pub struct Counters {
     pub rx_nombuf: u64,
     pub rx_missed: ntcp_io::Measurement,
     pub tx_nombuf: u64,
-    /// Zero-copy RX frame pool accounting (held now, not kept on arrival, collapsed on pressure).
+    /// Device RX frames currently held outside the backend.
     pub rx_frames_held: usize,
+    /// Arrivals denied retention at the three-quarter frame threshold, even when no copy is
+    /// needed, plus heap frames supplied by a budgeted backend on the ordinary path.
     pub rx_frames_copied: u64,
+    /// Previously held device frames released by copying after a poll drained the device.
     pub rx_frames_collapsed: u64,
     /// Pushes held by autocorking (`TCPAutoCorking`) and non-retransmitted segments (`OutSegs`).
     pub autocorked: u64,

@@ -1,4 +1,4 @@
-//! Above three quarters of a card's receive buffers ntcp keeps no more of them. What it needs of a frame it copies, and it
+//! At three quarters of a card's receive budget ntcp keeps no more device frames. What it needs of a frame it copies, and it
 //! asks for room before that. The frame's own buffer goes back at once, whether there is room or not.
 
 use crate::{alloc::TAKEN, common::*};
@@ -106,7 +106,7 @@ impl<P: PacketIo> Ends<P> {
         }
         panic!("not open after 2 s");
     }
-    /// The server's program keeps `HELD` of the card's frames that it has read from one connection. The other one's
+    /// The server's program keeps `HELD` frames, including copies, read from one connection. The other one's
     /// window is open for the burst. One more segment stays unread, in its connection's reserve.
     fn holding(limit: Option<usize>, (v6, dscp): (bool, u8), mtu: usize, card: impl FnOnce(Queue, Queue) -> P) -> (Self, [(ConnId, ConnId); 2], Vec<RxFrame>) {
         let mut h = Self::new(limit, (v6, dscp), mtu, card);
@@ -130,12 +130,10 @@ impl<P: PacketIo> Ends<P> {
     }
 }
 
-/// 60 segments come in one burst while more than three quarters of the card's buffers are held, or when nobody knows how
-/// many there are. They were offered a window for them before the server's program wrote until there is room for none of
-/// them, for a few, or for all. In order and behind a hole; in a burst IPv6 and what lies behind a hole go to the stack in
-/// runs, but alone if the server marks what it sends with a DSCP. The card never waits for more than one buffer of the frames that come then, but for those that the fast path
-/// keeps unread until the end of the burst. The program holds the buffers, so walking over the connections to free some is
-/// in vain, and isn't done for each frame: ntcp looks how many are held once for a frame, and once more after a walk.
+/// 60 segments come in one burst at the card's retention limit, or when nobody knows how many buffers it has.
+/// The window was offered before the server wrote until there was room for none, a few, or all of them. IPv6
+/// and segments behind a hole go to the stack in runs, but alone if the server marks its replies with a DSCP.
+/// At the limit only one extra device frame at a time may be on loan outside the raw burst.
 #[test]
 fn a_frame_that_is_not_kept_is_copied_only_within_the_limit() {
     fn run<P: PacketIo>(name: &str, told: bool, mtu: usize, rooms: &[usize], wire: impl Fn(Queue, Queue) -> P) {
@@ -166,8 +164,11 @@ fn a_frame_that_is_not_kept_is_copied_only_within_the_limit() {
                 let (asked, frames) = (ASKED.get(), h.server.stack_counters().rx_frames_copied - before);
                 assert!(!told || asked as u64 <= frames + 4, "{case}: asked {asked} times for {frames} frames");
                 assert!(copied <= left, "{case}: {copied} octets allocated with {left} left below the limit");
-                assert!(!told || h.server.stack_counters().rx_frames_held <= held + 1, "{case}");
-                assert!(!told || !(v6 || hole) || OUT.get() <= held + 1, "{case}: at most {} with {held} held", OUT.get());
+                if told {
+                    assert_eq!(held, (HELD + 4) * 3 / 4, "{case}");
+                    assert_eq!(h.server.stack_counters().rx_frames_held, held, "{case}");
+                    assert!(OUT.get() <= held + 1, "{case}: at most {} with {held} held", OUT.get());
+                }
                 for _ in 0..20_000 {
                     h.step();
                     read_all(&mut h.server, busy.1);
@@ -187,28 +188,61 @@ fn a_frame_that_is_not_kept_is_copied_only_within_the_limit() {
     run("one frame at a time", true, 9_000, &[0, 400_000], |a, b| Wire::ethernet(a, b).with_max_packet_len(9_014));
 }
 
-/// After a collapse that freed nothing, as the program had all the buffers, others get held in a queue. The next one frees
-/// them, and comes within a burst of frames. After that one it's the first frame over the mark again.
+/// When the application gives buffers back, arrivals keep them again up to the same limit.
 #[test]
-fn a_collapse_in_vain_is_tried_again_after_a_burst() {
+fn arrivals_reuse_returned_buffers_before_copying_again() {
     let card = |a, b| Card { io: Wire::ethernet(a, b), told: true, size: 1_844, out: Arc::default() };
     let (mut h, [idle, busy], mut kept) = Ends::holding(None, (false, 0), 1_500, card);
-    let send = |h: &mut Ends<_>, c, count| for _ in 0..count { write_all(&mut h.client, c, &pattern(h.segment)); h.step(); };
-    let state = |h: &Ends<_>| { let c = h.server.stack_counters(); (c.rx_frames_held, c.rx_frames_collapsed) };
+    let data = pattern(h.segment);
+    let send = |h: &mut Ends<_>, c, count| for _ in 0..count { assert_eq!(write_all(&mut h.client, c, &data), data.len()); h.step(); };
+    let state = |h: &Ends<_>| { let c = h.server.stack_counters(); (c.rx_frames_held, c.rx_frames_copied, c.rx_frames_collapsed) };
     send(&mut h, busy.0, 1);
-    let (held, collapsed) = state(&h);
+    let (held, copied, _) = state(&h);
     kept.truncate(10);
     let free = held - state(&h).0;
     assert!(held == 27 && free >= 10, "{held} held, {free} given back");
     send(&mut h, idle.0, free);
-    assert_eq!(state(&h), (held, collapsed));
+    assert_eq!(state(&h), (held, copied, 0));
     send(&mut h, idle.0, 65);
-    assert!(state(&h).1 >= collapsed + 9 && state(&h).0 < held, "{collapsed} collapsed, then {:?}", state(&h));
-    let (still, collapsed) = state(&h);
-    send(&mut h, idle.0, held - still);
-    assert_eq!(state(&h), (held, collapsed));
+    assert_eq!(state(&h), (held, copied + 65, 0));
+    drop(kept.pop().unwrap());
     send(&mut h, idle.0, 1);
-    assert!(state(&h).1 > collapsed && state(&h).0 < held, "{collapsed} collapsed, then {:?}", state(&h));
+    assert_eq!(state(&h), (held, copied + 65, 0));
+    send(&mut h, idle.0, 1);
+    assert_eq!(state(&h), (held, copied + 66, 0));
+    assert_eq!(read_all(&mut h.server, idle.1), data.repeat(1 + free + 65 + 2));
+    assert_eq!(read_all(&mut h.server, busy.1), data);
+}
+
+/// Leave more than 256 octets unread so the tail cannot go into the small-payload pool.
+#[test]
+fn a_partial_fast_read_copies_the_unread_tail_at_the_limit() {
+    let mut h = Ends::new(None, (false, 0), 1_500, |a, b| BurstWire::new(a, b, 1_500).with_frame_pool(8, 8));
+    let [idle, busy] = [h.open(), h.open()];
+    let (load, data) = (pattern(6 * h.segment), pattern(1_024));
+    assert_eq!(write_all(&mut h.client, idle.0, &load), load.len());
+    h.step(); h.step();
+    for (held, expected, copy) in [(6, 6, true), (0, 1, false)] {
+        assert_eq!(write_all(&mut h.client, busy.0, &data), data.len());
+        h.step();
+        let before = h.server.stack_counters();
+        assert_eq!(before.rx_frames_held, held);
+        assert_eq!(h.server.connection_fast_path_state(busy.1).unwrap().pending_rx_bytes, data.len());
+        let mut prefix = [0; 17];
+        assert_eq!(h.server.try_read_len(busy.1, &mut prefix).unwrap(), prefix.len());
+        assert_eq!(prefix, data[..prefix.len()]);
+        let after = h.server.stack_counters();
+        assert_eq!((after.rx_frames_held, after.rx_frames_copied - before.rx_frames_copied), (expected, u64::from(copy)));
+        h.server.assert_charge_balanced();
+        let mut frames = [None];
+        let _ = h.server.try_read_frames(busy.1, &mut frames).unwrap();
+        let tail = frames[0].take().unwrap();
+        assert_eq!(tail.is_heap(), copy);
+        assert_eq!(&tail[..], &data[prefix.len()..]);
+        if copy { assert_eq!(read_all(&mut h.server, idle.1), load); }
+    }
+    let c = h.server.counters().unwrap();
+    assert_eq!((c.rx_missed, c.rx_frames_held, c.rx_frames_collapsed), (ntcp_io::Measurement::Measured(0), 0, 0));
 }
 
 /// Eight connections send 100,000 octets each way through a card with 16 buffers, with room for three segments beside what
