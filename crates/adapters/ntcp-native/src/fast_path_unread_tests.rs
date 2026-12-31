@@ -3189,11 +3189,42 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
     };
     // What the others hold may leave no room for its reserve. Then it's refused, and counted.
     let open = |h: &mut FastPathHarness, all: &mut [Both], random: &mut dyn FnMut(usize) -> usize| {
-        let c = h.client.connect(h.peer_addr).unwrap();
+        let c = match h.client.connect(h.peer_addr) {
+            Ok(c) => c,
+            // Under lossy churn, >8 recently-closed connections may still be completing
+            // FIN/ACK teardown within the `n_conns + 8` client slot table. Never skip on
+            // lossless links or endpoint `LimitReached` when native slots remain free.
+            Err(Error::Capacity)
+                if lossy
+                    && !all.is_empty()
+                    && h.client.free_connections.is_empty()
+                    && h.client
+                        .connections
+                        .iter()
+                        .filter(|e| {
+                            e.value
+                                .as_ref()
+                                .is_some_and(|c| c.close_requested || c.abort_requested)
+                        })
+                        .count()
+                        > 8 =>
+            {
+                return None;
+            }
+            Err(e) => panic!("unexpected connect error: {e:?}"),
+        };
         let client_port = h.client.connection_info(c).unwrap().local.port();
         let refused = h.server.stack_counters().memory_refused_opens;
         for _ in 0..5_000 {
-            step(h, all, random, 1_000, false, false);
+            let us = if !lossy
+                && (h.to_server.borrow().len() > BUDGET.receive
+                    || h.to_client.borrow().len() > BUDGET.receive)
+            {
+                100
+            } else {
+                1_000
+            };
+            step(h, all, random, us, false, false);
             if let Ok(s) = h.server.accept(h.listener) {
                 return Some(Both {
                     ends: [c, s], client_port, sent: [0; 2], got: [0; 2],
@@ -3209,6 +3240,7 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
     };
 
     let empty = h.server.endpoint.buffer_bytes();
+    let client_empty = h.client.endpoint.buffer_bytes();
     let mut all: Vec<Both> = Vec::with_capacity(n_conns);
     for _ in 0..n_conns {
         let new = open(&mut h, &mut all, &mut random).expect("the limit is for all of them");
@@ -3524,6 +3556,9 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
     }
     for _ in 0..200 { step(&mut h, &mut all, &mut random, 1_000_000, false, false); }
     assert_eq!((h.server.endpoint.buffer_bytes(), h.server.buffer_reserve_bytes()), (empty, 0));
+    assert_eq!(h.server.free_connections.len(), h.server.connections.len());
+    assert_eq!((h.client.endpoint.buffer_bytes(), h.client.buffer_reserve_bytes()), (client_empty, 0));
+    assert_eq!(h.client.free_connections.len(), h.client.connections.len());
 }
 
 /// The server has the reserves of 64 connections and three segments for all of them together. They write, read, shut
