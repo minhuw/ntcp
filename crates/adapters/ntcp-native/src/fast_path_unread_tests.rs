@@ -3104,18 +3104,28 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
                 assert!(woken, "lost handoff memory wake: peer returned credit between room sample and wait registration");
             }
             if !woken && h.server.endpoint.buffer_room() <= fp.handoff_blocked_room {
-                let pending: Vec<ntcp::ConnectionId> = fp
+                // Only slots genuinely blocked on memory (not kept on the fast path by
+                // `stay_with_unsent` to drain `conn_unsent_tx`, which sets `was_kept` and
+                // later raises `FLAG_NEWS` via `clear_unsent` for the next post-receive retry)
+                // wait for a SharedFlows memory wake. Retry with `sync_conn_fast_state_to_cold_at`
+                // rather than `sync_fast_path_conn_to_cold`, which injects `ApiControl` and
+                // overrides `stay_with_unsent`.
+                let pending: Vec<u32> = fp
                     .handoff
                     .pending_slots()
                     .iter()
-                    .filter_map(|&core_slot| {
-                        let cmeta = fp.core_to_native.get(core_slot as usize)?;
-                        cmeta.active.then(|| h.server.connections.get(cmeta.conn_slot as usize)?.value.as_ref().map(|c| c.core))?
+                    .copied()
+                    .filter(|&core_slot| {
+                        !fp.handoff.was_kept(core_slot)
+                            && fp.core_to_native.get(core_slot as usize).is_some_and(|cmeta| {
+                                cmeta.active
+                                    && h.server.connections.get(cmeta.conn_slot as usize).is_some_and(|s| s.value.is_some())
+                            })
                     })
                     .collect();
-                for core in pending {
+                for core_slot in pending {
                     assert!(
-                        !h.server.sync_fast_path_conn_to_cold(core),
+                        !h.server.sync_conn_fast_state_to_cold_at(core_slot, h.server.now).unwrap(),
                         "lost handoff memory wake: peer returned credit during server op without waking server"
                     );
                 }
@@ -3301,6 +3311,7 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
                             if len == 0 { break; }
                             let ti = (end == 1).then(|| h.server.transport_info(b.ends[1]).unwrap());
                             let idle = ti.is_some_and(|ti| ti.send_used == 0 && (ov.tight.is_some() || (!shared && ti.receive_used == 0)));
+                            let tx0 = if end == 1 { h.to_client.borrow().len() } else { 0 };
                             let net = if end == 0 { &mut h.client } else { &mut h.server };
                             let taken = net.try_write(b.ends[end], &data[b.sent[end]..][..len], WriteOptions::default());
                             assert!(!idle || taken.is_ok(), "nothing queued, but {taken:?}");
@@ -3308,6 +3319,16 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
                                 Ok(w) => {
                                     b.sent[end] += w.accepted;
                                     if burst && w_idx < 4 || random(2) == 0 { let _ = net.push(b.ends[end], h.now); }
+                                    if end == 1 {
+                                        for f in h.to_client.borrow().iter().skip(tx0) {
+                                            if f.len() >= 54 && (f[47] & (0x10 | 0x04)) != 0
+                                                && u16::from_be_bytes([f[36], f[37]]) == b.client_port
+                                            {
+                                                b.server_acked_last = true;
+                                                b.ack_due = None;
+                                            }
+                                        }
+                                    }
                                     if w.accepted < len { hit_full = true; break; }
                                 }
                                 Err(Error::WouldBlock(_)) => { hit_full = true; break; }
@@ -3374,7 +3395,14 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
                 h.server_stats.fast_path_tx_block_remaining.set(1 + random(8));
             }
             if block_steps != 0 { for b in &mut all { b.ack_due = None; } }
-            let us = [50, 250, 1_000][random(3)];
+            let mut us = [50, 250, 1_000][random(3)];
+            if !lossy
+                && (block_steps != 0
+                    || h.to_server.borrow().len() > BUDGET.receive
+                    || h.to_client.borrow().len() > BUDGET.receive)
+            {
+                us = us.min(100);
+            }
             let (ht0, room0, waiting0) = (
                 h.server.fast_path.as_ref().map_or(0, |fp| fp.handoff_tries),
                 h.server.endpoint.buffer_room(),
@@ -3432,7 +3460,7 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
             let dl = [h.client.next_deadline(), h.server.next_deadline()].into_iter().flatten().min();
             dl.map(|at| at.saturating_sub(h.now).max(1_000)).unwrap_or(10_000)
         } else {
-            1_000
+            100
         };
         step(&mut h, &mut all, &mut random, us, false, false);
         for b in &mut all { for end in 0..2 { while read(&mut h, b, end, 8_192) != 0 {} } }
@@ -3477,7 +3505,7 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
             assert_eq!(
                 (cc.timeouts, cc.retransmitted_segments, cc.sack_recoveries + cc.reno_recoveries),
                 (0, 0, 0),
-                "lossless link client stalled (ts={timestamps} sack={sack} tight={tight} cork={autocorking} frames={frames} n={n_conns}): \
+                "lossless link client stalled (ts={timestamps} sack={sack} tight={tight} cork={autocorking} frames={frames} bp={backpressure} n={n_conns}): \
                  client=(to={}, retx={}, tlp={}) server=(to={}, retx={}, tlp={})",
                 cc.timeouts, cc.retransmitted_segments, cc.loss_probes,
                 sc.timeouts, sc.retransmitted_segments, sc.loss_probes

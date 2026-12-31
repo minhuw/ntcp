@@ -31,7 +31,14 @@ static void run_server(int total) {
         set_timeos(fd, 5000000);
         read_exact(fd, buf, 4);
         CHECK(!memcmp(buf, "ping", 4));
-        send_all(fd, "pong", 4);
+        // Coalesce "pong" and FIN into one segment (packets_out == 1) so Linux's TLP uses the
+        // 200 ms single-packet PTO instead of the 10 ms multi-packet PTO under heavy CPU load.
+        for (size_t at = 0; at < 4;) {
+            ssize_t n = send(fd, "pong" + at, 4 - at, MSG_NOSIGNAL | MSG_MORE);
+            if (n < 0 && errno == EINTR) continue;
+            CHECK(n > 0);
+            at += (size_t)n;
+        }
         CHECK(!shutdown(fd, SHUT_WR) && recv(fd, &eof, 1, 0) == 0);
         struct tcp_info info = get_tcp_info(fd);
         CHECK(info.tcpi_total_retrans == 0);

@@ -467,6 +467,24 @@ class Ntcp:
         assert alive, dict(exit=self.p.returncode, stderr=self.since(0)[-20:])
 
 
+def wait_link_ready(command, dev, family, timeout=5.0):
+    """Wait until linkwatch has activated the device's qdisc and cleared linkdown routes.
+
+    A TUN brought up before any process opens /dev/net/tun starts NO-CARRIER with
+    noop_qdisc. Opening it calls netif_carrier_on(), which schedules linkwatch_do_dev()
+    asynchronously; until dev_activate() and netdev_state_change() finish, egress frames
+    such as router-originated ICMPv6 PTBs are silently dropped by noop_qdisc."""
+    v = "-" + str(family)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        link = json.loads(command(["ip", "-j", "link", "show", "dev", dev]))[0]
+        routes = json.loads(command(["ip", "-j", v, "route", "show", "dev", dev]))
+        if link.get("operstate") == "UP" and all("linkdown" not in r.get("flags", []) for r in routes):
+            return
+        time.sleep(0.005)
+    raise TimeoutError(f"{dev} did not reach operstate UP without linkdown routes")
+
+
 def setup(family, egress_mtu, command, peer_pid):
     a = ADDRESSES[family]
     v = "-" + str(family)
@@ -524,6 +542,8 @@ def setup(family, egress_mtu, command, peer_pid):
     peer("ip", v, "route", "replace", ntcp_prefix, "via", a["ingress_router"], "dev", "t9pa")
     router(v, "neigh", "replace", a["egress_peer"], "lladdr", MACS["t9pb"], "nud", "permanent", "dev", "t9rb")
     peer("ip", v, "neigh", "replace", a["ingress_router"], "lladdr", MACS["t9ra"], "nud", "permanent", "dev", "t9pa")
+    for name in ("t9ra", "t9rb"):
+        wait_link_ready(command, name, family)
     owned = json.loads(router("-j", "addr", "show")) + json.loads(peer("ip", "-j", "addr", "show"))
     assert all(i["local"] != a["ntcp"] for link in owned for i in link.get("addr_info", [])), "ntcp address owned by Linux"
     to_peer = json.loads(router("-j", v, "route", "get", a["peer"]))[0]
@@ -1179,6 +1199,8 @@ def child(case, proof, binary, Peer, command, emit, staged_binary=None, driver_b
             # oversize ones (the path payload limit wording): Refuse mode.
             ntcp = Ntcp(binary, a["ntcp"], "refuse")
             evidence.update(tun_echo_udp_mode=ntcp.udp_mode)
+        # Ensure linkwatch has run dev_activate() on the TUN after the owner attached.
+        wait_link_ready(command, TUN, family)
         kernel_before = counters(family)
 
         def udp(size, salt, wait=2.0):
