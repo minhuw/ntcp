@@ -45,6 +45,8 @@ unsafe extern "C" {
     fn ntcp_dpdk_thread_register() -> i32;
     fn ntcp_dpdk_thread_unregister();
     fn ntcp_dpdk_port_claim(devargs: *const c_char, owner: *mut u64, port: *mut u16) -> i32;
+    #[cfg(feature = "arrival-log")]
+    fn ntcp_dpdk_supports_arrival_stamps(devargs: *const c_char, clock_result: *mut i32) -> i32;
     fn ntcp_dpdk_port_isolate(port: u16, message: *mut c_char, capacity: usize) -> i32;
     fn ntcp_dpdk_port_socket(port: u16) -> i32;
     fn ntcp_dpdk_pool_create(name: *const c_char, count: u32, data_size: u16, socket: i32, error: *mut i32) -> *mut c_void;
@@ -216,6 +218,27 @@ impl Eal {
     }
     pub fn args(&self) -> &'static [String] { &EAL.get().unwrap().args }
     pub fn main_lcore(&self) -> u32 { self.main_lcore }
+
+    /// Checks RX timestamp capability and clock access before [`Port::start`].
+    /// Temporarily claims the port and leaves it attached for startup.
+    #[cfg(feature = "arrival-log")]
+    pub fn supports_arrival_stamps(&self, device: &str) -> io::Result<bool> {
+        let devargs = CString::new(device).map_err(|_| invalid_input("device contains NUL"))?;
+        let mut clock_result = 0;
+        let result = unsafe { ntcp_dpdk_supports_arrival_stamps(devargs.as_ptr(), &mut clock_result) };
+        if result != 0 { return Err(dpdk_error(&format!("probe arrival stamps on {device}"), result)); }
+        arrival_stamps_from_clock(clock_result)
+    }
+}
+
+#[cfg(feature = "arrival-log")]
+fn arrival_stamps_from_clock(result: i32) -> io::Result<bool> {
+    match result {
+        0 => Ok(true),
+        -95 => Ok(false), // -ENOTSUP: no RX timestamps or no clock.
+        // mlx5 verbs can return a positive errno, including ENOTSUP.
+        err => Err(dpdk_error("rte_eth_read_clock", if err > 0 { -err } else { err })),
+    }
 }
 
 fn init_eal(args: &[String]) -> Result<Eal, (i32, String)> {
@@ -883,6 +906,17 @@ mod tests {
         let (res, calls) = run(vec![Err((ENOSPC, (40, 64)))]);
         assert!(res.unwrap_err().to_string().starts_with("rss query") && calls.len() == 1);
         assert_eq!(run(vec![Err((-95, (40, 64)))]).0.unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(feature = "arrival-log")]
+    #[test]
+    fn only_negative_enotsup_means_no_arrival_stamps() {
+        assert!(arrival_stamps_from_clock(0).unwrap());
+        assert!(!arrival_stamps_from_clock(-95).unwrap());
+        for result in [95, ENOSYS] {
+            assert_eq!(arrival_stamps_from_clock(result).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        }
+        assert_eq!(arrival_stamps_from_clock(-1).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

@@ -2839,6 +2839,8 @@ fn a_device_error_ends_the_drive_that_sends_for_a_parked_connection() {
             if another {
                 for frame in h.to_server.borrow_mut().drain(..) {
                     let handoff = crate::flows::Handoff {
+                        #[cfg(feature = "arrival-log")]
+                        poll_stamp: None,
                         timestamps: Default::default(), tcp_segment_size: None, fragment: false, reassembled: None, syn: false,
                         ack: true, rst: false, held: false, redirected: false, pending_cookie: false, cookie_hops: 0,
                     };
@@ -2872,6 +2874,8 @@ fn a_long_packet_from_another_member_leaves_no_room_behind() {
     let mut h = FastPathHarness::builder().port(8_060).server_flows(Some(flows.clone())).build();
     let memory = flows.buffer_memory().clone();
     let handoff = crate::flows::Handoff {
+        #[cfg(feature = "arrival-log")]
+        poll_stamp: None,
         timestamps: Default::default(), tcp_segment_size: None, fragment: false, reassembled: None, syn: false,
         ack: false, rst: false, held: false, redirected: false, pending_cookie: false, cookie_hops: 0,
     };

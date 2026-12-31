@@ -69,7 +69,17 @@ fn hosted_ring_ports() {
 fn port_lifecycle(eal: &'static Eal) {
     let mut config = PortConfig::new("net_ring0");
     (config.queues, config.rx_desc, config.tx_desc, config.mbufs_per_queue) = (4, 64, 64, 511);
+    #[cfg(feature = "arrival-log")]
+    let probed_port = {
+        assert!(!eal.supports_arrival_stamps(&config.device).unwrap());
+        port_named(&config.device).unwrap()
+    };
     let port = Port::start(eal, config.clone()).unwrap();
+    #[cfg(feature = "arrival-log")]
+    {
+        assert_eq!(port.port_id(), probed_port);
+        assert_eq!(eal.supports_arrival_stamps(&config.device).unwrap_err().kind(), ErrorKind::ResourceBusy);
+    }
     assert_eq!((port_named("net_ring0"), port.driver_name().unwrap().as_str(), port.queues(), pools(), port.clock()),
         (Some(port.port_id()), "net_ring", 4, (4, 4), None));
     assert!(!port.tcp_segmentation() && config.checksum_offload && !port.rx_checksum() && !port.tx_checksum());

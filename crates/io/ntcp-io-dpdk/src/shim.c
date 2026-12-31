@@ -1691,6 +1691,25 @@ int ntcp_dpdk_port_claim(const char *devargs, uint64_t *owner, uint16_t *port) {
     return result == -EPERM ? -EBUSY : result;
 }
 
+#ifdef NTCP_ARRIVAL_LOG
+int ntcp_dpdk_supports_arrival_stamps(const char *devargs, int *clock_result) {
+    uint64_t owner;
+    uint16_t port;
+    int result = ntcp_dpdk_port_claim(devargs, &owner, &port);
+    if (result != 0) return result;
+
+    struct rte_eth_dev_info info;
+    result = rte_eth_dev_info_get(port, &info);
+    if (result == 0) {
+        uint64_t clock;
+        *clock_result = (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TIMESTAMP)
+            ? rte_eth_read_clock(port, &clock) : -ENOTSUP;
+    }
+    int cleanup = rte_eth_dev_owner_delete(owner);
+    return cleanup != 0 ? cleanup : result;
+}
+#endif
+
 static void flow_message(const struct rte_flow_error *error, char *message, size_t capacity) {
     snprintf(message, capacity, "%s", error->message ? error->message : "");
 }

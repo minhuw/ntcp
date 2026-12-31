@@ -2005,6 +2005,8 @@ fn quoted(message: &[u8]) -> Option<Key> {
 #[derive(Clone, Copy)]
 pub(crate) struct Handoff {
     pub(crate) timestamps: ntcp_io::PacketTimestamps,
+    #[cfg(feature = "arrival-log")]
+    pub(crate) poll_stamp: Option<crate::arrival::SavedStamp>,
     pub(crate) tcp_segment_size: Option<NonZeroU16>,
     pub(crate) fragment: bool,
     pub(crate) reassembled: Option<ntcp_host::Envelope>,
@@ -2874,7 +2876,12 @@ mod tests {
         (0..n).map(|k| flows.join(k, LOCAL.into(), MTU, listeners).unwrap()).collect()
     }
     fn handoff() -> Handoff {
-        Handoff { timestamps: Default::default(), tcp_segment_size: None, fragment: false, reassembled: None, syn: false, ack: false, rst: false, held: false, redirected: false, pending_cookie: false, cookie_hops: 0 }
+        Handoff {
+            #[cfg(feature = "arrival-log")]
+            poll_stamp: None,
+            timestamps: Default::default(), tcp_segment_size: None, fragment: false, reassembled: None,
+            syn: false, ack: false, rst: false, held: false, redirected: false, pending_cookie: false, cookie_hops: 0,
+        }
     }
     fn assert_invalid<T>(res: Result<T>) { assert!(matches!(res, Err(Error::InvalidConfig(_)))); }
     fn assert_owner(members: &[Member], port: u16, remote: SocketAddrV4, owner: usize) {

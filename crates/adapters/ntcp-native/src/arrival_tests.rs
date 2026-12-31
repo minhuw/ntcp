@@ -90,6 +90,10 @@ impl Log {
         Self { h, recorder, frames: BTreeMap::new(), stamp: 1 }
     }
     fn fast(words: usize) -> Self { Self::new(FastPathHarness::graduated(|_| {}, |_| {}, false, 7100), words) }
+    fn poll_clock(&mut self, clock: fn() -> u64) {
+        let writer = self.h.server.set_arrival_log(None).unwrap().unwrap();
+        self.h.server.set_arrival_log(Some(writer.with_poll_clock(clock))).unwrap();
+    }
 
     fn send(&mut self, id: ConnId, bytes: &[u8]) -> Vec<Vec<u8>> {
         self.h.client.write_whole(id, bytes, WriteOptions::default());
@@ -186,6 +190,24 @@ fn a_frame_without_a_stamp_is_counted() {
     log.h.server.drive_step(now, BUDGET);
     assert!(matches!(log.recorder.entries()[..], [Arrival::Short { stamp: 0, .. }]));
     assert_eq!(log.counts(), ArrivalCounts { data_frames: 1, dropped: 0, unstamped: 1 });
+}
+
+#[test]
+fn a_nonempty_burst_takes_one_poll_stamp() {
+    use std::cell::Cell;
+    thread_local! { static TSC: Cell<u64> = const { Cell::new(0) }; }
+    for fast in [true, false] {
+        let mut log = if fast { Log::fast(64) } else { Log::new(FastPathHarness::builder().ipv6().build(), 64) };
+        TSC.set(0x1_89ab_cdef);
+        log.poll_clock(|| TSC.replace(TSC.get() + 1));
+        log.h.client.set_nodelay(log.h.c, true).unwrap();
+        let mut frames = log.send(log.h.c, b"one");
+        frames.extend(log.send(log.h.c, b"two"));
+        log.deliver(frames);
+        assert_eq!(kinds(&log.recorder.seen()), [(0x89ab_cdef, fast, true); 2]);
+        log.deliver(vec![]);
+        assert_eq!(TSC.get(), 0x1_89ab_cdf0);
+    }
 }
 
 #[test]
@@ -507,6 +529,34 @@ fn merged_frames_give_an_entry_each() {
 #[test]
 fn a_retained_frame_gives_its_entry_when_it_is_replayed() {
     let mut log = Log::new(FastPathHarness::builder().burst(false).build(), 256);
+    retain_frame(&mut log);
+    replay_frame(&mut log);
+    assert_eq!((kinds(&log.seen()), log.counts().data_frames), (vec![(1, false, true)], 1));
+}
+
+#[test]
+fn a_retained_frame_keeps_its_poll_stamp_on_replay() {
+    thread_local! { static TSC: std::cell::Cell<u64> = const { std::cell::Cell::new(123) }; }
+    let mut log = Log::new(FastPathHarness::builder().burst(false).build(), 64);
+    log.poll_clock(|| TSC.replace(TSC.get() + 1));
+    retain_frame(&mut log);
+    replay_frame(&mut log);
+    assert_eq!(kinds(&log.recorder.seen()), [(123, false, true)]);
+    assert_eq!(TSC.get(), 125);
+}
+
+#[test]
+fn a_retained_frame_loses_its_stamp_when_the_poll_clock_changes() {
+    let mut log = Log::new(FastPathHarness::builder().burst(false).build(), 64);
+    log.poll_clock(|| 111);
+    retain_frame(&mut log);
+    log.poll_clock(|| panic!("replay sampled the replacement clock"));
+    replay_frame(&mut log);
+    assert_eq!(kinds(&log.recorder.seen()), [(0, false, true)]);
+    assert_eq!(log.counts().unstamped, 1);
+}
+
+fn retain_frame(log: &mut Log) {
     let core = log.h.server_core();
     log.h.server_stats.tx_blocked.set(true);
     log.h.server.write_whole(log.h.s, b"waits", WriteOptions::default());
@@ -515,13 +565,15 @@ fn a_retained_frame_gives_its_entry_when_it_is_replayed() {
     assert!(log.h.server.endpoint.is_output_reserved(core));
     let frames = log.send(log.h.c, b"retained");
     log.deliver(frames);
-    assert_eq!((log.h.server.retained.len(), log.seen(), log.counts().data_frames), (1, vec![], 0));
+    assert_eq!((log.h.server.retained.len(), log.recorder.seen(), log.counts().data_frames), (1, vec![], 0));
     // The stamp is the frame's own, not that of the last one received.
     log.deliver(vec![vec![0; 60]]);
+}
+
+fn replay_frame(log: &mut Log) {
     log.h.server_stats.tx_blocked.set(false);
     for _ in 0..3 { log.deliver(vec![]); }
     assert_eq!(log.h.server.retained.len(), 0);
-    assert_eq!((kinds(&log.seen()), log.counts().data_frames), (vec![(1, false, true)], 1));
     assert_eq!(log.h.read_server_str(), b"retained");
 }
 
@@ -803,6 +855,19 @@ fn a_frame_that_another_network_hands_over_is_logged_by_its_owner_alone() {
         assert_eq!((log.h.read_server_str(), log.counts().data_frames, log.counts().unstamped), (b"own one two three last".to_vec(), 6, 0));
         assert_eq!((others.entries(), other.arrival_counts()), (vec![], ArrivalCounts::default()));
         assert_eq!((other.stack_counters().handed_off, log.h.server.stack_counters().handoffs_received), (4, 4));
+
+        // In poll mode the stamp belongs to the receiving member, before the handoff.
+        thread_local! { static TSC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+        let clock: fn() -> u64 = || TSC.get();
+        log.poll_clock(clock);
+        let writer = other.set_arrival_log(None).unwrap().unwrap();
+        other.set_arrival_log(Some(writer.with_poll_clock(clock))).unwrap();
+        incoming.borrow_mut().extend(log.send(log.h.c, b"more"));
+        TSC.set(111);
+        other.drive_step(log.h.tick(10), BUDGET);
+        TSC.set(222);
+        log.deliver(vec![]);
+        assert_eq!(kinds(&log.recorder.seen()), [(111, false, true)]);
     }
 }
 

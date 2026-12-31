@@ -29,6 +29,8 @@ fn native() {
     let flags = shlex::split(std::str::from_utf8(&output.stdout).unwrap())
         .expect("ntcp-io-dpdk native: invalid quoted pkg-config flags");
     let mut shim = cc::Build::new();
+    #[cfg(feature = "arrival-log")]
+    shim.define("NTCP_ARRIVAL_LOG", None);
     #[cfg(feature = "rx-poll-window")]
     shim.define("NTCP_RX_POLL_WINDOW", None);
     #[cfg(feature = "tx-acceptance")]

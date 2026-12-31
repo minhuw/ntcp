@@ -5764,7 +5764,7 @@ impl<P: PacketIo> Network<P> {
                 // SAFETY: the caller has just read the frame from this slot of the active burst.
                 let frame = unsafe { core::slice::from_raw_parts(slot.data, usize::from(slot.len)) };
                 #[cfg(feature = "arrival-log")]
-                self.arrival_refused(frame, self.io.rx_slot_stamp(slot.slot_token));
+                self.arrival_refused(frame, self.arrival_slot_stamp(slot));
                 self.drop_received(ntcp::DropReason::FastPathSyncPending, frame);
                 self.take_ack_for_parked(core_slot, frame.get(14..).unwrap_or_default());
                 return Ok(true);
@@ -6184,7 +6184,7 @@ impl<P: PacketIo> Network<P> {
                                             let tcp = l2l3.tcp_bytes;
                                             let start = u16::from_be_bytes([tcp[6], tcp[7]]);
                                             log.short(
-                                                self.io.rx_slot_stamp(slot.slot_token),
+                                                self.arrival.poll_stamp.or_else(|| self.io.rx_slot_stamp(slot.slot_token)),
                                                 conn_slot as u16,
                                                 start.wrapping_add(payload_len),
                                             );
@@ -6322,7 +6322,7 @@ impl<P: PacketIo> Network<P> {
             fast_path.egress_valid = false;
         }
         #[cfg(feature = "arrival-log")]
-        self.arrival.set_stamp(self.io.rx_slot_stamp(slot.slot_token));
+        self.arrival.set_stamp(self.arrival_slot_stamp(&slot));
         let (promoted, mut packet) =
             match self.io.promote_rx_slot_with_metadata(slot.slot_token) {
                 Ok(Some(pair)) => pair,
@@ -8641,6 +8641,8 @@ impl<P: PacketIo> Network<P> {
                 Err(e) => return Err(Error::Backend(e)),
             }
         };
+        #[cfg(feature = "arrival-log")]
+        self.arrival.sample_poll();
 
         let now_us = self.begin_fast_path_rx_burst(now, received);
         let slots = self.rx_burst_slots.take().unwrap();

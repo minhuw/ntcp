@@ -59,7 +59,7 @@ pub fn arrival_ring(words: &'static [AtomicU64]) -> Result<(ArrivalWriter, Arriv
     let positions = Arc::new(Positions::default());
     let writer = ArrivalWriter {
         words, at: 0, limit: words.len() as u64, published: 0, dropped: 0, unstamped: 0,
-        positions: positions.clone(),
+        positions: positions.clone(), poll_clock: None,
     };
     Ok((writer, ArrivalReader { words, at: 0, positions }))
 }
@@ -74,9 +74,19 @@ pub struct ArrivalWriter {
     dropped: u64,
     unstamped: u64,
     positions: Arc<Positions>,
+    poll_clock: Option<fn() -> u64>,
 }
 
 impl ArrivalWriter {
+    /// Use the low 32 bits of `clock` in place of hardware stamps. Read it once per
+    /// nonempty receive burst or individually received packet, before any handoff.
+    /// Share the same stable callback across owners. A delayed stamp from a different
+    /// callback counts as unstamped.
+    pub fn with_poll_clock(mut self, clock: fn() -> u64) -> Self {
+        self.poll_clock = Some(clock);
+        self
+    }
+
     #[inline(always)]
     pub(crate) fn short(&mut self, stamp: Option<u32>, connection: u16, end: u16) {
         let stamp = match stamp {
@@ -180,7 +190,7 @@ pub enum Kept { All, Nothing, Part }
 pub enum Arrival {
     /// The next frame in order, taken by the fast path.
     Short {
-        /// The low 32 bits of the card's receive stamp, 0 without one.
+        /// The low 32 bits of the hardware stamp or configured poll clock, 0 without a stamp.
         stamp: u32,
         /// [`ConnId::slot`].
         connection: u16,
@@ -265,6 +275,12 @@ pub struct ArrivalCounts {
     pub unstamped: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SavedStamp {
+    Hardware(u32),
+    Poll { value: u32, clock: fn() -> u64 },
+}
+
 /// The [`Network`]'s part.
 #[derive(Default)]
 pub(crate) struct Arrivals {
@@ -273,6 +289,8 @@ pub(crate) struct Arrivals {
     counts: ArrivalCounts,
     // The fast path's data frames that `counts` has or that came while no log was set.
     fast_seen: u64,
+    // Shared by the entire poll, including frames handed to another member.
+    pub(crate) poll_stamp: Option<u32>,
     // The stamp of the frame that is being delivered.
     stamp: Option<u32>,
     // Those of the burst frames that the stack gets merged, and where their data lies.
@@ -290,9 +308,52 @@ impl Arrivals {
 
     pub(crate) fn stamp(&self) -> Option<u32> { self.stamp }
     pub(crate) fn set_stamp(&mut self, stamp: Option<u32>) { self.stamp = stamp; }
-    /// The stamp that a backend gave with the packet.
+
+    fn poll_clock(&self) -> Option<fn() -> u64> {
+        self.log.as_ref()?.poll_clock
+    }
+
+    pub(crate) fn sample_poll(&mut self) {
+        if let Some(clock) = self.poll_clock() {
+            self.poll_stamp = Some(clock() as u32);
+        }
+    }
+
     pub(crate) fn set_packet_stamp(&mut self, packet: &ReceivedPacket) {
-        self.stamp = packet.timestamps.hardware.map(|t| t.value as u32);
+        self.sample_poll();
+        self.stamp = self.poll_stamp.or_else(|| packet.timestamps.hardware.map(|t| t.value as u32));
+    }
+
+    pub(crate) fn saved_poll_stamp(&self) -> Option<SavedStamp> {
+        Some(SavedStamp::Poll { value: self.poll_stamp?, clock: self.poll_clock()? })
+    }
+
+    pub(crate) fn retained_stamp(&self) -> Option<SavedStamp> {
+        let value = self.stamp?;
+        Some(match self.poll_clock() {
+            Some(clock) => SavedStamp::Poll { value, clock },
+            None => SavedStamp::Hardware(value),
+        })
+    }
+
+    pub(crate) fn take_handoff(&mut self, handoff: &crate::flows::Handoff) {
+        let saved = match self.poll_clock() {
+            Some(_) => handoff.poll_stamp,
+            None => handoff.timestamps.hardware.map(|t| SavedStamp::Hardware(t.value as u32)),
+        };
+        self.restore_stamp(saved);
+    }
+
+    pub(crate) fn restore_stamp(&mut self, saved: Option<SavedStamp>) {
+        let active = self.poll_clock();
+        self.stamp = match (saved, active) {
+            (Some(SavedStamp::Hardware(value)), None) => Some(value),
+            (Some(SavedStamp::Poll { value, clock }), Some(current)) => {
+                std::ptr::fn_addr_eq(clock, current).then_some(value)
+            }
+            _ => None,
+        };
+        self.poll_stamp = active.and(self.stamp);
     }
 }
 
@@ -374,6 +435,7 @@ impl<P: PacketIo> Network<P> {
         let counts = self.arrival_counts();
         self.arrival.fast_seen = self.fast_data_frames();
         let old = std::mem::replace(&mut self.arrival.log, log);
+        self.arrival.poll_stamp = None;
         let within = self.arrival.log.as_ref().map_or((0, 0), |l| (l.dropped, l.unstamped));
         self.arrival.counts = ArrivalCounts {
             data_frames: counts.data_frames,
@@ -507,9 +569,13 @@ impl<P: PacketIo> Network<P> {
         log.put_long(0, slot as u16, seq, len, HELD, 0);
     }
 
-    /// The stamps of burst frames to be merged, taken while the backend has them.
+    pub(crate) fn arrival_slot_stamp(&self, slot: &RxBurstSlot) -> Option<u32> {
+        self.arrival.poll_stamp.or_else(|| self.io.rx_slot_stamp(slot.slot_token))
+    }
+
+    /// Only hardware stamps need saving before promotion. The poll stamp covers the whole run.
     pub(crate) fn note_arrival_stamps(&mut self, slots: &[RxBurstSlot]) {
-        if self.arrival.log.is_some() {
+        if self.arrival.log.is_some() && self.arrival.poll_stamp.is_none() {
             self.arrival.stamps.clear();
             self.arrival.stamps.extend(slots.iter().map(|s| self.io.rx_slot_stamp(s.slot_token)));
         }
@@ -540,7 +606,7 @@ impl<P: PacketIo> Network<P> {
     pub(crate) fn arrived_together(&mut self, arriving: ArrivingTogether) {
         let Some(receiver) = arriving else { return };
         let end = receiver.map(|r| self.next_expected(r));
-        let Arrivals { log, counts, stamps, segments, .. } = &mut self.arrival;
+        let Arrivals { log, counts, poll_stamp, stamps, segments, .. } = &mut self.arrival;
         let log = log.as_mut().expect("set when the frames arrived");
         let mut next = receiver.map_or(0, |r| r.next);
         let last = segments.iter().rposition(|&(_, len)| len != 0);
@@ -556,7 +622,8 @@ impl<P: PacketIo> Network<P> {
                 next = if reaches(end, after) { after } else { end };
             }
             let flags = receiver.coverage(&self.endpoint, seq, len, end) | u16::from(in_order);
-            log.long(stamps.get(i).copied().flatten(), receiver.number, seq, len, flags, next);
+            let stamp = poll_stamp.or_else(|| stamps.get(i).copied().flatten());
+            log.long(stamp, receiver.number, seq, len, flags, next);
         }
         stamps.clear();
     }

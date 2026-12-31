@@ -937,7 +937,7 @@ pub(super) struct RetainedInput {
     icmp: Option<(IcmpWork, DeferredIcmp)>,
     metadata: ntcp::RxPacketMetadata,
     #[cfg(feature = "arrival-log")]
-    stamp: Option<u32>,
+    stamp: Option<crate::arrival::SavedStamp>,
 }
 
 impl RetainedInput {
@@ -2042,6 +2042,8 @@ impl<P: PacketIo> Network<P> {
                     _ => &item.bytes[..item.len],
                 };
                 if let Some(processed) = item.envelope.and_then(|e| e.datagram(bytes)) {
+                    #[cfg(feature = "arrival-log")]
+                    self.arrival.restore_stamp(item.stamp);
                     // Its connection went away or lost its 4-tuple mapping while it waited
                     // (for example, closed while still queued for accept).
                     if !self.endpoint.connection_owns_tuple(item.owner) {
@@ -2088,10 +2090,7 @@ impl<P: PacketIo> Network<P> {
                     } else {
                         let cookies_before = self.endpoint.cookie_opens();
                         #[cfg(feature = "arrival-log")]
-                        let arriving = {
-                            self.arrival.set_stamp(item.stamp);
-                            self.arriving(processed.bytes())
-                        };
+                        let arriving = self.arriving(processed.bytes());
                         let failed = match self.input_datagram(processed, item.metadata, &mut held) {
                             Ok(_) => false,
                             Err(error) => {
@@ -2382,10 +2381,10 @@ impl<P: PacketIo> Network<P> {
                 }
                 Err(e) => return Err(Error::Backend(e)),
             };
-            receive_work += 1;
-            report.received += 1;
             #[cfg(feature = "arrival-log")]
             self.arrival.set_packet_stamp(packet);
+            receive_work += 1;
+            report.received += 1;
             #[allow(unsafe_code)]
             let bytes: &[u8] = match &arrival {
                 // SAFETY: an RxFrame's bytes stay valid and unchanged until
@@ -3236,6 +3235,8 @@ impl<P: PacketIo> Network<P> {
                 Err(e) => return Err(Error::Backend(e)),
             }
         };
+        #[cfg(feature = "arrival-log")]
+        self.arrival.sample_poll();
         let Link::Ethernet { local_mac, .. } = self.config.link else {
             self.io.release_rx_burst(received);
             return Ok(0);
@@ -3259,7 +3260,7 @@ impl<P: PacketIo> Network<P> {
                 report.received += 1;
                 i += 1;
                 #[cfg(feature = "arrival-log")]
-                self.arrival.set_stamp(self.io.rx_slot_stamp(slot.slot_token));
+                self.arrival.set_stamp(self.arrival_slot_stamp(&slot));
                 if !slot.data.is_null() {
                     #[allow(unsafe_code)]
                     // SAFETY: `slot.data` owns `slot.len` initialized bytes until `release_rx_burst`.
@@ -3837,6 +3838,8 @@ impl<P: PacketIo> Network<P> {
                 flows::IngressRoute::HandOff { target: owner, held, pending, cookie_hops } => {
                     let handoff = flows::Handoff {
                         timestamps: packet.timestamps,
+                        #[cfg(feature = "arrival-log")]
+                        poll_stamp: self.arrival.saved_poll_stamp(),
                         tcp_segment_size: packet.tcp_segment_size,
                         fragment: false,
                         reassembled: Some(datagram.envelope()),
@@ -4113,6 +4116,8 @@ impl<P: PacketIo> Network<P> {
         };
         let handoff = flows::Handoff {
             timestamps: packet.timestamps,
+            #[cfg(feature = "arrival-log")]
+            poll_stamp: self.arrival.saved_poll_stamp(),
             tcp_segment_size: packet.tcp_segment_size,
             fragment: false,
             reassembled,
@@ -4177,6 +4182,8 @@ impl<P: PacketIo> Network<P> {
                         bytes,
                         flows::Handoff {
                             timestamps: syn.packet.timestamps,
+                            #[cfg(feature = "arrival-log")]
+                            poll_stamp: self.arrival.saved_poll_stamp(),
                             tcp_segment_size: syn.packet.tcp_segment_size,
                             fragment: false,
                             reassembled: syn.reassembled,
@@ -4201,6 +4208,8 @@ impl<P: PacketIo> Network<P> {
                         bytes,
                         flows::Handoff {
                             timestamps: syn.packet.timestamps,
+                            #[cfg(feature = "arrival-log")]
+                            poll_stamp: self.arrival.saved_poll_stamp(),
                             tcp_segment_size: syn.packet.tcp_segment_size,
                             fragment: false,
                             reassembled: syn.reassembled,
@@ -4542,7 +4551,7 @@ impl<P: PacketIo> Network<P> {
             l4_checksum: RxChecksum::Unknown,
         };
         #[cfg(feature = "arrival-log")]
-        self.arrival.set_packet_stamp(&packet);
+        self.arrival.take_handoff(&handoff);
         if handoff.pending_cookie {
             return self.take_pending_cookie_handoff(bytes, handoff, &packet, held);
         }
@@ -4818,6 +4827,8 @@ impl<P: PacketIo> Network<P> {
                 flows::IngressRoute::HandOff { target: owner, held, pending, cookie_hops } => {
                     let handoff = flows::Handoff {
                         timestamps: packet.timestamps,
+                        #[cfg(feature = "arrival-log")]
+                        poll_stamp: self.arrival.saved_poll_stamp(),
                         tcp_segment_size: packet.tcp_segment_size,
                         fragment,
                         reassembled: None,
@@ -5186,7 +5197,7 @@ impl<P: PacketIo> Network<P> {
             icmp,
             metadata,
             #[cfg(feature = "arrival-log")]
-            stamp: self.arrival.stamp(),
+            stamp: self.arrival.retained_stamp(),
         };
         if let Some(returned) = self.retained.push(owner, item) {
             self.receive_free.push(returned.bytes);
