@@ -216,7 +216,7 @@ fn checksum_retries_and_pure_ack_keep_their_tokens() {
 
         tx.io.attempts.clear();
         let (us, tick, offload) = tx.prepare_fast_path_ack_batch_ctx();
-        assert!(tx.emit_one_fast_pure_ack(id.slot(), slot, id.generation, us, tick, offload).unwrap());
+        assert!(tx.emit_one_fast_pure_ack(id.slot(), slot, id.generation, us, tick, offload).unwrap().is_submitted());
         if limit == Some(0) {
             assert_eq!(tx.io.attempts, [(Inline, TxToken::Control, false), (Copy, TxToken::Control, true)]);
         } else {

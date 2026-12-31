@@ -62,6 +62,21 @@ const MAX_TIMEOUT_PROMOTIONS_PER_BURST: usize = 32;
 /// Delayed ACKs that may come due in one drive; the rest keep their deadline, which has passed.
 const MAX_DUE_DELACKS_PER_DRIVE: usize = 32;
 
+/// Outcome of attempting to transmit one fast-path pure ACK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PureAckOutcome {
+    Submitted,
+    Blocked,
+    Fallback,
+}
+
+impl PureAckOutcome {
+    #[cfg(all(test, feature = "tx-acceptance"))]
+    fn is_submitted(self) -> bool {
+        matches!(self, Self::Submitted)
+    }
+}
+
 /// Queues a pure ACK for `core_slot`, once. It is sent with the next transmit budget.
 #[cold]
 #[inline(never)]
@@ -4236,7 +4251,6 @@ impl<P: PacketIo> Network<P> {
             return true;
         };
         while let Some(span) = q.spans.front() {
-            let len = span.len as usize;
             let accepted = match self.endpoint.fast_path_inject_unsent_range(
                 conn.core, &span.chunk, span.offset, span.len, crate::check_write_state,
             ) {
@@ -4250,15 +4264,13 @@ impl<P: PacketIo> Network<P> {
                     return true;
                 }
             };
-            if accepted != 0 {
-                q.consume_prefix(self.endpoint.tx_store_mut(), accepted);
-                fast_path.unsent_tx_total_bytes -= accepted;
-                self.endpoint.fast_path_tx_released();
-            }
-            if accepted < len {
+            if accepted == 0 {
                 conn.write_waiting = Some(crate::TxTimestampRequest::default());
                 return false;
             }
+            q.consume_prefix(self.endpoint.tx_store_mut(), accepted);
+            fast_path.unsent_tx_total_bytes -= accepted;
+            self.endpoint.fast_path_tx_released();
         }
         fast_path.mark_unsent_empty_if_needed(core_slot, &mut self.endpoint);
         true
@@ -4998,6 +5010,7 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         receive_budget: usize,
         transmit_budget: usize,
+        tx_blocked: &mut bool,
     ) -> Result<(usize, usize)> {
         let needs_settle = self.fast_path.as_ref().is_some_and(|r| {
             r.active_rx_burst_len != 0
@@ -5011,7 +5024,7 @@ impl<P: PacketIo> Network<P> {
         if !needs_settle {
             return Ok((0, 0));
         }
-        self.prepare_drive_fast_path_active(receive_budget, transmit_budget)
+        self.prepare_drive_fast_path_active(receive_budget, transmit_budget, tx_blocked)
     }
 
     #[inline(never)]
@@ -5019,11 +5032,12 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         _receive_budget: usize,
         transmit_budget: usize,
+        tx_blocked: &mut bool,
     ) -> Result<(usize, usize)> {
         let tx_before = self.counters.transmitted;
         let mut subs = 0usize;
         if self.has_active_fast_path_rx_burst() {
-            subs += self.finish_fast_path_rx_burst_budgeted(transmit_budget)?;
+            subs += self.finish_fast_path_rx_burst_budgeted(transmit_budget, tx_blocked)?;
         } else if transmit_budget != 0 {
             subs += self.flush_pending_fast_path_tx_budgeted(transmit_budget)?;
             let rem = transmit_budget.saturating_sub(subs);
@@ -5033,7 +5047,7 @@ impl<P: PacketIo> Network<P> {
                     .as_ref()
                     .is_some_and(|r| !r.pending_imm_acks.is_empty())
             {
-                subs += self.drain_pending_imm_acks_budgeted(rem)?;
+                subs += self.drain_pending_imm_acks_budgeted(rem, tx_blocked)?;
             }
             let _ = self.flush_fast_path_staged_only()?;
         }
@@ -5169,6 +5183,7 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         now: Instant,
         max_tx: usize,
+        tx_blocked: &mut bool,
     ) -> Result<(usize, usize)> {
         if self.fast_path_has_handoff_pending() {
             let _ = self.retry_pending_fast_path_handoffs(now, false);
@@ -5178,7 +5193,7 @@ impl<P: PacketIo> Network<P> {
         }
         self.queue_due_fast_path_delacks(now);
         let before = self.counters.transmitted;
-        let subs = self.drain_pending_imm_acks_budgeted(max_tx)?;
+        let subs = self.drain_pending_imm_acks_budgeted(max_tx, tx_blocked)?;
         self.fast_path.as_deref_mut().unwrap().egress_valid = false;
         Ok(((self.counters.transmitted - before) as usize, subs))
     }
@@ -7753,7 +7768,11 @@ impl<P: PacketIo> Network<P> {
         Ok(remaining)
     }
 
-    fn finish_fast_path_rx_burst_budgeted(&mut self, max_tx: usize) -> Result<usize> {
+    fn finish_fast_path_rx_burst_budgeted(
+        &mut self,
+        max_tx: usize,
+        tx_blocked: &mut bool,
+    ) -> Result<usize> {
         let Some((burst_len, fast_count)) = self
             .fast_path
             .as_ref()
@@ -7775,7 +7794,7 @@ impl<P: PacketIo> Network<P> {
                 .as_ref()
                 .is_some_and(|r| !r.pending_imm_acks.is_empty())
         {
-            let emitted = self.drain_pending_imm_acks_budgeted(rem_tx)
+            let emitted = self.drain_pending_imm_acks_budgeted(rem_tx, tx_blocked)
                 .inspect_err(|_| self.abort_unsettled_fast_path_rx_burst())?;
             subs += emitted;
             rem_tx = rem_tx.saturating_sub(emitted);
@@ -7821,7 +7840,7 @@ impl<P: PacketIo> Network<P> {
                 let delack_mask = unreplied & !imm_mask;
                 if imm_mask != 0 {
                     core::hint::cold_path();
-                    subs += self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx)
+                    subs += self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx, tx_blocked)
                         .inspect_err(|_| self.release_failed_fast_path_rx_burst())?;
                 }
                 if delack_mask != 0 {
@@ -7920,9 +7939,11 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         mut imm_mask: u64,
         max_tx: usize,
+        tx_blocked: &mut bool,
     ) -> Result<usize> {
         let (now_us, ts_tick, tcp_csum_offload) = self.prepare_fast_path_ack_batch_ctx();
         let mut emitted = 0usize;
+        let mut blocked = false;
         while imm_mask != 0 {
             let idx = imm_mask.trailing_zeros() as usize;
             imm_mask &= imm_mask - 1;
@@ -7948,11 +7969,11 @@ impl<P: PacketIo> Network<P> {
             if !(hot.fast_ok() || parked) || (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) == 0 {
                 continue;
             }
-            if parked || emitted >= max_tx {
+            if parked || blocked || emitted >= max_tx {
                 queue_fast_ack(&mut self.fast_path.as_deref_mut().unwrap().pending_imm_acks, core_slot);
                 continue;
             }
-            if self.emit_one_fast_pure_ack(
+            match self.emit_one_fast_pure_ack(
                 conn_slot,
                 core_slot,
                 generation,
@@ -7960,7 +7981,12 @@ impl<P: PacketIo> Network<P> {
                 ts_tick,
                 tcp_csum_offload,
             )? {
-                emitted += 1;
+                PureAckOutcome::Submitted => emitted += 1,
+                PureAckOutcome::Blocked => {
+                    blocked = true;
+                    *tx_blocked = true;
+                }
+                PureAckOutcome::Fallback => {}
             }
         }
         Ok(emitted)
@@ -7972,10 +7998,16 @@ impl<P: PacketIo> Network<P> {
     /// without buffer memory. The usual commit clears the debt before the eventual hand-over.
     #[cold]
     #[inline(never)]
-    fn drain_pending_imm_acks_budgeted(&mut self, max_tx: usize) -> Result<usize> {
+    fn drain_pending_imm_acks_budgeted(
+        &mut self,
+        max_tx: usize,
+        tx_blocked: &mut bool,
+    ) -> Result<usize> {
         let (now_us, ts_tick, tcp_csum_offload) = self.prepare_fast_path_ack_batch_ctx();
         let mut emitted = 0usize;
-        while emitted < max_tx {
+        let mut remaining = self.fast_path.as_ref().map_or(0, |fp| fp.pending_imm_acks.len());
+        while emitted < max_tx && remaining != 0 {
+            remaining -= 1;
             let Some(core_slot) = self
                 .fast_path
                 .as_deref_mut()
@@ -8017,7 +8049,7 @@ impl<P: PacketIo> Network<P> {
                 }
                 self.fast_path.as_deref_mut().unwrap().egress_valid = self.host.fast_path_egress_table().is_some();
             }
-            if self.emit_one_fast_pure_ack(
+            match self.emit_one_fast_pure_ack(
                 cmeta.conn_slot as usize,
                 core_slot,
                 cmeta.generation,
@@ -8025,13 +8057,37 @@ impl<P: PacketIo> Network<P> {
                 ts_tick,
                 tcp_csum_offload,
             )? {
-                emitted += 1;
-            } else {
-                // It has left: the exit takes an owed ACK along, but not a window update.
-                self.endpoint.fast_path_update_window_after_exit(core_slot);
+                PureAckOutcome::Submitted => emitted += 1,
+                PureAckOutcome::Blocked => {
+                    *tx_blocked = true;
+                    // It may have left; if handoff was also blocked, `emit_one_fast_pure_ack`
+                    // already re-queued `core_slot` into `pending_imm_acks`. Stop draining this
+                    // turn while the TX ring is full.
+                    self.endpoint.fast_path_update_window_after_exit(core_slot);
+                    break;
+                }
+                PureAckOutcome::Fallback => {
+                    // It has left: the exit takes an owed ACK along, but not a window update.
+                    self.endpoint.fast_path_update_window_after_exit(core_slot);
+                }
             }
         }
         Ok(emitted)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn requeue_parked_pure_ack(&mut self, core_slot: u32) {
+        if self.endpoint.fast_path_slot_sync_pending(core_slot)
+            && self
+                .endpoint
+                .fast_path_slot_hot(core_slot)
+                .is_some_and(|hot| (hot.hot_flags & FAST_PATH_FLAG_ACK_PENDING) != 0)
+            && let Some(fp) = self.fast_path.as_deref_mut()
+            && fp.conn_delack_slot.get(core_slot as usize).copied() == Some(FAST_PATH_NONE_U16)
+        {
+            queue_fast_ack(&mut fp.pending_imm_acks, core_slot);
+        }
     }
 
     #[cold]
@@ -8044,7 +8100,7 @@ impl<P: PacketIo> Network<P> {
         now_us: u32,
         ts_tick: u32,
         tcp_csum_offload: bool,
-    ) -> Result<bool> {
+    ) -> Result<PureAckOutcome> {
         let mut frame_hdr = [0u8; FAST_PATH_ETH_IPV4_LEN + 32];
         let prepared = if !self.fast_path.as_ref().unwrap().egress_valid {
             self.fast_path.as_deref_mut().unwrap().stats.tx_egress_not_ready += 1;
@@ -8076,7 +8132,7 @@ impl<P: PacketIo> Network<P> {
                 self.now,
                 FastPathExitReason::TxFallback,
             )?;
-            return Ok(false);
+            return Ok(PureAckOutcome::Fallback);
         };
         let tcp_len = usize::from(prepared.tcp_header_len);
         let Some(prefix) = self.host.fast_path_egress_table_unchecked().get(prepared.neigh_id) else {
@@ -8086,7 +8142,7 @@ impl<P: PacketIo> Network<P> {
                 self.now,
                 FastPathExitReason::TxFallback,
             )?;
-            return Ok(false);
+            return Ok(PureAckOutcome::Fallback);
         };
         let result = transmit_fast_path_frame_staged(
             #[cfg(not(feature = "tx-acceptance"))]
@@ -8118,13 +8174,28 @@ impl<P: PacketIo> Network<P> {
                 if should_flush {
                     let _ = self.flush_fast_path_staged_only()?;
                 }
-                Ok(true)
+                Ok(PureAckOutcome::Submitted)
             }
-            Ok(TxOutcome::WouldBlock | TxOutcome::Rejected)
-            | Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
+            Ok(TxOutcome::WouldBlock | TxOutcome::Rejected) => {
                 // Drop uncommitted `prepared`: `FAST_PATH_FLAG_ACK_PENDING` stays set,
                 // so `sync_conn_fast_state_to_cold_at` preserves `immediate_ack()`
                 // in cold `Endpoint` without downgrading it to a delayed ACK!
+                // If handoff to cold is also blocked by buffer memory, the connection
+                // stays parked and still owns this pure ACK (which needs no buffer
+                // memory), so re-queue it for retry once the TX ring unblocks.
+                self.counters.backend_backpressure += 1;
+                self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
+                let synced = self.sync_conn_fast_state_to_cold_with_reason(
+                    core_slot,
+                    self.now,
+                    FastPathExitReason::TxFallback,
+                )?;
+                if !synced {
+                    self.requeue_parked_pure_ack(core_slot);
+                }
+                Ok(PureAckOutcome::Blocked)
+            }
+            Err(TransmitError::Unsupported | TransmitError::InvalidInput) => {
                 self.counters.backend_backpressure += 1;
                 self.fast_path.as_deref_mut().unwrap().stats.tx_ring_would_block += 1;
                 let _ = self.sync_conn_fast_state_to_cold_with_reason(
@@ -8132,7 +8203,7 @@ impl<P: PacketIo> Network<P> {
                     self.now,
                     FastPathExitReason::TxFallback,
                 )?;
-                Ok(false)
+                Ok(PureAckOutcome::Fallback)
             }
             Err(TransmitError::Other(io_err)) => {
                 let _ = self.sync_conn_fast_state_to_cold_with_reason(
@@ -8393,7 +8464,7 @@ impl<P: PacketIo> Network<P> {
         let mut fast_tx_subs = 0usize;
         if self.has_active_fast_path_rx_burst() {
             let tx_before = self.counters.transmitted;
-            fast_tx_subs += self.finish_fast_path_rx_burst_budgeted(tx_budget)?;
+            fast_tx_subs += self.finish_fast_path_rx_burst_budgeted(tx_budget, &mut report.tx_blocked)?;
             fast_tx_segs += (self.counters.transmitted - tx_before) as usize;
         }
         let rem_tx_budget = tx_budget.saturating_sub(fast_tx_subs);
@@ -8449,7 +8520,7 @@ impl<P: PacketIo> Network<P> {
                 }
                 if imm_mask != 0 {
                     let tx_before = self.counters.transmitted;
-                    let emitted = self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx_budget)?;
+                    let emitted = self.emit_immediate_burst_acks_budgeted(imm_mask, rem_tx_budget, &mut report.tx_blocked)?;
                     if emitted != 0 {
                         let _ = self.flush_fast_path_staged_only()?;
                     }

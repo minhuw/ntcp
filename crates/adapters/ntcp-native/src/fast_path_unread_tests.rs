@@ -232,6 +232,35 @@ fn a_due_delayed_ack_the_device_refuses_leaves_the_fast_path_and_is_sent() {
 }
 
 #[test]
+fn a_due_delayed_ack_the_device_refuses_while_handoff_is_blocked_is_retried() {
+    let mut h = pair(false, true, 7319);
+    let slot = h.server_core_slot();
+    let now = h.tick(1_000);
+    h.server.write_turn(h.s, b"in flight", true, || now).unwrap();
+    h.to_client.borrow_mut().clear();
+    let due = delayed_ack_due(&mut h);
+    let rcv_nxt = h.server.endpoint.fast_path_slot_hot(slot).unwrap().rcv_nxt;
+
+    // Fill buffer memory so handoff to cold blocks, and make the backend refuse the first pure ACK.
+    let limit = h.server.config.tcp.max_buffer_bytes;
+    h.server.endpoint.set_embedding_charge(limit - h.server.endpoint.buffer_bytes());
+    h.server_stats.fast_path_tx_block_remaining.set(1);
+    let report = h.server.drive(due, BUDGET).unwrap();
+    assert!(report.tx_blocked && report.more_work);
+    assert!(sent_by_server(&h).is_empty());
+    assert!(h.server.endpoint.fast_path_slot_sync_pending(slot));
+
+    // Once the TX ring unblocks, the parked connection must still emit its pure ACK without needing memory.
+    h.server.drive_step(due, BUDGET);
+    assert!(
+        sent_by_server(&h).iter().any(|&(ack, _)| ack == rcv_nxt),
+        "refused due ACK of a memory-blocked parked connection was lost"
+    );
+    h.client.drive_step(due, BUDGET);
+    assert_eq!(h.client.transport_info(h.c).unwrap().unacked, 0);
+}
+
+#[test]
 fn a_delayed_ack_pushed_out_of_the_ring_is_sent_and_the_connection_stays() {
     use crate::fast_path_core::rings::{FAST_PATH_DELACK_MIN_SLOTS, FastPathDelayedAckRing};
     let mut h = FastPathHarness::graduated(|_| {}, |cfg| cfg.tcp.connection.delayed_ack_us = 200_000, false, 7313);

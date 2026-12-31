@@ -1080,7 +1080,7 @@ impl<P: PacketIo> Network<P> {
         }
         let mut report = DriveReport::default();
         let (mut fast_tx_segs, mut fast_tx_subs) = if FAST_PATH && self.fast_path_active_flag {
-            self.prepare_drive_fast_path(budget.receive, budget.transmit)?
+            self.prepare_drive_fast_path(budget.receive, budget.transmit, &mut report.tx_blocked)?
         } else {
             (0, 0)
         };
@@ -1782,7 +1782,7 @@ impl<P: PacketIo> Network<P> {
         if FAST_PATH && self.has_due_fast_path_delacks(now) {
             core::hint::cold_path();
             let rem_tx = budget.transmit.saturating_sub(*fast_tx_subs);
-            let (segs, subs) = self.drive_due_fast_path_delacks(now, rem_tx)?;
+            let (segs, subs) = self.drive_due_fast_path_delacks(now, rem_tx, &mut report.tx_blocked)?;
             report.transmitted += segs;
             *fast_tx_segs += segs;
             *fast_tx_subs += subs;
