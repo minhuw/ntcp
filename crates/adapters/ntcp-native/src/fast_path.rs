@@ -1292,6 +1292,39 @@ impl FastReadOutcome {
 pub(crate) type ReadTargetTuple = (usize, usize, u64, Option<RxReadTimestamps>);
 
 /// Per-network state for the Tier A atomic RPC burst bypass.
+/// Summary of the `tx_pool` tail-remaining values seen across copied/raw-TX handoff refusals
+/// since the last full retry round. Exact sufficient statistic for `∃ waiter: current_tail != tail_w`:
+/// zero waiters (`None`), all waiters saw the same tail (`One(t)` -> wake iff `current != t`),
+/// or at least two distinct tails were seen (`Multiple` -> wake unconditionally so all waiters
+/// re-evaluate at the current tail and collapse back to `One(current)` without spinning).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BlockedTail {
+    #[default]
+    None,
+    One(usize),
+    Multiple,
+}
+
+impl BlockedTail {
+    #[inline]
+    pub(crate) fn record(&mut self, tail: usize) {
+        *self = match *self {
+            Self::None => Self::One(tail),
+            Self::One(prev) if prev == tail => Self::One(prev),
+            Self::One(_) | Self::Multiple => Self::Multiple,
+        };
+    }
+
+    #[inline]
+    pub(crate) fn changed(self, current: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(prev) => current != prev,
+            Self::Multiple => true,
+        }
+    }
+}
+
 pub(crate) struct FastPathState {
     pub(crate) retx_ring: LazyFastPathRetxRing,
     /// High-water peak slot capacity reached by `retx_ring` (updated lazily).
@@ -1342,9 +1375,14 @@ pub(crate) struct FastPathState {
     /// `fast_path_inject_unread_rx_batch`) failed due to memory pressure and must be
     /// retried non-destructively before cold ingress/writes proceed.
     pub(crate) handoff: HandoffTracker,
-    /// The least `Endpoint::buffer_room` when a handoff was blocked
-    /// since the last try of all of them, plus the deadline of the next one.
+    /// Exact multi-waiter sufficient statistics across handoffs blocked since the last try of all
+    /// of them: least `Endpoint::buffer_room`, `tx_pool` open-tail set summary for copied-TX waits,
+    /// least short TX-arena free-slot count, whether any refusal saw memory pressure, plus the
+    /// deadline of the next try.
     pub(crate) handoff_blocked_room: usize,
+    pub(crate) handoff_blocked_tail: BlockedTail,
+    pub(crate) handoff_blocked_arena_free: usize,
+    pub(crate) handoff_blocked_pressure: bool,
     pub(crate) handoff_retry_at: Option<Instant>,
     #[cfg(test)]
     pub(crate) handoff_tries: u64,
@@ -1479,6 +1517,9 @@ impl FastPathState {
             handoff_payload_scratch: Vec::new(),
             handoff,
             handoff_blocked_room: usize::MAX,
+            handoff_blocked_tail: BlockedTail::None,
+            handoff_blocked_arena_free: usize::MAX,
+            handoff_blocked_pressure: false,
             handoff_retry_at: None,
             #[cfg(test)]
             handoff_tries: 0,
@@ -2916,11 +2957,47 @@ impl<P: PacketIo> Network<P> {
     }
 
     #[inline]
-    fn handoff_retry_ready(&self, fp: &FastPathState) -> bool {
+    fn tx_arena_free_slots(&self) -> usize {
+        let arena = self.endpoint.tx_store().arena();
+        arena.capacity().saturating_sub(arena.live())
+    }
+
+    #[inline]
+    fn handoff_copied_bytes(&self, core_slot: u32) -> usize {
+        let Some(fp) = self.fast_path.as_ref() else {
+            return 0;
+        };
+        let Some(hot) = self
+            .endpoint
+            .fast_path_slot_hot(core_slot)
+            .filter(|h| h.has_flight())
+        else {
+            return 0;
+        };
+        (hot.flight_bytes() as usize).saturating_sub(fp.chunk_retx.conn_bytes(core_slot))
+    }
+
+    #[inline]
+    fn tx_arena_short(&self, copied: usize, tail: usize, arena_free: usize) -> bool {
+        let extra = copied.saturating_sub(tail);
+        if extra == 0 {
+            return false;
+        }
+        let chunk_size = self.endpoint.tx_store().chunk_size();
+        chunk_size != 0 && extra.div_ceil(chunk_size) > arena_free
+    }
+
+    #[inline]
+    pub(crate) fn handoff_retry_ready(&self, fp: &FastPathState) -> bool {
         if fp.handoff.is_empty() {
             return false;
         }
         self.endpoint.buffer_room() > fp.handoff_blocked_room
+            || fp
+                .handoff_blocked_tail
+                .changed(self.endpoint.tx_store().tail_remaining())
+            || self.tx_arena_free_slots() > fp.handoff_blocked_arena_free
+            || (fp.handoff_blocked_pressure && !self.endpoint.memory_pressure())
             || self
                 .flows
                 .as_ref()
@@ -2940,19 +3017,32 @@ impl<P: PacketIo> Network<P> {
     }
 
     /// A hand-over was refused. What the others wait for stays as it is: neither the memory that came back
-    /// since they were refused nor their deadline may get lost.
+    /// since they were refused nor their deadline may get lost. `copied` is the copied-flight/raw-TX byte
+    /// count that needed `tx_pool` chunks for this refusal; when `extra.div_ceil(chunk_size) > arena_free`,
+    /// `TxPool::growth_bytes` priced an arena-page allocation, so record `arena_free` to retry as slots free.
     #[cold]
     #[inline(never)]
-    fn record_handoff_blocked(&mut self, now: Instant, before: Option<u64>) {
+    fn record_handoff_blocked(&mut self, now: Instant, before: Option<u64>, copied: usize) {
         // Nothing of what was claimed for it is of use until the next try.
         let returned = self.endpoint.take_memory_returned();
         if returned && let Some(flows) = &self.flows {
             flows.wake_memory_waiters();
         }
         let room = self.endpoint.buffer_room();
+        let tail = self.endpoint.tx_store().tail_remaining();
+        let arena_free = self.tx_arena_free_slots();
+        let arena_short = self.tx_arena_short(copied, tail, arena_free);
+        let pressure = self.endpoint.memory_pressure();
         let retry_at = self.next_handoff_retry(now);
         if let Some(fp) = self.fast_path.as_deref_mut() {
             fp.handoff_blocked_room = fp.handoff_blocked_room.min(room);
+            if copied != 0 {
+                fp.handoff_blocked_tail.record(tail);
+            }
+            if arena_short {
+                fp.handoff_blocked_arena_free = fp.handoff_blocked_arena_free.min(arena_free);
+            }
+            fp.handoff_blocked_pressure |= pressure;
             fp.handoff_retry_at.get_or_insert(retry_at);
         }
         if let Some(flows) = &self.flows {
@@ -2969,6 +3059,9 @@ impl<P: PacketIo> Network<P> {
         if empty {
             if let Some(fp) = self.fast_path.as_deref_mut() {
                 fp.handoff_blocked_room = usize::MAX;
+                fp.handoff_blocked_tail = BlockedTail::None;
+                fp.handoff_blocked_arena_free = usize::MAX;
+                fp.handoff_blocked_pressure = false;
                 fp.handoff_retry_at = None;
             }
             if let Some(flows) = &self.flows {
@@ -3802,65 +3895,77 @@ impl<P: PacketIo> Network<P> {
             return Ok(0);
         }
         let effective_now = self.now.max(now);
-        let fast_path = self.fast_path.as_ref().unwrap();
-        let all = self.handoff_retry_ready(fast_path)
-            || fast_path.handoff_retry_at.is_none_or(|at| effective_now >= at);
-        if !all && !(own && fast_path.handoff.has_news()) {
-            return Ok(0);
-        }
-        if all {
-            // From here on, what this round is refused at counts. Memory may come back while it is under way.
-            // The next deadline is set at once, because an error ends the round before all have been tried.
-            let retry_at = self.next_handoff_retry(now);
-            let fast_path = self.fast_path.as_deref_mut().unwrap();
-            fast_path.handoff_blocked_room = usize::MAX;
-            fast_path.handoff_retry_at = Some(retry_at);
-            if let Some(flows) = &self.flows {
-                let _ = flows.take_handoff_memory_woken();
-            }
-        }
         let mut completed = 0usize;
-        let mut idx = 0usize;
-        let mut steps = self.fast_path.as_ref().unwrap().handoff.pending_slots().len();
-        while steps != 0 {
-            let Some(&core_slot) = self
-                .fast_path
-                .as_ref()
-                .unwrap()
-                .handoff
-                .pending_slots()
-                .get(idx)
-            else {
-                break;
-            };
-            steps -= 1;
-            if !self.fast_path.as_deref_mut().unwrap().handoff.take_news(core_slot) && !all {
-                idx += 1;
-                continue;
+        let mut own = own;
+        loop {
+            let fast_path = self.fast_path.as_ref().unwrap();
+            let all = self.handoff_retry_ready(fast_path)
+                || fast_path.handoff_retry_at.is_none_or(|at| effective_now >= at);
+            if !all && !(own && fast_path.handoff.has_news()) {
+                return Ok(completed);
             }
-            if self.sync_conn_fast_state_to_cold_at(core_slot, effective_now)? {
-                completed += 1;
-            } else {
-                self.drive_parked_timer(core_slot, effective_now)?;
+            own = false;
+            if all {
+                // From here on, what this round is refused at counts. Memory may come back while it is under way.
+                // The next deadline is set at once, because an error ends the round before all have been tried.
+                let retry_at = self.next_handoff_retry(now);
+                let fast_path = self.fast_path.as_deref_mut().unwrap();
+                fast_path.handoff_blocked_room = usize::MAX;
+                fast_path.handoff_blocked_tail = BlockedTail::None;
+                fast_path.handoff_blocked_arena_free = usize::MAX;
+                fast_path.handoff_blocked_pressure = false;
+                fast_path.handoff_retry_at = Some(retry_at);
+                if let Some(flows) = &self.flows {
+                    let _ = flows.take_handoff_memory_woken();
+                }
             }
-            if self
-                .fast_path
-                .as_ref()
-                .unwrap()
-                .handoff
-                .pending_slots()
-                .get(idx)
-                == Some(&core_slot)
-            {
-                idx += 1;
+            let round_start = completed;
+            let mut idx = 0usize;
+            let mut steps = self.fast_path.as_ref().unwrap().handoff.pending_slots().len();
+            while steps != 0 {
+                let Some(&core_slot) = self
+                    .fast_path
+                    .as_ref()
+                    .unwrap()
+                    .handoff
+                    .pending_slots()
+                    .get(idx)
+                else {
+                    break;
+                };
+                steps -= 1;
+                if !self.fast_path.as_deref_mut().unwrap().handoff.take_news(core_slot) && !all {
+                    idx += 1;
+                    continue;
+                }
+                if self.sync_conn_fast_state_to_cold_at(core_slot, effective_now)? {
+                    completed += 1;
+                } else {
+                    self.drive_parked_timer(core_slot, effective_now)?;
+                }
+                if self
+                    .fast_path
+                    .as_ref()
+                    .unwrap()
+                    .handoff
+                    .pending_slots()
+                    .get(idx)
+                    == Some(&core_slot)
+                {
+                    idx += 1;
+                }
+            }
+            if !self.fast_path_has_handoff_pending() {
+                self.sync_handoff_wait_state();
+                return Ok(completed);
+            }
+            if all {
+                self.record_handoff_blocked(effective_now, None, 0);
+            }
+            if completed == round_start {
+                return Ok(completed);
             }
         }
-        if !self.fast_path_has_handoff_pending() {
-            self.sync_handoff_wait_state();
-        } else if all {
-            self.record_handoff_blocked(effective_now, None);
-        }
-        Ok(completed)
     }
 
     /// Try to atomically hand off `core_slot` to cold and promote cold timers
@@ -3891,7 +3996,7 @@ impl<P: PacketIo> Network<P> {
             fast_path.mark_handoff_pending(core_slot, true, false);
         }
         self.endpoint.fast_path_drop_pto(core_slot);
-        self.record_handoff_blocked(now, None);
+        self.record_handoff_blocked(now, None, 0);
         Ok(false)
     }
 
@@ -4001,7 +4106,7 @@ impl<P: PacketIo> Network<P> {
                             .unwrap()
                             .mark_handoff_pending(core_slot, false, false);
                         self.requeue_reader(conn_slot);
-                        self.spill_and_record_handoff_blocked(core_slot, now, before);
+                        self.spill_and_record_handoff_blocked(core_slot, now, before, 0);
                         // Leave chunk-backed `conn_unsent_tx[core_slot]` intact in place!
                         return Ok((false, false));
                     }
@@ -4025,7 +4130,8 @@ impl<P: PacketIo> Network<P> {
 
         let in_slot = self.fast_path.as_ref().is_some_and(|r| r.has_tx_slot(core_slot));
         if !in_slot && self.stay_with_unsent(core_slot, now) {
-            self.record_handoff_blocked(now, before);
+            let copied = self.handoff_copied_bytes(core_slot);
+            self.record_handoff_blocked(now, before, copied);
             return Ok((false, false));
         }
 
@@ -4076,7 +4182,8 @@ impl<P: PacketIo> Network<P> {
                 if had_live_pending_rx && let Some(conn_slot) = rx_conn_slot {
                     self.requeue_reader(conn_slot);
                 }
-                self.spill_and_record_handoff_blocked(core_slot, now, before);
+                let copied = self.handoff_copied_bytes(core_slot);
+                self.spill_and_record_handoff_blocked(core_slot, now, before, copied);
                 // Edge case 4: keep chunk-backed `conn_unsent_tx[core_slot]` completely
                 // intact (and untouched in FIFO order) while cold handoff is blocked.
                 return Ok((false, false));
@@ -4154,7 +4261,7 @@ impl<P: PacketIo> Network<P> {
                 .as_deref_mut()
                 .unwrap()
                 .mark_handoff_pending(core_slot, false, false);
-            self.spill_and_record_handoff_blocked(core_slot, now, before);
+            self.spill_and_record_handoff_blocked(core_slot, now, before, 0);
             return Ok((false, promoted_in_sync));
         }
         if let Some((id, octets, len)) = self.take_tx_slot(core_slot)
@@ -4948,7 +5055,8 @@ impl<P: PacketIo> Network<P> {
                         }
                     }
                     if heap_ok {
-                        self.record_handoff_blocked(self.now, before);
+                        let copied = self.handoff_copied_bytes(core_slot);
+                        self.record_handoff_blocked(self.now, before, copied);
                     } else {
                         // True host-heap OOM alongside DMA-slab + BufferMemory exhaustion:
                         // abort this connection cleanly instead of panicking or leaving
@@ -7603,13 +7711,19 @@ impl<P: PacketIo> Network<P> {
 
     /// The hand-over of `core_slot` is refused: what it has in a slot leaves that to others, if the heap has a block.
     #[inline]
-    fn spill_and_record_handoff_blocked(&mut self, core_slot: u32, now: Instant, before: Option<u64>) {
+    fn spill_and_record_handoff_blocked(
+        &mut self,
+        core_slot: u32,
+        now: Instant,
+        before: Option<u64>,
+        copied: usize,
+    ) {
         if self.fast_path.as_ref().is_some_and(|r| r.has_tx_slot(core_slot))
             && let Some((id, octets, len)) = self.take_tx_slot(core_slot)
         {
-            self.spill_pending_fast_path_tx(id, core_slot, &octets[..len], before);
+            self.spill_pending_fast_path_tx_with_copied(id, core_slot, &octets[..len], before, copied);
         } else {
-            self.record_handoff_blocked(now, before);
+            self.record_handoff_blocked(now, before, copied);
         }
     }
 
@@ -7618,14 +7732,32 @@ impl<P: PacketIo> Network<P> {
     #[cold]
     #[inline(never)]
     fn spill_pending_fast_path_tx(&mut self, id: ConnId, core_slot: u32, bytes: &[u8], before: Option<u64>) {
+        self.spill_pending_fast_path_tx_with_copied(id, core_slot, bytes, before, 0);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_pending_fast_path_tx_with_copied(
+        &mut self,
+        id: ConnId,
+        core_slot: u32,
+        bytes: &[u8],
+        before: Option<u64>,
+        copied: usize,
+    ) {
         let now = self.now;
         let fp = self.fast_path.as_deref_mut().unwrap();
         // Nothing goes past what is held already.
-        if fp.held_tx_slot(core_slot).is_some() || fp.push_unsent_tx_cold_spill(id, core_slot, bytes, &mut self.endpoint).is_err() {
+        let held_bytes = if fp.held_tx_slot(core_slot).is_some()
+            || fp.push_unsent_tx_cold_spill(id, core_slot, bytes, &mut self.endpoint).is_err()
+        {
             let held = fp.hold_tx(id, core_slot, bytes);
             assert!(held, "the slot they come from is free");
-        }
-        self.record_handoff_blocked(now, before);
+            bytes.len()
+        } else {
+            0
+        };
+        self.record_handoff_blocked(now, before, copied.saturating_add(held_bytes));
     }
 
     /// Expand `FastPathRetxRing`'s active window or evict an occupied target slot

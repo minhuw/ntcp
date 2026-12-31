@@ -3496,6 +3496,312 @@ fn a_refused_hand_over_leaves_the_others_their_room() {
     }
 }
 
+/// A hand-over that was refused for lack of a fresh TX chunk must retry immediately once another
+/// connection opens a shared `tx_pool` chunk with spare tail room, even if `buffer_room()` ended up
+/// at or below the earlier `handoff_blocked_room`; connections that still do not fit must record
+/// the new tail headroom and not spin on subsequent drives.
+#[test]
+fn a_refused_hand_over_retries_once_another_connection_opens_a_tx_chunk_tail() {
+    let chunk = 16_384;
+    let (mut h, pairs, _) = pairs_with_chunks(3, 8_088, chunk, |_| {}, |cfg| {
+        cfg.tcp.max_buffer_bytes = 512 << 10;
+    });
+    let [(_, s0), (_, s1), (_, s2)] = pairs[..] else { unreachable!() };
+    let (slot0, slot1, slot2) = (core_slot(&h, s0), core_slot(&h, s1), core_slot(&h, s2));
+    let small = make_pattern(500, 7, 3);
+    let mid = make_pattern(1_400, 5, 9);
+    let now = h.now;
+    assert_eq!(h.server.write_turn(s0, &small, true, || now).unwrap().0, small.len());
+    // Multiple MSS-sized fast-path writes stay in `retx_ring` (copied flights, not chunk-backed):
+    // s1 (14,000 B) leaves 2,384 B of tail in a 16,384 B chunk — enough for s0 (500 B), not s2 (4,200 B).
+    for _ in 0..10 {
+        assert_eq!(h.server.write_turn(s1, &mid, true, || now).unwrap().0, mid.len());
+    }
+    for _ in 0..3 {
+        assert_eq!(h.server.write_turn(s2, &mid, true, || now).unwrap().0, mid.len());
+    }
+    assert!(fast_ok(&h, s0) && fast_ok(&h, s1) && fast_ok(&h, s2));
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), 0);
+
+    // Leave enough room for ledgers/entries, but less than one 16 KiB TX chunk.
+    leave_room(&mut h, 12_000);
+    assert!(!h.server.sync_conn_fast_state_to_cold_at(slot0, now).unwrap());
+    assert!(!h.server.sync_conn_fast_state_to_cold_at(slot2, now).unwrap());
+    assert!(hand_over_waits(&h, s0) && hand_over_waits(&h, s2));
+    let blocked_room = h.server.fast_path.as_ref().unwrap().handoff_blocked_room;
+    let retry_at = h.server.fast_path.as_ref().unwrap().handoff_retry_at.unwrap();
+    assert_eq!(blocked_room, 12_000);
+    assert!(!h.server.work_pending());
+
+    // Transiently free room so `s1` hands off and allocates a shared 16 KiB chunk, leaving
+    // `buffer_room() <= blocked_room` alongside 2,384 B of open tail in `tx_pool`.
+    leave_room(&mut h, chunk + 11_000);
+    assert!(h.server.sync_conn_fast_state_to_cold_at(slot1, now).unwrap());
+    assert!(!hand_over_waits(&h, s1));
+    assert!(h.server.endpoint.buffer_room() <= blocked_room);
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), chunk - 10 * mid.len());
+
+    // Before the 10 ms fallback timer, the server must see ready work, finish `s0`'s handoff into
+    // the shared tail, and leave `s2` parked without spinning on further drives.
+    let before_deadline = h.tick(100);
+    assert!(before_deadline < retry_at);
+    assert!(h.server.work_pending(), "open tx_pool tail must make blocked handoff runnable");
+    h.server.drive_step(before_deadline, BUDGET);
+    assert!(!hand_over_waits(&h, s0), "s0 must hand off into the shared tx_pool tail immediately");
+    assert!(hand_over_waits(&h, s2));
+    let tries_after = tries(&h);
+    let next = h.tick(100);
+    assert!(next < h.server.fast_path.as_ref().unwrap().handoff_retry_at.unwrap());
+    assert!(!h.server.work_pending(), "still-blocked s2 must not spin after recording new tail");
+    h.server.drive_step(next, BUDGET);
+    assert_eq!(tries(&h), tries_after);
+}
+
+/// A 14,000-byte copied ring handoff with an empty tail and 8 KiB chunks needs 2 TX-arena slots
+/// (deficit = 1 with 1 free slot, charging an extra arena page). When another connection drops its
+/// last arena reference to a device-held chunk, free slots rise 1 -> 2 without changing
+/// `buffer_room()`, `tail_remaining()`, or `memory_pressure()`; the blocked handoff must retry
+/// immediately rather than waiting for the 10 ms timer.
+#[test]
+fn a_refused_hand_over_retries_once_a_device_held_chunk_frees_a_second_arena_slot() {
+    let chunk = 8_192;
+    let (mut h, pairs, _) = pairs_with_chunks(
+        3,
+        8_089,
+        chunk,
+        |cfg| cfg.tcp.connection.receive_capacity = 1 << 20,
+        |cfg| {
+            cfg.tcp.max_buffer_bytes = 2 << 20;
+            cfg.tcp.connection.send_capacity = 1 << 20;
+            cfg.tcp.connection.send_capacity_max = 0;
+        },
+    );
+    let [(c0, s0), (c1, s1), (_, s2)] = pairs[..] else { unreachable!() };
+    let slot0 = core_slot(&h, s0);
+
+    // Hold transmitted chunks on the device so releasing `s1`'s last `ChunkRef` frees an arena slot
+    // without returning buffer bytes (`ChunkArena::release_last` keeps `held` charged).
+    h.server_stats.hold_chunks.set(true);
+    let one_chunk = make_pattern(chunk, 3, 7);
+    let now = h.now;
+    assert_eq!(h.server.try_write(s1, &one_chunk, WriteOptions::default()).unwrap().accepted, chunk);
+    h.server.push_step(s1, now);
+    // Fill 62 more full 8 KiB chunks on `s2` so the single 64-slot arena page has 63 live / 1 free
+    // slot and an empty tail.
+    let fill = make_pattern(62 * chunk, 5, 11);
+    assert_eq!(h.server.try_write(s2, &fill, WriteOptions::default()).unwrap().accepted, fill.len());
+    {
+        let store = h.server.endpoint.tx_store();
+        assert_eq!((store.arena().capacity(), store.arena().live(), store.tail_remaining()), (64, 63, 0));
+    }
+
+    // Queue 14,000 B of copied fast-path flights on `s0` (needs ceil(14,000 / 8,192) = 2 chunks).
+    let seg = make_pattern(1_400, 9, 13);
+    for _ in 0..10 {
+        assert_eq!(h.server.write_turn(s0, &seg, true, || now).unwrap().0, seg.len());
+    }
+    assert!(fast_ok(&h, s0));
+
+    // Drop `s0`'s frames so `c0` doesn't ACK them; let `c1` receive `s1`'s chunk and queue its ACK.
+    let c0_port = h.client.connection_info(c0).unwrap().local.port();
+    h.to_client.borrow_mut().retain(|f| f.len() < 38 || u16::from_be_bytes([f[36], f[37]]) != c0_port);
+    let now = h.tick(100);
+    h.client.drive_step(now, BUDGET);
+    assert_eq!(read_all_len(&mut h.client, c1).len(), chunk);
+    assert!(!h.to_server.borrow().is_empty(), "c1 ACK for s1 must be queued");
+
+    // Leave room for 2 chunks + s0's ledgers/entries, but less than an extra arena page.
+    let page_cost = ntcp_buffer::ChunkArena::new().growth_bytes();
+    assert!(page_cost >= 2_048, "unexpectedly small arena page cost: {page_cost}");
+    let room_for_two_chunks = 2 * chunk + 3_500;
+    leave_room(&mut h, room_for_two_chunks);
+    assert!(!h.server.sync_conn_fast_state_to_cold_at(slot0, now).unwrap());
+    assert!(hand_over_waits(&h, s0));
+    let retry_at = h.server.fast_path.as_ref().unwrap().handoff_retry_at.unwrap();
+    let room_before = h.server.endpoint.buffer_room();
+    let tail_before = h.server.endpoint.tx_store().tail_remaining();
+    let pressure_before = h.server.endpoint.memory_pressure();
+    assert_eq!(room_before, room_for_two_chunks);
+    assert_eq!(tail_before, 0);
+    assert_eq!(h.server.endpoint.tx_store().arena().live(), 63);
+    assert_eq!(h.server.fast_path.as_ref().unwrap().handoff_blocked_arena_free, 1);
+
+    // Deliver `c1`'s ACK to `s1` before the 10 ms fallback timer: `s1` drops its last arena ref
+    // while the device still holds the chunk, freeing a 2nd arena slot with room/tail/pressure
+    // unchanged. `post_rx_retry` must immediately complete `s0`'s handoff in the same drive.
+    let before_deadline = h.tick(100);
+    assert!(before_deadline < retry_at);
+    h.server.drive_step(before_deadline, BUDGET);
+    assert_eq!(pressure_before, h.server.endpoint.memory_pressure());
+    assert!(
+        !hand_over_waits(&h, s0),
+        "s0 must hand off once free arena slots rise 1 -> 2 (room_before={room_before} room_after={} held={} live={})",
+        h.server.endpoint.buffer_room(),
+        h.server.endpoint.tx_store().arena().held(),
+        h.server.endpoint.tx_store().arena().live(),
+    );
+    assert_eq!(h.server.endpoint.tx_store().arena().held(), chunk);
+
+    // Release device-held chunks before harness drop checks that all chunk bytes came back.
+    h.server_stats.hold_chunks.set(false);
+    let after = h.tick(1);
+    h.server.drive_step(after, BUDGET);
+    assert_eq!(h.server.endpoint.tx_store().arena().held(), 0);
+}
+
+/// A 11,200-byte copied ring handoff with 2,048-byte chunks and 100 bytes of open tail needs
+/// 7 send entries (`1 + ceil(11,100 / 2,048)`, triggering 16-entry growth), whereas draining that
+/// 100-byte tail (`100 -> 0`) needs only 6 send entries (8 entries, saving 448 B) while allocating
+/// the same 6 chunks. Draining the tail via another connection leaves `buffer_room()`, `arena_free`,
+/// and `memory_pressure()` unchanged, yet must immediately wake and complete the blocked handoff.
+#[test]
+fn a_refused_hand_over_retries_once_another_connection_drains_a_small_tx_chunk_tail() {
+    let chunk = 2_048;
+    let (mut h, pairs, _) = pairs_with_chunks(2, 8_090, chunk, |_| {}, |cfg| {
+        cfg.tcp.max_buffer_bytes = 512 << 10;
+    });
+    let [(_, s0), (_, s1)] = pairs[..] else { unreachable!() };
+    let slot0 = core_slot(&h, s0);
+    let now = h.now;
+
+    // Open one 2,048-byte chunk on `s1` leaving exactly 100 bytes of tail and 63 free arena slots.
+    let primer = make_pattern(chunk - 100, 3, 5);
+    assert_eq!(h.server.try_write(s1, &primer, WriteOptions::default()).unwrap().accepted, primer.len());
+    h.server.push_step(s1, now);
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), 100);
+    assert_eq!(h.server.endpoint.tx_store().arena().live(), 1);
+
+    // Queue 11,200 B of copied fast-path flights on `s0` (8 x 1,400 B).
+    let seg = make_pattern(1_400, 7, 11);
+    for _ in 0..8 {
+        assert_eq!(h.server.write_turn(s0, &seg, true, || now).unwrap().0, seg.len());
+    }
+    assert!(fast_ok(&h, s0));
+
+    // 6 chunks (12,288 B) + 8-entry SendBuffer (448 B) + RACK/ledger growth fits at `tail = 0`,
+    // while 16-entry growth (+448 B) at `tail = 100` pushes the cost above this room.
+    leave_room(&mut h, 6 * chunk + 2_800);
+    assert!(!h.server.sync_conn_fast_state_to_cold_at(slot0, now).unwrap());
+    assert!(hand_over_waits(&h, s0));
+    let retry_at = h.server.fast_path.as_ref().unwrap().handoff_retry_at.unwrap();
+    let room_before = h.server.endpoint.buffer_room();
+    let live_before = h.server.endpoint.tx_store().arena().live();
+    let pressure_before = h.server.endpoint.memory_pressure();
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), 100);
+    assert!(!h.server.work_pending());
+
+    // Drain the 100-byte tail on `s1` in place (`tail_continues` -> zero new chunks, entries, or room change).
+    assert_eq!(h.server.try_write(s1, &[0x55; 100], WriteOptions::default()).unwrap().accepted, 100);
+    h.server.push_step(s1, now);
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), 0);
+    assert_eq!(h.server.endpoint.buffer_room(), room_before);
+    assert_eq!(h.server.endpoint.tx_store().arena().live(), live_before);
+    assert_eq!(h.server.endpoint.memory_pressure(), pressure_before);
+
+    // Before the 10 ms fallback timer, draining the tail must make `s0` runnable and complete handoff.
+    let before_deadline = h.tick(100);
+    assert!(before_deadline < retry_at);
+    assert!(h.server.work_pending(), "draining tx_pool tail 100 -> 0 must make blocked handoff runnable");
+    h.server.drive_step(before_deadline, BUDGET);
+    assert!(!hand_over_waits(&h, s0), "s0 must hand off once 100 -> 0 tail drain cuts entries 7 -> 6");
+}
+
+/// Multi-waiter tail return (`0 -> 100 -> 0`): waiter A (`s0`) refuses at `tail = 0`, another
+/// connection opens `tail = 100` where waiter B (`s1`) refuses (7 entries vs 6 at `tail = 0`),
+/// and then the tail drains `100 -> 0` without changing `buffer_room()`, `arena_free`, or
+/// `memory_pressure()`. A single-value `Option<usize>` (`get_or_insert`) keeps `Some(0)` and
+/// misses waiter B's wake; `BlockedTail::Multiple` must wake immediately, complete `s1`, and
+/// collapse the remaining waiter `s0` back to `BlockedTail::One(0)` with zero spinning.
+#[test]
+fn a_refused_hand_over_retries_when_tail_returns_to_an_earlier_waiters_value() {
+    let chunk = 2_048;
+    let (mut h, pairs, _) = pairs_with_chunks(3, 8_091, chunk, |_| {}, |cfg| {
+        cfg.tcp.max_buffer_bytes = 512 << 10;
+    });
+    let [(_, s0), (_, s1), (_, s2)] = pairs[..] else { unreachable!() };
+    let (slot0, slot1) = (core_slot(&h, s0), core_slot(&h, s1));
+    let now = h.now;
+    let tries = |h: &FastPathHarness| h.server.fast_path.as_ref().unwrap().handoff_tries;
+
+    // Queue 22,400 B on `s0` (waiter A: needs 11 chunks, stays blocked throughout) and 11,200 B
+    // on `s1` (waiter B: needs 7 entries at `tail = 100`, 6 entries at `tail = 0`).
+    let seg = make_pattern(1_400, 7, 13);
+    for _ in 0..16 {
+        assert_eq!(h.server.write_turn(s0, &seg, true, || now).unwrap().0, seg.len());
+    }
+    for _ in 0..8 {
+        assert_eq!(h.server.write_turn(s1, &seg, true, || now).unwrap().0, seg.len());
+    }
+    assert!(fast_ok(&h, s0) && fast_ok(&h, s1));
+
+    // Drain any handshake tail on `s2` so `s0` (waiter A) refuses at `tail = 0`.
+    let initial_tail = h.server.endpoint.tx_store().tail_remaining();
+    if initial_tail != 0 {
+        let pad = make_pattern(initial_tail, 1, 2);
+        assert_eq!(h.server.try_write(s2, &pad, WriteOptions::default()).unwrap().accepted, initial_tail);
+        h.server.push_step(s2, now);
+    }
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), 0);
+
+    // Waiter A (`s0`) refuses at `tail = 0` with `target_room` (fits `s1` at `tail = 0`, not `s0`).
+    let target_room = 6 * chunk + 2_800;
+    leave_room(&mut h, target_room);
+    assert!(!h.server.sync_conn_fast_state_to_cold_at(slot0, now).unwrap());
+    assert!(hand_over_waits(&h, s0));
+
+    // `s2` opens a 2,048-byte chunk leaving `tail = 100`, then tighten room back to `target_room`
+    // (`== handoff_blocked_room`) so `s1` (waiter B) refuses at `tail = 100`.
+    leave_room(&mut h, target_room + chunk + 1_024);
+    let primer = make_pattern(chunk - 100, 3, 5);
+    assert_eq!(h.server.try_write(s2, &primer, WriteOptions::default()).unwrap().accepted, primer.len());
+    h.server.push_step(s2, now);
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), 100);
+    leave_room(&mut h, target_room);
+    assert!(!h.server.sync_conn_fast_state_to_cold_at(slot1, now).unwrap());
+    assert!(hand_over_waits(&h, s1));
+
+    let retry_at = h.server.fast_path.as_ref().unwrap().handoff_retry_at.unwrap();
+    let room_before = h.server.endpoint.buffer_room();
+    let live_before = h.server.endpoint.tx_store().arena().live();
+    let pressure_before = h.server.endpoint.memory_pressure();
+
+    // `s2` drains the 100-byte tail in place (`100 -> 0`): room, arena_free, and pressure stay
+    // unchanged, and tail returns to waiter A's value (0) while differing from waiter B's (100).
+    assert_eq!(h.server.try_write(s2, &[0x55; 100], WriteOptions::default()).unwrap().accepted, 100);
+    h.server.push_step(s2, now);
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), 0);
+    assert_eq!(h.server.endpoint.buffer_room(), room_before);
+    assert_eq!(h.server.endpoint.tx_store().arena().live(), live_before);
+    assert_eq!(h.server.endpoint.memory_pressure(), pressure_before);
+
+    // Before the 10 ms fallback timer, waiter B (`s1`) must wake and hand off immediately,
+    // while waiter A (`s0`) remains parked at `tail = 0` with zero further spinning.
+    let before_deadline = h.tick(100);
+    assert!(before_deadline < retry_at);
+    assert!(
+        h.server.handoff_retry_ready(h.server.fast_path.as_ref().unwrap()),
+        "tail return 0 -> 100 -> 0 must mark handoff_retry_ready for waiter B refused at 100"
+    );
+    assert!(h.server.work_pending());
+    h.server.drive_step(before_deadline, BUDGET);
+    assert!(!hand_over_waits(&h, s1), "waiter B (s1) must hand off once tail drains 100 -> 0");
+    assert!(hand_over_waits(&h, s0), "waiter A (s0) stays parked");
+
+    let tries_after = tries(&h);
+    let next = h.tick(100);
+    assert!(next < h.server.fast_path.as_ref().unwrap().handoff_retry_at.unwrap());
+    assert!(
+        !h.server.handoff_retry_ready(h.server.fast_path.as_ref().unwrap()),
+        "remaining waiter A must collapse to One(0) and not spin"
+    );
+    assert_eq!(
+        h.server.fast_path.as_ref().unwrap().handoff_blocked_tail,
+        crate::fast_path::BlockedTail::One(h.server.endpoint.tx_store().tail_remaining()),
+    );
+    h.server.drive_step(next, BUDGET);
+    assert_eq!(tries(&h), tries_after);
+}
+
 /// The members of a group share one budget, so memory that another one gives back is a reason as well.
 #[test]
 fn a_refused_hand_over_goes_through_once_another_member_gives_memory_back() {
