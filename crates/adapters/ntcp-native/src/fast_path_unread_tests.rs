@@ -2928,7 +2928,31 @@ struct Both {
     shut: [bool; 2],
     closed: [bool; 2],
     server_acked_last: bool,
+    /// Sequence number behind the client's last octet that went to the server.
+    data_end: Option<u32>,
+    /// Highest ACK number the server sent.
+    acked: Option<u32>,
     ack_due: Option<u64>,
+}
+
+impl Both {
+    fn client_sent(&mut self, end: u32) {
+        self.server_acked_last = false;
+        if self.data_end.is_none_or(|last| end.wrapping_sub(last) as i32 > 0) { self.data_end = Some(end); }
+    }
+
+    /// Takes a frame with an ACK or a RST as the server sends it. It counts even if it gets lost.
+    fn server_sent(&mut self, f: &[u8]) {
+        self.server_acked_last = true;
+        let ack = u32::from_be_bytes(f[42..46].try_into().unwrap());
+        if f[47] & 0x10 != 0 && self.acked.is_none_or(|last| ack.wrapping_sub(last) as i32 > 0) { self.acked = Some(ack); }
+        if f[47] & 0x04 != 0 || !self.owes_ack() { self.ack_due = None; }
+    }
+
+    /// Whether the server has sent no ACK yet for some of the client's data. A duplicate owes none again.
+    fn owes_ack(&self) -> bool {
+        self.data_end.is_some_and(|end| self.acked.is_none_or(|acked| end.wrapping_sub(acked) as i32 > 0))
+    }
 }
 
 /// Fixed overrides for `run_random_traffic`; `None` fields are drawn from the seed.
@@ -3150,7 +3174,8 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
                     if ip_len > hdr {
                         let sport = u16::from_be_bytes([f[34], f[35]]);
                         if let Some(b) = all.iter_mut().find(|b| b.client_port == sport) {
-                            b.server_acked_last = false;
+                            let seq = u32::from_be_bytes(f[38..42].try_into().unwrap());
+                            b.client_sent(seq.wrapping_add((ip_len - hdr) as u32));
                         }
                     }
                 }
@@ -3162,10 +3187,7 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
             for f in h.to_client.borrow().iter().skip(tx0) {
                 if f.len() >= 54 && (f[47] & (0x10 | 0x04)) != 0 {
                     let dport = u16::from_be_bytes([f[36], f[37]]);
-                    if let Some(b) = all.iter_mut().find(|b| b.client_port == dport) {
-                        b.server_acked_last = true;
-                        b.ack_due = None;
-                    }
+                    if let Some(b) = all.iter_mut().find(|b| b.client_port == dport) { b.server_sent(f); }
                 }
             }
         }
@@ -3229,7 +3251,8 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
             if let Ok(s) = h.server.accept(h.listener) {
                 return Some(Both {
                     ends: [c, s], client_port, sent: [0; 2], got: [0; 2],
-                    shut: [false; 2], closed: [false; 2], server_acked_last: true, ack_due: None,
+                    shut: [false; 2], closed: [false; 2],
+                    server_acked_last: true, data_end: None, acked: None, ack_due: None,
                 });
             }
             if h.server.stack_counters().memory_refused_opens != refused {
@@ -3320,7 +3343,7 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
                         b.shut[1] = true;
                         b.closed[1] = true;
                         b.shut[0] = true;
-                        if block_steps == 0 && b.sent[0] != 0
+                        if b.owes_ack() && block_steps == 0
                             && h.client.transport_info(b.ends[0]).is_ok_and(|ti| ti.send_used != 0)
                         {
                             b.ack_due = Some(h.now + us_to_ticks(&h.server, 5_000));
@@ -3358,8 +3381,7 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
                                             if f.len() >= 54 && (f[47] & (0x10 | 0x04)) != 0
                                                 && u16::from_be_bytes([f[36], f[37]]) == b.client_port
                                             {
-                                                b.server_acked_last = true;
-                                                b.ack_due = None;
+                                                b.server_sent(f);
                                             }
                                         }
                                     }
@@ -3401,7 +3423,7 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
                             if end == 1 {
                                 // Client sends no further data after server-initiated close (avoids normal TCP RST).
                                 b.shut[0] = true;
-                                if !b.server_acked_last && block_steps == 0 && b.sent[0] != 0
+                                if b.owes_ack() && block_steps == 0
                                     && h.client.transport_info(b.ends[0]).is_ok_and(|ti| ti.send_used != 0)
                                 {
                                     b.ack_due = Some(h.now + us_to_ticks(&h.server, 5_000));
