@@ -6179,12 +6179,10 @@ impl<P: PacketIo> Network<P> {
                                         let fp = self.fast_path.as_deref_mut().unwrap();
                                         #[cfg(feature = "arrival-log")]
                                         if let Some(log) = &mut self.arrival.log {
-                                            let tcp = l2l3.tcp_bytes;
-                                            let start = u16::from_be_bytes([tcp[6], tcp[7]]);
                                             log.short(
                                                 self.arrival.poll_stamp.or_else(|| self.io.rx_slot_stamp(slot.slot_token)),
                                                 conn_slot as u16,
-                                                start.wrapping_add(payload_len),
+                                                payload_len,
                                             );
                                         }
                                         Self::write_active_fast_rx_slot(
@@ -8637,7 +8635,10 @@ impl<P: PacketIo> Network<P> {
             }
         };
         #[cfg(feature = "arrival-log")]
-        self.arrival.sample_poll();
+        if let Some(log) = &mut self.arrival.log {
+            log.reserve_burst(received);
+            self.arrival.sample_poll();
+        }
 
         let now_us = self.begin_fast_path_rx_burst(now, received);
         let slots = self.rx_burst_slots.take().unwrap();

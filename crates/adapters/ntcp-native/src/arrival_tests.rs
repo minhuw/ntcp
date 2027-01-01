@@ -61,9 +61,9 @@ impl Recorder {
     fn seen(&mut self) -> Vec<Seen> {
         let entries = self.entries();
         entries.into_iter().map(|entry| match entry {
-            Arrival::Short { stamp, connection, end } => {
+            Arrival::Short { stamp, connection, len } => {
                 let expected = self.expected.get_mut(&connection).expect("a base for the connection");
-                let (seq, len) = (*expected, u32::from(end.wrapping_sub(*expected as u16)));
+                let (seq, len) = (*expected, u32::from(len));
                 *expected = seq.wrapping_add(len);
                 Seen { stamp, connection, seq, len, fast: true, in_order: true }
             }
@@ -150,6 +150,7 @@ fn an_entry_has_the_announced_bits() {
     writer.publish();
     let mut words = [0; 4];
     assert_eq!((reader.read(&mut words), words[0]), (1, 0x5678_1234_89ab_cdef));
+    assert_eq!(decode(&words), Some((Arrival::Short { stamp: 0x89ab_cdef, connection: 0x1234, len: 0x5678 }, 1)));
     writer.long(Some(0x89ab_cdef), 0x1234, 0xfedc_ba98, 0x5678, IN_ORDER, 0x7654_3210);
     writer.publish();
     assert_eq!(reader.read(&mut words), 3);
@@ -165,6 +166,20 @@ fn an_entry_has_the_announced_bits() {
     assert!(matches!(decode(&words), Some((Arrival::Long { in_order: false, kept: Kept::Part, .. }, 3))));
     assert_eq!(decode(&[word(0, LONG, 0), 0x0010_1234_fedc_ba98, 0]),
         Some((Arrival::Pruned { connection: 0x1234, seq: 0xfedc_ba98 }, 3)));
+}
+
+#[test]
+fn short_lengths_advance_across_sequence_wrap() {
+    let (mut writer, reader) = ring(64);
+    let mut recorder = Recorder::new(reader);
+    recorder.expected.insert(7, u32::MAX - 2);
+    writer.reserve_burst(2);
+    writer.short(Some(u32::MAX), 7, 4);
+    writer.short(Some(0), 7, 9);
+    writer.publish();
+    let seen = recorder.seen();
+    assert_eq!((seen[0].seq, seen[1].seq, recorder.expected[&7]), (u32::MAX - 2, 1, 10));
+    assert_eq!((seen[1].stamp, writer.unstamped), (0, 0));
 }
 
 #[test]
@@ -324,6 +339,27 @@ fn a_long_entry_is_written_whole_or_not_at_all() {
     let mut words = [0; 3];
     assert_eq!(reader.read(&mut words), 3);
     assert!(matches!(decode(&words), Some((Arrival::Long { stamp: 4, .. }, 3))), "across the ring's end");
+}
+
+#[test]
+fn exceptions_use_room_reserved_for_shorts() {
+    for (flags, len, next) in [(IN_ORDER, 8, 78), (HELD, 8, 0), (PRUNED, 0, 0)] {
+        let (mut writer, mut reader) = ring(64);
+        writer.reserve_burst(59);
+        for stamp in 0..59 { writer.short(Some(stamp), 1, 1); }
+        writer.reserve_burst(5);
+        writer.short(Some(59), 1, 1);
+        writer.put_long(0, 1, 70, len, flags, next);
+        writer.short(None, 1, 2);
+        writer.short(Some(62), 1, 3);
+        writer.short(None, 1, 4);
+        writer.publish();
+        assert_eq!((writer.at, writer.dropped, writer.unstamped), (64, 2, 2));
+        let mut words = [0; 64];
+        assert_eq!(reader.read(&mut words), 64);
+        for (i, &value) in words[..60].iter().enumerate() { assert_eq!(value, word(i as u32, 1, 1)); }
+        assert_eq!(words[60..], [word(0, LONG, len), word(70, 1, flags), u64::from(next), word(0, 1, 2)]);
+    }
 }
 
 #[test]

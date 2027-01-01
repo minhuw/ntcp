@@ -78,11 +78,13 @@ unsafe fn stamps_reach_fast_slots(mut io: Dpdk) {
     send();
     assert_eq!(io.receive_rx_burst(&mut slots).unwrap(), 4);
     assert!(slots[..4].iter().all(|s| io.rx_slot_stamp(s.slot_token).is_none()), "not asked for");
-    io.release_rx_burst(4);
-
     io.enable_arrival_stamps(CLOCK).unwrap();
+    assert_eq!(io.rx_slot_stamp(0), Some(5), "slot already active");
+    io.release_rx_burst(4);
+    assert_eq!(io.rx_slot_stamp(0), None);
+
     assert!(io.fast_path_burst_supported());
-    for (views, room) in [(false, 8), (true, 4)] {
+    for (views, room) in [(false, 8), (false, 4), (true, 4)] {
         io.rx_views = views.then_some([RxView::default(); RX_BURST_LEN]);
         send();
         let slots = &mut slots[..room];
@@ -98,6 +100,15 @@ unsafe fn stamps_reach_fast_slots(mut io: Dpdk) {
         }
         assert_eq!(io.rx_slot_stamp(u32::MAX), None);
         io.release_rx_burst(4);
+    }
+    // Reuse the same high slots with the validity bits reversed on the second poll.
+    let mut slots = [RxBurstSlot::default(); RX_BURST_MAX];
+    for missing in [40, 41] {
+        for i in 0..42 { unsafe { inject(&[1; 64], (i != missing).then_some(i)) } }
+        assert_eq!(io.receive_rx_burst(&mut slots).unwrap(), 42);
+        for i in 0..42 { assert_eq!(io.rx_slot_stamp(i), (u64::from(i) != missing).then_some(i)); }
+        io.release_rx_burst(42);
+        assert_eq!(io.rx_slot_stamp(41), None);
     }
     // Off the fast path: whole frames, with views and without, and copies.
     let mut scratch = vec![0; MAX_PACKET_LEN];

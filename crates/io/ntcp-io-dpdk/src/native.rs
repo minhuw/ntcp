@@ -42,6 +42,8 @@ const _: () = {
     assert!(offset_of!(RxBurstSlot, len) == 8 && offset_of!(RxBurstSlot, l3_good) == 10);
     assert!(offset_of!(RxBurstSlot, l4_good) == 11 && offset_of!(RxBurstSlot, slot_token) == 12);
     assert!(offset_of!(RxBurstSlot, rss_hash) == 16 && offset_of!(RxBurstSlot, fdir_mark) == 20);
+    #[cfg(feature = "arrival-log")]
+    assert!(RX_BURST_MAX <= u64::BITS as usize); // One missing-stamp bit per slot, also in the shim.
 };
 
 #[path = "chunk.rs"]
@@ -400,6 +402,13 @@ unsafe extern "C" {
         #[cfg(feature = "rx-poll-window")] poll_start_ns: *mut u64,
         slots: *mut RxBurstSlot,
     ) -> u16;
+    #[cfg(feature = "arrival-log")]
+    fn ntcp_dpdk_receive_stamped_burst(
+        port: u16, queue: u16, packets: *mut *mut c_void, count: u16, pool: *const c_void,
+        l3_checksum: i32, l4_checksum: i32,
+        #[cfg(feature = "rx-poll-window")] poll_start_ns: *mut u64,
+        slots: *mut RxBurstSlot, stamps: *mut u32, offset: i32, flag: u64, missing: *mut u64,
+    ) -> u16;
     fn ntcp_dpdk_release_fast_path_burst(packets: *mut *mut c_void, count: u16);
     fn ntcp_dpdk_transmit_fast_path_copy_staged(
         stage: *mut TxStage, header: *const u8, header_length: usize,
@@ -501,6 +510,10 @@ pub struct Dpdk {
     fast_path_flow_marks_disabled: bool,
     #[cfg(feature = "arrival-log")]
     arrival_stamps_only: bool,
+    #[cfg(feature = "arrival-log")]
+    slot_stamps: [u32; RX_BURST_MAX],
+    #[cfg(feature = "arrival-log")]
+    missing_stamps: u64,
     tx_nombuf: u64,
     tx_external: u64,
     tx_copy_refusals: TxCopyRefusals,
@@ -576,6 +589,8 @@ impl Dpdk {
             tso: None, tso_psh: false,
             shared_limit: None, tx_release: TxRelease::Cleanup, lease_zero_copy: None,
             #[cfg(feature = "arrival-log")] arrival_stamps_only: false,
+            #[cfg(feature = "arrival-log")] slot_stamps: [0; RX_BURST_MAX],
+            #[cfg(feature = "arrival-log")] missing_stamps: u64::MAX,
             rx_timestamp: None, tx_scheduling: None, rx_checksum: false, rx_ipv4_checksum: false,
             rx_lro: false, last_rx_rss_hash: None, rx_rss_toeplitz_key: None,
             tx_checksum: false, tx_ipv4_checksum: false, fast_free_tx: false,
@@ -655,6 +670,8 @@ impl Dpdk {
         let start = self.rx_next;
         self.fast_path_rx_packets[..take].copy_from_slice(&self.rx_packets[start..start + take]);
         self.rx_next = start + take;
+        #[cfg(feature = "arrival-log")]
+        if self.arrival_stamps_only { self.cache_slot_stamps(take); }
         if let Some(views) = self.rx_views.as_ref() {
             let (l3_en, l4_en) = (self.rx_ipv4_checksum, self.rx_checksum);
             for i in 0..take {
@@ -1067,7 +1084,19 @@ impl Dpdk {
         if self.rx_timestamps_enabled() { return Ok(()); }
         self.rx_timestamp = Some(TimestampConfig { clock, offset, flag });
         self.arrival_stamps_only = true;
+        self.cache_slot_stamps(self.fast_path_rx_count);
         Ok(())
+    }
+
+    // Prefetched packets and slots already live when stamps were enabled missed the direct fill.
+    fn cache_slot_stamps(&mut self, count: usize) {
+        self.missing_stamps = 0;
+        for i in 0..count {
+            match self.arrival_stamp(self.fast_path_rx_packets[i]) {
+                Some(value) => self.slot_stamps[i] = value as u32,
+                None => self.missing_stamps |= 1 << i,
+            }
+        }
     }
 
     /// How often at least one staged frame went to the driver, whoever flushed: all ways out end in
@@ -1080,7 +1109,7 @@ impl Dpdk {
 
     #[inline(always)]
     fn arrival_stamp(&self, packet: *mut c_void) -> Option<u64> {
-        if !self.arrival_stamps_only || packet.is_null() { return None; }
+        if packet.is_null() { return None; }
         let config = self.rx_timestamp?;
         // SAFETY: a packet of this queue that has not been given away is a live mbuf. `ol_flags`
         // lies where the shim's compiler put it, and DPDK registered the timestamp's field, whose
@@ -1330,12 +1359,21 @@ impl PacketIo for Dpdk {
             #[cfg(feature = "rx-poll-window")]
             let mut poll_start_ns = 0;
             let received = unsafe {
-                ntcp_dpdk_receive_fast_path_burst(
-                    self.port, self.rx_queue, self.fast_path_rx_packets.as_mut_ptr(), poll_cap as u16,
-                    self.pool.as_ptr(), i32::from(self.rx_ipv4_checksum), i32::from(self.rx_checksum),
-                    #[cfg(feature = "rx-poll-window")] &mut poll_start_ns,
-                    out.as_mut_ptr(),
-                )
+                match self.rx_timestamp {
+                    #[cfg(feature = "arrival-log")]
+                    Some(cfg) => ntcp_dpdk_receive_stamped_burst(
+                        self.port, self.rx_queue, self.fast_path_rx_packets.as_mut_ptr(), poll_cap as u16,
+                        self.pool.as_ptr(), i32::from(self.rx_ipv4_checksum), i32::from(self.rx_checksum),
+                        #[cfg(feature = "rx-poll-window")] &mut poll_start_ns,
+                        out.as_mut_ptr(), self.slot_stamps.as_mut_ptr(), cfg.offset, cfg.flag, &mut self.missing_stamps,
+                    ),
+                    _ => ntcp_dpdk_receive_fast_path_burst(
+                        self.port, self.rx_queue, self.fast_path_rx_packets.as_mut_ptr(), poll_cap as u16,
+                        self.pool.as_ptr(), i32::from(self.rx_ipv4_checksum), i32::from(self.rx_checksum),
+                        #[cfg(feature = "rx-poll-window")] &mut poll_start_ns,
+                        out.as_mut_ptr(),
+                    ),
+                }
             } as usize;
             #[cfg(feature = "rx-poll-window")]
             self.record_poll_window(poll_start_ns, received == poll_cap);
@@ -1349,7 +1387,11 @@ impl PacketIo for Dpdk {
     #[cfg(feature = "arrival-log")]
     #[inline(always)]
     fn rx_slot_stamp(&self, slot_token: u32) -> Option<u32> {
-        self.arrival_stamp(*self.fast_path_rx_packets.get(slot_token as usize)?).map(|stamp| stamp as u32)
+        let i = slot_token as usize;
+        if self.fast_path_rx_packets.get(i)?.is_null() || self.missing_stamps & (1 << i) != 0 {
+            return None;
+        }
+        Some(self.slot_stamps[i])
     }
 
     #[inline]

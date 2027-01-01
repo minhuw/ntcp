@@ -323,13 +323,14 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
     return received;
 }
 
-void ntcp_dpdk_fill_fast_path_slots(struct rte_mbuf *const *packets, uint16_t count,
-                              const void *pool, int l3_checksum, int l4_checksum,
-                              struct ntcp_rx_burst_slot *slots) {
+// The ordinary fill passes NULL, so its loop has no stamp work. A flagged
+// zero is valid. Never read a stale dynamic field when its flag is clear.
+static __rte_always_inline uint64_t fill_fast_path_slots(
+        struct rte_mbuf *const *packets, uint16_t count, const void *pool,
+        int l3_checksum, int l4_checksum, struct ntcp_rx_burst_slot *slots,
+        uint32_t *stamps, int offset, uint64_t flag) {
+    uint64_t missing = 0;
     size_t n = count;
-    if (unlikely(n == 0)) {
-        return;
-    }
     const uint64_t forbidden_ol =
         RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL |
         RTE_MBUF_F_RX_VLAN_STRIPPED | RTE_MBUF_F_RX_QINQ_STRIPPED |
@@ -345,6 +346,12 @@ void ntcp_dpdk_fill_fast_path_slots(struct rte_mbuf *const *packets, uint16_t co
         }
         struct rte_mbuf *m = packets[i];
         uint64_t ol = m->ol_flags;
+        if (stamps) {
+            if (likely(ol & flag))
+                stamps[i] = (uint32_t)*RTE_MBUF_DYNFIELD(m, offset, rte_mbuf_timestamp_t *);
+            else
+                missing |= UINT64_C(1) << i;
+        }
         uint32_t data_len = m->data_len;
         uint32_t end = (uint32_t)m->data_off + data_len;
         uint32_t bad32 =
@@ -379,6 +386,13 @@ void ntcp_dpdk_fill_fast_path_slots(struct rte_mbuf *const *packets, uint16_t co
             slots[i].fdir_mark = 0;
         }
     }
+    return missing;
+}
+
+void ntcp_dpdk_fill_fast_path_slots(struct rte_mbuf *const *packets, uint16_t count,
+                              const void *pool, int l3_checksum, int l4_checksum,
+                              struct ntcp_rx_burst_slot *slots) {
+    fill_fast_path_slots(packets, count, pool, l3_checksum, l4_checksum, slots, NULL, 0, 0);
 }
 
 uint16_t ntcp_dpdk_receive_fast_path_burst(uint16_t port, uint16_t queue,
@@ -401,6 +415,26 @@ uint16_t ntcp_dpdk_receive_fast_path_burst(uint16_t port, uint16_t queue,
     }
     return received;
 }
+
+#ifdef NTCP_ARRIVAL_LOG
+uint16_t ntcp_dpdk_receive_stamped_burst(uint16_t port, uint16_t queue,
+        struct rte_mbuf **packets, uint16_t count, const void *pool, int l3_checksum, int l4_checksum,
+#ifdef NTCP_RX_POLL_WINDOW
+        uint64_t *poll_start_ns,
+#endif
+        struct ntcp_rx_burst_slot *slots, uint32_t stamps[static count],
+        int offset, uint64_t flag, uint64_t *missing) {
+    uint16_t n = ntcp_dpdk_receive_burst(port, queue, packets, count, pool, 0, 0,
+#ifdef NTCP_RX_POLL_WINDOW
+                                        poll_start_ns,
+#endif
+                                        NULL);
+    if (n) {
+        *missing = fill_fast_path_slots(packets, n, pool, l3_checksum, l4_checksum, slots, stamps, offset, flag);
+    }
+    return n;
+}
+#endif
 
 void ntcp_dpdk_release_fast_path_burst(struct rte_mbuf **packets, uint16_t count) {
     struct rte_mbuf *to_free[32];

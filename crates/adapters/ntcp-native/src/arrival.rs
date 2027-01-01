@@ -7,7 +7,7 @@
 //!
 //! | entry | word | 0..32 | 32..48 | 48..64 |
 //! |---|---|---|---|---|
-//! | short | 0 | stamp | connection | sequence number after the last octet, low 16 bits |
+//! | short | 0 | stamp | connection | octets of data |
 //! | long | 0 | stamp | `0xFFFF` | octets of data |
 //! | | 1 | sequence number of the first octet | connection | bit 0 in order, 2 nothing kept, 3 part kept |
 //! | | 2 | the next number expected after the frame | 0 | 0 |
@@ -59,7 +59,7 @@ pub fn arrival_ring(words: &'static [AtomicU64]) -> Result<(ArrivalWriter, Arriv
     let positions = Arc::new(Positions::default());
     let writer = ArrivalWriter {
         words, at: 0, limit: words.len() as u64, published: 0, dropped: 0, unstamped: 0,
-        positions: positions.clone(), poll_clock: None,
+        positions: positions.clone(), poll_clock: None, reserved: false,
     };
     Ok((writer, ArrivalReader { words, at: 0, positions }))
 }
@@ -75,6 +75,7 @@ pub struct ArrivalWriter {
     unstamped: u64,
     positions: Arc<Positions>,
     poll_clock: Option<fn() -> u64>,
+    reserved: bool,
 }
 
 impl ArrivalWriter {
@@ -87,16 +88,28 @@ impl ArrivalWriter {
         self
     }
 
+    /// Each slot can produce at most one short. Any other write cancels the reservation.
     #[inline(always)]
-    pub(crate) fn short(&mut self, stamp: Option<u32>, connection: u16, end: u16) {
-        let stamp = match stamp {
-            Some(stamp) => stamp,
-            None => self.no_stamp(),
-        };
-        if self.at == self.limit && !self.make_room(1) {
-            return;
+    pub(crate) fn reserve_burst(&mut self, received: usize) {
+        self.reserved = self.limit - self.at >= received as u64;
+    }
+
+    #[inline(always)]
+    pub(crate) fn short(&mut self, stamp: Option<u32>, connection: u16, len: u16) {
+        if let (true, Some(stamp)) = (self.reserved, stamp) {
+            self.put(word(stamp, connection, len));
+        } else {
+            self.short_checked(stamp, connection, len);
         }
-        self.put(word(stamp, connection, end));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn short_checked(&mut self, stamp: Option<u32>, connection: u16, len: u16) {
+        let stamp = stamp.unwrap_or_else(|| self.no_stamp());
+        if self.at != self.limit || self.make_room(1) {
+            self.put(word(stamp, connection, len));
+        }
     }
 
     #[cold]
@@ -107,6 +120,7 @@ impl ArrivalWriter {
     }
 
     fn put_long(&mut self, stamp: u32, connection: u16, seq: u32, len: u16, flags: u16, next: u32) {
+        self.reserved = false;
         if self.limit - self.at < LONG_WORDS && !self.make_room(LONG_WORDS) {
             return;
         }
@@ -194,8 +208,8 @@ pub enum Arrival {
         stamp: u32,
         /// [`ConnId::slot`].
         connection: u16,
-        /// The low 16 bits of the sequence number after the frame's last octet.
-        end: u16,
+        /// Octets of data.
+        len: u16,
     },
     /// Any other frame with data.
     Long {
@@ -232,7 +246,7 @@ pub fn decode(words: &[u64]) -> Option<(Arrival, usize)> {
     let parts = |word: u64| (word as u32, (word >> 32) as u16, (word >> 48) as u16);
     let (stamp, connection, high) = parts(*words.first()?);
     if connection != LONG {
-        return Some((Arrival::Short { stamp, connection, end: high }, 1));
+        return Some((Arrival::Short { stamp, connection, len: high }, 1));
     }
     let &[_, second, third, ..] = words else { return None };
     let (seq, connection, flags) = parts(second);
