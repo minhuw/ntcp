@@ -3128,7 +3128,7 @@ fn run_random_traffic(seed: u64, data: &[u8], ov: TrafficOverrides) {
                 for core_slot in pending {
                     assert!(
                         !h.server.sync_conn_fast_state_to_cold_at(core_slot, h.server.now).unwrap(),
-                        "lost handoff memory wake: peer returned credit during server op without waking server"
+                        "a blocked handoff fits by now, but no wake, room or other change had it retried"
                     );
                 }
             }

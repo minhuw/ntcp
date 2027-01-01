@@ -3806,6 +3806,91 @@ fn a_refused_hand_over_retries_when_tail_returns_to_an_earlier_waiters_value() {
     assert_eq!(tries(&h), tries_after);
 }
 
+/// When another connection lets go of the last octets in the open TX chunk, nothing changes that a refused
+/// hand-over waits for: the idle chunk still counts as in use, and its tail is as long as before. But it is the
+/// room that is missing. So the drive that leaves the chunk idle must hand over, before the 10 ms fallback timer
+/// and with no memory from elsewhere.
+#[test]
+fn a_refused_hand_over_takes_the_room_of_a_tx_chunk_whose_last_octets_go_out() {
+    another_connection_leaves_the_tx_chunk_idle(8_092, false, 8_192, true);
+}
+
+/// The same where the octets stay in the chunk until their ACK, and without memory pressure.
+#[test]
+fn a_refused_hand_over_takes_the_room_of_a_tx_chunk_whose_last_octets_are_acknowledged() {
+    another_connection_leaves_the_tx_chunk_idle(8_093, true, 0, true);
+}
+
+/// If even that chunk is too little, the hand-over is tried once more and then waits again.
+#[test]
+fn a_refused_hand_over_does_not_spin_on_an_idle_tx_chunk_that_is_too_little() {
+    another_connection_leaves_the_tx_chunk_idle(8_094, false, 0, false);
+}
+
+fn another_connection_leaves_the_tx_chunk_idle(port: u16, aggregates: bool, room: usize, fits: bool) {
+    let high = 512 << 10;
+    let (mut h, pairs) = if aggregates {
+        let (h, pairs, _) = pairs_with_chunks(2, port, 16_384, |_| {}, |cfg| {
+            (cfg.tcp.max_buffer_bytes, cfg.tcp.buffer_pressure_bytes) = (high, Some(high));
+        });
+        (h, pairs)
+    } else {
+        pairs(2, port, |_| {}, |cfg| cfg.tcp.max_buffer_bytes = high)
+    };
+    let [(c0, s0), (c1, s1)] = pairs[..] else { unreachable!() };
+    let (slot0, slot1, c1_port) = (core_slot(&h, s0), core_slot(&h, s1), client_port(&h, c1));
+    // What `s0` has fills its chunks. The open one is `s1`'s alone.
+    let chunk = h.server.endpoint.tx_store().chunk_size();
+    let data = make_pattern(65_536, 7, 3);
+    send(&mut h, s0, &data);
+    assert_eq!(h.server.endpoint.tx_store().tail_remaining(), 0);
+    send(&mut h, s1, &data[..chunk - 100]);
+    assert!(unsent(&h, s0) != 0 && fast_ok(&h, s1));
+    leave_room(&mut h, room);
+    assert_eq!(h.server.endpoint.memory_pressure(), !aggregates);
+    let now = h.now;
+    assert!(!h.server.sync_conn_fast_state_to_cold_at(slot0, now).unwrap());
+    // The next drive looks after what the stack has parked.
+    h.server.drive_step(now, BUDGET);
+    let retry_at = h.server.fast_path.as_ref().unwrap().handoff_retry_at.unwrap();
+
+    // Only `c1` acknowledges, until `s1` has nothing left in the chunk.
+    let in_chunk = |h: &FastPathHarness| unsent(h, s1) + h.server.fast_path.as_ref().unwrap().chunk_retx.conn_bytes(slot1);
+    while in_chunk(&h) != 0 {
+        assert!(hand_over_waits(&h, s0) && !h.server.work_pending());
+        assert_eq!((h.server.endpoint.buffer_room(), h.server.endpoint.tx_store().tail_remaining()), (room, 100));
+        h.to_client.borrow_mut().retain(|f| u16::from_be_bytes([f[36], f[37]]) == c1_port);
+        let now = h.tick(100);
+        h.client.drive_step(now, BUDGET);
+        read_all_len(&mut h.client, c1);
+        h.server.drive_step(now, BUDGET);
+    }
+    assert!(h.now < retry_at);
+    assert_eq!(hand_over_waits(&h, s0), !fits, "the idle chunk is not handed on, room for {}", h.server.endpoint.buffer_room());
+    if !fits {
+        assert_eq!(h.server.endpoint.buffer_room(), room + chunk);
+        let before = tries(&h);
+        for _ in 0..3 {
+            assert!(!h.server.work_pending());
+            let now = h.tick(100);
+            h.server.drive_step(now, BUDGET);
+        }
+        assert!(h.now < retry_at && tries(&h) == before);
+    }
+
+    // What went to `c0` is lost. All of it still arrives.
+    h.server.endpoint.set_embedding_charge(0);
+    let mut got = Vec::new();
+    for _ in 0..1_000 {
+        let now = h.tick(5_000);
+        h.client.drive_step(now, BUDGET);
+        got.extend(read_all_len(&mut h.client, c0));
+        h.server.drive_step(now, BUDGET);
+        if got.len() == data.len() { break; }
+    }
+    assert!(got == data, "{} arrived", got.len());
+}
+
 /// When `fast_path_inject_unsent` (`SendWriteKind::Copy`) takes only the prefix of a pending TX
 /// slot that fits in the open `tx_pool` tail (because `buffer_room() < chunk_size`), spilling the
 /// remaining suffix into an exact-sized heap chunk makes it immediately injectable via

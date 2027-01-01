@@ -1989,11 +1989,19 @@ impl FastPathState {
         );
         if !still_has {
             self.conn_fast_path_flags[idx] &= !FAST_PATH_CONN_HAS_CHUNK_RETX;
-            if self.chunk_retx.live_count() == 0 && self.unsent_tx_total_bytes == 0 {
-                endpoint.tx_store_mut().release_idle_tail();
-            }
+            self.release_unneeded_tail(endpoint);
         }
         endpoint.fast_path_tx_released();
+    }
+
+    /// What a connection had in chunks is sent or acknowledged, and it may have been the last in the open one.
+    /// That stays open for the next writer, but not if nobody has anything in chunks, or if a hand-over was
+    /// refused: an idle chunk counts as in use, so nothing would tell `Network::handoff_retry_ready` of its room.
+    #[inline]
+    fn release_unneeded_tail(&self, endpoint: &mut ntcp::Endpoint) {
+        if !self.handoff.is_empty() || self.chunk_retx.live_count() == 0 && self.unsent_tx_total_bytes == 0 {
+            endpoint.tx_store_mut().release_idle_tail();
+        }
     }
 
     #[inline]
@@ -2152,9 +2160,7 @@ impl FastPathState {
         if !self.unsent_tx_conns.remove(core_slot) {
             self.unsent_tx_waiting -= 1;
         }
-        if self.unsent_tx_total_bytes == 0 && self.chunk_retx.live_count() == 0 {
-            endpoint.tx_store_mut().release_idle_tail();
-        }
+        self.release_unneeded_tail(endpoint);
         // One that was kept for the sake of these octets has no other reason to stay.
         self.handoff.note_news(core_slot);
         endpoint.fast_path_tx_released();
