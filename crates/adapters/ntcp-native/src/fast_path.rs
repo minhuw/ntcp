@@ -6372,9 +6372,8 @@ impl<P: PacketIo> Network<P> {
         if packet.l4_checksum == RxChecksum::Unknown && slot.l4_good {
             packet.l4_checksum = RxChecksum::Good;
         }
-        // Only a non-LRO pure ACK tries to return the connection, as it may have
-        // ended what kept it off; data-bearing bulk RX and LRO packets must never
-        // trigger `maybe_graduate_fast_path`.
+        // Data retries on successful driver delivery, including when fast RX is idle.
+        // Only a non-LRO pure ACK retries here.
         let is_pure_ack = packet.tcp_segment_size.is_none() && promoted_tcp_is_pure_ack(&promoted);
         self.deliver_promoted_frame(now, &packet, promoted, slot.rss_hash)?;
 
@@ -6384,6 +6383,36 @@ impl<P: PacketIo> Network<P> {
         Ok(())
     }
 
+    fn live_rx_core(&self, idx: usize) -> Option<ntcp::ConnectionId> {
+        let cmeta = self.fast_path.as_ref()?.core_to_native.get(idx)?;
+        if !cmeta.active {
+            return None;
+        }
+        let slot = self.connections.get(cmeta.conn_slot as usize)?;
+        if slot.generation != cmeta.generation {
+            return None;
+        }
+        let conn = slot.value.as_ref()?;
+        (!conn.close_requested && !conn.abort_requested && !conn.released).then_some(conn.core)
+    }
+
+    fn retry_rx_graduation(&mut self, core: ntcp::ConnectionId) {
+        self.clear_conn_reject_logged(core.index());
+        self.maybe_graduate_fast_path(core);
+    }
+
+    #[cold]
+    pub(crate) fn retry_after_data(&mut self, core: ntcp::ConnectionId) {
+        if let Some(state) = self.endpoint.fast_path_conn_state(core)
+            && !state.fast_ok
+            && state.last_exit_reason == Some(FastPathExitReason::RxFallback)
+            && self.endpoint.fast_path_rx_reports_clear(core)
+            && self.live_rx_core(core.index()) == Some(core)
+        {
+            self.retry_rx_graduation(core);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn maybe_graduate_pure_ack_flow(
@@ -6391,23 +6420,8 @@ impl<P: PacketIo> Network<P> {
         target_core_slot: Option<u32>,
         raw_key: Option<FastPathDemuxKey>,
     ) {
-        let live_core_at = |idx: usize| -> Option<ntcp::ConnectionId> {
-            let cmeta = self
-                .fast_path
-                .as_ref()
-                .and_then(|r| r.core_to_native.get(idx).copied())?;
-            if !cmeta.active {
-                return None;
-            }
-            let slot_entry = self.connections.get(cmeta.conn_slot as usize)?;
-            if slot_entry.generation != cmeta.generation {
-                return None;
-            }
-            let conn = slot_entry.value.as_ref()?;
-            (!conn.close_requested && !conn.abort_requested && !conn.released).then_some(conn.core)
-        };
         let grad_core = target_core_slot
-            .and_then(|core_slot| live_core_at(core_slot as usize))
+            .and_then(|core_slot| self.live_rx_core(core_slot as usize))
             .or_else(|| {
                 let key = raw_key?;
                 let IpAddr::V4(local_ip) = self.config.local_address else {
@@ -6424,11 +6438,10 @@ impl<P: PacketIo> Network<P> {
                     ),
                 };
                 let core = self.endpoint.connection_id(tuple)?;
-                live_core_at(core.index())
+                self.live_rx_core(core.index())
             });
         if let Some(core) = grad_core {
-            self.clear_conn_reject_logged(core.index());
-            self.maybe_graduate_fast_path(core);
+            self.retry_rx_graduation(core);
         }
     }
 
@@ -11944,6 +11957,86 @@ mod tests {
         h.to_server.borrow_mut().push_back(seg0);
         h.server.drive_step(now, BUDGET);
         assert_eq!(h.read_server_str(), b"aaaabbbb");
+    }
+
+    #[test]
+    fn data_after_a_receive_gap_brings_the_connection_back() {
+        let mut h = FastPathHarness::graduated(|_| {}, |_| {}, false, 7016);
+        for data in [b"one", b"two", b"end"] {
+            let now = h.tick(1_000);
+            h.client.write_turn(h.c, data, true, || now).unwrap();
+        }
+        let first = h.to_server.borrow_mut().pop_front().unwrap();
+        let next = h.to_server.borrow_mut().pop_back().unwrap();
+        h.server.drive_step(h.now, BUDGET);
+        let state = h.server.connection_fast_path_state(h.s).unwrap();
+        assert!(!state.fast_ok && state.last_exit_reason == Some(FastPathExitReason::RxFallback));
+
+        // Filling the gap still owes a report. Only the next data segment can bring it back.
+        h.to_server.borrow_mut().push_back(first);
+        h.server.drive_step(h.now, BUDGET);
+        assert!(!h.server_fast_ok());
+        assert_eq!(h.server.endpoint.readable_bytes(h.server_core()).unwrap(), 6);
+        h.to_server.borrow_mut().push_back(next);
+        h.server.drive_step(h.now, BUDGET);
+        assert!(h.server_fast_ok());
+        assert_eq!(h.read_server_str(), b"onetwoend");
+    }
+
+    #[test]
+    fn a_lent_ack_after_receive_gap_recovery_retires_the_flight() {
+        let mut h = FastPathHarness::graduated(|cfg| cfg.tcp.connection.delayed_ack_us = 0, |_| {}, false, 7017);
+        h.server_stats.lend_frames.set(true);
+        for data in [b"one", b"two", b"end"] {
+            let now = h.tick(1_000);
+            h.client.write_turn(h.c, data, true, || now).unwrap();
+        }
+        // A SYN on another connection keeps the last data and the ACK in separate runs.
+        h.client.connect(h.peer_addr).unwrap();
+        h.client.drive_step(h.now, BUDGET);
+        let now = h.tick(1_000);
+        h.server.write_turn(h.s, b"reply", true, || now).unwrap();
+        let sent = h.server.endpoint.fast_path_slot_hot(h.server_core_slot()).unwrap().snd_nxt;
+        h.client.drive_step(now, BUDGET);
+        assert_eq!(h.read_client_str(), b"reply");
+        let now = h.tick(100);
+        h.client.drive_step(now, BUDGET);
+
+        let first = h.to_server.borrow_mut().pop_front().unwrap();
+        let rest = h.to_server.borrow_mut().split_off(1);
+        assert_eq!(rest.len(), 3);
+        let data = ntcp_ip::PlainTcp::parse(&rest[0][14..]).unwrap();
+        let data = ntcp::wire::parse(data.ip(), data.payload()).unwrap();
+        assert_eq!(data.payload, b"end");
+        let syn = ntcp_ip::PlainTcp::parse_header_only(&rest[1][14..]).unwrap();
+        let syn = ntcp::wire::parse(syn.ip(), syn.payload()).unwrap();
+        assert_ne!(syn.header.source_port, data.header.source_port);
+        assert_ne!(syn.header.flags & ntcp::wire::SYN, 0);
+        let ack = ntcp_ip::PlainTcp::parse_header_only(&rest[2][14..]).unwrap();
+        let ack = ntcp::wire::parse(ack.ip(), ack.payload()).unwrap();
+        assert_eq!(ack.header.source_port, data.header.source_port);
+        assert!(ack.options.timestamps.is_some());
+        assert_eq!((ack.header.flags, ack.header.acknowledgment), (ntcp::wire::ACK, sent));
+
+        h.server.drive_step(now, BUDGET);
+        h.to_server.borrow_mut().push_back(first);
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(h.server.endpoint.readable_bytes(h.server_core()).unwrap(), 6);
+        let before = h.server.connection_fast_path_state(h.s).unwrap();
+        assert_eq!(before.last_exit_reason, Some(FastPathExitReason::RxFallback));
+        assert_eq!(h.server.fast_path_drive_mode, crate::FAST_PATH_DRIVE_QUIESCED);
+        assert!(!h.server.has_fast_path_drive_work());
+        assert_eq!(h.server.transport_info(h.s).unwrap().unacked, 1);
+
+        h.server.set_drop_feed(rest.len()).unwrap();
+        h.to_server.borrow_mut().extend(rest);
+        assert_eq!(h.server.drive(now, BUDGET).unwrap().received, 3);
+        assert!(h.server.connection_fast_path_state(h.s).unwrap().graduations > before.graduations);
+        let mut drops = Vec::new();
+        h.server.drain_drop_events(|event| drops.push(event.reason));
+        let unacked = h.server.transport_info(h.s).unwrap().unacked;
+        assert_eq!((drops, unacked), (vec![], 0), "drops and unacknowledged flights");
+        assert_eq!(h.read_server_str(), b"onetwoend");
     }
 
     #[test]

@@ -2801,6 +2801,20 @@ impl Endpoint {
         self.tuples.predicted_ipv4(local, remote, wire_ports).is_some()
     }
 
+    pub fn fast_path_rx_data_id(
+        &self,
+        local: core::net::Ipv4Addr,
+        remote: core::net::Ipv4Addr,
+        wire_ports_be: [u8; 4],
+    ) -> Option<ConnectionId> {
+        let slot = self.tuples.predicted_ipv4(local, remote, u32::from_be_bytes(wire_ports_be))?;
+        self.fast_path_connection_id(slot as u32)
+    }
+
+    pub fn fast_path_rx_reports_clear(&self, id: ConnectionId) -> bool {
+        self.slot(id).is_ok_and(|s| s.connection.fast_path_rx_reports_clear())
+    }
+
     #[inline]
     fn note_listener_syn_queue_change(&mut self, slot: usize) {
         if self.config.syn_cookies != SynCookies::Overflow {

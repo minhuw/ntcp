@@ -197,6 +197,20 @@ fn plain_tcp_owned_by_member(
     flows.fast_owns_plain_tcp(dst_ip, src_ip, dst_port, src_port, syn, trusted)
 }
 
+// Save the connection generation before delivery can take ownership of the frame.
+fn rx_data_id(endpoint: &Endpoint, ip: ntcp::IpMetadata, tcp: &[u8]) -> Option<ntcp::ConnectionId> {
+    use ntcp::wire::{ACK, FIN, RST, SYN};
+    use std::net::IpAddr::V4;
+
+    let (V4(src), V4(dst)) = (ip.source, ip.destination) else { return None };
+    let header = tcp.first_chunk::<20>()?;
+    let offset = usize::from(header[12] >> 4) * 4;
+    if offset < header.len() || offset >= tcp.len() || header[13] & (ACK | SYN | FIN | RST) != ACK {
+        return None;
+    }
+    endpoint.fast_path_rx_data_id(dst, src, *tcp.first_chunk()?)
+}
+
 /// O(1) inline pre-filter before calling out-of-line `deliver_burst_slow_run`.
 #[inline(always)]
 pub(crate) fn burst_pair_may_batch(a: RxBurstSlot, b: RxBurstSlot) -> bool {
@@ -2270,12 +2284,14 @@ impl<P: PacketIo> Network<P> {
             // A connection that has left the fast path may still have unread
             // data here, which must reach the stack before any newer input.
             // `try_deliver_plain_eth_tcp` sees to that, this branch doesn't.
+            // Recheck each frame because DATA can bring it back mid-drive.
             #[cfg(feature = "arrival-log")]
             let borrowed_mac = borrowed_mac.filter(|_| self.arrival.log.is_none());
             if ETHERNET
                 && !FAST_PATH
                 && let Some(local_mac) = borrowed_mac
                 && !self.endpoint.has_output_reservations()
+                && !self.has_fast_path_drive_work()
             {
                 let borrowed = self
                     .io
@@ -2318,7 +2334,7 @@ impl<P: PacketIo> Network<P> {
                                 None,
                                 metadata,
                                 rss_hash.unwrap_or(0),
-                            );
+                            ).is_some();
                         }
                         if !has_inlet
                             && header[12..] == ntcp_ethernet::ETHERTYPE_IPV6.to_be_bytes()
@@ -2934,7 +2950,7 @@ impl<P: PacketIo> Network<P> {
         mut arrival: Option<&mut Option<RxFrame>>,
         metadata: ntcp::RxPacketMetadata,
         rss_hash: u32,
-    ) -> bool {
+    ) -> Option<ntcp::InputDisposition> {
         let tp = tcp.payload();
         let result = if tp.len() >= 20 && (tp[13] & 0x02) == 0 {
             match host.admit_plain_tcp(endpoint, ingress, now, tcp, metadata) {
@@ -2968,7 +2984,7 @@ impl<P: PacketIo> Network<P> {
                                             && !flows.locally_cookie_listening(dst_port)
                                     })
                                 {
-                                    return false;
+                                    return None;
                                 }
                             }
                             let mut none = None;
@@ -2985,13 +3001,13 @@ impl<P: PacketIo> Network<P> {
                 && flows.has_steered_flows()
             {
                 core::hint::cold_path();
-                return false;
+                return None;
             }
             let mut none = None;
             let slot = arrival.unwrap_or(&mut none);
             host.receive_plain_tcp(endpoint, ingress, now, tcp, slot, metadata, dscp)
         };
-        if let Err(error) = result {
+        Some(result.unwrap_or_else(|error| {
             Self::record_input_failure(
                 endpoint,
                 host,
@@ -3001,8 +3017,8 @@ impl<P: PacketIo> Network<P> {
                 &error.into(),
                 tcp.bytes(),
             );
-        }
-        true
+            ntcp::InputDisposition::Dropped
+        }))
     }
 
     #[inline(always)]
@@ -3090,7 +3106,8 @@ impl<P: PacketIo> Network<P> {
                 }
             }
             let metadata = make_metadata(self);
-            let delivered = Self::deliver_plain_tcp_parts(
+            let retry = if HEADER_ONLY { None } else { rx_data_id(&self.endpoint, tcp.ip(), tcp.payload()) };
+            let disposition = Self::deliver_plain_tcp_parts(
                 &mut self.endpoint,
                 &mut self.host,
                 self.flows.as_ref(),
@@ -3105,6 +3122,10 @@ impl<P: PacketIo> Network<P> {
                 metadata,
                 rss_hash,
             );
+            if disposition == Some(ntcp::InputDisposition::Processed) && let Some(core) = retry {
+                self.retry_after_data(core);
+            }
+            let delivered = disposition.is_some();
             // One that isn't delivered goes through `input`.
             #[cfg(feature = "arrival-log")]
             if delivered {
@@ -3241,33 +3262,36 @@ impl<P: PacketIo> Network<P> {
     }
 
     #[inline]
-    fn flush_input_batch(&mut self, now: Instant, batch: &mut [ntcp::BatchSegment<'_>]) {
+    fn flush_input_batch(&mut self, now: Instant, batch: &mut [ntcp::BatchSegment<'_>]) -> bool {
         if batch.is_empty() {
-            return;
+            return false;
         }
         if self.endpoint.reclaimed() != self.reclaimed {
             let _ = self.host.collect(&self.endpoint);
         }
         #[cfg(feature = "arrival-log")]
         let arriving = self.arriving_together(batch);
-        match self.endpoint.input_batch_with_path_provider(
+        let processed = match self.endpoint.input_batch_with_path_provider(
             now,
             self.ingress.link(),
             batch,
             self.config.tcp.dscp,
             &mut self.host,
         ) {
-            Ok(_) => {}
+            Ok(summary) => summary.processed != 0,
             Err(ntcp::ManagedError::Endpoint(error)) => {
                 self.input_failed(&Error::Tcp(error), &[]);
+                false
             }
             Err(ntcp::ManagedError::Provider(error)) => {
                 self.input_failed(&Error::Host(error), &[]);
+                false
             }
-        }
+        };
         #[cfg(feature = "arrival-log")]
         self.arrived_together(arriving);
         self.host.take_endpoint_progress(&mut self.endpoint);
+        processed
     }
 
     #[inline(always)]
@@ -3275,7 +3299,7 @@ impl<P: PacketIo> Network<P> {
         &mut self,
         slots: &[RxBurstSlot],
         now: Instant,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
         #[cfg(feature = "arrival-log")]
         self.note_arrival_stamps(slots);
         let mut batch = BatchSegments::new();
@@ -3295,15 +3319,15 @@ impl<P: PacketIo> Network<P> {
                 Ok(None) => None,
                 Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::Unsupported) => {
                     let admitted = batch.len();
-                    self.flush_input_batch(now, batch.as_mut_slice());
+                    let processed = self.flush_input_batch(now, batch.as_mut_slice());
                     self.drop_received(DropReason::DevHdr, &[]);
-                    return Ok(admitted + 1);
+                    return Ok((admitted + 1, processed));
                 }
                 Err(e) => return Err(Error::Backend(e)),
             }) else {
                 let admitted = batch.len();
-                self.flush_input_batch(now, batch.as_mut_slice());
-                return Ok(admitted + 1);
+                let processed = self.flush_input_batch(now, batch.as_mut_slice());
+                return Ok((admitted + 1, processed));
             };
             #[allow(unsafe_code)]
             // SAFETY: `frame` moves into `batch` (`backing: Some(frame)`) below, or stays here until its
@@ -3335,10 +3359,11 @@ impl<P: PacketIo> Network<P> {
                 Ok((ip, traffic_class, tcp)) if !keep => {
                     core::hint::cold_path();
                     let admitted = batch.len();
-                    self.flush_input_batch(now, batch.as_mut_slice());
+                    let processed = self.flush_input_batch(now, batch.as_mut_slice());
                     let (backing, rss_hash) = (None, slot.rss_hash);
-                    self.flush_input_batch(now, &mut [ntcp::BatchSegment { ip, traffic_class, tcp, metadata, backing, rss_hash }]);
-                    return Ok(admitted + 1);
+                    let tail = ntcp::BatchSegment { ip, traffic_class, tcp, metadata, backing, rss_hash };
+                    let tail_processed = self.flush_input_batch(now, &mut [tail]);
+                    return Ok((admitted + 1, processed || tail_processed));
                 }
                 Ok((ip, traffic_class, tcp)) => batch.push(ntcp::BatchSegment {
                     ip,
@@ -3350,18 +3375,18 @@ impl<P: PacketIo> Network<P> {
                 }),
                 Err(abort) => {
                     let admitted = batch.len();
-                    self.flush_input_batch(now, batch.as_mut_slice());
+                    let processed = self.flush_input_batch(now, batch.as_mut_slice());
                     match abort {
                         SlotAbort::DevHdr => self.drop_received(DropReason::DevHdr, &[]),
                         SlotAbort::Input(err, ip) => self.input_failed(&err, ip),
                     }
-                    return Ok(admitted + 1);
+                    return Ok((admitted + 1, processed));
                 }
             }
         }
         let admitted = batch.len();
-        self.flush_input_batch(now, batch.as_mut_slice());
-        Ok(admitted)
+        let processed = self.flush_input_batch(now, batch.as_mut_slice());
+        Ok((admitted, processed))
     }
 
     #[inline(never)]
@@ -3549,7 +3574,14 @@ impl<P: PacketIo> Network<P> {
             return if run_len < 2 {
                 Ok(0)
             } else {
-                self.promote_and_deliver_gro_run::<false>(&slots[start..start + run_len], now)
+                // Retry once after the whole same-flow run, including any frame-budget tail.
+                let retry = self.endpoint.fast_path_rx_data_id(seg0.flow.dst_ip, seg0.flow.src_ip, ports0);
+                let (consumed, processed) =
+                    self.promote_and_deliver_gro_run::<false>(&slots[start..start + run_len], now)?;
+                if processed && let Some(core) = retry {
+                    self.retry_after_data(core);
+                }
+                Ok(consumed)
             };
         }
 
@@ -3613,7 +3645,8 @@ impl<P: PacketIo> Network<P> {
             }
             if run_len < 2 { return Ok(0); }
             if !pure_ack {
-                return self.promote_and_deliver_gro_run::<true>(&slots[start..start + run_len], now);
+                return self.promote_and_deliver_gro_run::<true>(&slots[start..start + run_len], now)
+                    .map(|(consumed, _)| consumed);
             }
             let mut batch = BatchSegments::new();
             for &slot in &slots[start..start + run_len] {
@@ -3700,8 +3733,10 @@ impl<P: PacketIo> Network<P> {
             }
         }
         let metadata = self.receive_metadata(packet);
-        if !fragment
-            && self
+        if !fragment {
+            let retry = ntcp_ip::PlainTcp::parse(frame)
+                .and_then(|tcp| rx_data_id(&self.endpoint, tcp.ip(), tcp.payload()));
+            if let Some(disposition) = self
                 .host
                 .receive_tcp_frame(
                     &mut self.endpoint,
@@ -3712,9 +3747,12 @@ impl<P: PacketIo> Network<P> {
                     metadata,
                     self.config.tcp.dscp,
                 )?
-                .is_some()
-        {
-            return Ok(());
+            {
+                if disposition == ntcp::InputDisposition::Processed && let Some(core) = retry {
+                    self.retry_after_data(core);
+                }
+                return Ok(());
+            }
         }
         self.input_non_tcp_or_fragment(frame, packet, fragment, metadata, held)
     }
@@ -5078,14 +5116,25 @@ impl<P: PacketIo> Network<P> {
                 return Ok(ntcp::InputDisposition::Dropped);
             }
         }
-        self.host.input_datagram_frame(
+        // Includes TCP deferred while the connection had an output reservation.
+        let packet = processed.packet();
+        let retry = if packet.protocol == ntcp_ip_common::PROTOCOL_TCP {
+            rx_data_id(&self.endpoint, packet.ip, packet.payload)
+        } else {
+            None
+        };
+        let disposition = self.host.input_datagram_frame(
             &mut self.endpoint,
             self.now,
             processed,
             held,
             metadata,
             self.config.tcp.dscp,
-        )
+        )?;
+        if disposition == ntcp::InputDisposition::Processed && let Some(core) = retry {
+            self.retry_after_data(core);
+        }
+        Ok(disposition)
     }
     // The fast path hands off only a pending ICMPv4 Packet Too Big. Record
     // any backlog drop here since the caller can't act on the error.

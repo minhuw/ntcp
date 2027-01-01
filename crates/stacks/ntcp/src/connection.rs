@@ -24149,6 +24149,11 @@ impl Connection {
 
     pub(crate) fn fast_path_unread(&self) -> usize { self.receive.readable() }
 
+    pub(crate) fn fast_path_rx_reports_clear(&self) -> bool {
+        // SACK blocks include both out-of-order runs and a pending DSACK.
+        !self.receive.has_sack_blocks() && !self.receive.has_pending_report()
+    }
+
     /// The truesize and the number of the frames that hold it; together their receive memory.
     pub(crate) fn fast_path_unread_frames(&self) -> (u32, u16) {
         let frames = self.receive.inorder_len().min(usize::from(u16::MAX));

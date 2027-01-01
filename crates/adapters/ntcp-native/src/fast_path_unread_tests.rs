@@ -1733,7 +1733,8 @@ fn waiting_segments_beyond_the_limit_go_to_the_stack() {
 fn waiting_segments_over_the_memory_limit_leave() {
     let (mut h, mut data) = pair_with_waiting_segments(1_024, 4_096, 7386);
     waiting_segments(&mut h, &mut data, 1);
-    assert!(!h.server_fast_ok() && depth_exits(&h) == 1);
+    assert_eq!(depth_exits(&h), 1);
+    assert!(h.server.endpoint.fast_path_keeps_unread(h.server_core_slot()));
     assert!(h.read_server_str() == data);
 }
 
