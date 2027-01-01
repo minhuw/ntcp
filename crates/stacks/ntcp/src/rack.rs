@@ -3179,6 +3179,7 @@ impl Rack {
 
     pub(crate) fn mark_scoreboard_losses(&mut self, scoreboard: &Scoreboard, mss: u32) -> bool {
         self.settle();
+        if scoreboard.is_empty() { return false; }
         let (mut newly_lost, mut i) = (false, 0);
         while i < self.intervals.len() {
             let r = &self.intervals[i];
