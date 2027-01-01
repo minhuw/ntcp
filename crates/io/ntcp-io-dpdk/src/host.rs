@@ -47,6 +47,8 @@ unsafe extern "C" {
     fn ntcp_dpdk_port_claim(devargs: *const c_char, owner: *mut u64, port: *mut u16) -> i32;
     #[cfg(feature = "arrival-log")]
     fn ntcp_dpdk_supports_arrival_stamps(devargs: *const c_char, clock_result: *mut i32) -> i32;
+    #[cfg(feature = "arrival-log")]
+    fn ntcp_dpdk_raw_rx_setup() -> i32;
     fn ntcp_dpdk_port_isolate(port: u16, message: *mut c_char, capacity: usize) -> i32;
     fn ntcp_dpdk_port_socket(port: u16) -> i32;
     fn ntcp_dpdk_pool_create(name: *const c_char, count: u32, data_size: u16, socket: i32, error: *mut i32) -> *mut c_void;
@@ -391,6 +393,8 @@ impl Port {
         #[cfg(feature = "arrival-log")]
         let rx_timestamps = rx_timestamps || config.arrival_stamps;
         let rss = config.rss && config.queues > 1;
+        #[cfg(feature = "arrival-log")]
+        let rss = rss || (config.rss && config.arrival_stamps);
         let rss_key = config.rss_key.map(Vec::into_boxed_slice);
         let rss_key_len = rss_key.as_ref().map_or(Ok(0), |k| u8::try_from(k.len()).map_err(|_| invalid_input("rss key too long")))?;
         let devargs = CString::new(config.device.as_str()).map_err(|_| invalid_input("device contains NUL"))?;
@@ -439,6 +443,7 @@ impl Port {
                 5 => "frames exceed one mbuf but device lacks TX multi-segment",
                 6 => "rte_eth_dev_configure",
                 7 => "rte_eth_dev_adjust_nb_rx_tx_desc",
+                8 if config.queues == 1 => "device lacks IPv4 TCP RSS",
                 8 => "device grants none of the ipv4 rss hash types",
                 _ => "rte_eth_dev_info_get",
             };
@@ -671,6 +676,12 @@ impl QueueHandle {
         let mut io = unsafe { Dpdk::from_borrowed(self.port.port, self.queue, self.queue, pool.as_ptr()) }?;
         let zero_copy = io.enable_zero_copy().err();
         match self.port.clock {
+            // Single-queue RSS takes the stamp at the PMD burst, before packet delivery.
+            #[cfg(feature = "arrival-log")]
+            Some(_) if self.port.arrival_stamps && self.port.rss && self.port.pools.len() == 1 => {
+                let res = unsafe { ntcp_dpdk_raw_rx_setup() };
+                if res < 0 { return Err(dpdk_error("raw RX timestamp lookup", res)); }
+            }
             #[cfg(feature = "arrival-log")]
             Some(clock) if self.port.arrival_stamps => io.enable_arrival_stamps(clock)?,
             Some(clock) => io.enable_rx_timestamps(clock)?,

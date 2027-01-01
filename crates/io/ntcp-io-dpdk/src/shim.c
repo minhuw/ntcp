@@ -257,6 +257,49 @@ static int receive_check(const struct rte_mbuf *m, size_t capacity, int rx_lro) 
     return 0;
 }
 
+#ifdef NTCP_ARRIVAL_LOG
+// The single queue owner opens, fills and closes the ring. Only its words
+// and published frame count are shared with the reader.
+static struct {
+    uint64_t *words, *published_frames;
+    uint64_t mask, frames;
+    int timestamp_offset;
+} raw_rx;
+
+int ntcp_dpdk_raw_rx_setup(void) {
+    uint64_t flag;
+    return ntcp_dpdk_rx_timestamp_lookup(&raw_rx.timestamp_offset, &flag);
+}
+
+void ntcp_dpdk_raw_rx(uint64_t *words, uint64_t capacity_frames, uint64_t *published_frames) {
+    raw_rx.words = words;
+    raw_rx.published_frames = published_frames;
+    if (!words) return;
+    raw_rx.mask = capacity_frames - 1;
+    raw_rx.frames = 0;
+    __atomic_store_n(published_frames, 0, __ATOMIC_RELEASE);
+}
+
+static inline void raw_rx_burst(struct rte_mbuf *const *packets, uint16_t count) {
+    if (!count || !raw_rx.words) return;
+    uint64_t *words = raw_rx.words;
+    uint64_t frame = raw_rx.frames, mask = raw_rx.mask;
+    int offset = raw_rx.timestamp_offset;
+    for (uint16_t i = 0; i < count; ++i, ++frame) {
+        const struct rte_mbuf *m = packets[i];
+        uint64_t *slot = words + 2 * (frame & mask);
+        uint64_t stamp = *RTE_MBUF_DYNFIELD(m, offset, const rte_mbuf_timestamp_t *);
+        const uint32_t fields[2] = { m->hash.rss, m->pkt_len };
+        uint64_t pair;
+        memcpy(&pair, fields, sizeof(pair));
+        __atomic_store_n(slot, stamp, __ATOMIC_RELAXED);
+        __atomic_store_n(slot + 1, pair, __ATOMIC_RELAXED);
+    }
+    raw_rx.frames = frame;
+    __atomic_store_n(raw_rx.published_frames, frame, __ATOMIC_RELEASE);
+}
+#endif
+
 // A burst can describe direct pool frames while the mbuf headers the PMD
 // just filled are hot. A null view requests the usual chain check at
 // delivery. All mbufs, including ones that check will reject, stay owned
@@ -278,6 +321,9 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) abort();
 #endif
     uint16_t received = rte_eth_rx_burst(port, queue, packets, count);
+#ifdef NTCP_ARRIVAL_LOG
+    raw_rx_burst(packets, received);
+#endif
 #ifdef NTCP_RX_POLL_WINDOW
     *poll_start_ns = (uint64_t)start.tv_sec * UINT64_C(1000000000) + start.tv_nsec;
 #endif
@@ -393,6 +439,9 @@ uint16_t ntcp_dpdk_receive_fast_path_burst(uint16_t port, uint16_t queue,
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) abort();
 #endif
     uint16_t received = rte_eth_rx_burst(port, queue, packets, count);
+#ifdef NTCP_ARRIVAL_LOG
+    raw_rx_burst(packets, received);
+#endif
 #ifdef NTCP_RX_POLL_WINDOW
     *poll_start_ns = (uint64_t)start.tv_sec * UINT64_C(1000000000) + start.tv_nsec;
 #endif
@@ -1856,14 +1905,13 @@ int ntcp_dpdk_port_configure(uint16_t port, const struct ntcp_port_config *confi
     struct rte_eth_conf conf = {0};
     conf.rxmode.mq_mode = RTE_ETH_MQ_RX_NONE;
     *key_size = info.hash_key_size;
-    // A key is checked even with one queue, where it goes unused, so that a
-    // wrong one never passes silently.
+    // Check the key even when RSS is disabled.
     *stage = NTCP_STAGE_RSS_KEY;
     if (config->rss_key && config->rss_key_len != info.hash_key_size) return -EINVAL;
-    if (config->rss && config->queues > 1) {
+    if (config->rss) {
         *stage = NTCP_STAGE_RSS;
         uint64_t hf = ntcp_rss_hf & info.flow_type_rss_offloads;
-        if (!hf) return -ENOTSUP;
+        if (!hf || (config->queues == 1 && !(hf & RTE_ETH_RSS_NONFRAG_IPV4_TCP))) return -ENOTSUP;
         conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
         conf.rx_adv_conf.rss_conf.rss_hf = hf;
         // NULL leaves the key to the PMD. ethdev keeps this pointer in the
