@@ -2069,6 +2069,37 @@ impl FastPathState {
         Ok(())
     }
 
+    /// Copies the next of `bufs` behind what [`Self::push_unsent_tx`] just queued, as long as they fit
+    /// whole into the same chunk and up to `max` bytes, and counts them once. Returns how many bytes.
+    #[inline]
+    fn extend_unsent_tx(
+        &mut self,
+        core_slot: u32,
+        bufs: &mut core::slice::Iter<'_, io::IoSlice<'_>>,
+        max: usize,
+        mut store: TxStoreMut<'_>,
+    ) -> usize {
+        let q = &mut self.conn_unsent_tx[core_slot as usize];
+        let Some(back) = q.spans.back_mut().filter(|b| store.tail_continues(&b.chunk, b.offset + b.len)) else {
+            return 0;
+        };
+        let (room, mut len) = (store.tail_remaining(), 0);
+        store.append_to_tail_no_dup(core::iter::from_fn(|| {
+            let buf = bufs.as_slice().first()?;
+            let take = buf.len().min(max - len);
+            if len == max || take > room - len {
+                return None;
+            }
+            bufs.next();
+            len += take;
+            Some(&buf[..take])
+        }));
+        back.len += len as u32;
+        q.total_bytes += len;
+        self.unsent_tx_total_bytes += len;
+        len
+    }
+
     #[inline]
     fn ensure_unsent_slot(&mut self, id: ConnId, core_slot: u32, now: Instant) {
         let q = &mut self.conn_unsent_tx[core_slot as usize];
@@ -8897,7 +8928,8 @@ impl<P: PacketIo> Network<P> {
         let stream_end = self.endpoint.fast_path_tx_stream_end(core_slot)?;
         let start = stream_end.wrapping_add(unsent_len as u64);
         let mut accepted = 0usize;
-        for slice in bufs {
+        let mut bufs = bufs.iter();
+        while let Some(slice) = bufs.next() {
             if slice.is_empty() {
                 continue;
             }
@@ -8926,6 +8958,8 @@ impl<P: PacketIo> Network<P> {
             if accepted == to_accept {
                 break;
             }
+            let fast_path = self.fast_path.as_deref_mut().unwrap();
+            accepted += fast_path.extend_unsent_tx(core_slot, &mut bufs, to_accept - accepted, self.endpoint.tx_store_mut());
         }
         self.ensure_fast_path_drive_active();
         self.fast_path.as_deref_mut().unwrap().stats.tx_fast_writes += 1;
@@ -17005,12 +17039,14 @@ mod tests {
         };
 
         const LIMIT: usize = FAST_PATH_RETX_SLOT_BYTES;
-        let shapes: [&[usize]; 13] = [
+        let shapes: [&[usize]; 14] = [
             &[], &[0, 0],
             &[80], &[24, 34, 22], &[1, 1, 1, 1], &[0, 24, 0, 34], &[255, 64],
             // One MSS with and without timestamps, and one byte past either.
             &[700, 748], &[700, 749], &[LIMIT - 1, 1], &[LIMIT, 1],
             &[24, 4096], &[LIMIT, 0, LIMIT, 5],
+            // Many in one chunk. The room that `NearlyFull` leaves ends within one of them.
+            &[7; 300],
         ];
         let (mut partial, mut refused, mut held) = (0, 0, 0);
         for setup in [

@@ -284,7 +284,7 @@ impl SendBuffer {
                 let (chunk, offset) = pool.append_to_tail_and_dup(input);
                 (self.mode, self.len) = (EntryMode::Copied { chunk, offset }, n);
             } else if self.can_extend_tail(pool) {
-                let (_, taken) = pool.append_to_tail_no_dup(input);
+                let (_, taken) = pool.append_to_tail_no_dup([input]);
                 debug_assert_eq!(taken, n);
                 self.extend_copy(taken as u32);
             } else {

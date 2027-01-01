@@ -332,13 +332,17 @@ impl TxPool {
         (dup, offset)
     }
 
+    /// Appends `parts` one after the other. Together they must fit.
     #[inline]
-    pub fn append_to_tail_no_dup(&mut self, bytes: &[u8]) -> (u32, usize) {
-        debug_assert!(!bytes.is_empty() && bytes.len() <= self.tail_remaining as usize);
+    pub fn append_to_tail_no_dup<'a>(&mut self, parts: impl IntoIterator<Item = &'a [u8]>) -> (u32, usize) {
         let tail = self.tail.as_ref().expect("tail chunk present");
         let chunk = self.store.arena.get_mut(tail);
         let offset = chunk.len() as u32;
-        let taken = chunk.append(bytes);
+        let mut taken = 0;
+        for bytes in parts {
+            debug_assert!(bytes.len() <= chunk.remaining());
+            taken += chunk.append(bytes);
+        }
         let full = chunk.is_full();
         self.tail_remaining -= taken as u32;
         if full {
@@ -505,8 +509,8 @@ impl TxStoreMut<'_> {
         self.0.append_to_tail_and_dup(bytes)
     }
     #[inline]
-    pub fn append_to_tail_no_dup(&mut self, bytes: &[u8]) -> (u32, usize) {
-        self.0.append_to_tail_no_dup(bytes)
+    pub fn append_to_tail_no_dup<'a>(&mut self, parts: impl IntoIterator<Item = &'a [u8]>) -> (u32, usize) {
+        self.0.append_to_tail_no_dup(parts)
     }
     #[inline]
     pub fn dup(&mut self, handle: &ChunkRef) -> ChunkRef { self.0.dup(handle) }

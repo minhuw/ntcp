@@ -62,7 +62,7 @@ impl ChunkUnsentQueue {
             let mut store = endpoint.tx_store_mut();
             let taken = data.len().min(store.tail_remaining());
             if let Some(back) = spans.back_mut() && store.tail_continues(&back.chunk, back.offset + back.len) {
-                store.append_to_tail_no_dup(&data[..taken]);
+                store.append_to_tail_no_dup([&data[..taken]]);
                 back.len += taken as u32;
             } else {
                 if spans.try_reserve(1).is_err() {
