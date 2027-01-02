@@ -2,8 +2,8 @@
 #include "shim.h"
 #include <errno.h>
 #include <stdio.h>
-#ifdef NTCP_RX_POLL_WINDOW
 #include <stdlib.h>
+#ifdef NTCP_RX_POLL_WINDOW
 #include <time.h>
 #endif
 #include <string.h>
@@ -266,6 +266,53 @@ static inline int direct_frame(struct rte_mbuf *m, const void *pool) {
            rte_mbuf_refcnt_read(m) == 1;
 }
 
+struct ntcp_mark_ring *ntcp_dpdk_mark_ring = NULL;
+struct ntcp_burst_times *ntcp_dpdk_burst_times = NULL;
+
+static inline uint64_t mark_rdtsc(void) {
+#ifndef __x86_64__
+#error "burst times require x86-64 RDTSC"
+#endif
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void mark_ring_write(struct ntcp_mark_ring *ring, uint32_t high) {
+    uint32_t next = ring->next;
+    uint64_t word = (uint64_t)next | ((uint64_t)high << 32);
+    __atomic_store_n(&ring->words[next & (NTCP_MARK_RING_WORDS - 1u)], word, __ATOMIC_RELEASE);
+    ring->next = next + 1u;
+}
+
+static inline uint16_t rx_burst(uint16_t port, uint16_t queue,
+                                struct rte_mbuf **packets, uint16_t count) {
+    struct ntcp_burst_times *times = ntcp_dpdk_burst_times;
+    uint16_t received;
+    if (unlikely(times != NULL)) {
+        uint64_t t0 = mark_rdtsc();
+        received = rte_eth_rx_burst(port, queue, packets, count);
+        uint64_t dt = mark_rdtsc() - t0;
+        if (unlikely(received > 64)) abort();
+        times->bursts[received]++;
+        times->ticks[received] += dt;
+        if (times->empty_start) {
+            uint64_t gap = (t0 - times->empty_start) / 16;
+            times->empty_gaps[gap < 256 ? gap : 256]++;
+        }
+        times->empty_start = received ? 0 : t0;
+    } else {
+        received = rte_eth_rx_burst(port, queue, packets, count);
+    }
+    if (received) {
+        struct ntcp_mark_ring *ring = ntcp_dpdk_mark_ring;
+        if (unlikely(ring != NULL)) {
+            mark_ring_write(ring, (uint32_t)received << 12);
+        }
+    }
+    return received;
+}
+
 uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
                                  struct rte_mbuf **packets, uint16_t count,
                                  const void *pool, int l4_checksum, int rx_lro,
@@ -277,7 +324,7 @@ uint16_t ntcp_dpdk_receive_burst(uint16_t port, uint16_t queue,
     struct timespec start;
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) abort();
 #endif
-    uint16_t received = rte_eth_rx_burst(port, queue, packets, count);
+    uint16_t received = rx_burst(port, queue, packets, count);
 #ifdef NTCP_RX_POLL_WINDOW
     *poll_start_ns = (uint64_t)start.tv_sec * UINT64_C(1000000000) + start.tv_nsec;
 #endif
@@ -392,7 +439,7 @@ uint16_t ntcp_dpdk_receive_fast_path_burst(uint16_t port, uint16_t queue,
     struct timespec start;
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) abort();
 #endif
-    uint16_t received = rte_eth_rx_burst(port, queue, packets, count);
+    uint16_t received = rx_burst(port, queue, packets, count);
 #ifdef NTCP_RX_POLL_WINDOW
     *poll_start_ns = (uint64_t)start.tv_sec * UINT64_C(1000000000) + start.tv_nsec;
 #endif
@@ -634,8 +681,23 @@ uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage 
 #ifdef NTCP_TX_ACCEPTANCE
     void *recorder = stage->recorder;
 #endif
+    uint16_t offered = stage->count;
+    struct ntcp_mark_ring *ring = ntcp_dpdk_mark_ring;
+    if (unlikely(ring != NULL)) {
+        mark_ring_write(ring, 3u | (11u << 2));
+    }
     uint16_t sent = rte_eth_tx_burst(port, queue, (struct rte_mbuf **)stage->mbufs,
-                                     stage->count);
+                                     offered);
+    if (unlikely(ring != NULL)) {
+        // Earlier flushes left stage->prepared == refused; discard_unprepared
+        // only removes at index >= stage->prepared, never one of these.
+        uint32_t head = ring->refused;
+        if (unlikely(head > offered || sent > offered || offered > 255u)) abort();
+        ring->refused = (uint32_t)(offered - sent);
+        uint32_t high = 3u | (12u << 2) | ((uint32_t)offered << 8) |
+                        ((uint32_t)sent << 16) | (head << 24);
+        mark_ring_write(ring, high);
+    }
 #ifdef NTCP_TX_ACCEPTANCE
     if (sent && recorder) {
         uint64_t tsc = tx_return_tsc();
