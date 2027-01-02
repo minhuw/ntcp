@@ -284,3 +284,26 @@ fn simultaneous_reset_debt_ordinary_open_controls_and_metadata() {
     deliver(&mut p.b, 100, &sa); p.a.close_listener(p.la).unwrap(); p.a.cleanup_one();
     assert_eq!(p.a.state(a), Ok(State::SynReceived)); p.a.abort(a).unwrap(); assert!(p.a.slot(a).unwrap().fast_open_owner.is_none());
 }
+
+#[test]
+fn a_crossing_opener_takes_an_ack_though_the_peers_syn_ack_was_lost() {
+    let (now, mut a, mut b) = (100, endpoint(11, false, true), endpoint(29, false, false));
+    let (aa, ba): (SocketAddr, SocketAddr) = ("192.0.2.1:42000".parse().unwrap(), "192.0.2.2:42001".parse().unwrap());
+    let (ia, ib) = (a.connect(now, aa, ba).unwrap(), b.connect(now, ba, aa).unwrap());
+    let (sa, sb) = (packet(&mut a, now, true), packet(&mut b, now, false));
+    deliver(&mut a, now, &sb); deliver(&mut b, now, &sa);
+    assert_eq!((a.state(ia), b.state(ib)), (Ok(State::SynReceived), Ok(State::SynReceived)));
+    assert_eq!(parse(&packet(&mut b, now, false)).header.flags & (SYN | ACK), SYN | ACK); // lost
+    let (mut out, mut reply) = ([0; 128], None);
+    let sent = a.offer_fresh_transmit(now, ia, &mut out, 0, true, |f| {
+        reply = Some((f.packet().ip, f.header_frame().to_vec()));
+        Some(crate::test_support::receipt_for(20, f.header_len(), true))
+    });
+    assert!(matches!(sent, Ok(crate::FreshPoll::Submitted { .. })));
+    let reply = reply.unwrap(); assert_eq!(parse(&reply).header.flags & (SYN | ACK), SYN | ACK);
+    deliver(&mut b, now, &reply);
+    let (_, ack) = packet(&mut b, now, false); assert_eq!((b.state(ib), ack[13] & (SYN | ACK)), (Ok(State::Established), ACK));
+    // By the route that finds the connection without a look at its state.
+    let taken = a.input_ipv4_tcp_with_hash(now, [192, 0, 2, 2].into(), [192, 0, 2, 1].into(), 0, 0, &ack, None, Default::default());
+    assert_eq!((taken, a.state(ia)), (Ok(InputDisposition::Processed), Ok(State::Established)));
+}
