@@ -14647,7 +14647,10 @@ impl Connection {
                 further_loss |= self
                     .rack
                     .mark_scoreboard_losses(&self.scoreboard, self.mss as u32);
-                if let Some((start, _)) = self.rack.lowest_lost(self.mss as u32) {
+                // Only a path-MTU probe needs it, and the search walks past every segment resent so far.
+                if self.pmtud_active()
+                    && let Some((start, _)) = self.rack.lowest_lost(self.mss as u32)
+                {
                     self.note_probe_loss(start, self.rack.packet_counts().lost > 1);
                 }
             }
