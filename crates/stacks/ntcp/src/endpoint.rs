@@ -11924,7 +11924,11 @@ impl Endpoint {
             // A resend or a loss probe asks for the whole refresh to hand over its counts. They go over
             // here, unless the repair of a packet too big or the charge for the marks needs it anyway.
             let c = &mut slot.connection;
-            if !d.ptb_repair && !c.cold.loss_events.is_empty() && c.send_ptb_charge_due().is_none() {
+            if c.refresh_work()
+                && !d.ptb_repair
+                && !c.cold.loss_events.is_empty()
+                && c.send_ptb_charge_due().is_none()
+            {
                 ep.loss_counters.add(core::mem::take(&mut c.cold.loss_events));
                 c.settle_refresh_work();
             }

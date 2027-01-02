@@ -11747,6 +11747,7 @@ impl Connection {
                 self.immediate_ack();
             } else {
                 self.state = State::SynReceived;
+                self.refresh_work = true;
                 self.syn_pending = true;
                 self.sample = None;
                 self.cold.clear_synack_timeouts();

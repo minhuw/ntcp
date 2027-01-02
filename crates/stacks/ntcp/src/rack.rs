@@ -1124,14 +1124,11 @@ impl Rack {
         self.inside(edge).is_none_or(|i| self.split_at(i, edge).is_some())
     }
 
-    // Split interval `i`, which holds `edge`, there. Gives the index of the interval that starts at
-    // `edge`, or `None` if the ledger is full.
+    // Split interval `i` at `edge`, which is inside it. Gives the index of the interval that then starts
+    // at `edge`, or `None` if the ledger is full.
     fn split_at(&mut self, i: usize, edge: Seq) -> Option<usize> {
         let r = self.intervals[i];
-        debug_assert!(!r.start.after(edge) && r.end.after(edge));
-        if !edge.after(r.start) {
-            return Some(i);
-        }
+        debug_assert!(edge.after(r.start) && r.end.after(edge));
         if !r.is_super() {
             if self.len() >= self.capacity { return None; }
             self.tally.lost += u32::from(!r.sacked && r.needs_retransmit);
@@ -2123,12 +2120,12 @@ impl Rack {
         self.record::<true, STAGED>(start, end, now, originally_in_window, original_tcp_hdr_len, segs as u16, gso_size as u16)
     }
 
-    fn expand_supers_in(&mut self, start: Seq, end: Seq, whole_only: bool) {
+    fn expand_supers_in(&mut self, start: Seq, end: Seq) {
         let (first, mut last) = self.overlapping(start, end);
         let mut idx = first;
         while idx < last {
             let r = self.intervals[idx];
-            if r.is_super() && (!whole_only || !start.after(r.start) && !r.end.after(end)) {
+            if r.is_super() && !start.after(r.start) && !r.end.after(end) {
                 let added = usize::from(r.gso_segs) - 1;
                 self.expand_super(idx);
                 last += added;
@@ -2386,7 +2383,7 @@ impl Rack {
     pub(crate) fn record_syn_payload(&mut self, start: Seq, end: Seq) {
         self.settle();
         self.isolate_super_segments_within(start, end);
-        self.expand_supers_in(start, end, true);
+        self.expand_supers_in(start, end);
         let (first, last) = self.overlapping(start, end);
         for r in self.intervals.range_mut(first, last) {
             if !start.after(r.start) && !r.end.after(end) {
