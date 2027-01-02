@@ -12164,6 +12164,67 @@ mod tests {
         assert_eq!(read_all_len(&mut h.server, s1), b"sib");
     }
 
+    /// After a timeout the third duplicate ACK at SND.UNA == `recover` starts no fast recovery. The first two let
+    /// the connection return, from the third on it stays cold. In a row they would count as one exit, so data of a
+    /// sibling connection lies between them.
+    #[test]
+    fn duplicate_acks_after_a_timeout_keep_the_connection_cold() {
+        let configure = |cfg: &mut NetworkConfig| {
+            let tcp = &mut cfg.tcp.connection;
+            (tcp.sack, tcp.rack, tcp.tlp) = (false, false, false);
+            (tcp.adaptive_ack, tcp.delayed_ack_us) = (false, 10_000);
+        };
+        let mut h = FastPathHarness::builder().connect(false).port(7020).build_with(configure, configure);
+        let pairs = h.connect_n(2, true);
+        let (c1, s1) = pairs[1];
+        (h.c, h.s) = pairs[0];
+        assert!(h.server_fast_ok() && !h.server.transport_info(h.s).unwrap().sack_negotiated);
+
+        // The whole flight is lost, up to the timeout. It is of full segments, so that its recovery brings cwnd
+        // above the one MSS of the timeout, which a connection with nothing in flight needs to return.
+        let lost = make_pattern(8 * 1_448, 7, 3);
+        for part in lost.chunks(1_448) {
+            let now = h.tick(100);
+            h.server.write_turn(h.s, part, true, || now).unwrap();
+        }
+        while h.server.stack_counters().timeouts == 0 {
+            h.to_client.borrow_mut().clear();
+            let now = h.tick(10_000);
+            h.server.drive_step(now, BUDGET);
+            assert!(h.now < 20_000_000, "no timeout");
+        }
+        h.pump_server_to_client(&lost, 50, 20_000);
+
+        // SND.UNA == `recover`, and only new data is in flight.
+        let new: Vec<u8> = (0..4u8).flat_map(|k| [0x40 + k; 100]).collect();
+        let now = h.tick(1_000);
+        for part in new.chunks(100) {
+            h.server.write_turn(h.s, part, true, || now).unwrap();
+        }
+        assert_eq!(h.to_client.borrow().len(), 4);
+        let hot = *h.server.endpoint.fast_path_slot_hot(h.server_core_slot()).unwrap();
+        let before = h.server.connection_fast_path_state(h.s).unwrap();
+        assert!(before.fast_ok);
+        let since = |h: &FastPathHarness| {
+            let st = h.server.connection_fast_path_state(h.s).unwrap();
+            (st.fast_ok, st.exits - before.exits, st.graduations - before.graduations)
+        };
+
+        for _ in 0..32 {
+            h.to_server.borrow_mut().push_back(peer_eth_tcp_frame(&hot, hot.rcv_nxt, hot.snd_una, 0x10, hot.ts_recent, &[]));
+            h.client.write_turn(c1, b"s", true, || now).unwrap();
+        }
+        assert_eq!(h.to_server.borrow().len(), 64);
+        let now = h.tick(1_000);
+        assert_eq!(h.server.drive(now, BUDGET).unwrap().received, 64);
+        assert_eq!(since(&h), (false, 3, 2), "fast, exits, graduations after the duplicates");
+        assert_eq!(h.server.endpoint.loss_counters().reno_recoveries, 0);
+        assert_eq!(read_all_len(&mut h.server, s1), [b's'; 32]);
+
+        h.pump_server_to_client(&new, 10, 20_000);
+        assert_eq!(since(&h), (true, 3, 3), "fast, exits, graduations after the ACK of the new data");
+    }
+
     #[test]
     fn merged_fill_closes_receive_hole_and_restores_fast_path() {
         let mut h = FastPathHarness::builder().connect(false).port(7019).build_with(
