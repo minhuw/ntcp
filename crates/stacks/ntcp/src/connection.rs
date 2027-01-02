@@ -22590,6 +22590,8 @@ impl Connection {
             || self.sack_post_rto.is_some()
             || self.prr.is_some()
             || self.congestion.in_recovery()
+            // The third started no recovery, as after a timeout. More may follow, and each would end the return.
+            || self.duplicate_acks >= 3
             || self.congestion.ecn_prr_end().is_some()
             || self.ecn_pause.is_some()
             || self.ecn_send()
