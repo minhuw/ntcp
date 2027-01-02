@@ -5049,14 +5049,8 @@ impl Connection {
         if d.segmentation.is_some() {
             return None;
         }
-        if d.fresh_data || !d.stream {
-            debug_assert!(self.validate_reserved_output(now, &d, 0, d.payload).is_ok());
-            Some(d)
-        } else {
-            self.validate_reserved_output(now, &d, 0, d.payload)
-                .is_ok()
-                .then_some(d)
-        }
+        debug_assert!(self.validate_reserved_output(now, &d, 0, d.payload).is_ok());
+        Some(d)
     }
 
     #[cfg(test)]
