@@ -266,23 +266,24 @@ static inline int direct_frame(struct rte_mbuf *m, const void *pool) {
            rte_mbuf_refcnt_read(m) == 1;
 }
 
-struct ntcp_mark_ring *ntcp_dpdk_mark_ring = NULL;
+uint64_t **ntcp_dpdk_mark_cursor = NULL;
+int ntcp_dpdk_mark_tx_in = 0;
 struct ntcp_burst_times *ntcp_dpdk_burst_times = NULL;
+static uint32_t mark_tx_refused = 0;
 
 static inline uint64_t mark_rdtsc(void) {
 #ifndef __x86_64__
-#error "burst times require x86-64 RDTSC"
+#error "burst times and mark stretch require x86-64 RDTSC"
 #endif
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
     return ((uint64_t)hi << 32) | lo;
 }
 
-static inline void mark_ring_write(struct ntcp_mark_ring *ring, uint32_t high) {
-    uint32_t next = ring->next;
-    uint64_t word = (uint64_t)next | ((uint64_t)high << 32);
-    __atomic_store_n(&ring->words[next & (NTCP_MARK_RING_WORDS - 1u)], word, __ATOMIC_RELEASE);
-    ring->next = next + 1u;
+static inline void mark_stretch_write(uint64_t **cursor, uint64_t *cur, uint32_t high) {
+    uint64_t word = (uint64_t)(uint32_t)mark_rdtsc() | ((uint64_t)high << 32);
+    *(volatile uint64_t *)cur = word;
+    *cursor = cur + 1;
 }
 
 static inline uint16_t rx_burst(uint16_t port, uint16_t queue,
@@ -303,12 +304,6 @@ static inline uint16_t rx_burst(uint16_t port, uint16_t queue,
         times->empty_start = received ? 0 : t0;
     } else {
         received = rte_eth_rx_burst(port, queue, packets, count);
-    }
-    if (received) {
-        struct ntcp_mark_ring *ring = ntcp_dpdk_mark_ring;
-        if (unlikely(ring != NULL)) {
-            mark_ring_write(ring, (uint32_t)received << 12);
-        }
     }
     return received;
 }
@@ -682,21 +677,27 @@ uint16_t ntcp_dpdk_tx_flush(uint16_t port, uint16_t queue, struct ntcp_tx_stage 
     void *recorder = stage->recorder;
 #endif
     uint16_t offered = stage->count;
-    struct ntcp_mark_ring *ring = ntcp_dpdk_mark_ring;
-    if (unlikely(ring != NULL)) {
-        mark_ring_write(ring, 3u | (11u << 2));
+    uint64_t **cursor = ntcp_dpdk_mark_cursor;
+    if (unlikely(cursor != NULL)) {
+        uint64_t *cur = *cursor;
+        if (unlikely(cur != NULL && ntcp_dpdk_mark_tx_in)) {
+            mark_stretch_write(cursor, cur, 3u | (11u << 2));
+        }
     }
     uint16_t sent = rte_eth_tx_burst(port, queue, (struct rte_mbuf **)stage->mbufs,
                                      offered);
-    if (unlikely(ring != NULL)) {
-        // Earlier flushes left stage->prepared == refused; discard_unprepared
+    if (unlikely(cursor != NULL)) {
+        // Earlier flushes left stage->prepared == mark_tx_refused; discard_unprepared
         // only removes at index >= stage->prepared, never one of these.
-        uint32_t head = ring->refused;
+        uint32_t head = mark_tx_refused;
         if (unlikely(head > offered || sent > offered || offered > 255u)) abort();
-        ring->refused = (uint32_t)(offered - sent);
-        uint32_t high = 3u | (12u << 2) | ((uint32_t)offered << 8) |
-                        ((uint32_t)sent << 16) | (head << 24);
-        mark_ring_write(ring, high);
+        mark_tx_refused = (uint32_t)(offered - sent);
+        uint64_t *cur = *cursor;
+        if (unlikely(cur != NULL)) {
+            uint32_t high = 3u | (12u << 2) | ((uint32_t)offered << 8) |
+                            ((uint32_t)sent << 16) | (head << 24);
+            mark_stretch_write(cursor, cur, high);
+        }
     }
 #ifdef NTCP_TX_ACCEPTANCE
     if (sent && recorder) {
@@ -761,6 +762,7 @@ void ntcp_dpdk_mbuf_tx_layout(struct ntcp_mbuf_tx_layout *out) {
 void ntcp_dpdk_tx_stage_init(struct ntcp_tx_stage *stage, uint16_t port,
                              uint16_t queue, void *pool) {
     memset(stage, 0, sizeof(*stage));
+    mark_tx_refused = 0;
     struct rte_mempool *mp = (struct rte_mempool *)pool;
     const uint16_t data_room = rte_pktmbuf_data_room_size(mp);
     const uint16_t data_off =

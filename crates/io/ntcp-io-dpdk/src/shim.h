@@ -309,8 +309,6 @@ int ntcp_dpdk_rss_reta_update(uint16_t port, const uint16_t *reta, uint16_t leng
 const char *ntcp_dpdk_shim_build_info(void);
 
 /* Diagnostic. One DPDK owner per process; its recorder sets these before the first poll and clears them after the last. */
-#define NTCP_MARK_RING_WORDS (1u << 16)
-struct ntcp_mark_ring { uint64_t *words; uint32_t next; uint32_t refused; };
 struct ntcp_burst_times {
     uint64_t bursts[65], ticks[65]; /* by frames returned, 0 included */
     /* From an empty poll's start to the next poll's, by 16 ticks; the last: 4096 or more. Contains this mode's own
@@ -318,7 +316,8 @@ struct ntcp_burst_times {
     uint64_t empty_gaps[257];
     uint64_t empty_start; /* the previous poll's start if it was empty, otherwise 0 */
 };
-extern struct ntcp_mark_ring *ntcp_dpdk_mark_ring;      /* NULL: no words */
+extern uint64_t **ntcp_dpdk_mark_cursor;                /* NULL unless SB_MARK_STRETCH is set; *cursor is NULL outside a stretch */
+extern int ntcp_dpdk_mark_tx_in;                        /* nonzero in SB_MARK_STRETCH=all to emit TX_IN before rte_eth_tx_burst */
 extern struct ntcp_burst_times *ntcp_dpdk_burst_times;  /* NULL: no times */
 
 #endif
