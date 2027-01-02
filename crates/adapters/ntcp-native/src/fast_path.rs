@@ -1998,10 +1998,10 @@ impl FastPathState {
     /// That stays open for the next writer, but not if nobody has anything in chunks, or if a hand-over was
     /// refused: an idle chunk counts as in use, so nothing would tell `Network::handoff_retry_ready` of its room.
     #[inline]
-    fn release_unneeded_tail(&self, endpoint: &mut ntcp::Endpoint) {
-        if !self.handoff.is_empty() || self.chunk_retx.live_count() == 0 && self.unsent_tx_total_bytes == 0 {
-            endpoint.tx_store_mut().release_idle_tail();
-        }
+    fn release_unneeded_tail(&self, endpoint: &mut ntcp::Endpoint) -> bool {
+        (!self.handoff.is_empty()
+            || self.chunk_retx.live_count() == 0 && self.unsent_tx_total_bytes == 0)
+            && endpoint.tx_store_mut().release_idle_tail()
     }
 
     #[inline]
@@ -2011,9 +2011,7 @@ impl FastPathState {
         }
         self.chunk_retx.commit_detach_conn_fifo(core_slot, endpoint.tx_store_mut());
         self.clear_conn_has_chunk_retx(core_slot);
-        if self.chunk_retx.live_count() == 0 && self.unsent_tx_total_bytes == 0 {
-            endpoint.tx_store_mut().release_idle_tail();
-        }
+        self.release_unneeded_tail(endpoint);
         endpoint.fast_path_tx_released();
     }
 
@@ -4237,10 +4235,8 @@ impl<P: PacketIo> Network<P> {
                 }
                 if fast_path.conn_fast_path_flags[idx] & FAST_PATH_CONN_HAS_CHUNK_RETX != 0 && !fast_path.chunk_retx.conn_has_flights(core_slot) {
                     fast_path.clear_conn_has_chunk_retx(core_slot);
-                    if fast_path.chunk_retx.live_count() == 0
-                        && fast_path.unsent_tx_total_bytes == 0
-                    {
-                        if self.endpoint.tx_store_mut().release_idle_tail() { self.endpoint.fast_path_tx_released(); }
+                    if fast_path.release_unneeded_tail(&mut self.endpoint) {
+                        self.endpoint.fast_path_tx_released();
                     }
                 }
                 if let Some(conn_slot) = conn_slot_opt {
