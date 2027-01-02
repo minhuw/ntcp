@@ -12041,6 +12041,189 @@ mod tests {
         assert_eq!(h.read_server_str(), b"onetwoend");
     }
 
+    fn peer_eth_tcp_frame(hot: &ntcp::HotFastPathConn, seq: u32, ack: u32, flags: u8, tsval: u32, payload: &[u8]) -> Vec<u8> {
+        let ip_len = 20 + 32 + payload.len();
+        let mut f = vec![0u8; (14 + ip_len).max(60)];
+        f[0..6].copy_from_slice(&SERVER_MAC);
+        f[6..12].copy_from_slice(&CLIENT_MAC);
+        f[12..14].copy_from_slice(&ntcp_ethernet::ETHERTYPE_IPV4.to_be_bytes());
+        f[14] = 0x45;
+        f[16..18].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        f[20] = 0x40;
+        f[22] = 64;
+        f[23] = 6;
+        f[26..30].copy_from_slice(&hot.ipv4_dst.to_ne_bytes());
+        f[30..34].copy_from_slice(&[10, 99, 0, 2]);
+        let ip_csum = ipv4_header_checksum_20b(f[14..34].try_into().unwrap());
+        f[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+        f[34..36].copy_from_slice(&(hot.wire_ports as u16).to_be_bytes());
+        f[36..38].copy_from_slice(&((hot.wire_ports >> 16) as u16).to_be_bytes());
+        f[38..42].copy_from_slice(&seq.to_be_bytes());
+        f[42..46].copy_from_slice(&ack.to_be_bytes());
+        f[46] = 8 << 4;
+        f[47] = flags;
+        f[48..50].copy_from_slice(&hot.peer_wnd_wire.to_be_bytes());
+        f[54..58].copy_from_slice(&[1, 1, 8, 10]);
+        f[58..62].copy_from_slice(&tsval.to_be_bytes());
+        f[66..66 + payload.len()].copy_from_slice(payload);
+        let addrs = ntcp::IpMetadata {
+            source: IpAddr::from(hot.ipv4_dst.to_ne_bytes()),
+            destination: IpAddr::from([10, 99, 0, 2]),
+        };
+        let csum = ntcp::wire::checksum(addrs, &f[34..14 + ip_len]).unwrap();
+        f[50..52].copy_from_slice(&csum.to_be_bytes());
+        f
+    }
+
+    #[test]
+    fn receive_hole_stays_cold_through_partial_fills_and_app_calls() {
+        let mut h = FastPathHarness::builder().connect(false).port(7018).build_with(
+            |cfg| cfg.tcp.max_connections = 8,
+            |cfg| {
+                cfg.tcp.max_connections = 8;
+                cfg.tcp.connection.delayed_ack_us = 10_000;
+                cfg.tcp.connection.adaptive_ack = false;
+            },
+        );
+        let pairs = h.connect_n(2, true);
+        let ((c0, s0), (c1, s1)) = (pairs[0], pairs[1]);
+
+        let now = h.tick(1_000);
+        h.client.write_turn(c0, b"pre", true, || now).unwrap();
+        h.server.drive_step(now, BUDGET);
+        for k in 0..10u8 {
+            let now = h.tick(1_000);
+            h.server.write_turn(s0, &[0x40 + k; 32], true, || now).unwrap();
+        }
+        let s0_slot = h.server.connections[s0.slot()].value.as_ref().unwrap().core.index() as u32;
+        let hot = *h.server.endpoint.fast_path_slot_hot(s0_slot).unwrap();
+        let before = h.server.connection_fast_path_state(s0).unwrap();
+        assert!(before.fast_ok);
+
+        let (base, past) = (hot.rcv_nxt, hot.rcv_nxt.wrapping_add(15));
+        let mut ack = hot.snd_una;
+        let mut ts = hot.ts_recent;
+        let mut next_ack = || {
+            ack = ack.wrapping_add(32);
+            ts = ts.wrapping_add(1);
+            (ack, ts)
+        };
+        let check = |h: &FastPathHarness, fast, grads| {
+            let st = h.server.connection_fast_path_state(s0).unwrap();
+            assert_eq!((st.fast_ok, st.exits, st.graduations), (fast, before.exits + 1, before.graduations + grads));
+        };
+
+        // Two interleaved ACKs past the 3-segment hole, then read, write and push while open.
+        let (a1, t1) = next_ack();
+        let (a2, t2) = next_ack();
+        let now = h.tick(1_000);
+        h.client.write_turn(c1, b"sib", true, || now).unwrap();
+        let sib = h.to_server.borrow_mut().pop_front().unwrap();
+        h.to_server.borrow_mut().extend([
+            peer_eth_tcp_frame(&hot, past, a1, 0x10, t1, &[]),
+            sib,
+            peer_eth_tcp_frame(&hot, past, a2, 0x10, t2, &[]),
+        ]);
+        h.server.drive_step(now, BUDGET);
+        check(&h, false, 0);
+
+        assert_eq!(read_all_len(&mut h.server, s0), b"pre");
+        assert_eq!(h.server.try_write(s0, b"cold", WriteOptions::default()).unwrap().accepted, 4);
+        let now = h.tick(1_000);
+        h.server.push_step(s0, now);
+        check(&h, false, 0);
+
+        // Fill segments 1 and 2 one by one with newer ACKs (lowering SND.WL1) and ACKs past the hole.
+        for (i, part) in [b"part1", b"part2"].iter().enumerate() {
+            let (a, t) = next_ack();
+            h.to_server.borrow_mut().push_back(peer_eth_tcp_frame(&hot, base.wrapping_add(i as u32 * 5), a, 0x18, t, *part));
+            let now = h.tick(1_000);
+            h.server.drive_step(now, BUDGET);
+            check(&h, false, 0);
+
+            let (a, t) = next_ack();
+            h.to_server.borrow_mut().push_back(peer_eth_tcp_frame(&hot, past, a, 0x10, t, &[]));
+            let now = h.tick(1_000);
+            h.server.drive_step(now, BUDGET);
+            check(&h, false, 0);
+        }
+
+        // Segment 3 closes the hole; retry_after_data returns s0 and an in-order ACK stays fast.
+        let (a, t) = next_ack();
+        h.to_server.borrow_mut().push_back(peer_eth_tcp_frame(&hot, base.wrapping_add(10), a, 0x18, t, b"part3"));
+        let now = h.tick(1_000);
+        h.server.drive_step(now, BUDGET);
+        check(&h, true, 1);
+
+        let (a, t) = next_ack();
+        h.to_server.borrow_mut().push_back(peer_eth_tcp_frame(&hot, past, a, 0x10, t, &[]));
+        let now = h.tick(1_000);
+        h.server.drive_step(now, BUDGET);
+        check(&h, true, 1);
+        assert_eq!(read_all_len(&mut h.server, s0), b"part1part2part3");
+        assert_eq!(read_all_len(&mut h.server, s1), b"sib");
+    }
+
+    #[test]
+    fn merged_fill_closes_receive_hole_and_restores_fast_path() {
+        let mut h = FastPathHarness::builder().connect(false).port(7019).build_with(
+            |cfg| cfg.tcp.max_connections = 8,
+            |cfg| {
+                cfg.tcp.max_connections = 8;
+                cfg.tcp.connection.delayed_ack_us = 10_000;
+                cfg.tcp.connection.adaptive_ack = false;
+            },
+        );
+        let pairs = h.connect_n(2, true);
+        let ((_, s0), (c1, s1)) = (pairs[0], pairs[1]);
+
+        for k in 0..4u8 {
+            let now = h.tick(1_000);
+            h.server.write_turn(s0, &[0x50 + k; 32], true, || now).unwrap();
+        }
+        let s0_slot = h.server.connections[s0.slot()].value.as_ref().unwrap().core.index() as u32;
+        let hot = *h.server.endpoint.fast_path_slot_hot(s0_slot).unwrap();
+        let before = h.server.connection_fast_path_state(s0).unwrap();
+        assert!(before.fast_ok);
+
+        let (base, past) = (hot.rcv_nxt, hot.rcv_nxt.wrapping_add(300));
+        let (a1, a2, a3) = (hot.snd_una.wrapping_add(32), hot.snd_una.wrapping_add(64), hot.snd_una.wrapping_add(96));
+        let ts = hot.ts_recent;
+        let now = h.tick(1_000);
+        h.client.write_turn(c1, b"sib", true, || now).unwrap();
+        let sib = h.to_server.borrow_mut().pop_front().unwrap();
+
+        // Two interleaved ACKs past the hole, then three back-to-back missing segments sharing one
+        // ACK number so software GRO merges them through input_gro_run_in in the same drive.
+        h.to_server.borrow_mut().extend([
+            peer_eth_tcp_frame(&hot, past, a1, 0x10, ts.wrapping_add(1), &[]),
+            sib,
+            peer_eth_tcp_frame(&hot, past, a2, 0x10, ts.wrapping_add(2), &[]),
+            peer_eth_tcp_frame(&hot, base, a3, 0x10, ts.wrapping_add(3), &[1u8; 100]),
+            peer_eth_tcp_frame(&hot, base.wrapping_add(100), a3, 0x10, ts.wrapping_add(3), &[2u8; 100]),
+            peer_eth_tcp_frame(&hot, base.wrapping_add(200), a3, 0x18, ts.wrapping_add(3), &[3u8; 100]),
+        ]);
+        h.server.drive_step(now, BUDGET);
+        assert_eq!(read_all_len(&mut h.server, s0).len(), 300);
+        let st = h.server.connection_fast_path_state(s0).unwrap();
+        assert_eq!((st.fast_ok, st.exits, st.graduations), (true, before.exits + 1, before.graduations + 1));
+
+        // A follow-up in-order pure ACK stays on the fast path.
+        let now = h.tick(1_000);
+        h.to_server.borrow_mut().push_back(peer_eth_tcp_frame(
+            &hot,
+            past,
+            hot.snd_una.wrapping_add(128),
+            0x10,
+            ts.wrapping_add(4),
+            &[],
+        ));
+        h.server.drive_step(now, BUDGET);
+        let st = h.server.connection_fast_path_state(s0).unwrap();
+        assert_eq!((st.fast_ok, st.exits, st.graduations), (true, before.exits + 1, before.graduations + 1));
+        assert_eq!(read_all_len(&mut h.server, s1), b"sib");
+    }
+
     #[test]
     fn half_close_and_close_with_pending_tx_fin_ordering() {
         // Part A: Half-close EOF / Writable / Closed / InvalidHandle event sequence.

@@ -1672,6 +1672,8 @@ pub(crate) struct Connection {
     max_snd_wnd: u32,
     wl1: Seq,
     wl2: Seq,
+    /// Highest sequence number the peer has shown ahead of `receive.next()`.
+    rx_hole_end: Option<Seq>,
     last_ack_sent: Seq,
     advertised_edge: Seq,
     read_window_cutoff: u32,
@@ -2237,7 +2239,7 @@ impl Connection {
             config, cold, now, acknowledged: 0, iss_plus_one: Seq(iss).wrapping_add(1),
             send_base: Seq(iss).wrapping_add(1),
             snd_una: Seq(iss), snd_nxt: Seq(iss), snd_sml: Seq(iss), snd_wnd: 0, max_snd_wnd: 0,
-            wl1: Seq(0), wl2: Seq(0), last_ack_sent: Seq(0), advertised_edge: Seq(0),
+            wl1: Seq(0), wl2: Seq(0), rx_hole_end: None, last_ack_sent: Seq(0), advertised_edge: Seq(0),
             read_window_cutoff: u32::MAX,
             rcv_ssthresh: if receive_tuned { receive_sizes.initial as u32 } else { u32::MAX },
             mss, send_space: send_capacity, send_capacity, receive_capacity,
@@ -13251,6 +13253,13 @@ impl Connection {
             return;
         }
         self.receive_text::<IN_ORDER>(seq, segment, window, backing, deferred_accecn_gro_tc);
+        let cur = self.receive.next();
+        if !IN_ORDER && seq.after(cur) && self.rx_hole_end.is_none_or(|end| seq.after(end)) {
+            self.rx_hole_end = Some(seq);
+        }
+        if self.rx_hole_end.is_some_and(|end| !end.after(cur)) {
+            self.rx_hole_end = None;
+        }
         if advancing && self.more && !self.cork && (!self.nagle || !self.minshall_check()) {
             self.release_corked();
         }
@@ -22612,6 +22621,7 @@ impl Connection {
             || self.receive.has_sack_blocks()
             || self.receive.dsack_pending()
             || self.receive.has_pending_report()
+            || self.rx_hole_end.is_some_and(|end| end.after(self.receive.next()))
             || !self.scoreboard.is_empty()
         {
             return Err(R::ReceiveQueueOrSack);
@@ -23744,6 +23754,7 @@ impl Connection {
 
         self.wl1 = hot_rcv_nxt;
         self.wl2 = Seq(hot.snd_una);
+        self.rx_hole_end = None;
         if let Some((pacer, pacing_deadline, initial_pacing_open)) = pacing_state {
             self.cold.pacer = pacer;
             self.cold.pacing_deadline = pacing_deadline;

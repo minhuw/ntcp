@@ -5839,7 +5839,8 @@ fn a_larger_buffer_comes_only_after_the_smaller_one_has_gone() {
 }
 
 /// The one connection of a server fills the window while the program doesn't read, until there is no memory
-/// for more and the window is taken back. Then the program reads and answers. The answer keeps the connection
+/// for more and the window is taken back; the later segments behind the first refused one are lost on the way.
+/// Then the program reads and answers. The answer keeps the connection
 /// on the fast path, but the peer sends its ACK from the old right edge, so the stack has to take it, and
 /// finds no memory for the answer. The ACK has to count nevertheless. If it doesn't, the peer's first
 /// repeat only brings it again, and its data wait for the second one.
@@ -5857,7 +5858,25 @@ fn an_ack_from_beyond_a_smaller_window_ends_the_wait_for_memory() {
         let request = h.client.send_progress(c).unwrap();
         h.client.write_whole(c, &data, WriteOptions::default());
         h.client.push_step(c, now);
-        for _ in 0..3 { h.step(500); }
+        // Drop frames behind the first refused segment before the server sees them.
+        let step_lost_after_refusal = |h: &mut FastPathHarness| {
+            let now = h.tick(500);
+            h.client.drive_step(now, BUDGET);
+            let mut frames: VecDeque<_> = h.to_server.borrow_mut().drain(..).collect();
+            let mut drove = false;
+            while let Some(frame) = frames.pop_front() {
+                if h.server.stack_counters().drops[ntcp::DropReason::ProtoMem] != 0 {
+                    break;
+                }
+                h.to_server.borrow_mut().push_back(frame);
+                h.server.drive_step(now, BUDGET);
+                drove = true;
+            }
+            if !drove {
+                h.server.drive_step(now, BUDGET);
+            }
+        };
+        for _ in 0..3 { step_lost_after_refusal(&mut h); }
 
         // The advancing ACK closes the window. Only the head timeout is visible until it reopens.
         let info = h.client.transport_info(c).unwrap();
@@ -5867,9 +5886,13 @@ fn an_ack_from_beyond_a_smaller_window_ends_the_wait_for_memory() {
         let pto = h.now + us_to_ticks(&h.client, interval);
         assert!(pto < rto);
         assert_eq!(h.client.next_deadline(), Some(rto));
-        h.step(500);
+        step_lost_after_refusal(&mut h);
 
         let begin = h.now;
+        assert!(
+            h.server.stack_counters().drops[ntcp::DropReason::ProtoMem] > 0,
+            "no memory refusal with room for {room} octets"
+        );
         let mut got = read_all_len(&mut h.server, s);
         assert!(got.len() < data.len(), "there was room for all");
         h.server.push_step(s, begin);
