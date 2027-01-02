@@ -798,6 +798,7 @@ struct OutputPlan {
     retransmitted: bool,
     ptb_repair: bool,
     frto_probe: bool,
+    rack_at: Option<usize>,
 }
 
 impl Default for OutputPlan {
@@ -812,7 +813,7 @@ impl Default for OutputPlan {
             sack_limited: false, tick_bytes: 0, timestamp_credit: u32::MAX, wire_mss: 0,
             repair_packet_mss: 0, burst_push: false, sack_segment: None, seq: Seq(0), flags: ACK,
             count: 0, pmtu_probe: None, new_fin: false, retransmitted: false, ptb_repair: false,
-            frto_probe: false,
+            frto_probe: false, rack_at: None,
         }
     }
 }
@@ -17032,6 +17033,10 @@ impl Connection {
         retransmitted + self.scoreboard.unsacked_bytes(new_start, self.data_high())
     }
 
+    fn retry_limit(&self, seq: Seq, proposed: u32) -> u32 {
+        self.retry_limit_at(seq, proposed).0
+    }
+
     //= https://www.rfc-editor.org/rfc/rfc9937#section-3
     //= reason=Fresh ordinary/PRR/TLP output is bounded by the latest rwnd. Reconcile this inherited definition only with RFC9293 section3.8.6 MAY-7 old-data shrink retries and section3.8.6.1 mandatory zero-window probes; scaled retries additionally obey RFC7323 section2.4 items4/5 (originally in-window, first/sub-scale permission, otherwise current window). retry_limit is shared by RTO/Reno/SACK/RACK/TLP; missing scaled metadata cannot authorize beyond-window retries. Persist is separate and active strict PRR is cancelled before probing. Wire/shrink matrices and scaled retry regressions assert these limits, not a general recovery exemption.
     //# At any given time, a connection MUST
@@ -17042,7 +17047,7 @@ impl Connection {
     //= reason=On subsequent scaled retransmissions, beyond-window exemption applies only when span.retry_end extends < (1 << peer_scale) past SND.UNA+SND.WND (zero overshoot at peer_scale == 0); otherwise clipped to the announced window.
     //# 5)  Subsequent retransmissions MAY only be sent if they are within
     //# the window announced by the most recent <ACK>.
-    fn retry_limit(&self, seq: Seq, proposed: u32) -> u32 {
+    fn retry_limit_at(&self, seq: Seq, proposed: u32) -> (u32, Option<usize>) {
         let proposed = proposed.min(self.data_high().distance_from(seq));
         let proposed = self
             .cold.pmtud
@@ -17050,7 +17055,7 @@ impl Connection {
             .map_or(proposed, |p| p.repair_limit(seq, proposed));
         let window = self.snd_wnd.saturating_sub(seq.distance_from(self.snd_una));
         if self.snd_wnd == 0 {
-            return 0;
+            return (0, None);
         }
         if self.scaling
             && let Some(span) = self
@@ -17062,15 +17067,16 @@ impl Connection {
             let near_edge = !span.retry_end.after(edge)
                 || span.retry_end.distance_from(edge) < (1u32 << self.peer_scale);
             if span.originally_in_window && (span.successful_retries == 0 || near_edge) {
-                return limit;
+                return (limit, Some(span.at));
             }
-            return limit.min(window);
+            return (limit.min(window), Some(span.at));
         }
-        if !self.scaling && self.config.retransmit_beyond_window {
+        let limit = if !self.scaling && self.config.retransmit_beyond_window {
             proposed
         } else {
             proposed.min(window)
-        }
+        };
+        (limit, None)
     }
 
     //= https://www.rfc-editor.org/rfc/rfc9293#section-3.1
@@ -19395,6 +19401,7 @@ impl Connection {
         let mut retransmitted = false;
         let mut ptb_repair = false;
         let mut frto_probe = false;
+        let mut rack_at = None;
         if let Some((reset_seq, with_ack)) = reset {
             seq = reset_seq;
             flags = RST | if with_ack { ACK } else { 0 };
@@ -19442,7 +19449,7 @@ impl Connection {
         } else if let Some((left, right)) =
             post_rto_segment.or(sack_segment.map(|(left, right, _, _)| (left, right)))
         {
-            let credit = self.retry_limit(left, right.distance_from(left));
+            let (credit, at) = self.retry_limit_at(left, right.distance_from(left));
             let credit = self
                 .prr
                 .map_or(credit, |prr| credit.min(self.prr_bytes(prr)));
@@ -19467,6 +19474,7 @@ impl Connection {
             if retransmitted || self.fast_open_retry.is_some() {
                 seq = left;
             }
+            rack_at = at;
         } else if let Some((left, payload, fin)) = ptb_segment {
             seq = left;
             count = self
@@ -19498,14 +19506,15 @@ impl Connection {
                     retransmitted = true;
                 }
             } else if let Some((left, right)) = self.rack.tail_segment(repair_packet_mss as u32) {
-                let limit = self.retry_limit(left, right.distance_from(left)) as usize;
+                let (limit, at) = self.retry_limit_at(left, right.distance_from(left));
                 count = self
                     .send
-                    .plan_len(left.distance_from(self.send_base) as usize, limit);
+                    .plan_len(left.distance_from(self.send_base) as usize, limit as usize);
                 // As above, the window can forbid it.
                 if count != 0 {
                     seq = left;
                     retransmitted = true;
+                    rack_at = at;
                     if self.cold.fin_sequence == Some(seq.wrapping_add(count as u32))
                         && seq.distance_from(self.snd_una).saturating_add(count as u32)
                             < self.snd_wnd
@@ -19545,8 +19554,8 @@ impl Connection {
         } else if retransmit || probe {
             seq = self.snd_una;
             let offset = seq.distance_from(self.send_base) as usize;
-            let limit = if probe {
-                1
+            let (limit, at) = if probe {
+                (1, None)
             } else {
                 //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.6
                 //= reason=Retransmits the in-window flight by default; the new-data branch saturates usable credit at zero after shrink.
@@ -19576,7 +19585,8 @@ impl Connection {
                 } else {
                     self.flight()
                 };
-                self.retry_limit(seq, (repair_packet_mss as u32).min(boundary)) as usize
+                let (limit, at) = self.retry_limit_at(seq, (repair_packet_mss as u32).min(boundary));
+                (limit as usize, at)
             };
             let limit = if probe {
                 limit
@@ -19603,6 +19613,7 @@ impl Connection {
                 seq = self.snd_nxt;
                 retransmitted = false;
             }
+            rack_at = at;
         //= https://www.rfc-editor.org/rfc/rfc9293#section-3.8.4
         //= reason=The default has no payload; send_garbage explicitly selects the initialized compatibility octet.
         //# An implementation SHOULD send a keep-alive segment with no data
@@ -20169,6 +20180,7 @@ impl Connection {
             retransmitted,
             ptb_repair,
             frto_probe,
+            rack_at,
         }
     }
 
@@ -20238,6 +20250,7 @@ impl Connection {
             retransmitted,
             ptb_repair,
             frto_probe,
+            rack_at,
         } = plan;
         if count == 0 && sack_limited && self.ack_pending {
             let output_limit = if shared.is_some() {
@@ -21205,32 +21218,30 @@ impl Connection {
             let end = seq.wrapping_add(count as u32);
             if deferred_ptb || deferred_frto {
                 self.cold.reserved_ledger = None;
-            } else {
-                let in_window = !retransmitted
-                    && !probe
-                    && seq.distance_from(self.snd_una) < self.snd_wnd
-                    && end.distance_from(self.snd_una) <= self.snd_wnd;
-                if !staged {
+            } else if !staged {
+                if retransmitted {
+                    self.rack.record_resend(rack_at, seq, end, now, !probe);
+                } else {
+                    let in_window = !probe
+                        && seq.distance_from(self.snd_una) < self.snd_wnd
+                        && end.distance_from(self.snd_una) <= self.snd_wnd;
                     self.rack.record_transmission_with_hdr(
                         seq,
                         end,
                         now,
-                        retransmitted,
+                        false,
                         in_window,
                         header_len as u8,
                     );
-                    if retransmitted && !probe {
-                        self.rack.commit_retry_span(seq, end);
-                    }
-                    if reserve {
-                        self.cold.reserved_ledger = self.rack.departure_selection();
-                    } else if let Some(selection) = self.rack.departure_selection() {
-                        if fresh_data {
-                            self.rack.commit_new_packet(selection);
-                        } else {
-                            let committed = self.rack.commit_departure(selection, seq, end, now);
-                            debug_assert!(committed);
-                        }
+                }
+                if reserve {
+                    self.cold.reserved_ledger = self.rack.departure_selection();
+                } else if let Some(selection) = self.rack.departure_selection() {
+                    if fresh_data {
+                        self.rack.commit_new_packet(selection);
+                    } else {
+                        let committed = self.rack.commit_departure(selection, seq, end, now);
+                        debug_assert!(committed);
                     }
                 }
             }

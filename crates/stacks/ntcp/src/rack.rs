@@ -271,6 +271,8 @@ pub(crate) struct DepartureSelection {
     start: Seq,
     end: Seq,
     selected: u64,
+    // Of a resend: the index of its first interval when it was recorded. An ACK can move it.
+    at: u32,
     retransmit: bool,
 }
 
@@ -278,7 +280,7 @@ pub(crate) struct DepartureSelection {
 enum DepartureKind {
     Absent,
     Original,
-    Retransmit,
+    Retransmit { at: u32 },
     Single { originally_in_window: bool, original_tcp_hdr_len: u8, gso_segs: u16, gso_size: u16 },
 }
 
@@ -306,8 +308,9 @@ impl RecordedDeparture {
         match self.kind {
             DepartureKind::Absent => None,
             kind => Some(DepartureSelection {
-                generation: self.generation, start: self.start, end: self.end,
-                selected: self.selected, retransmit: matches!(kind, DepartureKind::Retransmit),
+                generation: self.generation, start: self.start, end: self.end, selected: self.selected,
+                at: if let DepartureKind::Retransmit { at } = kind { at } else { u32::MAX },
+                retransmit: matches!(kind, DepartureKind::Retransmit { .. }),
             }),
         }
     }
@@ -329,6 +332,8 @@ pub(crate) struct OriginalRetrySpan {
     pub originally_in_window: bool,
     pub successful_retries: u32,
     pub retry_end: Seq,
+    /// The index of the interval that holds the span's first octet.
+    pub at: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -705,7 +710,7 @@ impl Rack {
         if let Some(s) = self.single() {
             return (!s.start.after(seq) && s.end.after(seq)).then(|| OriginalRetrySpan {
                 original_start: s.start, original_end: s.end, originally_in_window: s.originally_in_window,
-                successful_retries: 0, retry_end: clamp(s.end),
+                successful_retries: 0, retry_end: clamp(s.end), at: 0,
             });
         }
         let index = self.locate(seq);
@@ -717,7 +722,7 @@ impl Rack {
         Some(OriginalRetrySpan {
             original_start: head.original_start, original_end: head.original_end,
             originally_in_window: head.originally_in_window(),
-            successful_retries: head.successful_retries, retry_end: clamp(end),
+            successful_retries: head.successful_retries, retry_end: clamp(end), at: index,
         })
     }
 
@@ -1116,13 +1121,22 @@ impl Rack {
     }
 
     fn split(&mut self, edge: Seq) -> bool {
-        let Some(i) = self.inside(edge) else { return true };
+        self.inside(edge).is_none_or(|i| self.split_at(i, edge).is_some())
+    }
+
+    // Split interval `i`, which holds `edge`, there. Gives the index of the interval that starts at
+    // `edge`, or `None` if the ledger is full.
+    fn split_at(&mut self, i: usize, edge: Seq) -> Option<usize> {
         let r = self.intervals[i];
+        debug_assert!(!r.start.after(edge) && r.end.after(edge));
+        if !edge.after(r.start) {
+            return Some(i);
+        }
         if !r.is_super() {
-            if self.len() >= self.capacity { return false; }
+            if self.len() >= self.capacity { return None; }
             self.tally.lost += u32::from(!r.sacked && r.needs_retransmit);
             self.divide(i, edge);
-            return true;
+            return Some(i + 1);
         }
         let (offset, size) = (edge.distance_from(r.start), u32::from(r.gso_size));
         let (seg_idx, rem) = (offset / size, offset % size);
@@ -1135,9 +1149,9 @@ impl Rack {
                 r.slice_super(r.start, edge, left_segs),
                 r.slice_super(edge, r.end, r.gso_segs - left_segs),
             );
-            return true;
+            return Some(i + 1);
         }
-        if self.len() >= self.capacity { return false; }
+        if self.len() >= self.capacity { return None; }
         let (has_prefix, has_suffix) = (seg_idx > 0, seg_idx + 1 < u32::from(r.gso_segs));
         let seg_start = r.start.wrapping_add(seg_idx * size);
         let seg_end = if has_suffix { seg_start.wrapping_add(size) } else { r.end };
@@ -1162,7 +1176,7 @@ impl Rack {
         }
         self.divide(mid, edge);
         self.tally.lost += u32::from(!r.sacked && r.needs_retransmit);
-        true
+        Some(mid + 1)
     }
 
     fn expand_super(&mut self, index: usize) {
@@ -1766,7 +1780,12 @@ impl Rack {
                 return true;
             }
         }
-        let i = self.locate(start);
+        let at = selection.at as usize;
+        let i = if at < self.intervals.len() && self.intervals[at].start == start {
+            at
+        } else {
+            self.locate(start)
+        };
         let (first, last) = if i < self.intervals.len()
             && self.intervals[i].start == start
             && self.intervals[i].end == end
@@ -2006,7 +2025,11 @@ impl Rack {
         &mut self, start: Seq, end: Seq, now: u64, retransmit: bool, originally_in_window: bool,
         original_tcp_hdr_len: u8,
     ) {
-        self.record::<false, false>(start, end, now, retransmit, originally_in_window, original_tcp_hdr_len, 1, 0);
+        if retransmit {
+            self.record_resend(None, start, end, now, false);
+        } else {
+            self.record::<false, false>(start, end, now, originally_in_window, original_tcp_hdr_len, 1, 0);
+        }
     }
 
     #[cfg(test)]
@@ -2044,7 +2067,7 @@ impl Rack {
             if !STAGED { self.verify(); }
             return true;
         }
-        self.record::<true, STAGED>(start, end, now, false, originally_in_window, original_tcp_hdr_len, 1, 0)
+        self.record::<true, STAGED>(start, end, now, originally_in_window, original_tcp_hdr_len, 1, 0)
     }
 
     #[cold]
@@ -2097,7 +2120,7 @@ impl Rack {
             }
             return false;
         }
-        self.record::<true, STAGED>(start, end, now, false, originally_in_window, original_tcp_hdr_len, segs as u16, gso_size as u16)
+        self.record::<true, STAGED>(start, end, now, originally_in_window, original_tcp_hdr_len, segs as u16, gso_size as u16)
     }
 
     fn expand_supers_in(&mut self, start: Seq, end: Seq, whole_only: bool) {
@@ -2116,16 +2139,16 @@ impl Rack {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record<const SUBMITTED: bool, const STAGED: bool>(
-        &mut self, start: Seq, end: Seq, now: u64, retransmit: bool,
-        originally_in_window: bool, original_tcp_hdr_len: u8, gso_segs: u16, gso_size: u16,
-    ) -> bool {
+    /// Record the resend of `[start, end)`. `at` is the index of the interval that holds `start`, if the
+    /// caller knows it. `count_retry`: it spends a retry of these octets (RFC 7323 §2.4).
+    pub(crate) fn record_resend(
+        &mut self, at: Option<usize>, start: Seq, end: Seq, now: u64, count_retry: bool,
+    ) {
         self.settle();
         if let Some(generation) = self.departure.generation.checked_add(1) {
             self.departure = RecordedDeparture {
                 generation, start, end, selected: now,
-                kind: if retransmit { DepartureKind::Retransmit } else { DepartureKind::Original },
+                kind: DepartureKind::Retransmit { at: u32::MAX },
             };
         } else {
             self.departure.clear();
@@ -2133,38 +2156,95 @@ impl Rack {
         if let Some(boundary) = self.fallback {
             self.departure.clear();
             if end.after(boundary) { self.fallback = Some(end); }
-            return true;
+            return;
         }
-        if retransmit {
-            if !self.split(start) || !self.split(end) {
+        let len = self.intervals.len();
+        let mut first = match at {
+            Some(i) if i < len && !self.intervals[i].start.after(start) && self.intervals[i].end.after(start) => i,
+            _ => self.locate(start),
+        };
+        if first < len && start.after(self.intervals[first].start) {
+            let Some(next) = self.split_at(first, start) else {
                 self.abandon(self.intervals.last().map_or(end, |r| r.end));
-                return true;
+                return;
+            };
+            first = next;
+        }
+        let mut last = first;
+        while last < self.intervals.len() && end.after(self.intervals[last].end) {
+            last += 1;
+        }
+        if last < self.intervals.len() && end.after(self.intervals[last].start) {
+            if self.intervals[last].end.after(end) {
+                let Some(next) = self.split_at(last, end) else {
+                    self.abandon(self.intervals.last().map_or(end, |r| r.end));
+                    return;
+                };
+                last = next;
+            } else {
+                last += 1;
             }
-            self.expand_supers_in(start, end, false);
-            let (first, last) = self.overlapping(start, end);
-            if first < last {
-                let (a, b) = (self.packet_start(first), self.packet_end(last));
-                let unsacked = self.edit(a, b, |s| {
-                    for r in s.intervals.range_mut(a, b) { r.set_original_retransmitted(true); }
-                    let mut unsacked = false;
-                    for r in s.intervals.range_mut(first, last) {
-                        if !start.after(r.start) && !r.end.after(end) {
-                            unsacked |= r.sacked;
-                            r.set_stats_flag(SYN_PAYLOAD, false);
-                            (r.transmission_start, r.transmission_end, r.sent) = (start, end, now);
-                            r.set_timestamp_eligible(true);
-                            r.set_departure_committed(false);
-                            r.retransmitted = true;
-                            r.set_loss_response_pending(true);
-                            r.needs_retransmit = false;
-                            r.sacked = false;
+        }
+        let mut idx = first;
+        while idx < last {
+            let r = self.intervals[idx];
+            if r.is_super() {
+                let added = usize::from(r.gso_segs) - 1;
+                self.expand_super(idx);
+                last += added;
+                idx += added + 1;
+            } else {
+                idx += 1;
+            }
+        }
+        if first < last {
+            if let DepartureKind::Retransmit { at } = &mut self.departure.kind {
+                *at = first as u32;
+            }
+            let (a, b) = (self.packet_start(first), self.packet_end(last));
+            let unsacked = self.edit(a, b, |s| {
+                for r in s.intervals.range_mut(a, b) { r.set_original_retransmitted(true); }
+                let mut unsacked = false;
+                for r in s.intervals.range_mut(first, last) {
+                    if !start.after(r.start) && !r.end.after(end) {
+                        unsacked |= r.sacked;
+                        r.set_stats_flag(SYN_PAYLOAD, false);
+                        (r.transmission_start, r.transmission_end, r.sent) = (start, end, now);
+                        r.set_timestamp_eligible(true);
+                        r.set_departure_committed(false);
+                        r.retransmitted = true;
+                        r.set_loss_response_pending(true);
+                        r.needs_retransmit = false;
+                        r.sacked = false;
+                        if count_retry {
+                            r.successful_retries = r.successful_retries.saturating_add(1);
                         }
                     }
-                    unsacked
-                });
-                if unsacked { self.mark_dirty(start, end); }
-            }
-            self.verify();
+                }
+                unsacked
+            });
+            if unsacked { self.mark_dirty(start, end); }
+        }
+        self.verify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record<const SUBMITTED: bool, const STAGED: bool>(
+        &mut self, start: Seq, end: Seq, now: u64,
+        originally_in_window: bool, original_tcp_hdr_len: u8, gso_segs: u16, gso_size: u16,
+    ) -> bool {
+        self.settle();
+        if let Some(generation) = self.departure.generation.checked_add(1) {
+            self.departure = RecordedDeparture {
+                generation, start, end, selected: now,
+                kind: DepartureKind::Original,
+            };
+        } else {
+            self.departure.clear();
+        }
+        if let Some(boundary) = self.fallback {
+            self.departure.clear();
+            if end.after(boundary) { self.fallback = Some(end); }
             return true;
         }
         let needed = if matches!(self.departure.kind, DepartureKind::Absent) { 1 } else { usize::from(gso_segs) };

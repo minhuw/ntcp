@@ -378,7 +378,7 @@
       "section": "6.1",
       "quote": "RACK_transmit_new_data(Segment): Segment.xmit_ts = Now() Segment.lost = FALSE RACK_retransmit_data(Segment): Segment.retransmitted = TRUE Segment.xmit_ts = Now() Segment.lost = FALSE",
       "status": "covered",
-      "reason": "RACK_transmit_new_data and RACK_retransmit_data pseudocode are implemented directly by Rack::transmit / record_transmission_with_hdr and verified by rack_tests::transmission_commit_updates_timestamp_and_clears_pending_loss.",
+      "reason": "RACK_transmit_new_data and RACK_retransmit_data pseudocode are implemented directly by Rack::transmit / record_transmission_with_hdr / record_resend and verified by rack_tests::transmission_commit_updates_timestamp_and_clears_pending_loss.",
       "target": "https://www.rfc-editor.org/rfc/rfc8985#section-6.1",
       "evidence": [
         "crates/stacks/ntcp/src/rack.rs::pub(crate) fn transmit(&mut self, start: Seq, end: Seq, now: u64, retransmit: bool) {",

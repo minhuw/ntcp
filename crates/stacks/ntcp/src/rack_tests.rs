@@ -139,6 +139,23 @@ fn departure_timestamp_evidence_eligibility_and_caller_units() {
 }
 
 #[test]
+fn a_resend_finds_its_interval_from_any_place() {
+    for at in [None, Some(0), Some(1), Some(2), Some(3), Some(usize::MAX)] {
+        let (mut r, _) = pair64();
+        segments(&mut r, 3);
+        r.record_resend(at, Seq(1000), Seq(2000), 5, true);
+        let resent: Vec<_> = r.intervals.iter().map(|i| (i.sent, i.retransmitted, i.successful_retries)).collect();
+        assert_eq!(resent, [(0, false, 0), (5, true, 1), (0, false, 0)]);
+        // An ACK moves the interval before the resend departs.
+        let selection = r.departure_selection().unwrap();
+        r.trim_cumulative(Seq(1000));
+        assert!(r.commit_departure(selection, Seq(1000), Seq(2000), 6));
+        let departed: Vec<_> = r.intervals.iter().map(|i| (i.sent, i.retransmitted)).collect();
+        assert_eq!(departed, [(6, true), (0, false)]);
+    }
+}
+
+#[test]
 fn departure_fragments_retry_history_group_preflight_and_token_validation() {
     for base in [Seq(100), Seq(u32::MAX - 9)] {
         let seq = |n| base.wrapping_add(n);

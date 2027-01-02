@@ -62,7 +62,7 @@
       "reason": "Fresh ordinary/PRR/TLP transmission in Connection::transmit_selected_in saturates usable credit at snd_wnd - flight, and retry_limit enforces rwnd (reconciled only with RFC 9293 sections 3.8.6/3.8.6.1 old-data shrink retries and zero-window probes and RFC 7323 section 2.4 scaled limits, cancelling active PRR before persist); verified by probe_and_shrink_output_policy_matrix and prr_delivery_snapshot_short_tail_target_and_stall.",
       "target": "https://www.rfc-editor.org/rfc/rfc9937#section-3",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::fn retry_limit(&self, seq: Seq, proposed: u32) -> u32 {",
+        "crates/stacks/ntcp/src/connection.rs::fn retry_limit_at(&self, seq: Seq, proposed: u32) -> (u32, Option<usize>) {",
         "crates/stacks/ntcp/src/connection_output_tests.rs::fn probe_and_shrink_output_policy_matrix() {"
       ]
     },

@@ -459,7 +459,7 @@
       "reason": "Connection::retry_limit checks segment end span.retry_end (!span.retry_end.after(edge) || span.retry_end.distance_from(edge) < (1u32 << self.peer_scale)) on subsequent retransmissions (successful_retries >= 1), clipping subsequent retries to the announced window whenever retraction equals or exceeds 2^peer_scale (including zero overshoot at peer_scale == 0); scaled_retry_strict_sequence_distance_and_conservative_fallbacks verifies exact clipping at snd_una and edge across scales 0, 1, and 14.",
       "target": "https://www.rfc-editor.org/rfc/rfc7323#section-2.4",
       "evidence": [
-        "crates/stacks/ntcp/src/connection.rs::fn retry_limit(&self, seq: Seq, proposed: u32) -> u32 {",
+        "crates/stacks/ntcp/src/connection.rs::fn retry_limit_at(&self, seq: Seq, proposed: u32) -> (u32, Option<usize>) {",
         "crates/stacks/ntcp/src/connection_tests.rs::fn scaled_retry_strict_sequence_distance_and_conservative_fallbacks() {"
       ]
     },
