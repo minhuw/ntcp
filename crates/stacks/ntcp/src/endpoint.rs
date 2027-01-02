@@ -11921,6 +11921,13 @@ impl Endpoint {
             ep.output.move_to_back(index);
             slot.connection
                 .submit_immediate_departure_in(&mut ep.tx_pool, now, d, receipt);
+            // A resend or a loss probe asks for the whole refresh to hand over its counts. They go over
+            // here, unless the repair of a packet too big or the charge for the marks needs it anyway.
+            let c = &mut slot.connection;
+            if !d.ptb_repair && !c.cold.loss_events.is_empty() && c.send_ptb_charge_due().is_none() {
+                ep.loss_counters.add(core::mem::take(&mut c.cold.loss_events));
+                c.settle_refresh_work();
+            }
             if let Some((old, new)) = slot.connection.settle_send_entries_charge() {
                 ep.recharge(old, new);
             }
